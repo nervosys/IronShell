@@ -237,6 +237,28 @@ fn valid_name(s: &str) -> bool {
     it.next().is_some_and(is_name_start) && it.all(is_name_char)
 }
 
+/// Whether `s` begins like an assignment, `name=` or `name+=`: such a word
+/// gets tilde expansion after its first `=` and after each `:`.
+fn is_assign_word(s: &str) -> bool {
+    s.split_once('=')
+        .is_some_and(|(n, _)| valid_name(n.strip_suffix('+').unwrap_or(n)))
+}
+
+/// The home directory of the user `name` from `/etc/passwd`, on Unix. Windows
+/// has no such file, so another user's tilde stays literal there.
+fn passwd_home(name: &str) -> Option<String> {
+    if cfg!(windows) || name.is_empty() || name.contains(['/', '\0', '\n']) {
+        return None;
+    }
+    let text = std::fs::read_to_string("/etc/passwd").ok()?;
+    text.lines().find_map(|l| {
+        let mut f = l.split(':');
+        (f.next() == Some(name))
+            .then(|| f.nth(4).map(str::to_string))
+            .flatten()
+    })
+}
+
 fn is_name_start(c: char) -> bool {
     c.is_ascii_alphabetic() || c == '_'
 }
@@ -2032,6 +2054,9 @@ struct Input {
     /// Standard input is a regular file (`< file`): `wc` then pads its numbers
     /// to the width of the file's size, as GNU `wc` does, not to 7.
     file: bool,
+    /// The regular file this input was opened from (`< file`), for the checks
+    /// that compare it with the command's output file.
+    src: Option<String>,
 }
 
 /// The longest line `read` takes from real stdin.
@@ -2045,6 +2070,7 @@ impl Input {
             real: false,
             eof: true,
             file: false,
+            src: None,
         }
     }
     /// The contents of a regular file read as standard input (`< file`).
@@ -2061,6 +2087,20 @@ impl Input {
             real: true,
             eof: false,
             file: false,
+            src: None,
+        }
+    }
+    /// Read the file again when nothing has been read from it yet: a command
+    /// that opens (and so truncates) a file of its own before it reads its
+    /// standard input, as `tee f < f` does, sees what the file then holds.
+    fn refresh(&mut self) {
+        if self.pos != 0 {
+            return;
+        }
+        if let Some(src) = &self.src {
+            if let Ok(d) = std::fs::read(src) {
+                self.data = d;
+            }
         }
     }
     fn fill_all(&mut self) {
@@ -2076,6 +2116,11 @@ impl Input {
         if self.file {
             self.pos = self.pos.saturating_sub(n);
         }
+    }
+    /// [`Input::unread`] for a reader that took exactly what it wanted even
+    /// from a pipe (`head -c N`).
+    fn unread_any(&mut self, n: usize) {
+        self.pos = self.pos.saturating_sub(n);
     }
     fn read_all(&mut self) -> Vec<u8> {
         self.fill_all();
@@ -2243,6 +2288,10 @@ thread_local! {
     /// stage that owns the redirection does not open its file again.
     static PREOPENED: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The later stages of the pipeline whose first stage has not expanded its
+    /// words yet; their files are opened when it has (`fire_deferred`).
+    static DEFERRED_PRE: std::cell::RefCell<Option<Vec<Cmd>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Open the file of a `>` (create or truncate) or `>>` (create) before its
@@ -2331,6 +2380,15 @@ fn word_source(w: &Word) -> String {
         .collect()
 }
 
+/// What a redirected command's redirections do, in the order they are written:
+/// open a file for output, or open one for input (read once all are done, so
+/// that `sort < f > f` finds `f` already truncated, as in bash).
+enum Pending {
+    Open(String, bool),
+    /// The path, and whether this `<` is the one that supplies standard input.
+    Read(String, bool),
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum ErrMode {
     Real,
@@ -2359,10 +2417,46 @@ fn refuse_steering(sink: &mut Sink, name: &str) -> bool {
     true
 }
 
+/// What the next stage of a pipeline will take of the output of the stage
+/// that feeds it, when that is known: `head -n N`, `head -c N`, `sed Nq`,
+/// `grep -m N`, `grep -q`.
+#[derive(Clone)]
+enum NeedKind {
+    Lines(usize),
+    Bytes(usize),
+    /// `count` matching lines of `grep` run with `args` (its `-m` and `-q`
+    /// taken out, `-c` put in).
+    Grep {
+        args: Vec<String>,
+        count: usize,
+    },
+}
+
+struct Need {
+    kind: NeedKind,
+    scanned: usize,
+    seen: usize,
+    next_probe: usize,
+}
+
+/// A pipe holds this much before its writer waits for the reader: a reader
+/// that has stopped matters to the writer only once it wrote more than that.
+const PIPE_CAPACITY: usize = 64 * 1024;
+
+/// The file a redirected compound command writes to, which is written as
+/// each inner command ends (bash writes as it goes), and how far in it is.
+struct Stream {
+    path: String,
+    append: bool,
+    pos: u64,
+}
+
 struct Sink {
     out: Vec<u8>,
     err_mode: ErrMode,
     err: Vec<u8>,
+    need: Option<Need>,
+    stream: Option<Stream>,
     /// Set on the sink of a redirected simple command: its own expansion
     /// errors happen before its redirections apply, so they belong to the
     /// standard error the command had before (`parent_err`), not to `2>&1`.
@@ -2376,10 +2470,84 @@ impl Sink {
             out: Vec::new(),
             err_mode,
             err: Vec::new(),
+            need: None,
+            stream: None,
             before_redirs: false,
             parent_err: Vec::new(),
         }
     }
+    /// Whether the stage that writes here has written all its reader will
+    /// take, and more than a pipe holds: bash's writer then gets SIGPIPE.
+    fn reader_gone(&mut self) -> bool {
+        let Some(mut need) = self.need.take() else {
+            return false;
+        };
+        let len = self.out.len();
+        let gone = len >= PIPE_CAPACITY
+            && match &need.kind {
+                NeedKind::Lines(n) => {
+                    need.seen += self.out[need.scanned..]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count();
+                    need.scanned = len;
+                    need.seen >= *n
+                }
+                NeedKind::Bytes(n) => len >= *n,
+                NeedKind::Grep { args, count } => {
+                    if len < need.next_probe {
+                        false
+                    } else {
+                        need.next_probe = len * 2;
+                        let mut input = Input::buf(self.out.clone());
+                        let mut scratch = Sink::new(ErrMode::Null);
+                        match grep(args, &mut input, &mut scratch) {
+                            Util::Done(_) => String::from_utf8_lossy(&scratch.out)
+                                .trim()
+                                .parse::<usize>()
+                                .is_ok_and(|c| c >= *count),
+                            _ => false,
+                        }
+                    }
+                }
+            };
+        self.need = Some(need);
+        gone
+    }
+
+    /// Write what a redirected compound command has produced to its file.
+    fn flush_stream(&mut self) {
+        let Some(mut s) = self.stream.take() else {
+            return;
+        };
+        if !self.out.is_empty() {
+            let data = std::mem::take(&mut self.out);
+            note_endless_write(&s.path, s.append);
+            let mut opts = std::fs::OpenOptions::new();
+            if s.append {
+                opts.append(true);
+            } else {
+                opts.write(true);
+            }
+            let res = opts.open(&s.path).and_then(|mut f| {
+                if !s.append {
+                    use std::io::Seek;
+                    f.seek(std::io::SeekFrom::Start(s.pos))?;
+                }
+                f.write_all(&data)
+            });
+            match res {
+                Ok(()) => s.pos += data.len() as u64,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    let msg = format!("{SHELL_NAME}: {}: {}", s.path, io_reason(&e));
+                    self.eline(&msg);
+                }
+            }
+        }
+        self.stream = Some(s);
+    }
+
     /// A line for the standard error the command's expansion would write to.
     fn expansion_eline(&mut self, s: &str) {
         if self.before_redirs {
@@ -2535,7 +2703,7 @@ struct Shell {
     /// The output files of the redirected simple command being set up, opened
     /// once its words are expanded (bash expands first: `echo * > o` does not
     /// list a new `o`) and before it runs.
-    pending_opens: Option<Vec<(String, bool)>>,
+    pending_opens: Option<Vec<Pending>>,
     /// The script's arguments: `$1`..`$9` and `$#`. Empty unless the script was
     /// run with arguments (`ish -b script.sh a b`).
     positional: Vec<String>,
@@ -2770,8 +2938,6 @@ impl Shell {
         let mut cur = String::new();
         let mut mask: Vec<bool> = Vec::new();
         let mut have = false;
-        let tilde =
-            matches!(w.first(), Some(Part::Lit(s, false)) if s == "~" || s.starts_with("~/"));
         // `"$@"` with no arguments is no word at all, even though the quotes
         // around it would otherwise make an empty one.
         if self.positional.is_empty()
@@ -2798,9 +2964,11 @@ impl Shell {
             }
             match part {
                 Part::Lit(s, quoted) => {
-                    let s = if idx == 0 && tilde {
-                        let home = self.tilde_home(s[1..].starts_with('/'));
-                        format!("{home}{}", &s[1..])
+                    // A tilde prefix is expanded at the start of a word, and in a
+                    // word that looks like an assignment (`a=~`, `a=x:~`) also
+                    // after its first `=` and after each `:`.
+                    let s = if idx == 0 && !*quoted && (s.contains('~')) {
+                        self.tildes(s, true, true, items.len() == 1, is_assign_word(s))
                     } else {
                         s.clone()
                     };
@@ -2921,7 +3089,14 @@ impl Shell {
                         Some(v) => op.starts_with(':') && v.is_empty(),
                     };
                     if null != (kind == "+") {
-                        out.extend(self.inline_operands(word));
+                        let mut inl = self.inline_operands(word);
+                        let single = inl.len() == 1;
+                        if let Some((Part::Lit(s, false), false)) = inl.first_mut() {
+                            if s.starts_with('~') {
+                                *s = self.tildes(s, true, true, single, false);
+                            }
+                        }
+                        out.extend(inl);
                         continue;
                     }
                 }
@@ -3357,32 +3532,81 @@ impl Shell {
         s
     }
 
-    /// What `~` stands for. On Windows the home directory has backslashes, so
-    /// before a `/` they become `/`, and `~/x` is one uniform path.
-    fn tilde_home(&self, before_slash: bool) -> String {
-        let home = self.var("HOME").unwrap_or_default();
-        if cfg!(windows) && before_slash {
-            home.replace('\\', "/")
+    /// What a tilde prefix stands for: `~` is `$HOME` (on Windows, without
+    /// HOME, `%USERPROFILE%`), `~+` is `$PWD`, `~-` is `$OLDPWD` (left as
+    /// written when unset), and `~name` is the home directory of the user
+    /// `name`: the current user's `$HOME`, or on Unix another user's from
+    /// `/etc/passwd`. A name with no such user stays literal, as in bash. On
+    /// Windows only the current user is known, so `~root` stays literal there.
+    /// A Windows path has its backslashes written as `/`, so `~` and `~/x` are
+    /// one uniform path.
+    fn tilde_value(&self, name: &str) -> Option<String> {
+        let v = match name {
+            "" => {
+                let home = self.var("HOME").or_else(|| {
+                    if cfg!(windows) {
+                        std::env::var("USERPROFILE").ok()
+                    } else {
+                        None
+                    }
+                });
+                home.unwrap_or_default()
+            }
+            "+" => self.var("PWD")?,
+            "-" => self.var("OLDPWD")?,
+            _ => {
+                let me = self
+                    .var("USER")
+                    .or_else(|| std::env::var("USERNAME").ok())
+                    .or_else(|| std::env::var("USER").ok());
+                if me.as_deref() == Some(name) {
+                    self.tilde_value("")?
+                } else {
+                    passwd_home(name)?
+                }
+            }
+        };
+        Some(if cfg!(windows) {
+            v.replace('\\', "/")
         } else {
-            home
-        }
+            v
+        })
     }
 
-    /// An unquoted literal of an assignment value with its tildes expanded: a
-    /// leading `~` (when `lead`) and a `~` after a `:` or `=`, each ending at a
-    /// `/`, a `:` or the end, as bash expands them in `x=a:~/q`.
-    fn assign_tildes(&self, s: &str, lead: bool) -> String {
+    /// The unquoted literal `s` with its tilde prefixes expanded. A prefix is a
+    /// `~` and the text up to the next `/` or `:`, and expands when it starts
+    /// the text (`lead`), or, in an assignment (`colons`), follows a `:`; with
+    /// `after_eq` it also follows the first `=` (a word like `a=~`). A prefix
+    /// that runs to the end of `s` expands only when `last` says nothing
+    /// follows it in the word.
+    fn tildes(&self, s: &str, lead: bool, after_eq: bool, last: bool, colons: bool) -> String {
         let chars: Vec<char> = s.chars().collect();
+        let first_eq = chars.iter().position(|&c| c == '=');
         let mut out = String::new();
-        for (i, &c) in chars.iter().enumerate() {
-            let starts =
-                c == '~' && ((i == 0 && lead) || (i > 0 && matches!(chars[i - 1], ':' | '=')));
-            let next = chars.get(i + 1);
-            if starts && next.is_none_or(|n| matches!(n, '/' | ':')) {
-                out.push_str(&self.tilde_home(next == Some(&'/')));
-            } else {
-                out.push(c);
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let starts = c == '~'
+                && ((i == 0 && lead)
+                    || (i > 0
+                        && ((colons && chars[i - 1] == ':')
+                            || (after_eq && colons && first_eq == Some(i - 1)))));
+            if starts {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j] != '/' && chars[j] != ':' {
+                    j += 1;
+                }
+                let name: String = chars[i + 1..j].iter().collect();
+                if j < chars.len() || last {
+                    if let Some(v) = self.tilde_value(&name) {
+                        out.push_str(&v);
+                        i = j;
+                        continue;
+                    }
+                }
             }
+            out.push(c);
+            i += 1;
         }
         out
     }
@@ -3391,8 +3615,6 @@ impl Shell {
     /// globbing or trimming here: the expansions are joined as text. A command
     /// substitution loses only its trailing newlines (see [`Shell::substitute`]).
     fn expand_assign(&mut self, w: &Word, stdin: &mut Input) -> String {
-        let tilde = matches!(w.first(), Some(Part::Lit(s, false))
-            if s == "~" || s.starts_with("~/") || s.starts_with("~:"));
         let mut out = String::new();
         for (idx, part) in w.iter().enumerate() {
             match part {
@@ -3400,7 +3622,7 @@ impl Shell {
                     if *quoted {
                         out.push_str(s);
                     } else {
-                        out.push_str(&self.assign_tildes(s, idx == 0 && tilde));
+                        out.push_str(&self.tildes(s, idx == 0, false, idx + 1 == w.len(), true));
                     }
                 }
                 Part::Len(name) => {
@@ -3460,11 +3682,17 @@ impl Shell {
 
     fn run_list(&mut self, list: &List, stdin: &mut Input, sink: &mut Sink) -> Flow {
         let mut status = 0;
-        for ao in list {
+        for (i, ao) in list.iter().enumerate() {
+            // The reader of this stage has what it will take: the next
+            // command that writes gets SIGPIPE in bash.
+            if i > 0 && sink.reader_gone() {
+                return Flow::Exit(141);
+            }
             match self.run_and_or(ao, stdin, sink) {
                 Flow::Next(c) => status = c,
                 other => return other,
             }
+            sink.flush_stream();
         }
         Flow::Next(status)
     }
@@ -3621,6 +3849,15 @@ impl Shell {
         }
     }
 
+    /// Open the files of the later stages of the pipeline now running, when
+    /// they were held back until the first stage had expanded its words.
+    fn fire_deferred(&mut self) {
+        let cmds = DEFERRED_PRE.with(|d| d.borrow_mut().take());
+        for later in cmds.iter().flatten() {
+            self.preopen_stage(later);
+        }
+    }
+
     /// Stop the run when `--timeout` has passed, a budget refusal was made
     /// elsewhere (see [`stop_run`]), or the audit budget is spent: checked at
     /// each simple command and loop iteration, so a loop of builtins that
@@ -3687,8 +3924,33 @@ impl Shell {
             let jmark = crate::journal::mark();
             let pre_len = PREOPENED.with(|x| x.borrow().len());
             let opened_len = OPENED.with(|o| o.borrow().len());
-            for later in &p.cmds[1..] {
-                self.preopen_stage(later);
+            // The first stage's own words (`echo *`, `for f in *`) are expanded
+            // before the later stages open their files, when it is a builtin or
+            // a loop: bash's first child expands at once, while its siblings
+            // are still being started. A program as first stage starts slower
+            // than they open (`ls | sort > o` lists `o`), and a word with a
+            // command substitution forks one: those open first.
+            let outer_deferred = DEFERRED_PRE.with(|d| d.borrow_mut().take());
+            let defer = match &p.cmds[0] {
+                Cmd::Simple { assigns, words, .. } => {
+                    assigns
+                        .iter()
+                        .all(|(_, w)| !w.iter().any(|x| matches!(x, Part::Cmd(..))))
+                        && !words
+                            .iter()
+                            .any(|w| w.iter().any(|x| matches!(x, Part::Cmd(..))))
+                }
+                Cmd::For { items, .. } => !items
+                    .iter()
+                    .any(|w| w.iter().any(|x| matches!(x, Part::Cmd(..)))),
+                _ => false,
+            };
+            if defer {
+                DEFERRED_PRE.with(|d| *d.borrow_mut() = Some(p.cmds[1..].to_vec()));
+            } else {
+                for later in &p.cmds[1..] {
+                    self.preopen_stage(later);
+                }
             }
             while k < n {
                 let cmd = &p.cmds[k];
@@ -3698,6 +3960,9 @@ impl Shell {
                 };
                 let input: &mut Input = if k == 0 { &mut *stdin } else { &mut local_in };
                 let mut stage = Sink::new(sink.err_mode);
+                if k + 1 < n {
+                    stage.need = consumer_need(&p.cmds, k);
+                }
                 // Each stage of a pipeline is a subshell in bash: `exit` and
                 // `break` end the stage, not the script, and a variable it
                 // sets, an option it changes or a directory it enters is gone
@@ -3727,9 +3992,16 @@ impl Shell {
                 STREAM_LIMIT.with(|l| l.set(None));
                 self.subst_depth -= bump;
                 self.restore_subshell(saved);
+                if k == 0 {
+                    self.fire_deferred();
+                }
                 // A `--timeout` that killed a stage stops the later ones too.
+                // What a stage before the last had buffered was for the next
+                // stage, which is killed too, and never reaches the output.
                 if RUN_TIMEOUT_STATUS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-                    sink.out.extend_from_slice(&stage.out);
+                    if k + 1 == n {
+                        sink.out.extend_from_slice(&stage.out);
+                    }
                     if stage.err_mode == ErrMode::Capture {
                         sink.err.extend_from_slice(&stage.err);
                     }
@@ -3755,6 +4027,7 @@ impl Shell {
                 }
                 k += 1;
             }
+            DEFERRED_PRE.with(|d| *d.borrow_mut() = outer_deferred);
             PREOPENED.with(|x| x.borrow_mut().truncate(pre_len));
             OPENED.with(|o| o.borrow_mut().truncate(opened_len));
             if crate::journal::mark() > jmark {
@@ -3855,9 +4128,32 @@ impl Shell {
     /// Open, before it runs, the output files of the redirected simple command
     /// whose words have just been expanded. `Some` when one cannot be opened:
     /// the command does not run and its status is 1, as in bash.
-    fn open_pending(&mut self, sink: &mut Sink) -> Option<Flow> {
+    fn open_pending(&mut self, sink: &mut Sink, stdin: &mut Input) -> Option<Flow> {
         let opens = self.pending_opens.take()?;
-        for (path, append) in opens {
+        let mut supply: Option<String> = None;
+        for op in opens {
+            let (path, append) = match op {
+                Pending::Open(path, append) => (path, append),
+                Pending::Read(path, used) => {
+                    // Opened now, so a missing file is reported in its place
+                    // among the redirections; read when they are all done.
+                    let special = path == "/dev/null" || endless_device(&path).is_some();
+                    if !special {
+                        if let Err(e) = std::fs::File::open(&path) {
+                            sink.expansion_eline(&format!(
+                                "{SHELL_NAME}: {path}: {}",
+                                io_reason(&e)
+                            ));
+                            self.last = 1;
+                            return Some(Flow::Next(1));
+                        }
+                    }
+                    if used {
+                        supply = Some(path);
+                    }
+                    continue;
+                }
+            };
             let pre = PREOPENED.with(|p| {
                 let mut p = p.borrow_mut();
                 p.iter().position(|x| *x == path).map(|k| p.remove(k))
@@ -3869,6 +4165,26 @@ impl Shell {
                 sink.expansion_eline(&msg);
                 self.last = 1;
                 return Some(Flow::Next(1));
+            }
+        }
+        if let Some(path) = supply {
+            match read_file(&path) {
+                Ok(d) => {
+                    let regular = std::fs::metadata(&path).is_ok_and(|m| m.is_file());
+                    *stdin = if regular {
+                        Input::file(d)
+                    } else {
+                        Input::buf(d)
+                    };
+                    if regular {
+                        stdin.src = Some(path);
+                    }
+                }
+                Err(e) => {
+                    sink.expansion_eline(&format!("{SHELL_NAME}: {path}: {}", io_reason(&e)));
+                    self.last = 1;
+                    return Some(Flow::Next(1));
+                }
             }
         }
         None
@@ -3901,7 +4217,7 @@ impl Shell {
         let mut d1 = Dest::Out;
         let mut d2 = Dest::Err;
         // The files to open, in the order the redirections name them.
-        let mut opens: Vec<(String, bool)> = Vec::new();
+        let mut opens: Vec<Pending> = Vec::new();
         for r in redirs {
             match r {
                 Redir::In(w) => {
@@ -3911,6 +4227,11 @@ impl Shell {
                     };
                     if matches!(path.as_str(), "/dev/stdin" | "/dev/fd/0") {
                         // Bash's own: standard input as it is.
+                        for p in opens.iter_mut() {
+                            if let Pending::Read(_, used) = p {
+                                *used = false;
+                            }
+                        }
                         local_in = None;
                         continue;
                     }
@@ -3931,26 +4252,25 @@ impl Shell {
                         return Flow::Next(1);
                     }
                     bound.push(format!("<{}", resolved_for_binding(&path)));
-                    match read_file(&path) {
-                        Ok(d) => {
-                            let regular = std::fs::metadata(&path).is_ok_and(|m| m.is_file());
-                            local_in = Some(if regular {
-                                Input::file(d)
-                            } else {
-                                Input::buf(d)
-                            })
-                        }
-                        Err(e) => {
-                            sink.eline(&format!("{SHELL_NAME}: {path}: {}", io_reason(&e)));
-                            self.last = 1;
-                            return Flow::Next(1);
+                    // The file is opened, and read, when the redirections are
+                    // performed in order (`open_pending`).
+                    for p in opens.iter_mut() {
+                        if let Pending::Read(_, used) = p {
+                            *used = false;
                         }
                     }
+                    opens.push(Pending::Read(path.clone(), true));
+                    local_in = Some(Input::buf(Vec::new()));
                 }
                 Redir::Str(w) => {
                     // As a double-quoted word: no field splitting and no globbing.
                     let mut text = self.expand_assign(w, stdin);
                     text.push('\n');
+                    for p in opens.iter_mut() {
+                        if let Pending::Read(_, used) = p {
+                            *used = false;
+                        }
+                    }
                     local_in = Some(Input::buf(text.into_bytes()));
                 }
                 Redir::Out { fd, append, target } => {
@@ -3975,7 +4295,7 @@ impl Shell {
                         let fd = if *fd == 2 { "2" } else { "" };
                         let op = if *append { ">>" } else { ">" };
                         bound.push(format!("{fd}{op}{}", resolved_for_binding(p)));
-                        opens.push((p.clone(), *append));
+                        opens.push(Pending::Open(p.clone(), *append));
                     }
                     if *fd == 2 {
                         d2 = dest;
@@ -4003,7 +4323,7 @@ impl Shell {
                     };
                     if let Dest::File(p, _) = &dest {
                         bound.push(format!("&>{}", resolved_for_binding(p)));
-                        opens.push((p.clone(), false));
+                        opens.push(Pending::Open(p.clone(), false));
                     }
                     d1 = dest.clone();
                     d2 = dest;
@@ -4029,7 +4349,8 @@ impl Shell {
         // list a new `o`, but `ls > o` and `sort f > f` see it.
         self.pending_opens = Some(opens);
         if !matches!(cmd, Cmd::Simple { .. }) {
-            if let Some(flow) = self.open_pending(sink) {
+            let input = local_in.as_mut().unwrap_or(&mut *stdin);
+            if let Some(flow) = self.open_pending(sink, input) {
                 return flow;
             }
         }
@@ -4046,6 +4367,17 @@ impl Shell {
         };
         let mut local = Sink::new(err_mode);
         local.before_redirs = matches!(cmd, Cmd::Simple { .. });
+        // A compound command writes its file as each inner command ends, so a
+        // later one that reads the file sees what the earlier ones wrote.
+        if !matches!(cmd, Cmd::Simple { .. }) {
+            if let Dest::File(p, append) = &d1 {
+                local.stream = Some(Stream {
+                    path: p.clone(),
+                    append: *append,
+                    pos: 0,
+                });
+            }
+        }
         let mark = EXEC_REDIRS.with(|r| {
             let mut r = r.borrow_mut();
             let mark = r.len();
@@ -4064,13 +4396,16 @@ impl Shell {
             None => self.run_cmd_inner(cmd, stdin, &mut local),
         };
         STDOUT_FILE.with(|s| *s.borrow_mut() = outer_file);
+        local.flush_stream();
         // A simple command whose files are still unopened either stopped
         // before it ran (a refused expansion or approval: nothing is created)
         // or ran in a way that never reached them; the latter creates them now.
         if let Some(opens) = self.pending_opens.take() {
             if matches!(flow, Flow::Next(c) if c != 75 && c != POLICY_DENY_STATUS) {
-                for (path, append) in opens {
-                    let _ = open_target(&path, append);
+                for op in opens {
+                    if let Pending::Open(path, append) = op {
+                        let _ = open_target(&path, append);
+                    }
                 }
             }
         }
@@ -4196,10 +4531,14 @@ impl Shell {
                 if let Some(flow) = self.glob_refusal(sink) {
                     return flow;
                 }
+                self.fire_deferred();
                 let mut status = 0;
                 for v in values {
                     if let Some(flow) = self.deadline_stop(sink) {
                         return flow;
+                    }
+                    if sink.reader_gone() {
+                        return Flow::Exit(141);
                     }
                     self.set_var(var, v);
                     match self.run_list(body, stdin, sink) {
@@ -4233,6 +4572,9 @@ impl Shell {
                     guard += 1;
                     if let Some(flow) = self.deadline_stop(sink) {
                         return flow;
+                    }
+                    if sink.reader_gone() {
+                        return Flow::Exit(141);
                     }
                     if guard > 10_000_000 {
                         sink.eline(&format!("{SHELL_NAME}: loop ran 10,000,000 times; stopped"));
@@ -4287,13 +4629,14 @@ impl Shell {
             // `export NAME=$value` is an assignment: bash does not split or
             // glob what the value expands to.
             if argv.first().map(String::as_str) == Some("export") {
-                if let Some(Part::Lit(s, _)) = w.first() {
+                if let Some(Part::Lit(s, lit_quoted)) = w.first() {
                     if let Some((n, rest)) = s.split_once('=') {
                         let n = n.strip_suffix('+').unwrap_or(n);
                         if valid_name(n) {
                             let eq = s.len() - rest.len() - 1;
                             let mut tail = w.clone();
-                            tail[0] = Part::Lit(s[eq + 1..].to_string(), true);
+                            // The value is unquoted text unless the name was quoted.
+                            tail[0] = Part::Lit(s[eq + 1..].to_string(), *lit_quoted);
                             let v = self.expand_assign(&tail, stdin);
                             argv.push(format!("{}{v}", &s[..eq + 1]));
                             continue;
@@ -4334,11 +4677,12 @@ impl Shell {
         if let Some(flow) = self.glob_refusal(sink) {
             return flow;
         }
+        self.fire_deferred();
         // A command the subset runs itself opens its files now, as bash does.
         // A program is judged by the approval gate first (`external`), so a
         // refused one leaves its `>` targets untouched.
         if argv.is_empty() || runs_in_process(&argv[0], !env_overrides.is_empty()) {
-            if let Some(flow) = self.open_pending(sink) {
+            if let Some(flow) = self.open_pending(sink, stdin) {
                 return flow;
             }
         }
@@ -4497,10 +4841,8 @@ impl Shell {
                         }
                     },
                 };
+                // Bash says nothing here (its `shift_verbose` option is off).
                 if n > self.positional.len() {
-                    sink.eline(&format!(
-                        "{SHELL_NAME}: shift: {n}: shift count out of range"
-                    ));
                     return Flow::Next(1);
                 }
                 self.positional.drain(..n);
@@ -4926,7 +5268,7 @@ impl Shell {
         };
         let command = &args[i + 1..];
         if command.first().is_some_and(|c| runs_in_process(c, false)) {
-            if let Some(flow) = self.open_pending(sink) {
+            if let Some(flow) = self.open_pending(sink, stdin) {
                 return Some(flow);
             }
         }
@@ -5371,7 +5713,7 @@ impl Shell {
         }
         // Approved: the redirections' files are created or truncated now, as
         // the program starts.
-        if let Some(Flow::Next(c)) = self.open_pending(sink) {
+        if let Some(Flow::Next(c)) = self.open_pending(sink, stdin) {
             return c;
         }
         let found = RESOLVED_PROGRAM.with(|r| r.borrow_mut().take());
@@ -5467,7 +5809,7 @@ impl Shell {
         stdin: &mut Input,
         sink: &mut Sink,
     ) -> i32 {
-        if let Some(Flow::Next(c)) = self.open_pending(sink) {
+        if let Some(Flow::Next(c)) = self.open_pending(sink, stdin) {
             return c;
         }
         // The script is read and run, so it is held to the read jail as `cat`
@@ -6171,6 +6513,88 @@ fn endless_refusal(sink: &mut Sink) {
         "{SHELL_NAME}: an endless input (yes, /dev/zero, /dev/urandom, a huge seq) has no reader that stops it, or none that stops it within {} MiB; end it with head, sed Nq or grep -m, or put only cat, tr, cut, grep and sed in between",
         ENDLESS_LAST >> 20
     ));
+}
+
+/// What the reader of stage `k` of a pipeline will take of its output, when it
+/// is `head -n N` / `head -c N`, `sed Nq` or `sed q`, `grep -m N` or `grep -q`
+/// with plain words and no file operand (a plain `cat` between passes it on).
+fn consumer_need(cmds: &[Cmd], k: usize) -> Option<Need> {
+    let mut j = k + 1;
+    while j + 1 < cmds.len() && is_plain_cat(&cmds[j]) {
+        j += 1;
+    }
+    let cmd = &cmds[j];
+    let kind = if let Some((lines, n)) = head_limit(cmd) {
+        if lines {
+            NeedKind::Lines(n)
+        } else {
+            NeedKind::Bytes(n)
+        }
+    } else {
+        let words: Vec<String> = simple_words(cmd)?.into_iter().collect::<Option<_>>()?;
+        match words.first().map(String::as_str) {
+            Some("sed") => {
+                let script = match &words[1..] {
+                    [s] => s,
+                    [n, s] if n == "-n" => s,
+                    _ => return None,
+                };
+                let digits = script.strip_suffix('q')?;
+                if !digits.is_empty() && !all_digits(digits) {
+                    return None;
+                }
+                NeedKind::Lines(digits.parse().unwrap_or(1).max(1))
+            }
+            Some("grep") => grep_need(&words[1..])?,
+            _ => return None,
+        }
+    };
+    Some(Need {
+        kind,
+        scanned: 0,
+        seen: 0,
+        next_probe: PIPE_CAPACITY,
+    })
+}
+
+fn is_plain_cat(cmd: &Cmd) -> bool {
+    matches!(cmd, Cmd::Simple { assigns, words, redirs }
+        if assigns.is_empty() && redirs.is_empty()
+            && matches!(words.as_slice(), [w] if lit_text(w).as_deref() == Some("cat")))
+}
+
+/// `grep -m N PATTERN` and `grep -q PATTERN`, with only the matching flags
+/// `-i -v -E -F -w -x`, as the need for that many matching lines.
+fn grep_need(args: &[String]) -> Option<NeedKind> {
+    let mut count: Option<usize> = None;
+    let mut keep: Vec<String> = Vec::new();
+    let mut pattern: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-q" {
+            count = Some(count.map_or(1, |c| c.min(1)));
+        } else if a == "-m" {
+            let n: usize = args.get(i + 1)?.parse().ok()?;
+            count = Some(count.map_or(n, |c| c.min(n)));
+            i += 1;
+        } else if let Some(n) = a.strip_prefix("-m").filter(|n| all_digits(n)) {
+            let n: usize = n.parse().ok()?;
+            count = Some(count.map_or(n, |c| c.min(n)));
+        } else if matches!(a, "-i" | "-v" | "-E" | "-F" | "-w" | "-x") {
+            keep.push(a.to_string());
+        } else if pattern.is_none() && !a.starts_with('-') {
+            pattern = Some(a.to_string());
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    let count = count.filter(|&c| c >= 1)?;
+    let mut args = vec!["-c".to_string()];
+    args.extend(keep);
+    args.push(pattern?);
+    Some(NeedKind::Grep { args, count })
 }
 
 /// What `head` reads of its standard input, if `cmd` is a plain `head -n N`,
@@ -7787,6 +8211,11 @@ fn name_tool(is_base: bool, args: &[String], sink: &mut Sink) -> Util {
     Util::Done(0)
 }
 
+thread_local! {
+    /// Set while `[` runs, so its errors name `[` and not `test`.
+    static TEST_AS_BRACKET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn utility(name: &str, args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     match name {
         "echo" => echo(args, sink),
@@ -7797,7 +8226,11 @@ fn utility(name: &str, args: &[String], stdin: &mut Input, sink: &mut Sink) -> U
                 sink.eline(&format!("{SHELL_NAME}: [: missing `]'"));
                 return Util::Done(2);
             }
-            Util::Done(test(&args[..args.len() - 1], sink, None))
+            // Its messages are written as `[: ...`, not `test: ...`.
+            TEST_AS_BRACKET.with(|b| b.set(true));
+            let c = test(&args[..args.len() - 1], sink, None);
+            TEST_AS_BRACKET.with(|b| b.set(false));
+            Util::Done(c)
         }
         "cat" => cat(args, stdin, sink),
         "tee" => tee(args, stdin, sink),
@@ -8305,7 +8738,15 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                     } else {
                         arg
                     };
+                    // Width and precision count bytes, as bash's printf does: a
+                    // precision may cut a multibyte character.
                     match precision {
+                        Some(p) if conv == 's' => {
+                            let b = text.as_bytes();
+                            let cut = &b[..p.min(b.len())];
+                            raw = Some(cut.to_vec());
+                            String::from_utf8_lossy(cut).into_owned()
+                        }
                         Some(p) => text.chars().take(p).collect(),
                         None => text,
                     }
@@ -8426,14 +8867,19 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                     text
                 }
                 // An empty argument is a NUL byte, as bash writes it.
-                'c' => arg
-                    .chars()
-                    .next()
-                    .map_or_else(|| "\0".to_string(), String::from),
+                // (`%c` writes the first byte of a multibyte character only.)
+                'c' => match arg.bytes().next() {
+                    None => "\0".to_string(),
+                    Some(b) => {
+                        raw = Some(vec![b]);
+                        String::from_utf8_lossy(&[b]).into_owned()
+                    }
+                },
                 'q' => shell_quote_q(&arg),
                 _ => return Util::Decline,
             };
-            let pad = width.saturating_sub(sign.len() + prefix.len() + body.chars().count());
+            let shown_len = raw.as_deref().map_or(body.len(), <[u8]>::len);
+            let pad = width.saturating_sub(sign.len() + prefix.len() + shown_len);
             // With a precision, the `0` flag is ignored for an integer, as in C.
             let zero_pad = zero
                 && numeric
@@ -9362,7 +9808,12 @@ fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>) -> i32 {
     type R = Result<bool, i32>;
     impl P<'_> {
         fn syntax<T>(&mut self, msg: &str) -> Result<T, i32> {
-            self.sink.eline(&format!("{SHELL_NAME}: test: {msg}"));
+            let name = if TEST_AS_BRACKET.with(|b| b.get()) {
+                "["
+            } else {
+                "test"
+            };
+            self.sink.eline(&format!("{SHELL_NAME}: {name}: {msg}"));
             Err(2)
         }
         fn at(&self, k: usize) -> &str {
@@ -9595,6 +10046,14 @@ fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>) -> i32 {
     }
 }
 
+/// Whether two paths name one file.
+fn same_file(a: &str, b: &str) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
 fn cat(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     let Some((flags, files)) = short_flags(args, "n") else {
         return Util::Decline;
@@ -9611,6 +10070,17 @@ fn cat(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     }
     let out_file = STDOUT_FILE.with(|s| s.borrow().clone());
     for one in &inputs {
+        // Standard input is the output file too (`cat < f >> f`).
+        if let (Some(out), Some(src)) = (&out_file, &stdin.src) {
+            if (one.is_empty() || one.as_slice() == ["-"])
+                && same_file(src, out)
+                && std::fs::metadata(src).is_ok_and(|m| m.len() > 0)
+            {
+                sink.eline("cat: -: input file is output file");
+                status = 1;
+                continue;
+            }
+        }
         // GNU cat will not copy a file onto itself: when standard output is the
         // file it is about to read, and the file holds something.
         if let (Some(out), [name]) = (&out_file, one.as_slice()) {
@@ -9679,7 +10149,7 @@ fn tee(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 Ok(p) => match open_target(&p, append) {
                     Ok(()) => targets.push(Target::File(p)),
                     Err(msg) => {
-                        sink.eline(&msg);
+                        sink.eline(&msg.replacen(&format!("{SHELL_NAME}: "), "tee: ", 1));
                         status = 1;
                     }
                 },
@@ -9690,6 +10160,9 @@ fn tee(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             },
         }
     }
+    // The files are open (and truncated) now: standard input, when it is one of
+    // them, holds what is left.
+    stdin.refresh();
     let data = stdin.read_all();
     sink.out.extend_from_slice(&data);
     for t in &targets {
@@ -10818,7 +11291,13 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
             };
             sink.out.extend_from_slice(slice);
             if head && stdin_only {
-                stdin.unread(n - slice.len());
+                // GNU `head -c N` reads exactly N bytes, from a pipe too, and
+                // leaves the rest for the next reader.
+                if count >= 0 {
+                    stdin.unread_any(n - slice.len());
+                } else {
+                    stdin.unread(n - slice.len());
+                }
             }
             continue;
         }
@@ -11577,6 +12056,11 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     let recursive = f('r') || f('R');
     let mut alts = Vec::new();
     for p in patterns.iter().flat_map(|p| p.split('\n')) {
+        // A pattern ending in a lone backslash is GNU's error, status 2.
+        if !f('F') && (p.len() - p.trim_end_matches('\\').len()) % 2 == 1 {
+            sink.eline("grep: Trailing backslash");
+            return Util::Done(2);
+        }
         let r = if f('F') {
             Some(regex::escape(p))
         } else if f('E') {
@@ -11662,12 +12146,47 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     // (an operand that is a directory, or no operand at all). One file operand
     // under -r prints no name.
     let walks_dir = recursive && (ops.is_empty() || ops.iter().any(|o| Path::new(o).is_dir()));
-    let prefix = (targets.len() > 1 || walks_dir || ops.len() > 1) && !f('h') || f('H');
+    // The last of `-H` and `-h` on the command line wins.
+    let name_flag = args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .filter_map(|a| match a.as_str() {
+            "--with-filename" => Some('H'),
+            "--no-filename" => Some('h'),
+            s if s.starts_with('-') && !s.starts_with("--") => {
+                s.chars().skip(1).filter(|c| matches!(c, 'h' | 'H')).last()
+            }
+            _ => None,
+        })
+        .last();
+    let prefix = match name_flag {
+        Some('H') => true,
+        Some(_) => false,
+        None => targets.len() > 1 || walks_dir || ops.len() > 1,
+    };
     let mut any = false;
     // Whether an earlier file printed a group of lines with context, which a
     // later group is then separated from by `--`.
     let mut printed_group = false;
+    // GNU grep will not search the file its own output goes to, unless it
+    // prints nothing (`-c -q -l -L`) or stops at the first match (`-m1`).
+    let out_file = STDOUT_FILE.with(|s| s.borrow().clone());
+    let guards_output =
+        !(f('c') || f('q') || f('l') || f('L')) && context.max.is_none_or(|m| m > 1);
     for (name, path) in &targets {
+        if let (true, Some(out)) = (guards_output, &out_file) {
+            let src = match path {
+                Some(p) => Some(p.as_str()),
+                None => stdin.src.as_deref(),
+            };
+            if src.is_some_and(|s| same_file(s, out)) {
+                if !f('s') {
+                    sink.eline(&format!("grep: {name}: input file is also the output"));
+                }
+                status_err = true;
+                continue;
+            }
+        }
         // A file found by walking a directory is not an operand the jail judged:
         // in agent mode one that holds a private key is skipped, as it is when
         // named (see `jail_refusal`).
@@ -12343,6 +12862,13 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 Some(c) => delim = c,
                 None => return Util::Decline,
             }
+        } else if (a.starts_with("-f") || a.starts_with("-c") || a.starts_with("-b"))
+            && (fields.is_some() || chars.is_some())
+        {
+            sink.eline(
+                "cut: only one list may be specified\nTry 'cut --help' for more information.",
+            );
+            return Util::Done(1);
         } else if a.starts_with("-f") {
             fields = take(&mut i, "-f").and_then(|l| cut_list(&l));
             if fields.is_none() {
