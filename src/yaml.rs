@@ -177,7 +177,8 @@ fn significant_lines(src: &str, offset: usize) -> Result<Vec<Line>> {
     // A leading byte order mark is not part of the first key.
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
 
-    for (i, raw) in src.lines().enumerate() {
+    let mut rows = src.lines().enumerate();
+    while let Some((i, raw)) = rows.next() {
         let number = i + 1 + offset;
         if i % 4096 == 4095 {
             crate::safety::check_deadline_now()?;
@@ -231,13 +232,130 @@ fn significant_lines(src: &str, offset: usize) -> Result<Vec<Line>> {
                 _ => break,
             }
         }
+        let content = if flow_starts(content) {
+            join_flow_lines(content, &mut rows, number)?
+        } else {
+            content.to_string()
+        };
         out.push(Line {
             indent,
-            content: content.to_string(),
+            content,
             number,
         });
     }
     Ok(out)
+}
+
+/// Whether the value on this line (the whole line, or what follows `key:`)
+/// opens a flow collection.
+fn flow_starts(content: &str) -> bool {
+    flow_offset(content).is_some()
+}
+
+/// Where the flow collection of this line begins: after any `- ` markers and
+/// `key: `, so `- k: [1,` gives the index of the `[`.
+fn flow_offset(content: &str) -> Option<usize> {
+    let mut start = 0usize;
+    while content[start..].starts_with("- ") {
+        start += 1;
+        start += content[start..].len() - content[start..].trim_start().len();
+    }
+    let rest = &content[start..];
+    if rest.starts_with(['{', '[']) {
+        return Some(start);
+    }
+    let (_, value) = split_key(rest)?;
+    value
+        .starts_with(['{', '['])
+        .then(|| content.len() - value.len())
+}
+
+/// Bracket and quote state while reading a flow collection, which may run over
+/// several lines.
+#[derive(Default)]
+struct FlowScan {
+    depth: i64,
+    quote: Option<char>,
+}
+
+impl FlowScan {
+    /// Read one line: update the state and return the line without its
+    /// ` # comment`.
+    fn line(&mut self, text: &str) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::new();
+        let mut i = 0usize;
+        // The last significant character outside a quote: a quote opens a
+        // scalar only after `[`, `{`, `,` or `:`, so `don't` is plain text.
+        let mut prev: Option<char> = Some('[');
+        while i < chars.len() {
+            let c = chars[i];
+            match self.quote {
+                Some(q) => {
+                    out.push(c);
+                    if q == '"' && c == '\\' {
+                        i += 1;
+                        if let Some(n) = chars.get(i) {
+                            out.push(*n);
+                        }
+                    } else if c == q {
+                        if q == '\'' && chars.get(i + 1) == Some(&'\'') {
+                            i += 1;
+                            out.push('\'');
+                        } else {
+                            self.quote = None;
+                            prev = Some(c);
+                        }
+                    }
+                }
+                None => {
+                    if c == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+                        break;
+                    }
+                    if (c == '"' || c == '\'') && matches!(prev, Some('[' | '{' | ',' | ':')) {
+                        self.quote = Some(c);
+                    } else if c == '[' || c == '{' {
+                        self.depth += 1;
+                    } else if c == ']' || c == '}' {
+                        self.depth -= 1;
+                    }
+                    if !c.is_whitespace() {
+                        prev = Some(c);
+                    }
+                    out.push(c);
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+/// A flow collection that continues on later lines is joined into one line
+/// (a comment inside it is dropped); one that never closes is an error.
+fn join_flow_lines(
+    first: &str,
+    rows: &mut std::iter::Enumerate<std::str::Lines<'_>>,
+    number: usize,
+) -> Result<String> {
+    let mut scan = FlowScan::default();
+    // Only the flow part of the line is scanned; `key: ` before it is not.
+    let start = flow_offset(first).unwrap_or(0);
+    let mut joined = format!("{}{}", &first[..start], scan.line(&first[start..]));
+    while scan.depth > 0 || scan.quote.is_some() {
+        let Some((_, next)) = rows.next() else {
+            return Err(anyhow!(
+                "line {number}: the flow collection is not closed before the end of the text"
+            ));
+        };
+        let t = next.trim();
+        if t.is_empty() || (scan.quote.is_none() && t.starts_with('#')) {
+            continue;
+        }
+        joined.push(' ');
+        joined.push_str(scan.line(t).trim_end());
+    }
+    Ok(joined.trim_end().to_string())
 }
 
 /// Reject YAML features this parser does not implement, by name.
@@ -313,7 +431,9 @@ fn parse_sequence(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Valu
         if rest.is_empty() || rest.starts_with('#') {
             // `-` alone: the item is the nested block beneath it.
             items.push(parse_nested(lines, pos, indent)?);
-        } else if let Some((key, value)) = split_key(&rest) {
+        } else if let Some((key, value)) =
+            split_key(&rest).filter(|_| !rest.starts_with(['{', '[']))
+        {
             // `- key: value` — a mapping that starts on the dash line. Its
             // logical indent is where the key text begins.
             let inner_indent = indent + (line.content.len() - rest.len());
@@ -422,7 +542,7 @@ fn split_key(line: &str) -> Option<(String, String)> {
                     // A `:` only separates when followed by space or EOL —
                     // otherwise it is part of a scalar such as `12:30` or a URL.
                     let next = bytes.get(i + 1);
-                    if next.is_none() || next == Some(&' ') {
+                    if next.is_none() || next == Some(&' ') || next == Some(&'\t') {
                         let key = line[..byte_index(line, i)].trim();
                         let value = line[byte_index(line, i + 1)..].trim();
                         return Some((key.to_string(), value.to_string()));
@@ -485,6 +605,28 @@ fn quoted_before_comment(s: &str) -> Option<&str> {
     (trimmed.starts_with('#') && rest.len() > trimmed.len()).then(|| &s[..=end])
 }
 
+/// Byte index of the quote that closes the quoted scalar at the start of `s`.
+fn quote_end(s: &str) -> Option<usize> {
+    let quote = s.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let bytes = s.as_bytes();
+    let mut i = 1;
+    loop {
+        let b = *bytes.get(i)?;
+        if quote == '"' && b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == quote as u8 {
+            if quote == '\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            return Some(i);
+        }
+        i += 1;
+    }
+}
+
 fn parse_scalar(raw: &str, number: usize) -> Result<Value> {
     let s = raw.trim();
     // A value that starts with `#` is a comment: the scalar is empty.
@@ -494,6 +636,19 @@ fn parse_scalar(raw: &str, number: usize) -> Result<Value> {
     // A quoted scalar followed by a comment, `"x" # note`: the comment goes,
     // and the quoted scalar is read as one, quotes and all.
     let s = quoted_before_comment(s).unwrap_or(s);
+
+    // A scalar that opens a quote must close it, with nothing after the quote:
+    // `"abc` and `"a" b` are errors in YAML, never the text itself.
+    // (`"ends\"` has no closing quote either; the unescape step names that.)
+    let quote_ok = match quote_end(s) {
+        Some(e) => e == s.len() - 1,
+        None => s.len() >= 2 && s.ends_with(s.chars().next().unwrap_or('"')),
+    };
+    if s.starts_with(['"', '\'']) && !quote_ok {
+        return Err(anyhow!(
+            "line {number}: the quoted scalar {s:?} is not closed, or has text after its closing quote"
+        ));
+    }
 
     // Quoted strings keep everything inside verbatim (after escapes), so a `#`
     // or `:` inside quotes is data, not syntax.
@@ -526,6 +681,14 @@ fn parse_scalar(raw: &str, number: usize) -> Result<Value> {
                 )),
             },
         };
+    }
+
+    // A plain scalar cannot start a sequence entry (`a: - b`).
+    if s.starts_with("- ") {
+        return Err(anyhow!(
+            "line {number}: a sequence entry is not allowed here ({s:?}); \
+             quote the value, or put the sequence on its own indented lines"
+        ));
     }
 
     // Plain scalar: an unquoted ` #` starts a comment.
@@ -1336,7 +1499,25 @@ mod tests {
     #[test]
     fn rejects_malformed_flow_collections() {
         let err = parse("a: [1, 2\n").unwrap_err().to_string();
+        assert!(err.contains("flow collection is not closed"), "got {err}");
+        let err = parse("a: [1 2]]\n").unwrap_err().to_string();
         assert!(err.contains("not valid JSON"), "got {err}");
+    }
+
+    #[test]
+    fn flow_collections_are_sequence_items_and_run_over_lines() {
+        assert_eq!(
+            parse("- {a: 1}\n- {\"b\": [1, 2]}\n").unwrap(),
+            Value::Array(vec![
+                rec(&[("a", Value::Int(1))]),
+                rec(&[("b", Value::Array(vec![Value::Int(1), Value::Int(2)]))]),
+            ])
+        );
+        assert_eq!(
+            parse("k: [\n  1, # one\n  2,\n]\n").unwrap(),
+            rec(&[("k", Value::Array(vec![Value::Int(1), Value::Int(2)]))])
+        );
+        assert!(parse("a: \"open\n").is_err());
     }
 
     #[test]

@@ -13178,6 +13178,8 @@ fn semver_of(builtin: &str, v: &Value) -> Result<crate::semver_ops::Semver> {
 ///
 /// Returns: Record {major, minor, patch, prerelease, build}; prerelease is an
 /// Array of identifiers (a numeric one is an Int), build an Array of Strings.
+/// A number above 9223372036854775807 (an Int is 64-bit signed; semver sets no
+/// limit, this shell accepts up to 18446744073709551615) is a String of its digits.
 /// A leading `v` is accepted. Anything else is E_BAD_ARG.
 fn bi_semver_parse(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "semver_parse";
@@ -13187,14 +13189,16 @@ fn bi_semver_parse(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     }
     let v = semver_of(B, &Value::Str(text))?;
     let mut r = BTreeMap::new();
-    r.insert("major".to_string(), Value::Int(v.major as i64));
-    r.insert("minor".to_string(), Value::Int(v.minor as i64));
-    r.insert("patch".to_string(), Value::Int(v.patch as i64));
+    // A number above i64::MAX is its decimal text: an Int would wrap negative.
+    let num = |n: u64| i64::try_from(n).map_or_else(|_| Value::Str(n.to_string()), Value::Int);
+    r.insert("major".to_string(), num(v.major));
+    r.insert("minor".to_string(), num(v.minor));
+    r.insert("patch".to_string(), num(v.patch));
     let pre = v
         .pre
         .iter()
         .map(|i| match i {
-            crate::semver_ops::Ident::Num(n) => Value::Int(*n as i64),
+            crate::semver_ops::Ident::Num(n) => num(*n),
             crate::semver_ops::Ident::Text(t) => Value::Str(t.clone()),
         })
         .collect();
@@ -13315,13 +13319,18 @@ fn bi_semver_bump(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         ));
     }
     let v = semver_of(B, &Value::Str(text.clone()))?;
-    let next = v.bump(&level, id.as_deref()).map_err(|why| {
-        crate::safety::bad_arg_with_hint(
+    let next = v.bump(&level, id.as_deref()).map_err(|why| match why {
+        crate::semver_ops::BumpError::Overflow(m) => crate::safety::value_not_representable(
+            B,
+            m,
+            "a version number holds at most 18446744073709551615; bump another level",
+        ),
+        crate::semver_ops::BumpError::Bad(m) => crate::safety::bad_arg_with_hint(
             B,
             "a level of major, minor, patch or prerelease and a valid id",
-            &why,
+            &m,
             r#"semver_bump("1.2.3", "minor") is 1.3.0"#,
-        )
+        ),
     })?;
     let prefix = if text.trim_start().starts_with('v') {
         "v"
@@ -42365,7 +42374,9 @@ fn zip_claim_name(builtin: &str, st: &mut ZipBuild, name: &str) -> Result<()> {
 /// default, 1980-01-01).
 fn zip_mtime(meta: &std::fs::Metadata) -> Option<zip::DateTime> {
     let secs: i64 = match source_date_epoch() {
-        Some(t) => i64::try_from(t).ok()?,
+        // 2107-12-31 23:59:58, the last time a zip can hold: a later
+        // SOURCE_DATE_EPOCH is stored as that, not as the 1980 default.
+        Some(t) => i64::try_from(t).unwrap_or(i64::MAX).min(4_354_819_198),
         None => {
             let d = meta
                 .modified()
@@ -42622,6 +42633,7 @@ fn zip_resolve_members(builtin: &str, files: &[String]) -> Result<Vec<String>> {
 // started.
 fn bi_zip_create(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     refuse_piped("zip_create", &input)?;
+    check_source_date_epoch("zip_create")?;
     let archive = match args.first() {
         Some(Value::Str(s)) => s.clone(),
         other => {
@@ -43772,6 +43784,12 @@ fn zip_extract_in_process(archive: &str, dest: &str) -> Result<()> {
             .map_err(|e| zip_not_an_archive(B, archive, e))?;
         total = total.saturating_add(n);
         check_archive_budget(B, total)?;
+        // The stored time (UTC, as zip_create writes it) goes back on the file,
+        // as tar_extract restores a tar member's. A failure to set it is not
+        // an error: the content is already written.
+        if let Some(t) = entry.last_modified().and_then(zip_stored_time) {
+            let _ = out.set_modified(t);
+        }
         written += 1;
     }
     if written == 0 && links > 0 {
@@ -43782,6 +43800,30 @@ fn zip_extract_in_process(archive: &str, dest: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// A zip entry's stored time as a point in time, read as UTC.
+fn zip_stored_time(dt: zip::DateTime) -> Option<std::time::SystemTime> {
+    let (y, m, d) = (
+        i64::from(dt.year()),
+        i64::from(dt.month()),
+        i64::from(dt.day()),
+    );
+    // Days since 1970-01-01 from a civil date (Howard Hinnant's algorithm).
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400
+        + i64::from(dt.hour()) * 3_600
+        + i64::from(dt.minute()) * 60
+        + i64::from(dt.second());
+    u64::try_from(secs)
+        .ok()
+        .map(|s| std::time::UNIX_EPOCH + std::time::Duration::from_secs(s))
 }
 
 /// The error for a file that is not a readable zip archive: `E_BAD_ARG`, as
@@ -43803,6 +43845,7 @@ fn zip_not_an_archive(builtin: &str, archive: &str, e: impl std::fmt::Display) -
 // leaves the original untouched.
 fn bi_zip_add(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     refuse_piped("zip_add", &input)?;
+    check_source_date_epoch("zip_add")?;
     let archive = match args.first() {
         Some(Value::Str(s)) => s.clone(),
         other => {
@@ -43863,6 +43906,7 @@ fn bi_zip_add(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 // so a symlink an argument reaches cannot pull in a file from outside.
 fn bi_tar_create(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     refuse_piped("tar_create", &input)?;
+    check_source_date_epoch("tar_create")?;
     let archive = match args.first() {
         Some(Value::Str(s)) => s.clone(),
         other => {
@@ -44115,7 +44159,36 @@ fn tar_add_tree<W: std::io::Write>(
 fn source_date_epoch() -> Option<u64> {
     std::env::var("SOURCE_DATE_EPOCH")
         .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+        .and_then(|v| parse_source_date_epoch(&v))
+}
+
+/// The reproducible-builds spec: a non-negative decimal integer, digits only.
+fn parse_source_date_epoch(v: &str) -> Option<u64> {
+    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    v.parse::<u64>().ok()
+}
+
+/// A `SOURCE_DATE_EPOCH` that is set but is not a non-negative decimal integer
+/// is `E_BAD_ARG` naming the variable and its value, so an archive meant to be
+/// reproducible is never built with the real file times instead.
+fn check_source_date_epoch(builtin: &str) -> Result<()> {
+    match std::env::var("SOURCE_DATE_EPOCH") {
+        Ok(v) if parse_source_date_epoch(&v).is_none() => Err(crate::safety::bad_arg_with_hint(
+            builtin,
+            "SOURCE_DATE_EPOCH as a non-negative decimal integer (seconds since 1970), or unset",
+            &format!("SOURCE_DATE_EPOCH={v:?}"),
+            "set it to digits only, such as 1700000000, or remove the variable",
+        )),
+        Err(std::env::VarError::NotUnicode(_)) => Err(crate::safety::bad_arg_with_hint(
+            builtin,
+            "SOURCE_DATE_EPOCH as a non-negative decimal integer (seconds since 1970), or unset",
+            "SOURCE_DATE_EPOCH holding bytes that are not text",
+            "set it to digits only, such as 1700000000, or remove the variable",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// `p` without the verbatim prefix (`//?/`, or `//?/UNC/`) Windows puts on
