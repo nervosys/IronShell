@@ -9741,10 +9741,49 @@ fn read_text_capped_at(builtin: &str, path: &std::path::Path, max: u64) -> Resul
     decode_text(builtin, path, read_bytes_capped_at(builtin, path, max)?)
 }
 
+/// The byte order of UTF-16 text that has no BOM, judged by the NUL bytes of its
+/// first 512 bytes: ASCII characters leave every second byte NUL and the other
+/// bytes never NUL. `None` for anything else, UTF-8 included.
+fn utf16_without_bom(bytes: &[u8]) -> Option<&'static str> {
+    let sample = &bytes[..bytes.len().min(512) & !1];
+    if sample.len() < 4 || sample.starts_with(&[0xFF, 0xFE]) || sample.starts_with(&[0xFE, 0xFF]) {
+        return None;
+    }
+    let pairs = sample.len() / 2;
+    let even = sample.iter().step_by(2).filter(|b| **b == 0).count();
+    let odd = sample
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .filter(|b| **b == 0)
+        .count();
+    if even == 0 && odd * 10 >= pairs * 8 {
+        Some("little-endian")
+    } else if odd == 0 && even * 10 >= pairs * 8 {
+        Some("big-endian")
+    } else {
+        None
+    }
+}
+
 /// The text of the bytes a text reader read from `path`. Bytes that are not
 /// UTF-8 are a bad value in the file, not an I/O failure, so the error is
 /// E_BAD_VALUE and gives the offset of the first byte that is not UTF-8.
 fn decode_text(builtin: &str, path: &std::path::Path, bytes: Vec<u8>) -> Result<String> {
+    // UTF-16 text with no BOM is valid UTF-8 (a NUL after each ASCII character),
+    // so it would be read as garbled text; name the encoding instead.
+    if let Some(order) = utf16_without_bom(&bytes) {
+        let shown = crate::safety::strip_verbatim_prefix(path)
+            .display()
+            .to_string();
+        return Err(crate::safety::value_not_representable(
+            builtin,
+            format!(
+                "{builtin}: `{shown}` looks like UTF-16 text ({order}, no BOM); convert it to UTF-8 first, e.g. in PowerShell: Get-Content f | Set-Content -Encoding utf8 f"
+            ),
+            "the file is UTF-16 text; it is refused, not decoded; convert it to UTF-8 first",
+        ));
+    }
     String::from_utf8(bytes).map_err(|e| {
         let offset = e.utf8_error().valid_up_to();
         let shown = crate::safety::strip_verbatim_prefix(path).display().to_string();
@@ -28287,7 +28326,46 @@ fn redact_field_map(
 ) -> std::collections::BTreeMap<String, Value> {
     let mut out = std::collections::BTreeMap::new();
     let pair_secret = pair_secret_name(m);
+    // A JSON Web Key (it has `kty`): its private members are secrets whatever
+    // their names, and so are the private fields of its `oth` entries.
+    let jwk = matches!(m.get("kty"), Some(Value::Str(_)));
     for (k, val) in m {
+        if jwk {
+            let marker = || Value::Str(crate::safety::REDACTION_MARKER.to_string());
+            if matches!(k.as_str(), "d" | "p" | "q" | "dp" | "dq" | "qi" | "k")
+                && matches!(val, Value::Str(s) if !s.is_empty())
+            {
+                note_redacted(true);
+                out.insert(k.clone(), marker());
+                continue;
+            }
+            if k == "oth" {
+                if let Value::Array(items) = val {
+                    let hidden = items
+                        .iter()
+                        .map(|item| match item {
+                            Value::Record(r) => Value::Record(
+                                r.iter()
+                                    .map(|(rk, rv)| {
+                                        let private = matches!(rk.as_str(), "d" | "r" | "t")
+                                            && matches!(rv, Value::Str(s) if !s.is_empty());
+                                        if private {
+                                            note_redacted(true);
+                                            (rk.clone(), marker())
+                                        } else {
+                                            (rk.clone(), redact_value(rv))
+                                        }
+                                    })
+                                    .collect(),
+                            ),
+                            other => redact_value(other),
+                        })
+                        .collect();
+                    out.insert(k.clone(), Value::Array(hidden));
+                    continue;
+                }
+            }
+        }
         // The value of a pair under a secret name is hidden when it passes the
         // tests a `name: value` text line does: a number under a count-like
         // name (`token_count`) and a short word (`Alice`) stay.
@@ -28345,7 +28423,11 @@ fn redactable_by_name(name: &str, v: &Value) -> bool {
     match v {
         // An empty string is no secret, and the marker would make an unset cell
         // look set.
-        Value::Str(s) | Value::Uri(s) => !s.is_empty() && !crate::safety::is_capability_token(s),
+        Value::Str(s) | Value::Uri(s) => {
+            !s.is_empty()
+                && !crate::safety::is_capability_token(s)
+                && !crate::safety::value_is_no_secret_reference(name, s)
+        }
         // A number under a secret name is a secret (`{token: 99999}`), unless
         // the name is a count such as `full_tokens`. A bool or null prints as
         // itself.
@@ -51650,6 +51732,7 @@ fn bi_web_decode_url(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             &error.to_string(),
         )
     })?;
+    crate::security::refuse_decoded_key("web_decode_url", decoded.as_bytes())?;
     Ok(Value::Str(decoded.into_owned()))
 }
 
@@ -54419,6 +54502,7 @@ fn bi_crypto_base64_decode(args: Vec<Value>, input: Option<Value>) -> Result<Val
     let bytes = STANDARD.decode(compact.as_bytes()).map_err(|first| {
         crate::safety::bad_arg("crypto_base64_decode", "valid base64", &first.to_string())
     })?;
+    crate::security::refuse_decoded_key("crypto_base64_decode", &bytes)?;
     // Bytes that are not text were replaced with U+FFFD, silently.
     String::from_utf8(bytes).map(Value::Str).map_err(|_| {
         crate::safety::bad_arg(
@@ -54564,6 +54648,7 @@ fn bi_crypto_hex_decode(args: Vec<Value>, input: Option<Value>) -> Result<Value>
         .chunks(2)
         .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap_or("00"), 16).unwrap_or(0))
         .collect();
+    crate::security::refuse_decoded_key("crypto_hex_decode", &bytes)?;
     // Bytes that are not text used to become U+FFFD, silently, as
     // base64_decode's did; they are refused the same way.
     String::from_utf8(bytes).map(Value::Str).map_err(|_| {
@@ -54630,6 +54715,7 @@ fn bi_url_decode(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             i += 1;
         }
     }
+    crate::security::refuse_decoded_key("url_decode", &bytes)?;
     String::from_utf8(bytes).map(Value::Str).map_err(|_| {
         crate::safety::bad_arg(
             "url_decode",
@@ -55016,6 +55102,7 @@ fn bi_crypto_decrypt(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
         .open_detached(&nonce_bytes, kdf.aad(), &mut plaintext, &tag)
         .map_err(|_| auth_failed())?;
 
+    crate::security::refuse_decoded_key("crypto_decrypt", &plaintext)?;
     String::from_utf8(plaintext).map(Value::Str).map_err(|_| {
         crate::safety::decrypt_failed(
             "crypto_decrypt",

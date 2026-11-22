@@ -10254,8 +10254,15 @@ fn touch(args: &[String], sink: &mut Sink) -> Util {
                     None => e.to_string(),
                 })
         } else {
-            write_file(&resolved, b"", true)
-                .map_err(|_| format!("touch: cannot touch '{f}': No such file or directory"))
+            // The journal budget ends the run: its refusal is printed as it is,
+            // not as a missing directory.
+            write_file(&resolved, b"", true).map_err(|msg| {
+                if msg.contains("E_BUDGET_EXCEEDED") {
+                    msg
+                } else {
+                    format!("touch: cannot touch '{f}': No such file or directory")
+                }
+            })
         };
         if let Err(msg) = res {
             sink.eline(&msg);

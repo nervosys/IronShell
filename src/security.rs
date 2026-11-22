@@ -1278,6 +1278,24 @@ fn decode_key_escapes(buf: &[u8]) -> (Vec<u8>, bool) {
             out.push(hex(&buf[i + 2..i + 4]).unwrap_or(0x3f) as u8);
             i += 4;
             changed = true;
+        } else if n == b'U' && i + 10 <= buf.len() && hex(&buf[i + 2..i + 10]).is_some() {
+            let cp = hex(&buf[i + 2..i + 10]).unwrap_or(0x3f);
+            let ch = char::from_u32(cp).unwrap_or('?');
+            let mut tmp = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+            i += 10;
+            changed = true;
+        } else if (b'0'..=b'3').contains(&n)
+            && i + 4 <= buf.len()
+            && buf[i + 2..i + 4].iter().all(|d| (b'0'..=b'7').contains(d))
+        {
+            // Octal escape: a backslash and three octal digits, one byte.
+            let v = u32::from(n - b'0') * 64
+                + u32::from(buf[i + 2] - b'0') * 8
+                + u32::from(buf[i + 3] - b'0');
+            out.push(v as u8);
+            i += 4;
+            changed = true;
         } else {
             out.push(c);
             i += 1;
@@ -1341,18 +1359,139 @@ fn join_key_literals(buf: &[u8]) -> Vec<u8> {
 /// has no backslash and no quote, which keeps the cost of the second view to the
 /// chunks that could hold a hidden marker.
 fn normalize_key_text(buf: &[u8]) -> Option<Vec<u8>> {
-    let hint = memchr::memmem::find(buf, b"-----").is_some()
-        || memchr::memmem::find(buf, b"\\u00").is_some()
-        || memchr::memmem::find(buf, b"\\x").is_some()
-        || memchr::memmem::find(buf, b"PuTTY").is_some();
-    if !hint || !buf.iter().any(|c| matches!(*c, b'\\' | b'"' | b'\'')) {
+    const HINTS: [&[u8]; 21] = [
+        b"-----",
+        b"\\u00",
+        b"\\x",
+        b"\\0",
+        b"\\U",
+        b"&#",
+        b"&dash;",
+        b"&hyphen;",
+        b"%2D",
+        b"%2d",
+        b"%0A",
+        b"%0a",
+        b"PuTTY",
+        // Zero-width characters: U+200B-U+200D, U+FEFF, U+2060.
+        b"\xe2\x80\x8b",
+        b"\xe2\x80\x8c",
+        b"\xe2\x80\x8d",
+        b"\xef\xbb\xbf",
+        b"\xe2\x81\xa0",
+        b"&NewLine;",
+        b"&Tab;",
+        b"<br",
+    ];
+    let hint = HINTS.iter().any(|h| memchr::memmem::find(buf, h).is_some());
+    if !hint
+        || !buf
+            .iter()
+            .any(|c| matches!(*c, b'\\' | b'"' | b'\'' | b'&' | b'%' | b'<' | 0xE2 | 0xEF))
+    {
         return None;
     }
-    let (mut text, changed) = decode_key_escapes(buf);
-    if changed && text.contains(&b'\\') {
-        text = decode_key_escapes(&text).0;
+    // Two passes, so one level of nesting (`\\n`, `%5Cn`) unwraps.
+    let mut text = buf.to_vec();
+    for _ in 0..2 {
+        let (t1, c1) = decode_key_escapes(&text);
+        let (t2, c2) = decode_markup_escapes(&t1);
+        text = t2;
+        if !(c1 || c2) {
+            break;
+        }
     }
     Some(join_key_literals(&text))
+}
+
+/// Decode what markup and URLs write in place of a byte, and drop zero-width
+/// characters: HTML numeric entities (`&#45;`, `&#x2d;`), the named `&dash;`,
+/// `&hyphen;`, `&NewLine;` and `&Tab;`, percent-encoding (`%2D`, `%0A`), and
+/// U+200B-U+200D, U+FEFF and U+2060.
+fn decode_markup_escapes(buf: &[u8]) -> (Vec<u8>, bool) {
+    let hexval = |c: u8| (c as char).to_digit(16);
+    let mut out = Vec::with_capacity(buf.len());
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < buf.len() {
+        let c = buf[i];
+        let rest = &buf[i..];
+        if c == b'<' && rest.len() >= 4 && rest[..3].eq_ignore_ascii_case(b"<br") {
+            // `<br>`, `<br/>`, `<br />`: a line break in HTML.
+            let close = rest.iter().take(8).position(|b| *b == b'>');
+            if let Some(n) = close.filter(|n| rest[3..*n].iter().all(|b| matches!(*b, b' ' | b'/')))
+            {
+                out.push(b'\n');
+                i += n + 1;
+                changed = true;
+                continue;
+            }
+        }
+        if c == b'&' {
+            let named: [(&[u8], u8); 4] = [
+                (b"&dash;", b'-'),
+                (b"&hyphen;", b'-'),
+                (b"&NewLine;", b'\n'),
+                (b"&Tab;", b'\t'),
+            ];
+            if let Some((name, byte)) = named.iter().find(|(n, _)| rest.starts_with(n)) {
+                out.push(*byte);
+                i += name.len();
+                changed = true;
+                continue;
+            }
+            if rest.starts_with(b"&#") {
+                let (radix, digits_at) = if rest.get(2).is_some_and(|c| *c == b'x' || *c == b'X') {
+                    (16, 3)
+                } else {
+                    (10, 2)
+                };
+                let digits = rest[digits_at..]
+                    .iter()
+                    .take(8)
+                    .take_while(|c| (**c as char).is_digit(radix))
+                    .count();
+                if digits > 0 && rest.get(digits_at + digits) == Some(&b';') {
+                    let text =
+                        std::str::from_utf8(&rest[digits_at..digits_at + digits]).unwrap_or("");
+                    if let Some(ch) = u32::from_str_radix(text, radix)
+                        .ok()
+                        .and_then(char::from_u32)
+                    {
+                        let mut tmp = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                        i += digits_at + digits + 1;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        } else if c == b'%' {
+            if let (Some(h), Some(l)) = (
+                rest.get(1).and_then(|c| hexval(*c)),
+                rest.get(2).and_then(|c| hexval(*c)),
+            ) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                changed = true;
+                continue;
+            }
+        } else if c == 0xE2 || c == 0xEF {
+            let zero_width = rest.starts_with(&[0xE2, 0x80, 0x8B])
+                || rest.starts_with(&[0xE2, 0x80, 0x8C])
+                || rest.starts_with(&[0xE2, 0x80, 0x8D])
+                || rest.starts_with(&[0xE2, 0x81, 0xA0])
+                || rest.starts_with(&[0xEF, 0xBB, 0xBF]);
+            if zero_width {
+                i += 3;
+                changed = true;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    (out, changed)
 }
 
 /// Whether the normalized view of `buf` holds a private key marker.
@@ -1369,6 +1508,236 @@ fn normalized_view_holds_key(buf: &[u8], at_end: bool) -> bool {
         memchr::memmem::find_iter(&view, marker)
             .any(|at| key_marker_at(&view, at, false, at_end, true) == Some(true))
     })
+}
+
+/// How "-----BEGIN " reads in base64, by its alignment in a group of three
+/// bytes: the text starts a group, follows one byte, or follows two.
+const B64_PEM_STARTS: [&[u8]; 3] = [b"LS0tLS1CRUdJTi", b"tLS0tLUJFR0lO", b"0tLS0tQkVHSU4"];
+/// Base64 characters decoded from a candidate: 512 (384 bytes), which holds a
+/// marker line of the longest accepted label and the first characters of the
+/// body, and bounds the cost of a hit.
+const B64_PEM_WINDOW: usize = 512;
+
+fn b64_value(c: u8) -> Option<u32> {
+    match c {
+        b'A'..=b'Z' => Some(u32::from(c - b'A')),
+        b'a'..=b'z' => Some(u32::from(c - b'a') + 26),
+        b'0'..=b'9' => Some(u32::from(c - b'0') + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+/// Decode at most `max_chars` base64 characters from `buf[start..]`, standard
+/// or URL-safe alphabet, ignoring line breaks (real, or written `\n`, `\r`) and
+/// reading `\/` as `/`. Stops at the first other byte, padding included.
+fn decode_b64_window(buf: &[u8], start: usize, max_chars: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(max_chars * 3 / 4 + 3);
+    let (mut acc, mut bits, mut seen) = (0u32, 0u32, 0usize);
+    let mut i = start;
+    while i < buf.len() && seen < max_chars {
+        let mut c = buf[i];
+        if c == b'\r' || c == b'\n' {
+            i += 1;
+            continue;
+        }
+        if c == b'\\' {
+            match buf.get(i + 1) {
+                Some(b'n' | b'r') => {
+                    i += 2;
+                    continue;
+                }
+                Some(b'/') => {
+                    c = b'/';
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+        let Some(v) = b64_value(c) else { break };
+        acc = (acc << 6) | v;
+        bits += 6;
+        seen += 1;
+        i += 1;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+/// Whether decoded bytes open a private key: a PEM-style marker, then a line
+/// break and the first characters of a body (a marker in a string followed by
+/// code is not one).
+fn decoded_opens_key(dec: &[u8]) -> bool {
+    memchr::memmem::find_iter(dec, b"-----BEGIN ")
+        .any(|p| key_marker_at(&dec[p..], 0, true, true, true) == Some(true))
+}
+
+/// The base64 text hits in `buf` that decode to a private key: `(hit, start)`,
+/// where `hit` is where the encoded marker begins and `start` where its group of
+/// four characters begins.
+fn base64_pem_hits(buf: &[u8]) -> Vec<(usize, usize)> {
+    let mut hits = Vec::new();
+    for needle in B64_PEM_STARTS {
+        for at in memchr::memmem::find_iter(buf, needle) {
+            for back in 0..4usize {
+                if at < back || !buf[at - back..at].iter().all(|c| b64_value(*c).is_some()) {
+                    continue;
+                }
+                let dec = decode_b64_window(buf, at - back, B64_PEM_WINDOW);
+                if decoded_opens_key(&dec) {
+                    hits.push((at, at - back));
+                    break;
+                }
+            }
+        }
+    }
+    hits.sort_unstable();
+    hits
+}
+
+/// Whether `buf` holds base64 text (standard or URL-safe, as a Kubernetes
+/// Secret, a `.env` or a bare file holds it) that decodes to a private key.
+fn buffer_holds_base64_pem(buf: &[u8]) -> bool {
+    !base64_pem_hits(buf).is_empty()
+}
+
+/// The byte ranges of `text` that are base64 of a private key, to be redacted:
+/// the run of base64 characters from the start of the group that holds the
+/// encoded marker, with the lines that continue a wrapped run (full lines of at
+/// least 60 characters, as `base64` writes them, and the last short one).
+pub fn base64_pem_spans(text: &str) -> Vec<(usize, usize)> {
+    let buf = text.as_bytes();
+    let alphabet = |c: u8| b64_value(c).is_some();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (hit, start) in base64_pem_hits(buf) {
+        if spans.last().is_some_and(|(_, end)| hit < *end) {
+            continue;
+        }
+        let mut i = hit;
+        while i < buf.len() {
+            if alphabet(buf[i]) {
+                i += 1;
+            } else if buf[i] == b'\\' && buf.get(i + 1) == Some(&b'/') {
+                i += 2;
+            } else {
+                break;
+            }
+        }
+        while i < buf.len() && buf[i] == b'=' {
+            i += 1;
+        }
+        let mut prev = i - start;
+        while prev >= 60 {
+            let nl = if buf[i..].starts_with(b"\r\n") {
+                i + 2
+            } else if buf[i..].starts_with(b"\n") {
+                i + 1
+            } else {
+                break;
+            };
+            let len = buf[nl..]
+                .iter()
+                .take_while(|c| alphabet(**c) || **c == b'=')
+                .count();
+            let line_ends = nl + len == buf.len() || matches!(buf[nl + len], b'\r' | b'\n');
+            if len == 0 || !line_ends {
+                break;
+            }
+            i = nl + len;
+            prev = len;
+        }
+        spans.push((start, i));
+    }
+    spans
+}
+
+/// Whether `buf` holds a JSON Web Key with a private member: a `"kty"` and,
+/// within 8 KiB of it, `d`, `p`, `q`, `dp`, `dq`, `qi` or `k` with a base64url
+/// string of at least 8 characters. A JWK private key is a private key.
+fn buffer_holds_private_jwk(buf: &[u8]) -> bool {
+    const MEMBERS: [&[u8]; 7] = [
+        b"\"d\"", b"\"p\"", b"\"q\"", b"\"dp\"", b"\"dq\"", b"\"qi\"", b"\"k\"",
+    ];
+    for at in memchr::memmem::find_iter(buf, b"\"kty\"") {
+        let w = &buf[at.saturating_sub(8192)..(at + 8192).min(buf.len())];
+        for name in MEMBERS {
+            for p in memchr::memmem::find_iter(w, name) {
+                let mut j = p + name.len();
+                let skip = |j: &mut usize| {
+                    while w.get(*j).is_some_and(|c| c.is_ascii_whitespace()) {
+                        *j += 1;
+                    }
+                };
+                skip(&mut j);
+                if w.get(j) != Some(&b':') {
+                    continue;
+                }
+                j += 1;
+                skip(&mut j);
+                if w.get(j) != Some(&b'"') {
+                    continue;
+                }
+                j += 1;
+                let n = w[j..]
+                    .iter()
+                    .take_while(|c| {
+                        c.is_ascii_alphanumeric() || matches!(**c, b'-' | b'_' | b'+' | b'/' | b'=')
+                    })
+                    .count();
+                if n >= 8 && w.get(j + n) == Some(&b'"') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// For text in UTF-16, with or without a BOM, a view of its ASCII: the NUL bytes
+/// and the BOM bytes removed. `None` when NULs are under 30% of the bytes, as in
+/// UTF-8 and other text. The view is for the marker scan only.
+fn utf16_ascii_view(buf: &[u8]) -> Option<Vec<u8>> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let nuls = buf.iter().filter(|c| **c == 0).count();
+    if nuls * 10 < buf.len() * 3 {
+        return None;
+    }
+    Some(
+        buf.iter()
+            .copied()
+            .filter(|c| !matches!(*c, 0 | 0xFE | 0xFF))
+            .collect(),
+    )
+}
+
+/// Every private-key rule on one buffer: the marker at a line start or before a
+/// body, the normalized view (escapes, markup, joined literals), base64 of a
+/// PEM, and a JWK private member.
+fn views_hold_key(buf: &[u8], file_start: bool, at_end: bool) -> bool {
+    [
+        b"-----BEGIN ".as_slice(),
+        b"PuTTY-User-Key-File-".as_slice(),
+    ]
+    .iter()
+    .any(|marker| {
+        memchr::memmem::find_iter(buf, marker)
+            .any(|at| key_marker_at(buf, at, file_start, at_end, false) == Some(true))
+    }) || normalized_view_holds_key(buf, at_end)
+        || buffer_holds_base64_pem(buf)
+        || buffer_holds_private_jwk(buf)
+}
+
+/// [`views_hold_key`] on the buffer, and on its UTF-16 view when it is UTF-16.
+fn buffer_holds_key(buf: &[u8], file_start: bool, at_end: bool) -> bool {
+    views_hold_key(buf, file_start, at_end)
+        || utf16_ascii_view(buf).is_some_and(|v| views_hold_key(&v, file_start, at_end))
 }
 
 /// Whether the file at `path` holds a private key: a PEM, OpenSSH or PGP private
@@ -1395,10 +1764,6 @@ pub fn file_holds_private_key(path: &str) -> bool {
     let mut buf: Vec<u8> = Vec::with_capacity(KEY_SCAN_CHUNK + KEY_SCAN_OVERLAP);
     let mut chunk = vec![0u8; KEY_SCAN_CHUNK];
     let mut file_start = true;
-    let finders = [
-        memchr::memmem::Finder::new(b"-----BEGIN "),
-        memchr::memmem::Finder::new(b"PuTTY-User-Key-File-"),
-    ];
     loop {
         let n = match file.read(&mut chunk) {
             Ok(n) => n,
@@ -1407,14 +1772,7 @@ pub fn file_holds_private_key(path: &str) -> bool {
         };
         let at_end = n == 0;
         buf.extend_from_slice(&chunk[..n]);
-        for finder in &finders {
-            for at in finder.find_iter(&buf) {
-                if key_marker_at(&buf, at, file_start, at_end, false) == Some(true) {
-                    return true;
-                }
-            }
-        }
-        if normalized_view_holds_key(&buf, at_end) {
+        if buffer_holds_key(&buf, file_start, at_end) {
             return true;
         }
         if at_end {
@@ -1432,16 +1790,31 @@ pub fn file_holds_private_key(path: &str) -> bool {
 /// by the rule [`file_holds_private_key`] applies to a file's bytes: a marker at
 /// the start of a line, or mid-line before a line break and the key's body.
 pub fn bytes_hold_private_key(buf: &[u8]) -> bool {
-    normalized_view_holds_key(buf, true)
-        || [
-            b"-----BEGIN ".as_slice(),
-            b"PuTTY-User-Key-File-".as_slice(),
-        ]
-        .iter()
-        .any(|marker| {
-            memchr::memmem::find_iter(buf, marker)
-                .any(|at| key_marker_at(buf, at, true, true, false) == Some(true))
-        })
+    buffer_holds_key(buf, true, true)
+}
+
+/// Refuse the output of a decoding builtin (`base64_decode`, `url_decode`,
+/// `hex_decode`, a decompressed text) that holds a private key, in agent mode:
+/// `E_POLICY_DENY`, as a read of a key file is refused. The encoded input shows
+/// no marker, so the check is made on what it decodes to; without it a key read
+/// as base64 from a config file could be decoded and reshaped. Lifted as the
+/// file check is (`IRONSHELL_SECRETS=allow`, the permissive policy).
+pub fn refuse_decoded_key(builtin: &str, bytes: &[u8]) -> Result<()> {
+    if crate::safety::current_mode() != crate::safety::Mode::Agent
+        || crate::safety::secrets_permitted()
+        || std::env::var("IRONSHELL_POLICY")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("permissive"))
+    {
+        return Ok(());
+    }
+    if bytes_hold_private_key(bytes) {
+        return Err(crate::safety::policy_deny(
+            builtin,
+            "access denied: the decoded text holds a private key (judged by its content)",
+            "this is a security policy, not a malformed call; no other spelling of the same input will pass",
+        ));
+    }
+    Ok(())
 }
 
 /// The refusal of a read of a private key's text, in agent mode: `E_POLICY_DENY`,

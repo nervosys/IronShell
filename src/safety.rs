@@ -10379,7 +10379,36 @@ lazy_static! {
     /// URL credentials: `scheme://user:password@host` — redact only the password,
     /// keeping the scheme/user/host so the result stays diagnostic.
     static ref URL_CRED_RE: regex::Regex =
-        regex::Regex::new(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^/\s:@]+:)([^/\s:@]+)(@)").unwrap();
+        regex::Regex::new(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^/\s:@]*:)([^/\s:@]+)(@)").unwrap();
+
+    /// `sshpass -p 'secret'` and `sshpass -p secret` (also `-psecret`), after
+    /// any other single-letter flags. Group 1 is kept; group 2, the value with
+    /// its quotes, is redacted.
+    static ref SSHPASS_RE: regex::Regex = regex::Regex::new(
+        r#"(\bsshpass\s+(?:-[A-Za-z]\s+)*-p\s*)("[^"\n]*"|'[^'\n]*'|[^\s"']+)"#
+    ).unwrap();
+
+    /// A private member of a JSON Web Key in JSON text: group 1 is the name and
+    /// the opening quote, group 2 the value, group 3 the closing quote.
+    static ref JWK_PRIVATE_RE: regex::Regex = regex::Regex::new(
+        r#"("(?:d|p|q|dp|dq|qi|k)"\s*:\s*")([A-Za-z0-9_+/=\-]{8,})(")"#
+    ).unwrap();
+    /// The private fields of the `oth` entries of an RSA JWK.
+    static ref JWK_OTH_RE: regex::Regex = regex::Regex::new(
+        r#"("(?:r|t)"\s*:\s*")([A-Za-z0-9_+/=\-]{8,})(")"#
+    ).unwrap();
+
+    /// The start of a TOML multi-line string: group 1 is the indent, 2 the key,
+    /// 3 the opening delimiter.
+    static ref TOML_MULTILINE_RE: regex::Regex = regex::Regex::new(
+        r#"(?m)^([ \t]*)([A-Za-z0-9_.\-]+|"[^"\n]*"|'[^'\n]*')[ \t]*=[ \t]*("""|''')"#
+    ).unwrap();
+
+    /// A YAML key whose value is a block scalar (`|`, `>`, `|-`, `>+`, `|2`).
+    /// Group 1 is the indent and any `- `, group 2 the key.
+    static ref YAML_BLOCK_KEY_RE: regex::Regex = regex::Regex::new(
+        r#"^([ \t]*(?:-[ \t]+)?)([\p{L}\p{N}_.\-]+|"[^"]*"|'[^']*')[ \t]*:[ \t]*[|>][+-]?[0-9]?[ \t]*(?:#.*)?$"#
+    ).unwrap();
 
     /// `key = secret` / `key: secret` assignment forms (case-insensitive key,
     /// value ≥6 chars to skip trivial placeholders). Group 1 (key + separator)
@@ -11335,10 +11364,225 @@ pub fn note_redactions_on_stderr() {
     }
 }
 
+/// Whether the value after `sshpass -p` is a literal password: not already
+/// redacted and not a variable reference (`"$PASS"`).
+fn sshpass_value_is_secret(value: &str) -> bool {
+    let inner = value.trim_matches(['"', '\'']);
+    !inner.is_empty() && inner != REDACTION_MARKER && !inner.starts_with('$')
+}
+
+/// Redact the private members of JSON Web Keys in JSON text. A text with a
+/// `"kty"` member is read as holding JWKs, whatever the member order; `d`, `p`,
+/// `q`, `dp`, `dq`, `qi` and `k` are replaced, and `r` and `t` when an `oth`
+/// list is present.
+fn redact_jwk_text(text: &str) -> (String, usize) {
+    let mut count = 0usize;
+    let mut cur = text.to_string();
+    let mut res: Vec<&regex::Regex> = vec![&JWK_PRIVATE_RE];
+    if text.contains("\"oth\"") {
+        res.push(&JWK_OTH_RE);
+    }
+    for re in res {
+        let hits = re.find_iter(&cur).count();
+        if hits > 0 {
+            cur = re
+                .replace_all(&cur, concat!("${1}", "[REDACTED]", "${3}"))
+                .into_owned();
+            count += hits;
+        }
+    }
+    (cur, count)
+}
+
+/// The leading spaces and tabs of a line.
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t']).len()
+}
+
+/// Redact a YAML block scalar (`|`, `>`, `|-`, `>+`) under a secret name: each
+/// non-blank line of the block becomes the marker at its indent, so the line
+/// count stays.
+fn redact_yaml_block_scalars(text: &str) -> (String, usize) {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(text.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        out.push_str(line);
+        i += 1;
+        let body = line.trim_end_matches(['\r', '\n']);
+        let Some(caps) = YAML_BLOCK_KEY_RE.captures(body) else {
+            continue;
+        };
+        let name = caps[2].trim_matches(['"', '\'']);
+        if !is_secret_name(name) {
+            continue;
+        }
+        let key_indent = indent_of(body);
+        let mut hid = false;
+        while i < lines.len() {
+            let next = lines[i];
+            let nb = next.trim_end_matches(['\r', '\n']);
+            if nb.trim().is_empty() {
+                out.push_str(next);
+                i += 1;
+                continue;
+            }
+            if indent_of(nb) <= key_indent {
+                break;
+            }
+            let eol = &next[nb.len()..];
+            out.push_str(&nb[..indent_of(nb)]);
+            out.push_str(REDACTION_MARKER);
+            out.push_str(eol);
+            hid = true;
+            i += 1;
+        }
+        if hid {
+            count += 1;
+        }
+    }
+    (out, count)
+}
+
+/// Redact a TOML multi-line string (triple double or single quotes) under a
+/// secret name: each non-blank line of its text becomes the marker.
+fn redact_toml_multiline(text: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0usize;
+    let mut count = 0usize;
+    for caps in TOML_MULTILINE_RE.captures_iter(text) {
+        let (Some(whole), Some(key), Some(delim)) = (caps.get(0), caps.get(2), caps.get(3)) else {
+            continue;
+        };
+        if whole.start() < at || !is_secret_name(key.as_str().trim_matches(['"', '\''])) {
+            continue;
+        }
+        let start = whole.end();
+        let end = text[start..]
+            .find(delim.as_str())
+            .map_or(text.len(), |i| start + i);
+        let content = &text[start..end];
+        if content.trim().is_empty() || content.trim() == REDACTION_MARKER {
+            continue;
+        }
+        out.push_str(&text[at..start]);
+        let segments: Vec<String> = content
+            .split('\n')
+            .map(|seg| {
+                let body = seg.trim_end_matches('\r');
+                if body.trim().is_empty() {
+                    seg.to_string()
+                } else {
+                    format!(
+                        "{}{}{}",
+                        &body[..indent_of(body)],
+                        REDACTION_MARKER,
+                        &seg[body.len()..]
+                    )
+                }
+            })
+            .collect();
+        out.push_str(&segments.join("\n"));
+        at = end;
+        count += 1;
+    }
+    out.push_str(&text[at..]);
+    (out, count)
+}
+
+/// Whether `value` is a reference to a variable, not a value: `${NAME}`,
+/// `${NAME:-x}` (the text may stop at the `}`) or `$NAME` in upper case.
+fn is_variable_reference(value: &str) -> bool {
+    if let Some(rest) = value.strip_prefix("${") {
+        return rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    }
+    value.strip_prefix('$').is_some_and(|n| {
+        n.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+            && n.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    })
+}
+
+/// Whether a value under a name that ends in `type` is a label (`token_type:
+/// Identifier`, `Bearer`): one plain word or identifier. The field says what
+/// kind of token it is, not what the token is.
+pub fn is_type_label(name: &str, value: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let last = lower.rsplit(['_', '-', '.']).next().unwrap_or("");
+    last == "type"
+        && lower.len() > 4
+        && !value.is_empty()
+        && value.len() <= 32
+        && value.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+/// A value that is a variable reference, or a type label under `name`: it stays
+/// readable under a secret name.
+pub fn value_is_no_secret_reference(name: &str, value: &str) -> bool {
+    is_variable_reference(value) || is_type_label(name, value)
+}
+
 /// [`redact_str`] that reports how many secrets it replaced, not whether any.
 fn redact_str_counted(s: &str) -> (String, usize) {
     let mut cur = s.to_string();
     let mut count = 0usize;
+    // Base64 of a private key (a Kubernetes `tls.key`, a `.env` blob).
+    if cur.contains("LS0tLS1CRUdJTi")
+        || cur.contains("tLS0tLUJFR0lO")
+        || cur.contains("0tLS0tQkVHSU4")
+    {
+        let spans = crate::security::base64_pem_spans(&cur);
+        if !spans.is_empty() {
+            let mut out = String::with_capacity(cur.len());
+            let mut at = 0usize;
+            for (start, end) in &spans {
+                out.push_str(&cur[at..*start]);
+                out.push_str(REDACTION_MARKER);
+                at = *end;
+            }
+            out.push_str(&cur[at..]);
+            count += spans.len();
+            cur = out;
+        }
+    }
+    if cur.contains("\"kty\"") {
+        let (text, n) = redact_jwk_text(&cur);
+        cur = text;
+        count += n;
+    }
+    if cur.contains(':') && (cur.contains('|') || cur.contains('>')) {
+        let (text, n) = redact_yaml_block_scalars(&cur);
+        cur = text;
+        count += n;
+    }
+    if cur.contains("\"\"\"") || cur.contains("'''") {
+        let (text, n) = redact_toml_multiline(&cur);
+        cur = text;
+        count += n;
+    }
+    if cur.contains("sshpass") {
+        let hits = SSHPASS_RE
+            .captures_iter(&cur)
+            .filter(|c| sshpass_value_is_secret(&c[2]))
+            .count();
+        if hits > 0 {
+            cur = SSHPASS_RE
+                .replace_all(&cur, |caps: &regex::Captures| {
+                    if sshpass_value_is_secret(&caps[2]) {
+                        format!("{}{}", &caps[1], REDACTION_MARKER)
+                    } else {
+                        caps[0].to_string()
+                    }
+                })
+                .into_owned();
+            count += hits;
+        }
+    }
     if let Some((text, n)) = redact_delimited(&cur) {
         cur = text;
         count += n;
@@ -11519,6 +11763,9 @@ fn assignment_value_hides(name: &str, value: &str) -> bool {
         return false;
     }
     if !text_assignment_hides(name, word) {
+        return false;
+    }
+    if value_is_no_secret_reference(name, word) {
         return false;
     }
     // `token: String) -> Record` is a signature, which describes a
@@ -11886,7 +12133,10 @@ fn redact_assignments(text: &str) -> (String, usize) {
             last = whole.end();
             pos = whole.end();
             replaced += 1;
-        } else if budget > whole.len() && value.contains([':', '=']) {
+        } else if !is_variable_reference(value)
+            && budget > whole.len()
+            && value.contains([':', '='])
+        {
             budget -= whole.len();
             pos = val.start();
         } else {
@@ -12489,7 +12739,38 @@ pub fn redact_json(v: &mut Json) {
             }
         }
         Json::Object(map) => {
+            // A JSON Web Key (it has `kty`): its private members are secrets.
+            if matches!(map.get("kty"), Some(Json::String(_))) {
+                for (k, val) in map.iter_mut() {
+                    if matches!(k.as_str(), "d" | "p" | "q" | "dp" | "dq" | "qi" | "k") {
+                        if matches!(val, Json::String(s) if !s.is_empty()) {
+                            *val = Json::String(REDACTION_MARKER.to_string());
+                        }
+                    } else if k == "oth" {
+                        if let Json::Array(items) = val {
+                            for item in items.iter_mut() {
+                                if let Json::Object(o) = item {
+                                    for (ok, ov) in o.iter_mut() {
+                                        if matches!(ok.as_str(), "d" | "r" | "t")
+                                            && matches!(ov, Json::String(s) if !s.is_empty())
+                                        {
+                                            *ov = Json::String(REDACTION_MARKER.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             for (k, val) in map.iter_mut() {
+                // A label under a name ending in `type`, or a variable
+                // reference, is no secret.
+                if let Json::String(sv) = val {
+                    if is_secret_name(k) && value_is_no_secret_reference(k, sv) {
+                        continue;
+                    }
+                }
                 // Only a *string* under a secret-sounding name can be a secret.
                 // `TOKEN` matches `full_tokens`/`page_tokens`, which are counts,
                 // and blanking a number destroys information for no gain.
