@@ -71,7 +71,8 @@ fn shift_past_the_last_parameter_fails_and_keeps_them() {
     let (code, out, err) = ish(&dir, &["-b", &s, "a", "b"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out, "[1] [2] [a]\n[0] [0]");
-    assert!(err.contains("shift count out of range"), "{err}");
+    // Bash says nothing: its `shift_verbose` option is off.
+    assert!(!err.contains("out of range"), "{err}");
 }
 
 #[test]
@@ -81,7 +82,8 @@ fn shift_with_no_parameters_is_out_of_range() {
     let (code, out, err) = ish(&dir, &["-b", &s]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out, "[1] [0]");
-    assert!(err.contains("shift count out of range"), "{err}");
+    // Bash says nothing: its `shift_verbose` option is off.
+    assert!(!err.contains("out of range"), "{err}");
 }
 
 #[test]
