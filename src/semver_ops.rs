@@ -150,6 +150,29 @@ pub fn compare(a: &Semver, b: &Semver) -> Ordering {
         })
 }
 
+/// Why a bump failed: the request is wrong, or a number would pass `u64::MAX`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BumpError {
+    Bad(String),
+    Overflow(String),
+}
+
+impl std::fmt::Display for BumpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BumpError::Bad(s) | BumpError::Overflow(s) => f.write_str(s),
+        }
+    }
+}
+
+fn inc(label: &str, n: u64) -> Result<u64, BumpError> {
+    n.checked_add(1).ok_or_else(|| {
+        BumpError::Overflow(format!(
+            "the {label} number {n} cannot be raised: the result passes 18446744073709551615"
+        ))
+    })
+}
+
 impl Semver {
     /// The version as text, without a leading `v`; build metadata is kept.
     pub fn render(&self) -> String {
@@ -172,7 +195,7 @@ impl Semver {
     /// prerelease bump of a release raises the patch and starts the
     /// prerelease at `.0`, of a prerelease of the same `id` raises its last
     /// number, and of another `id` restarts at `id.0`. Build metadata is dropped.
-    pub fn bump(&self, level: &str, id: Option<&str>) -> Result<Semver, String> {
+    pub fn bump(&self, level: &str, id: Option<&str>) -> Result<Semver, BumpError> {
         let mut v = Semver {
             build: Vec::new(),
             ..self.clone()
@@ -181,7 +204,7 @@ impl Semver {
         match level {
             "major" => {
                 if !(has_pre && v.minor == 0 && v.patch == 0) {
-                    v.major += 1;
+                    v.major = inc("major", v.major)?;
                 }
                 v.minor = 0;
                 v.patch = 0;
@@ -189,26 +212,33 @@ impl Semver {
             }
             "minor" => {
                 if !(has_pre && v.patch == 0) {
-                    v.minor += 1;
+                    v.minor = inc("minor", v.minor)?;
                 }
                 v.patch = 0;
                 v.pre.clear();
             }
             "patch" => {
                 if !has_pre {
-                    v.patch += 1;
+                    v.patch = inc("patch", v.patch)?;
                 }
                 v.pre.clear();
             }
             "prerelease" => {
+                if id == Some("") {
+                    return Err(BumpError::Bad(
+                        "an empty prerelease id (leave the id out for none)".to_string(),
+                    ));
+                }
                 let id_idents: Vec<Ident> = match id {
-                    Some(i) if !i.is_empty() => {
-                        i.split('.').map(Ident::parse).collect::<Result<_, _>>()?
-                    }
+                    Some(i) => i
+                        .split('.')
+                        .map(Ident::parse)
+                        .collect::<Result<_, _>>()
+                        .map_err(BumpError::Bad)?,
                     _ => Vec::new(),
                 };
                 if !has_pre {
-                    v.patch += 1;
+                    v.patch = inc("patch", v.patch)?;
                     v.pre = id_idents;
                     v.pre.push(Ident::Num(0));
                 } else if id_idents.is_empty() || v.pre.starts_with(&id_idents) {
@@ -216,7 +246,7 @@ impl Semver {
                     match v.pre.iter().rposition(|i| matches!(i, Ident::Num(_))) {
                         Some(pos) => {
                             if let Ident::Num(n) = &mut v.pre[pos] {
-                                *n += 1;
+                                *n = inc("prerelease", *n)?;
                             }
                         }
                         None => v.pre.push(Ident::Num(0)),
@@ -227,9 +257,9 @@ impl Semver {
                 }
             }
             other => {
-                return Err(format!(
+                return Err(BumpError::Bad(format!(
                     "`{other}` is not major, minor, patch or prerelease"
-                ))
+                )))
             }
         }
         Ok(v)
@@ -294,5 +324,41 @@ mod tests {
         assert_eq!(b("1.2.4-rc.0", "prerelease", Some("rc")), "1.2.4-rc.1");
         assert_eq!(b("1.2.4-rc.1", "prerelease", Some("beta")), "1.2.4-beta.0");
         assert_eq!(b("1.2.4-rc.1+x", "prerelease", None), "1.2.4-rc.2");
+    }
+
+    #[test]
+    fn a_bump_past_u64_max_is_an_error_not_a_wrap() {
+        let max = u64::MAX;
+        for (v, level) in [
+            (format!("{max}.0.0"), "major"),
+            (format!("1.{max}.0"), "minor"),
+            (format!("1.2.{max}"), "patch"),
+            (format!("1.2.{max}"), "prerelease"),
+            (format!("1.2.3-{max}"), "prerelease"),
+        ] {
+            let err = p(&v).bump(level, None).unwrap_err();
+            assert!(matches!(err, BumpError::Overflow(_)), "{v} {level}");
+        }
+        // A prerelease is released without a raise, so these do not overflow.
+        assert_eq!(
+            p(&format!("{max}.0.0-rc.1"))
+                .bump("major", None)
+                .unwrap()
+                .render(),
+            format!("{max}.0.0")
+        );
+    }
+
+    #[test]
+    fn large_components_order_correctly() {
+        let big = format!("{}.0.0", u64::MAX);
+        assert_eq!(
+            compare(&p(&big), &p("9223372036854775807.0.0")),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare(&p("9223372036854775808.0.0"), &p("9223372036854775807.0.0")),
+            Ordering::Greater
+        );
     }
 }
