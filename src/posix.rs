@@ -2057,6 +2057,9 @@ struct Input {
     /// The regular file this input was opened from (`< file`), for the checks
     /// that compare it with the command's output file.
     src: Option<String>,
+    /// How many bytes a reader that stopped early left unread (`head -1`,
+    /// `sed 1q`, `grep -m1`): the pipeline's pipefail status asks it.
+    left: usize,
 }
 
 /// The longest line `read` takes from real stdin.
@@ -2071,6 +2074,7 @@ impl Input {
             eof: true,
             file: false,
             src: None,
+            left: 0,
         }
     }
     /// The contents of a regular file read as standard input (`< file`).
@@ -2088,6 +2092,7 @@ impl Input {
             eof: false,
             file: false,
             src: None,
+            left: 0,
         }
     }
     /// Read the file again when nothing has been read from it yet: a command
@@ -2113,13 +2118,20 @@ impl Input {
     /// file: GNU `head`, `grep -m` and `sed q` seek back to just after what
     /// they used, so the next reader of the same file goes on from there.
     fn unread(&mut self, n: usize) {
+        self.left = self.left.max(n);
         if self.file {
             self.pos = self.pos.saturating_sub(n);
         }
     }
+    /// What this input still holds that nobody read: the part a stopping
+    /// reader reported, or what a line-by-line reader (`read`) did not reach.
+    fn unconsumed(&self) -> usize {
+        self.left.max(self.data.len().saturating_sub(self.pos))
+    }
     /// [`Input::unread`] for a reader that took exactly what it wanted even
     /// from a pipe (`head -c N`).
     fn unread_any(&mut self, n: usize) {
+        self.left = self.left.max(n);
         self.pos = self.pos.saturating_sub(n);
     }
     fn read_all(&mut self) -> Vec<u8> {
@@ -2417,26 +2429,141 @@ fn refuse_steering(sink: &mut Sink, name: &str) -> bool {
     true
 }
 
-/// What the next stage of a pipeline will take of the output of the stage
+/// What the reader of a pipeline stage will take of the output of the stage
 /// that feeds it, when that is known: `head -n N`, `head -c N`, `sed Nq`,
-/// `grep -m N`, `grep -q`.
+/// `grep -m N`, `grep -q`, a group of `read`s or a `while read ... break`.
 #[derive(Clone)]
 enum NeedKind {
     Lines(usize),
     Bytes(usize),
-    /// `count` matching lines of `grep` run with `args` (its `-m` and `-q`
-    /// taken out, `-c` put in).
-    Grep {
-        args: Vec<String>,
-        count: usize,
-    },
 }
+
+/// A filter's name and words, run on the output of the stage before it to
+/// see how much of it the reader at the end of the chain gets.
+type Filter = (String, Vec<String>);
+
+/// The first two output blocks of a filter such as `tr` (2 x 4096 bytes):
+/// the first reaches the reader, the second is written after the reader has
+/// gone, so a producer behind the filter stops at about that point.
+const FILTER_BLOCKS: usize = 8192;
 
 struct Need {
     kind: NeedKind,
+    /// The in-process filters between the producer and the reader
+    /// (`tr y z | head -2`), in order.
+    chain: Vec<Filter>,
+    /// A filter that remembers the line before (`uniq`): the chain is then
+    /// run again over all the output at each probe.
+    stateful: bool,
+    /// Filters stand between the producer and the reader: the reader exits
+    /// only after the first of them has written two blocks.
+    through: bool,
+    /// The producer runs programs or writes files: bash's reader is gone
+    /// before it writes again, so it stops at its first write after the
+    /// reader has what it takes. Any other producer is stopped only once it
+    /// has written more than a pipe holds (it would have ended first).
+    slow: bool,
+    /// Bytes of the stage's output already passed on, lines (or bytes) the
+    /// reader has of them, and the bytes the chain gave.
     scanned: usize,
     seen: usize,
+    chain_bytes: usize,
     next_probe: usize,
+    /// Bytes the stage wrote before this sink took over its need (inside a
+    /// redirected command).
+    offset: usize,
+    /// The size of output from which the filters are run again: a filter
+    /// costs more than the commands of a loop that only prints, so such a
+    /// stage is looked at when it has grown by a quarter.
+    gate_at: usize,
+    /// The reader has what it takes, as far as the stage has written: it
+    /// stays so.
+    gone: bool,
+}
+
+impl Need {
+    fn new(kind: NeedKind, chain: Vec<Filter>, stateful: bool, slow: bool, through: bool) -> Self {
+        Need {
+            kind,
+            chain,
+            stateful,
+            through,
+            slow,
+            scanned: 0,
+            seen: 0,
+            chain_bytes: 0,
+            next_probe: 0,
+            offset: 0,
+            gate_at: if slow { 0 } else { PIPE_CAPACITY },
+            gone: false,
+        }
+    }
+
+    /// Count what `out` (the stage's output so far) gives the reader.
+    fn advance(&mut self, out: &[u8]) {
+        let lines = matches!(self.kind, NeedKind::Lines(_));
+        let count = |d: &[u8]| {
+            if lines {
+                d.iter().filter(|&&b| b == b'\n').count()
+            } else {
+                d.len()
+            }
+        };
+        if self.chain.is_empty() {
+            if out.len() > self.scanned {
+                self.seen += count(&out[self.scanned..]);
+                self.chain_bytes += out.len() - self.scanned;
+                self.scanned = out.len();
+            }
+            return;
+        }
+        if self.stateful {
+            if out.len() < self.next_probe {
+                return;
+            }
+            self.next_probe = (out.len() * 2).max(64);
+            let end = out.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+            if let Some(given) = run_chain(&self.chain, &out[..end]) {
+                self.seen = count(&given);
+                self.chain_bytes = given.len();
+            }
+            self.scanned = out.len();
+            return;
+        }
+        // Only whole lines pass through the filters, each by itself.
+        let Some(end) = out[self.scanned..].iter().rposition(|&b| b == b'\n') else {
+            return;
+        };
+        let chunk = &out[self.scanned..self.scanned + end + 1];
+        if let Some(given) = run_chain(&self.chain, chunk) {
+            self.seen += count(&given);
+            self.chain_bytes += given.len();
+        }
+        self.scanned += end + 1;
+    }
+}
+
+/// Run the filters of a chain over `data`, each one on the output of the one
+/// before. `None` when one of them declines.
+fn run_chain(chain: &[Filter], data: &[u8]) -> Option<Vec<u8>> {
+    let mut cur = data.to_vec();
+    for (name, args) in chain {
+        let mut input = Input::buf(cur);
+        let mut scratch = Sink::new(ErrMode::Null);
+        let done = match name.as_str() {
+            "tr" => tr(args, &mut input, &mut scratch),
+            "cut" => cut(args, &mut input, &mut scratch),
+            "grep" => grep(args, &mut input, &mut scratch),
+            "sed" => sed(args, &mut input, &mut scratch),
+            "uniq" => uniq(args, &mut input, &mut scratch),
+            _ => return None,
+        };
+        if !matches!(done, Util::Done(_)) {
+            return None;
+        }
+        cur = scratch.out;
+    }
+    Some(cur)
 }
 
 /// A pipe holds this much before its writer waits for the reader: a reader
@@ -2457,11 +2584,42 @@ struct Sink {
     err: Vec<u8>,
     need: Option<Need>,
     stream: Option<Stream>,
+    /// The file a redirected compound command's standard error goes to, which
+    /// is written as each inner command ends, as `stream` is for standard output.
+    err_stream: Option<Stream>,
     /// Set on the sink of a redirected simple command: its own expansion
     /// errors happen before its redirections apply, so they belong to the
     /// standard error the command had before (`parent_err`), not to `2>&1`.
     before_redirs: bool,
     parent_err: Vec<u8>,
+}
+
+/// Append `data` to the file of a redirected compound command at the place
+/// it has reached, and move that place on. `Err` names the file when it
+/// cannot be written (a file that is gone is let be).
+fn write_stream(s: &mut Stream, data: &[u8]) -> Result<(), String> {
+    note_endless_write(&s.path, s.append);
+    let mut opts = std::fs::OpenOptions::new();
+    if s.append {
+        opts.append(true);
+    } else {
+        opts.write(true);
+    }
+    let res = opts.open(&s.path).and_then(|mut f| {
+        if !s.append {
+            use std::io::Seek;
+            f.seek(std::io::SeekFrom::Start(s.pos))?;
+        }
+        f.write_all(data)
+    });
+    match res {
+        Ok(()) => {
+            s.pos += data.len() as u64;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{SHELL_NAME}: {}: {}", s.path, io_reason(&e))),
+    }
 }
 
 impl Sink {
@@ -2472,80 +2630,68 @@ impl Sink {
             err: Vec::new(),
             need: None,
             stream: None,
+            err_stream: None,
             before_redirs: false,
             parent_err: Vec::new(),
         }
     }
-    /// Whether the stage that writes here has written all its reader will
-    /// take, and more than a pipe holds: bash's writer then gets SIGPIPE.
+    /// Whether the reader of the stage that writes here has what it will take:
+    /// the stage's next write gets SIGPIPE in bash. A producer that runs
+    /// programs or writes files is stopped at once; any other only after it
+    /// wrote more than a pipe holds, as a shorter one ends before the reader.
     fn reader_gone(&mut self) -> bool {
         let Some(mut need) = self.need.take() else {
             return false;
         };
-        let len = self.out.len();
-        let gone = len >= PIPE_CAPACITY
-            && match &need.kind {
-                NeedKind::Lines(n) => {
-                    need.seen += self.out[need.scanned..]
-                        .iter()
-                        .filter(|&&b| b == b'\n')
-                        .count();
-                    need.scanned = len;
-                    need.seen >= *n
-                }
-                NeedKind::Bytes(n) => len >= *n,
-                NeedKind::Grep { args, count } => {
-                    if len < need.next_probe {
-                        false
-                    } else {
-                        need.next_probe = len * 2;
-                        let mut input = Input::buf(self.out.clone());
-                        let mut scratch = Sink::new(ErrMode::Null);
-                        match grep(args, &mut input, &mut scratch) {
-                            Util::Done(_) => String::from_utf8_lossy(&scratch.out)
-                                .trim()
-                                .parse::<usize>()
-                                .is_ok_and(|c| c >= *count),
-                            _ => false,
-                        }
-                    }
-                }
+        if need.gone {
+            self.need = Some(need);
+            return true;
+        }
+        let total = need.offset + self.out.len();
+        if !need.chain.is_empty() {
+            if total < need.gate_at {
+                self.need = Some(need);
+                return false;
+            }
+            if !need.slow {
+                need.gate_at = total + total / 4 + 4096;
+            }
+        }
+        need.advance(&self.out);
+        let done = match need.kind {
+            NeedKind::Lines(n) | NeedKind::Bytes(n) => need.seen >= n,
+        };
+
+        let gone = done
+            && if need.slow {
+                !need.through || need.chain_bytes >= FILTER_BLOCKS
+            } else {
+                need.offset + self.out.len() >= PIPE_CAPACITY
             };
+        need.gone = gone;
         self.need = Some(need);
         gone
     }
 
     /// Write what a redirected compound command has produced to its file.
     fn flush_stream(&mut self) {
-        let Some(mut s) = self.stream.take() else {
-            return;
-        };
-        if !self.out.is_empty() {
-            let data = std::mem::take(&mut self.out);
-            note_endless_write(&s.path, s.append);
-            let mut opts = std::fs::OpenOptions::new();
-            if s.append {
-                opts.append(true);
-            } else {
-                opts.write(true);
-            }
-            let res = opts.open(&s.path).and_then(|mut f| {
-                if !s.append {
-                    use std::io::Seek;
-                    f.seek(std::io::SeekFrom::Start(s.pos))?;
-                }
-                f.write_all(&data)
-            });
-            match res {
-                Ok(()) => s.pos += data.len() as u64,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    let msg = format!("{SHELL_NAME}: {}: {}", s.path, io_reason(&e));
+        if let Some(mut s) = self.stream.take() {
+            if !self.out.is_empty() {
+                let data = std::mem::take(&mut self.out);
+                if let Err(msg) = write_stream(&mut s, &data) {
                     self.eline(&msg);
                 }
             }
+            self.stream = Some(s);
         }
-        self.stream = Some(s);
+        if let Some(mut s) = self.err_stream.take() {
+            if !self.err.is_empty() {
+                let data = std::mem::take(&mut self.err);
+                // A failure to write the error file has nowhere to be told.
+                let _ = write_stream(&mut s, &data);
+            }
+            self.err_stream = Some(s);
+        }
     }
 
     /// A line for the standard error the command's expansion would write to.
@@ -3682,13 +3828,17 @@ impl Shell {
 
     fn run_list(&mut self, list: &List, stdin: &mut Input, sink: &mut Sink) -> Flow {
         let mut status = 0;
-        for (i, ao) in list.iter().enumerate() {
-            // The reader of this stage has what it will take: the next
-            // command that writes gets SIGPIPE in bash.
-            if i > 0 && sink.reader_gone() {
+        for ao in list.iter() {
+            // The reader of this stage has what it will take: a command that
+            // writes now gets SIGPIPE in bash, after it did its other work.
+            let gone = sink.need.is_some() && sink.reader_gone();
+            let before = sink.out.len();
+            let flow = self.run_and_or(ao, stdin, sink);
+            if gone && sink.out.len() > before {
+                sink.out.truncate(before);
                 return Flow::Exit(141);
             }
-            match self.run_and_or(ao, stdin, sink) {
+            match flow {
                 Flow::Next(c) => status = c,
                 other => return other,
             }
@@ -3916,6 +4066,11 @@ impl Shell {
         } else {
             let mut data: Option<Vec<u8>> = None;
             let mut statuses: Vec<i32> = Vec::new();
+            // Per stage: the bytes and lines it wrote and the bytes its
+            // reader left unread (see `pipe_sigpipe`).
+            let mut out_lens: Vec<usize> = Vec::new();
+            let mut out_lines: Vec<usize> = Vec::new();
+            let mut lefts: Vec<usize> = Vec::new();
             let n = p.cmds.len();
             let mut k = 0;
             // Bash starts every stage at once, so the file a later stage
@@ -3931,20 +4086,7 @@ impl Shell {
             // than they open (`ls | sort > o` lists `o`), and a word with a
             // command substitution forks one: those open first.
             let outer_deferred = DEFERRED_PRE.with(|d| d.borrow_mut().take());
-            let defer = match &p.cmds[0] {
-                Cmd::Simple { assigns, words, .. } => {
-                    assigns
-                        .iter()
-                        .all(|(_, w)| !w.iter().any(|x| matches!(x, Part::Cmd(..))))
-                        && !words
-                            .iter()
-                            .any(|w| w.iter().any(|x| matches!(x, Part::Cmd(..))))
-                }
-                Cmd::For { items, .. } => !items
-                    .iter()
-                    .any(|w| w.iter().any(|x| matches!(x, Part::Cmd(..)))),
-                _ => false,
-            };
+            let defer = !cmd_substitutes(&p.cmds[0]);
             if defer {
                 DEFERRED_PRE.with(|d| *d.borrow_mut() = Some(p.cmds[1..].to_vec()));
             } else {
@@ -4008,6 +4150,9 @@ impl Shell {
                     break;
                 }
                 statuses.push(c);
+                out_lens.push(stage.out.len());
+                out_lines.push(stage.out.iter().filter(|&&b| b == b'\n').count());
+                lefts.push(if k == 0 { 0 } else { local_in.unconsumed() });
                 if stage.err_mode == ErrMode::Capture {
                     sink.err.extend_from_slice(&stage.err);
                 }
@@ -4016,6 +4161,9 @@ impl Shell {
                 if plan == Some(k) && endless_retry(&mut cap) {
                     sink.err.truncate(err_mark);
                     statuses.clear();
+                    out_lens.clear();
+                    out_lines.clear();
+                    lefts.clear();
                     data = None;
                     k = 0;
                     continue;
@@ -4041,6 +4189,11 @@ impl Shell {
                         *c = 141;
                     }
                 }
+            }
+            // A writer a reader stopped on dies of SIGPIPE: 141 (see
+            // `pipe_sigpipe`).
+            if statuses.len() == n {
+                pipe_sigpipe(&p.cmds, &mut statuses, &out_lens, &out_lines, &lefts);
             }
             // Under `pipefail` the status is the last failing stage's, or 0.
             let mut status = 0;
@@ -4367,8 +4520,20 @@ impl Shell {
         };
         let mut local = Sink::new(err_mode);
         local.before_redirs = matches!(cmd, Cmd::Simple { .. });
+        // A command that keeps standard output (`2>/dev/null`) writes to the
+        // same pipe: its reader's need goes with it, and comes back after.
+        let outer_offset = sink.need.as_ref().map(|n| n.offset);
+        if d1 == Dest::Out && !matches!(cmd, Cmd::Simple { .. }) {
+            if let Some(mut need) = sink.need.take() {
+                need.advance(&sink.out);
+                need.offset += sink.out.len();
+                need.scanned = 0;
+                local.need = Some(need);
+            }
+        }
         // A compound command writes its file as each inner command ends, so a
-        // later one that reads the file sees what the earlier ones wrote.
+        // later one that reads the file sees what the earlier ones wrote. The
+        // same goes for a file that takes only its standard error.
         if !matches!(cmd, Cmd::Simple { .. }) {
             if let Dest::File(p, append) = &d1 {
                 local.stream = Some(Stream {
@@ -4376,6 +4541,15 @@ impl Shell {
                     append: *append,
                     pos: 0,
                 });
+            }
+            if let Dest::File(p, append) = &d2 {
+                if err_mode == ErrMode::Capture && d1 != d2 {
+                    local.err_stream = Some(Stream {
+                        path: p.clone(),
+                        append: *append,
+                        pos: 0,
+                    });
+                }
             }
         }
         let mark = EXEC_REDIRS.with(|r| {
@@ -4419,6 +4593,21 @@ impl Shell {
             if let Err(msg) = d2.write(&err, sink) {
                 sink.eline(&msg);
             }
+        }
+        if let Some(mut need) = local.need.take() {
+            need.advance(&local.out);
+            if let Some(offset) = outer_offset {
+                need.offset = offset;
+            }
+            let wrote = d1.write(&local.out, sink);
+            need.scanned = sink.out.len();
+            sink.need = Some(need);
+            if let Err(msg) = wrote {
+                sink.eline(&msg);
+                self.last = 1;
+                return Flow::Next(1);
+            }
+            return flow;
         }
         if let Err(msg) = d1.write(&local.out, sink) {
             sink.eline(&msg);
@@ -4537,9 +4726,6 @@ impl Shell {
                     if let Some(flow) = self.deadline_stop(sink) {
                         return flow;
                     }
-                    if sink.reader_gone() {
-                        return Flow::Exit(141);
-                    }
                     self.set_var(var, v);
                     match self.run_list(body, stdin, sink) {
                         Flow::Next(c) => status = c,
@@ -4572,9 +4758,6 @@ impl Shell {
                     guard += 1;
                     if let Some(flow) = self.deadline_stop(sink) {
                         return flow;
-                    }
-                    if sink.reader_gone() {
-                        return Flow::Exit(141);
                     }
                     if guard > 10_000_000 {
                         sink.eline(&format!("{SHELL_NAME}: loop ran 10,000,000 times; stopped"));
@@ -4677,7 +4860,11 @@ impl Shell {
         if let Some(flow) = self.glob_refusal(sink) {
             return flow;
         }
-        self.fire_deferred();
+        // Bash's own commands run before the later stages have opened their
+        // files; a program, or any command that forks, starts later than that.
+        if argv.first().is_some_and(|n| !bash_builtin(n)) {
+            self.fire_deferred();
+        }
         // A command the subset runs itself opens its files now, as bash does.
         // A program is judged by the approval gate first (`external`), so a
         // refused one leaves its `>` targets untouched.
@@ -4829,6 +5016,11 @@ impl Shell {
             // `shift [N]` drops the first N positional parameters (1 by default).
             // A count past the last parameter changes nothing and fails, as bash.
             "shift" => {
+                // More than one operand ends the script, as in bash.
+                if args.len() > 1 {
+                    sink.eline(&format!("{SHELL_NAME}: shift: too many arguments"));
+                    return Flow::Exit(1);
+                }
                 let n = match args.first() {
                     None => 1,
                     Some(a) => match a.parse::<usize>() {
@@ -6515,45 +6707,474 @@ fn endless_refusal(sink: &mut Sink) {
     ));
 }
 
+/// Whether a command, or anything inside it, substitutes a command (`$(...)`):
+/// bash forks for it while the later stages of the pipeline start.
+fn cmd_substitutes(cmd: &Cmd) -> bool {
+    let word = |w: &Word| w.iter().any(|p| matches!(p, Part::Cmd(..)));
+    match cmd {
+        Cmd::Simple {
+            assigns,
+            words,
+            redirs,
+        } => {
+            assigns.iter().any(|(_, w)| word(w))
+                || words.iter().any(word)
+                || redirs.iter().any(|r| match r {
+                    Redir::Out { target, .. } | Redir::Both(target) => word(target),
+                    Redir::In(w) | Redir::Str(w) => word(w),
+                    Redir::Dup { .. } => false,
+                })
+        }
+        Cmd::If {
+            branches,
+            otherwise,
+            ..
+        } => {
+            branches
+                .iter()
+                .any(|(c, b)| list_substitutes(c) || list_substitutes(b))
+                || otherwise.as_ref().is_some_and(list_substitutes)
+        }
+        Cmd::For { items, body, .. } => items.iter().any(word) || list_substitutes(body),
+        Cmd::While { cond, body, .. } => list_substitutes(cond) || list_substitutes(body),
+        Cmd::Group { body, .. } => list_substitutes(body),
+    }
+}
+
+fn list_substitutes(list: &List) -> bool {
+    list.iter().any(|ao| {
+        std::iter::once(&ao.first)
+            .chain(ao.rest.iter().map(|(_, p)| p))
+            .any(|p| p.cmds.iter().any(cmd_substitutes))
+    })
+}
+
+/// How a stage writes, for the size at which a reader that stopped makes it
+/// die of SIGPIPE (see `pipe_sigpipe`).
+enum Writer {
+    /// One large write at a time (`cat`): it blocks on the pipe, so the
+    /// reader's first read (`chunk`) adds to what a pipe holds.
+    Block,
+    /// Output in blocks of 4096 or so, bytes: the stage still has blocks to
+    /// write when `head` has exited, from this size on.
+    Blocks(usize),
+    /// A command per line (a loop, a group): lines.
+    Lines(usize),
+}
+
+/// The kind of writer a stage is, or `None` for a program (the system gives
+/// its own status).
+fn writer_of(cmd: &Cmd) -> Option<Writer> {
+    match cmd {
+        Cmd::For { .. } => Some(Writer::Lines(20)),
+        Cmd::While { .. } | Cmd::If { .. } | Cmd::Group { .. } => Some(Writer::Lines(300)),
+        Cmd::Simple { .. } => {
+            let name = simple_words(cmd)?.first()?.clone()?;
+            match name.as_str() {
+                "cat" | "echo" | "printf" => Some(Writer::Block),
+                "seq" => Some(Writer::Blocks(48 * 1024)),
+                "sort" => Some(Writer::Blocks(10 * 1024)),
+                "yes" | "timeout" => None,
+                n if is_external_name(n) => None,
+                _ => Some(Writer::Blocks(36 * 1024)),
+            }
+        }
+    }
+}
+
+/// How much of its first read a stopping reader takes before it can exit:
+/// `read` and `head -c` take what they need byte by byte, `sed` and `head`
+/// read a block, `grep` a larger one.
+fn reader_chunk(cmd: &Cmd) -> usize {
+    match cmd {
+        Cmd::Group { .. } | Cmd::While { .. } => 0,
+        Cmd::Simple { .. } => match head_limit(cmd) {
+            Some((false, _)) => 0,
+            Some((true, _)) => 8192,
+            None => match simple_words(cmd).and_then(|w| w.first().cloned().flatten()) {
+                Some(n) if n == "sed" => 4096,
+                Some(n) if n == "grep" => 65536,
+                _ => 8192,
+            },
+        },
+        _ => 8192,
+    }
+}
+
+/// Under `pipefail` a stage that wrote after its
+/// reader had gone has status 141 (SIGPIPE). Bash decides it by a race
+/// (does the writer finish before the reader exits?); here it is decided by
+/// size, as the majority of 30 runs per case gave it: a writer whose reader
+/// left more than a limit unread dies. The limit is, in bytes unread, 64 KiB
+/// plus the reader's first read for `cat`, 48 KiB for `seq`, 10 KiB for
+/// `sort`, 36 KiB for any other in-process tool; in lines unread, 300 for a
+/// `while`, group or `if`, 20 for a `for`. A filter whose reader died
+/// (`tr` in `seq | tr | head -1`) had its whole output unread.
+fn pipe_sigpipe(
+    cmds: &[Cmd],
+    statuses: &mut [i32],
+    out_lens: &[usize],
+    out_lines: &[usize],
+    lefts: &[usize],
+) {
+    for j in (0..cmds.len() - 1).rev() {
+        if statuses[j] != 0 || out_lens[j] == 0 {
+            continue;
+        }
+        let mut unread = lefts[j + 1];
+        if unread == 0 && statuses[j + 1] == 141 && is_streaming_stage(&cmds[j + 1]) {
+            unread = out_lens[j];
+        }
+        if unread == 0 {
+            continue;
+        }
+        let dies = match writer_of(&cmds[j]) {
+            None => false,
+            Some(Writer::Block) => unread > 64 * 1024 + reader_chunk(&cmds[j + 1]),
+            Some(Writer::Blocks(limit)) => unread > limit,
+            Some(Writer::Lines(limit)) => out_lines[j] * unread / out_lens[j] > limit,
+        };
+        if dies {
+            statuses[j] = 141;
+        }
+    }
+}
+
 /// What the reader of stage `k` of a pipeline will take of its output, when it
 /// is `head -n N` / `head -c N`, `sed Nq` or `sed q`, `grep -m N` or `grep -q`
-/// with plain words and no file operand (a plain `cat` between passes it on).
+/// with plain words and no file operand, a group of `read`s, or a
+/// `while read ...; do ...; break; done`. A plain `cat` and the in-process
+/// filters `tr`, `cut`, `sed s///`, `grep` and `uniq` before it pass the
+/// output on, and are run on what the stage has written to see what the
+/// reader would get (`Need::advance`).
 fn consumer_need(cmds: &[Cmd], k: usize) -> Option<Need> {
+    let mut chain: Vec<Filter> = Vec::new();
+    let mut stateful = false;
     let mut j = k + 1;
-    while j + 1 < cmds.len() && is_plain_cat(&cmds[j]) {
-        j += 1;
+    while j + 1 < cmds.len() {
+        if is_plain_cat(&cmds[j]) {
+            j += 1;
+        } else if let Some(f) = filter_stage(&cmds[j]) {
+            stateful |= f.0 == "uniq";
+            chain.push(f);
+            j += 1;
+        } else {
+            break;
+        }
     }
-    let cmd = &cmds[j];
-    let kind = if let Some((lines, n)) = head_limit(cmd) {
-        if lines {
+    let (kind, last) = reader_kind(&cmds[j])?;
+    let through = !chain.is_empty();
+    chain.extend(last);
+    Some(Need::new(
+        kind,
+        chain,
+        stateful,
+        cmd_forks(&cmds[k]),
+        through,
+    ))
+}
+
+/// A redirection that gives the command its own standard input.
+fn reads_own_stdin(cmd: &Cmd) -> bool {
+    let redirs = match cmd {
+        Cmd::Simple { redirs, .. }
+        | Cmd::If { redirs, .. }
+        | Cmd::For { redirs, .. }
+        | Cmd::While { redirs, .. }
+        | Cmd::Group { redirs, .. } => redirs,
+    };
+    redirs
+        .iter()
+        .any(|r| matches!(r, Redir::In(_) | Redir::Str(_)))
+}
+
+/// How much a reader takes of its standard input before it stops, and the
+/// filter (`grep`) that picks the lines it counts.
+fn reader_kind(cmd: &Cmd) -> Option<(NeedKind, Option<Filter>)> {
+    if reads_own_stdin(cmd) {
+        return None;
+    }
+    if let Some((lines, n)) = head_limit(cmd) {
+        let kind = if lines {
             NeedKind::Lines(n)
         } else {
             NeedKind::Bytes(n)
+        };
+        return Some((kind, None));
+    }
+    match cmd {
+        Cmd::Group { body, .. } => group_reads(body).map(|n| (NeedKind::Lines(n), None)),
+        Cmd::While {
+            until: false,
+            cond,
+            body,
+            ..
+        } => {
+            let one_read = matches!(cond.as_slice(), [ao] if ao.rest.is_empty()
+                && !ao.first.negate
+                && matches!(ao.first.cmds.as_slice(), [c] if read_command(c)));
+            let breaks = body.iter().any(|ao| {
+                ao.rest.is_empty()
+                    && matches!(ao.first.cmds.as_slice(), [Cmd::Simple { assigns, words, redirs }]
+                        if assigns.is_empty() && redirs.is_empty()
+                            && matches!(words.as_slice(), [w] if lit_text(w).as_deref() == Some("break")))
+            });
+            (one_read && breaks).then_some((NeedKind::Lines(1), None))
         }
-    } else {
-        let words: Vec<String> = simple_words(cmd)?.into_iter().collect::<Option<_>>()?;
-        match words.first().map(String::as_str) {
-            Some("sed") => {
-                let script = match &words[1..] {
-                    [s] => s,
-                    [n, s] if n == "-n" => s,
-                    _ => return None,
-                };
-                let digits = script.strip_suffix('q')?;
-                if !digits.is_empty() && !all_digits(digits) {
-                    return None;
+        Cmd::Simple { .. } => {
+            let words: Vec<String> = simple_words(cmd)?.into_iter().collect::<Option<_>>()?;
+            match words.first().map(String::as_str) {
+                Some("sed") => {
+                    let script = match &words[1..] {
+                        [s] => s,
+                        [n, s] if n == "-n" => s,
+                        _ => return None,
+                    };
+                    let digits = script.strip_suffix('q')?;
+                    if !digits.is_empty() && !all_digits(digits) {
+                        return None;
+                    }
+                    Some((NeedKind::Lines(digits.parse().unwrap_or(1).max(1)), None))
                 }
-                NeedKind::Lines(digits.parse().unwrap_or(1).max(1))
+                Some("grep") => {
+                    let (pick, count) = grep_need(&words[1..])?;
+                    Some((NeedKind::Lines(count), Some(("grep".to_string(), pick))))
+                }
+                _ => None,
             }
-            Some("grep") => grep_need(&words[1..])?,
+        }
+        _ => None,
+    }
+}
+
+/// Whether `cmd` is a plain `read` (with `-r` at most): one line of input.
+fn read_command(cmd: &Cmd) -> bool {
+    let Cmd::Simple { words, redirs, .. } = cmd else {
+        return false;
+    };
+    if !redirs
+        .iter()
+        .all(|r| matches!(r, Redir::Out { fd: 2, .. } | Redir::Dup { .. }))
+    {
+        return false;
+    }
+    let Some(w) = words.iter().map(lit_text).collect::<Option<Vec<String>>>() else {
+        return false;
+    };
+    w.first().map(String::as_str) == Some("read")
+        && w[1..].iter().all(|a| a == "-r" || !a.starts_with('-'))
+}
+
+/// How many lines a group takes when it holds only `read`s and commands that
+/// do not read: `{ read a; read b; echo $a; }` takes two.
+fn group_reads(body: &List) -> Option<usize> {
+    let mut reads = 0;
+    for ao in body {
+        if !ao.rest.is_empty() || ao.first.negate || ao.first.cmds.len() != 1 {
+            return None;
+        }
+        let cmd = &ao.first.cmds[0];
+        let Cmd::Simple { words, .. } = cmd else {
+            return None;
+        };
+        if words.is_empty() {
+            continue;
+        }
+        if read_command(cmd) {
+            reads += 1;
+            continue;
+        }
+        match lit_text(&words[0]).as_deref() {
+            Some("echo" | "printf" | "true" | ":" | "[" | "test") => {}
             _ => return None,
         }
+    }
+    (reads > 0).then_some(reads)
+}
+
+/// A stage that passes its input on line by line, with nothing to open: the
+/// in-process `tr`, `cut`, `grep` (no `-m`, `-q`, `-c`, context) and `sed s///`
+/// with plain operands, and `uniq`.
+fn filter_stage(cmd: &Cmd) -> Option<Filter> {
+    let Cmd::Simple {
+        assigns,
+        words,
+        redirs,
+    } = cmd
+    else {
+        return None;
     };
-    Some(Need {
-        kind,
-        scanned: 0,
-        seen: 0,
-        next_probe: PIPE_CAPACITY,
+    if !assigns.is_empty()
+        || !redirs
+            .iter()
+            .all(|r| matches!(r, Redir::Out { fd: 2, .. } | Redir::Dup { .. }))
+    {
+        return None;
+    }
+    let w: Vec<String> = words.iter().map(lit_text).collect::<Option<_>>()?;
+    let name = w.first()?.clone();
+    let args: Vec<String> = w[1..].to_vec();
+    let ok = match name.as_str() {
+        "tr" => !args.is_empty() && !args.iter().any(|a| a == "-s" || a.starts_with("-c")),
+        "cut" => {
+            let mut i = 0;
+            let mut good = true;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if matches!(a, "-d" | "-f" | "-c" | "-b") {
+                    i += 1;
+                } else if !a.starts_with('-') {
+                    good = false;
+                }
+                i += 1;
+            }
+            good && !args.is_empty()
+        }
+        "grep" => {
+            let mut patterns = 0;
+            let mut good = true;
+            for a in &args {
+                if a.starts_with('-') {
+                    good &= a.len() > 1
+                        && a[1..]
+                            .chars()
+                            .all(|c| matches!(c, 'i' | 'v' | 'E' | 'F' | 'w' | 'x'));
+                } else {
+                    patterns += 1;
+                }
+            }
+            good && patterns == 1
+        }
+        "sed" => {
+            let script = match args.as_slice() {
+                [s] => s,
+                [f, s] if f == "-E" || f == "-r" => s,
+                _ => return None,
+            };
+            // One `s` command with no `w` or `e` flag (the flags follow the
+            // last delimiter).
+            let flags = script
+                .chars()
+                .nth(1)
+                .map_or("", |d| script.rsplit(d).next().unwrap_or(""));
+            script.starts_with('s')
+                && !script.contains(['\n', ';', '{'])
+                && !flags.contains(['w', 'e'])
+        }
+        "uniq" => args.is_empty(),
+        _ => false,
+    };
+    ok.then_some((name, args))
+}
+
+/// Whether a command, or anything inside a compound one, forks in bash: it
+/// runs a program (anything that is not a builtin of bash), substitutes a
+/// command, or writes a file. Bash's reader needs about a millisecond to
+/// exit, which such a stage spends doing that, so it is stopped by its first
+/// write after the reader has what it wants, not after a pipe's worth.
+fn cmd_forks(cmd: &Cmd) -> bool {
+    let word_runs = |w: &Word| w.iter().any(|p| matches!(p, Part::Cmd(..)));
+    match cmd {
+        Cmd::Simple {
+            assigns,
+            words,
+            redirs,
+        } => {
+            if assigns.iter().any(|(_, w)| word_runs(w)) || words.iter().any(word_runs) {
+                return true;
+            }
+            let writes_file = redirs.iter().any(|r| match r {
+                Redir::Out { target, .. } | Redir::Both(target) => {
+                    lit_text(target).as_deref() != Some("/dev/null")
+                }
+                _ => false,
+            });
+            if writes_file {
+                return true;
+            }
+            match words.first() {
+                None => false,
+                Some(w) => match lit_text(w) {
+                    None => true,
+                    Some(n) => !bash_builtin(&n),
+                },
+            }
+        }
+        Cmd::If {
+            branches,
+            otherwise,
+            redirs,
+        } => {
+            redirs_write(redirs)
+                || branches.iter().any(|(c, b)| list_forks(c) || list_forks(b))
+                || otherwise.as_ref().is_some_and(list_forks)
+        }
+        Cmd::For {
+            items,
+            body,
+            redirs,
+            ..
+        } => redirs_write(redirs) || items.iter().any(word_runs) || list_forks(body),
+        Cmd::While {
+            cond, body, redirs, ..
+        } => redirs_write(redirs) || list_forks(cond) || list_forks(body),
+        Cmd::Group { body, redirs } => redirs_write(redirs) || list_forks(body),
+    }
+}
+
+/// The commands bash runs itself, without a process: a stage made of them is
+/// fast enough to finish before its reader has started.
+fn bash_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "echo"
+            | "printf"
+            | "true"
+            | "false"
+            | ":"
+            | "["
+            | "test"
+            | "read"
+            | "cd"
+            | "pwd"
+            | "set"
+            | "shift"
+            | "unset"
+            | "export"
+            | "local"
+            | "return"
+            | "break"
+            | "continue"
+            | "exit"
+            | "let"
+            | "eval"
+            | "source"
+            | "."
+            | "type"
+            | "command"
+            | "builtin"
+            | "umask"
+            | "readonly"
+            | "declare"
+            | "typeset"
+            | "trap"
+    )
+}
+
+fn redirs_write(redirs: &[Redir]) -> bool {
+    redirs.iter().any(|r| match r {
+        Redir::Out { target, .. } | Redir::Both(target) => {
+            lit_text(target).as_deref() != Some("/dev/null")
+        }
+        _ => false,
+    })
+}
+
+fn list_forks(list: &List) -> bool {
+    list.iter().any(|ao| {
+        std::iter::once(&ao.first)
+            .chain(ao.rest.iter().map(|(_, p)| p))
+            .any(|p| p.cmds.iter().any(cmd_forks))
     })
 }
 
@@ -6564,8 +7185,9 @@ fn is_plain_cat(cmd: &Cmd) -> bool {
 }
 
 /// `grep -m N PATTERN` and `grep -q PATTERN`, with only the matching flags
-/// `-i -v -E -F -w -x`, as the need for that many matching lines.
-fn grep_need(args: &[String]) -> Option<NeedKind> {
+/// `-i -v -E -F -w -x`: the arguments that pick the lines (`-m` and `-q`
+/// taken out) and how many of them the reader takes.
+fn grep_need(args: &[String]) -> Option<(Vec<String>, usize)> {
     let mut count: Option<usize> = None;
     let mut keep: Vec<String> = Vec::new();
     let mut pattern: Option<String> = None;
@@ -6591,10 +7213,8 @@ fn grep_need(args: &[String]) -> Option<NeedKind> {
         i += 1;
     }
     let count = count.filter(|&c| c >= 1)?;
-    let mut args = vec!["-c".to_string()];
-    args.extend(keep);
-    args.push(pattern?);
-    Some(NeedKind::Grep { args, count })
+    keep.push(pattern?);
+    Some((keep, count))
 }
 
 /// What `head` reads of its standard input, if `cmd` is a plain `head -n N`,
@@ -8518,6 +9138,23 @@ fn read_fields(line: &[(char, bool)], ifs: &str, count: usize) -> Vec<String> {
     while end > i && is_ws(&line[end - 1]) {
         end -= 1;
     }
+    // The last name takes the rest of the line. When that rest is one field
+    // closed by a single non-whitespace separator (`c:` in `a:b:c:`), bash
+    // drops the separator: it ends the field, it does not start an empty one.
+    // A rest holding another separator (`c::`, `c:d:`) is kept whole.
+    if count > 0 && end > i && is_sep(&line[end - 1]) && !is_ws(&line[end - 1]) {
+        let mut before = end - 1;
+        while before > i && is_ws(&line[before - 1]) {
+            before -= 1;
+        }
+        let others = line[i..before].iter().any(is_sep);
+        if !others {
+            end -= 1;
+            while end > i && is_ws(&line[end - 1]) {
+                end -= 1;
+            }
+        }
+    }
     out.push(text(&line[i..end]));
     out
 }
@@ -8625,6 +9262,7 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                 i += 1;
                 continue;
             }
+            let pct = i;
             i += 1;
             if fmt.get(i) == Some(&'%') {
                 out.push(b'%');
@@ -8685,7 +9323,16 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
             while matches!(fmt.get(i), Some('h' | 'l' | 'L' | 'j' | 'z' | 't')) {
                 i += 1;
             }
-            let conv = fmt.get(i).copied().unwrap_or('s');
+            // A format that ends inside a conversion: what came before it is
+            // printed, then bash's complaint, and the status is 1.
+            let Some(&conv) = fmt.get(i) else {
+                sink.out.extend_from_slice(&out);
+                let spec_text: String = fmt[pct..].iter().collect();
+                sink.eline(&format!(
+                    "{SHELL_NAME}: printf: `{spec_text}': missing format character"
+                ));
+                return Util::Done(1);
+            };
             i += 1;
             let arg = rest.next();
             consumed |= arg.is_some();
@@ -12300,6 +12947,7 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         // The last line `-m` selected, where a file used as standard input is
         // left (GNU grep seeks back to just after it).
         let mut last_selected: Option<usize> = None;
+        let mut first_selected: Option<usize> = None;
         for (n, line) in all_lines.iter().copied().enumerate() {
             // `-m N` is reached: only the trailing context of the last
             // selected line is left to print, whatever those lines are.
@@ -12322,6 +12970,7 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             }
             count += 1;
             last_selected = Some(n);
+            first_selected.get_or_insert(n);
             if silent {
                 continue;
             }
@@ -12361,6 +13010,14 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         }
         if f('q') {
             if any {
+                // `-q` stops at the first selected line: the rest is left
+                // unread, as it is under `-m1`.
+                if path.is_none() {
+                    if let Some(n) = first_selected {
+                        let used: usize = all_lines.iter().take(n + 1).map(|l| l.len() + 1).sum();
+                        stdin.unread(data.len().saturating_sub(used));
+                    }
+                }
                 return Util::Done(0);
             }
             continue;
@@ -12819,6 +13476,10 @@ fn uniq(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
 fn cut_list(s: &str) -> Option<Vec<(usize, usize)>> {
     let mut v = Vec::new();
     for part in s.split(',') {
+        // A lone `-` names no endpoint; `cut` says so itself (see `cut`).
+        if part == "-" {
+            return None;
+        }
         let (a, b) = match part.split_once('-') {
             Some((a, b)) => (
                 if a.is_empty() { 1 } else { a.parse().ok()? },
@@ -12897,7 +13558,15 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             );
             return Util::Done(1);
         } else if a.starts_with("-f") {
-            fields = take(&mut i, "-f").and_then(|l| cut_list(&l));
+            let list = take(&mut i, "-f");
+            if list
+                .as_ref()
+                .is_some_and(|l| l.split(',').any(|p| p == "-"))
+            {
+                sink.eline("cut: invalid range with no endpoint: -\nTry 'cut --help' for more information.");
+                return Util::Done(1);
+            }
+            fields = list.and_then(|l| cut_list(&l));
             if fields.is_none() {
                 return Util::Decline;
             }
@@ -12906,7 +13575,15 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 return Util::Done(1);
             }
         } else if a.starts_with("-c") || a.starts_with("-b") {
-            chars = take(&mut i, "-c").and_then(|l| cut_list(&l));
+            let list = take(&mut i, "-c");
+            if list
+                .as_ref()
+                .is_some_and(|l| l.split(',').any(|p| p == "-"))
+            {
+                sink.eline("cut: invalid range with no endpoint: -\nTry 'cut --help' for more information.");
+                return Util::Done(1);
+            }
+            chars = list.and_then(|l| cut_list(&l));
             if chars.is_none() {
                 return Util::Decline;
             }
@@ -13596,6 +14273,10 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                 if !ends_here(&mut k) {
                     return Err(format!("sed command `{}`", segment(at)));
                 }
+                // `q` and `Q` take one address, not a range.
+                if matches!(cc, 'q' | 'Q') && a2.is_some() {
+                    return Err(sed_bad("command only uses one address", at + 1));
+                }
                 match cc {
                     'p' => SedCmd::Print,
                     'd' => SedCmd::Delete,
@@ -13723,6 +14404,36 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                 while let Some(&f) = c.get(k).filter(|f| f.is_ascii_alphanumeric()) {
                     fl.push(f);
                     k += 1;
+                }
+                // A repeated `g`, `p` or number is GNU's own error, named at the
+                // character that repeats it (1-based).
+                {
+                    let first = k - fl.chars().count();
+                    let (mut seen_g, mut seen_p, mut seen_n) = (false, false, false);
+                    let mut prev_digit = false;
+                    for (idx, f) in fl.chars().enumerate() {
+                        let digit = f.is_ascii_digit();
+                        let again = match f {
+                            'g' => std::mem::replace(&mut seen_g, true).then_some("g"),
+                            'p' => std::mem::replace(&mut seen_p, true).then_some("p"),
+                            _ if digit && !prev_digit => {
+                                std::mem::replace(&mut seen_n, true).then_some("number")
+                            }
+                            _ => None,
+                        };
+                        if let Some(what) = again {
+                            let opt = if what == "number" {
+                                "number".to_string()
+                            } else {
+                                format!("`{what}'")
+                            };
+                            return Err(sed_bad(
+                                &format!("multiple {opt} options to `s' command"),
+                                first + idx + 1,
+                            ));
+                        }
+                        prev_digit = digit;
+                    }
                 }
                 let pat = unescape_delim(&pat, sep, ere);
                 let digits: String = fl.chars().take_while(char::is_ascii_digit).collect();
@@ -15449,17 +16160,27 @@ type ArithResult = Result<i64, String>;
 
 /// A C integer constant as the arithmetic reads it, wrapping into 64 bits.
 fn arith_number(tok: &str) -> Option<i64> {
+    // A constant too large for 64 bits wraps, as bash's does.
+    let wrapping = |digits: &str, radix: u32| -> Option<u64> {
+        let mut v: u64 = 0;
+        for c in digits.chars() {
+            v = v
+                .wrapping_mul(u64::from(radix))
+                .wrapping_add(u64::from(c.to_digit(radix)?));
+        }
+        Some(v)
+    };
     let u = if let Some(h) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
         // Bash reads a bare `0x` as 0.
         if h.is_empty() {
             0
         } else {
-            u64::from_str_radix(h, 16).ok()?
+            wrapping(h, 16)?
         }
     } else if tok.len() > 1 && tok.starts_with('0') {
-        u64::from_str_radix(&tok[1..], 8).ok()?
+        wrapping(&tok[1..], 8)?
     } else {
-        tok.parse::<u64>().ok()?
+        wrapping(tok, 10)?
     };
     Some(u as i64)
 }
