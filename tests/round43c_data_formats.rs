@@ -102,8 +102,11 @@ fn flow_collections_take_plain_scalars() {
 
 #[test]
 fn unsupported_features_keep_their_messages() {
-    assert!(refusal(r#"from_yaml("a: &x 1\n")"#).contains("anchors"));
-    assert!(refusal(r#"from_yaml("a: {b: *x}\n")"#).contains("aliases"));
+    // Anchors and aliases are read since round 68; an alias still needs an
+    // anchor before it, and a tag is still refused by name.
+    assert_eq!(run(r#"from_yaml("a: &x 1\nb: *x\n").b"#), Value::Int(1));
+    assert!(refusal(r#"from_yaml("a: {b: *x}\n")"#).contains("names no anchor"));
+    assert!(refusal(r#"from_yaml("a: !!int 1\n")"#).contains("explicit tags"));
 }
 
 #[test]

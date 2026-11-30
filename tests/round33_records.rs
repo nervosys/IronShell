@@ -294,10 +294,12 @@ fn open_documents_tsv() {
 
 #[test]
 fn from_yaml_names_the_unsupported_construct_in_its_hint() {
+    // Block scalars and anchors were refused here until round 68 made them
+    // part of the subset; explicit tags are still outside it.
     for (src, construct) in [
-        (r#"from_yaml("a: |\n  block\n")"#, "block scalars"),
-        (r#"from_yaml("a: &x 1\nb: 2\n")"#, "anchors"),
         (r#"from_yaml("a: !!str 1\n")"#, "explicit tags"),
+        (r#"from_yaml("a: !Custom 1\n")"#, "explicit tags"),
+        (r#"from_yaml("a: &x !!str 1\n")"#, "explicit tags"),
     ] {
         let text = refused(src);
         assert!(
@@ -305,7 +307,9 @@ fn from_yaml_names_the_unsupported_construct_in_its_hint() {
             "{src}: {text}"
         );
         assert!(text.contains(construct), "{src}: {text}");
-        assert!(text.contains("from_json"), "{src}: {text}");
+        // Round 68 dropped "convert it to JSON and use from_json": an agent
+        // cannot convert YAML it cannot read, so the hint was circular.
+        assert!(!text.contains("from_json"), "{src}: {text}");
         assert!(!text.contains("from_yaml takes String"), "{src}: {text}");
     }
 }

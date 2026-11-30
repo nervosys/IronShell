@@ -25,7 +25,7 @@ fn from_yaml_and_open_report_a_parse_failure_with_one_code() {
         .to_string_lossy()
         .replace(std::path::MAIN_SEPARATOR, "/");
     let src = format!(
-        "a = try {{ from_yaml(\"a: &x 1\nb: *x\n\") }} catch e {{ e.code }}\n\
+        "a = try {{ from_yaml(\"a: !!str 1\n\") }} catch e {{ e.code }}\n\
          b = try {{ open(\"{p}\") }} catch e {{ e.code }}\n\
          [a, b]"
     );
