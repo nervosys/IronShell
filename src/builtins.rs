@@ -20639,24 +20639,9 @@ fn env_value(builtin: &str, value: &Value) -> Result<String> {
 /// locale data from a path value (`LC_ALL=/tmp/x`). A zone name such as
 /// `America/New_York` is fine. Other variables are judged by name only.
 fn refuse_env_value(builtin: &str, name: &str, value: &str) -> Result<()> {
-    if !matches!(crate::safety::current_mode(), crate::safety::Mode::Agent) {
-        return Ok(());
-    }
-    let upper = name.trim().to_ascii_uppercase();
-    let path_like = match upper.as_str() {
-        "TZ" => {
-            value.starts_with([':', '/', '\u{5c}'])
-                || value.contains("..")
-                || value.contains('\u{5c}')
-                || value.chars().nth(1) == Some(':')
-        }
-        "TERM" => value.contains(['/', '\u{5c}']) || value.contains(".."),
-        n if n == "LANG" || n == "LANGUAGE" || n.starts_with("LC_") => {
-            value.contains(['/', '\u{5c}']) || value.contains("..")
-        }
-        _ => false,
-    };
-    if path_like {
+    if crate::safety::env_set_refusal(name, Some(value))
+        == Some(crate::safety::EnvRefusal::PathValue)
+    {
         return Err(crate::safety::policy_deny(
             builtin,
             format!("{builtin}: {name} may not be set to a path ({value}); it would make a program read that file"),
@@ -20679,7 +20664,7 @@ fn refuse_env_value(builtin: &str, name: &str, value: &str) -> Result<()> {
 /// or switch the gate off. Fail closed: the agent may not touch them. Human
 /// mode is unchanged.
 fn refuse_gate_env(builtin: &str, name: &str) -> Result<()> {
-    if crate::safety::env_change_refused(name) {
+    if crate::safety::env_set_refusal(name, None) == Some(crate::safety::EnvRefusal::Name) {
         return Err(crate::safety::policy_deny(
             builtin,
             format!(
@@ -28337,13 +28322,31 @@ fn redact_field_map(
     let pair_secret = pair_secret_name(m);
     // A JSON Web Key (it has `kty`): its private members are secrets whatever
     // their names, and so are the private fields of its `oth` entries.
-    let jwk = matches!(m.get("kty"), Some(Value::Str(_)));
+    // Each record is judged on its own: see `security::jwk_private_indices`.
+    let jwk_private: Vec<&str> = {
+        let members: Vec<(&str, Option<&str>)> = m
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str(),
+                    match v {
+                        Value::Str(s) => Some(s.as_str()),
+                        _ => None,
+                    },
+                )
+            })
+            .collect();
+        crate::security::jwk_private_indices(&members)
+            .into_iter()
+            .map(|i| members[i].0)
+            .collect()
+    };
+    let jwk = !jwk_private.is_empty()
+        || (matches!(m.get("kty"), Some(Value::Str(_))) && m.contains_key("oth"));
     for (k, val) in m {
         if jwk {
             let marker = || Value::Str(crate::safety::REDACTION_MARKER.to_string());
-            if matches!(k.as_str(), "d" | "p" | "q" | "dp" | "dq" | "qi" | "k")
-                && matches!(val, Value::Str(s) if !s.is_empty())
-            {
+            if jwk_private.contains(&k.as_str()) {
                 note_redacted(true);
                 out.insert(k.clone(), marker());
                 continue;

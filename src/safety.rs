@@ -5116,6 +5116,9 @@ pub(crate) fn open_in_place(
         .create(true)
         .truncate(false)
         .open(path)?;
+    if builtin == "posix" {
+        commit_deferred_write_audit(&path.display().to_string());
+    }
     if jail_enforced(current_mode()) {
         if let Some(links) = handle_link_count(&file).filter(|n| *n > 1) {
             return Err(hard_link_refusal(
@@ -6442,6 +6445,10 @@ pub fn audit(
     resource: &str,
     detail: Json,
 ) -> Result<(), String> {
+    // A refused command leaves no trace of the writes it would have made.
+    if decision == "needs_approval" || decision.starts_with("deny") {
+        drop_deferred_write_audits();
+    }
     let path = match audit_path() {
         Some(p) => p,
         None => return Ok(()),
@@ -9408,6 +9415,49 @@ fn windows_name_problem_ex(
     None
 }
 
+thread_local! {
+    /// Whether the shell's write guard now running holds its `allow` audit entry
+    /// back until the file is opened.
+    static DEFER_WRITE_AUDIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The write targets the shell judged and allowed whose audit entry waits for
+    /// the write: the resource and its effect.
+    static DEFERRED_WRITE_AUDITS: std::cell::RefCell<Vec<(String, Effect)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `f`, which calls [`guard`] for a redirection's target, so that the `allow`
+/// audit entry of a write is written when the file is opened ([`open_in_place`]),
+/// and dropped when a command is refused or needs approval. Without it the
+/// target was audited as an allowed write before the command's own gate ran, and
+/// a command that was then refused left `write_local allow` in the trail for a
+/// write that never happened.
+pub(crate) fn defer_write_audit<T>(f: impl FnOnce() -> T) -> T {
+    let prev = DEFER_WRITE_AUDIT.with(|c| c.replace(true));
+    let out = f();
+    DEFER_WRITE_AUDIT.with(|c| c.set(prev));
+    out
+}
+
+/// Write the held `allow` entries for `path`: the file is being opened.
+fn commit_deferred_write_audit(path: &str) {
+    let norm = |s: &str| s.replace('\\', "/");
+    let want = norm(path);
+    let due: Vec<(String, Effect)> = DEFERRED_WRITE_AUDITS.with(|d| {
+        let mut d = d.borrow_mut();
+        let (hit, keep): (Vec<_>, Vec<_>) = d.drain(..).partition(|(r, _)| norm(r) == want);
+        *d = keep;
+        hit
+    });
+    for (resource, effect) in due {
+        let _ = audit("posix", effect, "allow", &resource, json!({}));
+    }
+}
+
+/// Forget the held entries: the command they belong to was refused.
+fn drop_deferred_write_audits() {
+    DEFERRED_WRITE_AUDITS.with(|d| d.borrow_mut().clear());
+}
+
 pub fn guard(ctx: GuardCtx) -> Result<(), SafetyError> {
     // An exec or network approval binds the environment changes (see
     // `bind_env_changes`), so the operator saw them; a child started after one
@@ -9664,7 +9714,25 @@ fn guard_inner(ctx: GuardCtx) -> Result<(), SafetyError> {
     };
     match decision {
         Decision::Allow => {
-            let _ = audit(ctx.builtin, ctx.effect, "allow", &resource, json!({}));
+            // A write the shell judges for a redirection is audited when the file
+            // is opened (see `defer_write_audit`), not here: the command that owns
+            // it may still be refused, and the trail must not say a write was
+            // allowed that never happened.
+            if ctx.builtin == "posix"
+                && ctx.effect == Effect::WriteLocal
+                && DEFER_WRITE_AUDIT.with(std::cell::Cell::get)
+            {
+                DEFERRED_WRITE_AUDITS.with(|d| {
+                    let mut d = d.borrow_mut();
+                    d.retain(|(r, _)| *r != resource);
+                    if d.len() >= 256 {
+                        d.remove(0);
+                    }
+                    d.push((resource.clone(), ctx.effect));
+                });
+            } else {
+                let _ = audit(ctx.builtin, ctx.effect, "allow", &resource, json!({}));
+            }
             Ok(())
         }
         Decision::Deny => {
@@ -10382,20 +10450,11 @@ lazy_static! {
         regex::Regex::new(r"([a-zA-Z][a-zA-Z0-9+.\-]*://[^/\s:@]*:)([^/\s:@]+)(@)").unwrap();
 
     /// `sshpass -p 'secret'` and `sshpass -p secret` (also `-psecret`), after
-    /// any other single-letter flags. Group 1 is kept; group 2, the value with
+    /// any other single-letter flags, and `redis-cli -a secret`. A double-quoted
+    /// value may hold an escaped quote. Group 1 is kept; group 2, the value with
     /// its quotes, is redacted.
     static ref SSHPASS_RE: regex::Regex = regex::Regex::new(
-        r#"(\bsshpass\s+(?:-[A-Za-z]\s+)*-p\s*)("[^"\n]*"|'[^'\n]*'|[^\s"']+)"#
-    ).unwrap();
-
-    /// A private member of a JSON Web Key in JSON text: group 1 is the name and
-    /// the opening quote, group 2 the value, group 3 the closing quote.
-    static ref JWK_PRIVATE_RE: regex::Regex = regex::Regex::new(
-        r#"("(?:d|p|q|dp|dq|qi|k)"\s*:\s*")([A-Za-z0-9_+/=\-]{8,})(")"#
-    ).unwrap();
-    /// The private fields of the `oth` entries of an RSA JWK.
-    static ref JWK_OTH_RE: regex::Regex = regex::Regex::new(
-        r#"("(?:r|t)"\s*:\s*")([A-Za-z0-9_+/=\-]{8,})(")"#
+        r#"(\b(?:sshpass\s+(?:-[A-Za-z]\s+)*-p\s*|redis-cli\s+(?:[^\n|;&]*?\s)?-a\s+))("(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[^\s"']+)"#
     ).unwrap();
 
     /// The start of a TOML multi-line string: group 1 is the indent, 2 the key,
@@ -10407,7 +10466,7 @@ lazy_static! {
     /// A YAML key whose value is a block scalar (`|`, `>`, `|-`, `>+`, `|2`).
     /// Group 1 is the indent and any `- `, group 2 the key.
     static ref YAML_BLOCK_KEY_RE: regex::Regex = regex::Regex::new(
-        r#"^([ \t]*(?:-[ \t]+)?)([\p{L}\p{N}_.\-]+|"[^"]*"|'[^']*')[ \t]*:[ \t]*[|>][+-]?[0-9]?[ \t]*(?:#.*)?$"#
+        r#"^([ \t]*(?:-[ \t]+)?)([\p{L}\p{N}_.\-]+|"[^"]*"|'[^']*')[ \t]*:[ \t]*(?:[&!][^\s|>]*[ \t]+)*[|>][+-]?[0-9]?[ \t]*(?:#.*)?$"#
     ).unwrap();
 
     /// `key = secret` / `key: secret` assignment forms (case-insensitive key,
@@ -11143,6 +11202,23 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "PACKER_PLUGIN_PATH",
         "FCEDIT",
         "MOZ_PLUGIN_PATH",
+        // Round 68: names that redirect a database client or a secrets client to
+        // a server or a config the agent picks, the zsh function path, and the
+        // remote shell of Subversion and CVS.
+        "FPATH",
+        "SVN_SSH",
+        "CVS_RSH",
+        "PGHOST",
+        "PGHOSTADDR",
+        "PGPORT",
+        "PGSERVICE",
+        "PGSERVICEFILE",
+        "PGPASSFILE",
+        "PGPASSWORD",
+        "PGSYSCONFDIR",
+        "PGOPTIONS",
+        "PGDATABASE",
+        "PGUSER",
     ];
     const PREFIXES: &[&str] = &[
         "IRONSHELL_",
@@ -11240,6 +11316,14 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "PRE_COMMIT_",
         "PACKER_",
         "TRIVY_",
+        // Round 68: the database and secret-store clients read their server,
+        // config file, TLS roots or token from these.
+        "PGSSL",
+        "MYSQL_",
+        "SQLITE_",
+        "VAULT_",
+        "CONSUL_",
+        "REDISCLI_",
     ];
     const SUFFIXES: &[&str] = &[
         "_PROXY",
@@ -11303,10 +11387,52 @@ fn names_a_run_control_file(upper: &str) -> bool {
         && !upper.ends_with("ORC")
 }
 
-/// Whether this process must refuse to change the variable `name`: agent mode,
-/// and a name that [`env_name_steers_children`] classes as steering.
-pub(crate) fn env_change_refused(name: &str) -> bool {
-    current_mode() == Mode::Agent && env_name_steers_children(name)
+/// Whether `value` makes the variable `name` name a file: a `TZ` that starts
+/// with `:` or `/`, or holds `..` or a backslash (or a drive letter), makes the
+/// C library read that file as the zone; a `TERM` with a path separator or `..`
+/// makes a terminal library look for its description there; `LANG`, `LANGUAGE`
+/// and `LC_*` with a separator or `..` make it load locale data from there. A
+/// zone name such as `America/New_York` is fine. Other names are judged by name.
+pub(crate) fn env_value_names_a_path(name: &str, value: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "TZ" => {
+            value.starts_with([':', '/', '\u{5c}'])
+                || value.contains("..")
+                || value.contains('\u{5c}')
+                || value.chars().nth(1) == Some(':')
+        }
+        "TERM" => value.contains(['/', '\u{5c}']) || value.contains(".."),
+        n if n == "LANG" || n == "LANGUAGE" || n.starts_with("LC_") => {
+            value.contains(['/', '\u{5c}']) || value.contains("..")
+        }
+        _ => false,
+    }
+}
+
+/// Why an agent may not set the variable `name` (to `value`, when it is known):
+/// the one rule behind `set_env`, `env_set` and the shell's `export` and
+/// `X=v cmd`. `None` outside agent mode and when the change is allowed.
+pub(crate) fn env_set_refusal(name: &str, value: Option<&str>) -> Option<EnvRefusal> {
+    if current_mode() != Mode::Agent {
+        return None;
+    }
+    if env_name_steers_children(name) {
+        return Some(EnvRefusal::Name);
+    }
+    if value.is_some_and(|v| env_value_names_a_path(name, v)) {
+        return Some(EnvRefusal::PathValue);
+    }
+    None
+}
+
+/// The reason [`env_set_refusal`] gives.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EnvRefusal {
+    /// The name steers a child program or the destination of data.
+    Name,
+    /// The value names a file the C library or a terminal library would read.
+    PathValue,
 }
 
 /// Refuse to read the clipboard's contents in agent mode unless the operator
@@ -11371,27 +11497,29 @@ fn sshpass_value_is_secret(value: &str) -> bool {
     !inner.is_empty() && inner != REDACTION_MARKER && !inner.starts_with('$')
 }
 
-/// Redact the private members of JSON Web Keys in JSON text. A text with a
-/// `"kty"` member is read as holding JWKs, whatever the member order; `d`, `p`,
-/// `q`, `dp`, `dq`, `qi` and `k` are replaced, and `r` and `t` when an `oth`
-/// list is present.
+/// Redact the private members of JSON Web Keys in text: JSON, YAML and TOML
+/// mappings, each object judged on its own (see
+/// `security::jwk_private_indices`). The value of each private member is
+/// replaced; the rest of the text stays.
 fn redact_jwk_text(text: &str) -> (String, usize) {
+    let spans = crate::security::jwk_private_spans(text);
+    if spans.is_empty() {
+        return (text.to_string(), 0);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0usize;
     let mut count = 0usize;
-    let mut cur = text.to_string();
-    let mut res: Vec<&regex::Regex> = vec![&JWK_PRIVATE_RE];
-    if text.contains("\"oth\"") {
-        res.push(&JWK_OTH_RE);
-    }
-    for re in res {
-        let hits = re.find_iter(&cur).count();
-        if hits > 0 {
-            cur = re
-                .replace_all(&cur, concat!("${1}", "[REDACTED]", "${3}"))
-                .into_owned();
-            count += hits;
+    for (s, e) in spans {
+        if s < at || !text.is_char_boundary(s) || !text.is_char_boundary(e) {
+            continue;
         }
+        out.push_str(&text[at..s]);
+        out.push_str(REDACTION_MARKER);
+        at = e;
+        count += 1;
     }
-    (cur, count)
+    out.push_str(&text[at..]);
+    (out, count)
 }
 
 /// The leading spaces and tabs of a line.
@@ -11532,10 +11660,9 @@ fn redact_str_counted(s: &str) -> (String, usize) {
     let mut cur = s.to_string();
     let mut count = 0usize;
     // Base64 of a private key (a Kubernetes `tls.key`, a `.env` blob).
-    if cur.contains("LS0tLS1CRUdJTi")
-        || cur.contains("tLS0tLUJFR0lO")
-        || cur.contains("0tLS0tQkVHSU4")
-    {
+    // The marker text may be cut by separators (spaces, commas, quotes), so the
+    // text is judged whole, whatever its content.
+    if cur.len() >= 20 {
         let spans = crate::security::base64_pem_spans(&cur);
         if !spans.is_empty() {
             let mut out = String::with_capacity(cur.len());
@@ -11550,7 +11677,7 @@ fn redact_str_counted(s: &str) -> (String, usize) {
             cur = out;
         }
     }
-    if cur.contains("\"kty\"") {
+    if crate::security::jwk_text_hint(&cur) {
         let (text, n) = redact_jwk_text(&cur);
         cur = text;
         count += n;
@@ -11565,7 +11692,7 @@ fn redact_str_counted(s: &str) -> (String, usize) {
         cur = text;
         count += n;
     }
-    if cur.contains("sshpass") {
+    if cur.contains("sshpass") || cur.contains("redis-cli") {
         let hits = SSHPASS_RE
             .captures_iter(&cur)
             .filter(|c| sshpass_value_is_secret(&c[2]))
@@ -11594,10 +11721,17 @@ fn redact_str_counted(s: &str) -> (String, usize) {
             .into_owned();
         count += hits;
     }
-    let hits = URL_CRED_RE.find_iter(&cur).count();
-    if hits > 0 {
+    let mut hits = 0usize;
+    if URL_CRED_RE.is_match(&cur) {
         cur = URL_CRED_RE
-            .replace_all(&cur, concat!("${1}", "[REDACTED]", "${3}"))
+            .replace_all(&cur, |caps: &regex::Captures| {
+                // `u:${PW}@host` holds a reference, not a password.
+                if &caps[2] == REDACTION_MARKER || is_variable_reference(&caps[2]) {
+                    return caps[0].to_string();
+                }
+                hits += 1;
+                format!("{}{}{}", &caps[1], REDACTION_MARKER, &caps[3])
+            })
             .into_owned();
         count += hits;
     }
@@ -12082,6 +12216,21 @@ fn secret_literals_in(rest: &str) -> Vec<std::ops::Range<usize>> {
 /// scan that moved past that match never saw `DB_PASSWORD`. The re-search is
 /// bounded (4 MB of matched text per call), so a long run of separators cannot
 /// make it quadratic.
+/// Whether `lead` (a name and the separator after it) and the `value` that
+/// follows read as the start of a grep line: a file name with an extension
+/// (`auth.py`), a colon, and a line number and colon (`12:`).
+fn is_grep_output_prefix(lead: &str, name: &str, value: &str) -> bool {
+    let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+    let ext = name.rsplit_once('.').map(|(_, e)| e);
+    lead.len() == name.len() + 1
+        && lead.ends_with(':')
+        && digits > 0
+        && value.as_bytes().get(digits) == Some(&b':')
+        && ext.is_some_and(|e| {
+            (1..=6).contains(&e.len()) && e.bytes().all(|c| c.is_ascii_alphanumeric())
+        })
+}
+
 fn redact_assignments(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
@@ -12100,6 +12249,12 @@ fn redact_assignments(text: &str) -> (String, usize) {
         // (`os.environ['K']`, `input(...)`, `$VAR`, `process.env.K`) holds no
         // secret.
         let quoted = caps[1].ends_with(['"', '\'']);
+        // `auth.py:12:import x` is the shape of grep output (file, line number,
+        // text): the name is a file name, and what follows is a line.
+        if !quoted && is_grep_output_prefix(&caps[1], &caps[2], value) {
+            pos = val.start();
+            continue;
+        }
         let is_code = !quoted && value_is_code(value);
         // The value is code under a secret name: a string literal later in the
         // statement (`os.getenv("S", "Zk3p...")`, `get() or "..."`) may still be
@@ -12739,13 +12894,22 @@ pub fn redact_json(v: &mut Json) {
             }
         }
         Json::Object(map) => {
-            // A JSON Web Key (it has `kty`): its private members are secrets.
-            if matches!(map.get("kty"), Some(Json::String(_))) {
+            // A private JSON Web Key: its private members are secrets, whatever
+            // their names (each object is judged on its own).
+            let private: Vec<String> = {
+                let members: Vec<(&str, Option<&str>)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                crate::security::jwk_private_indices(&members)
+                    .into_iter()
+                    .map(|i| members[i].0.to_string())
+                    .collect()
+            };
+            let multi_prime =
+                matches!(map.get("kty"), Some(Json::String(_))) && map.contains_key("oth");
+            if !private.is_empty() || multi_prime {
                 for (k, val) in map.iter_mut() {
-                    if matches!(k.as_str(), "d" | "p" | "q" | "dp" | "dq" | "qi" | "k") {
-                        if matches!(val, Json::String(s) if !s.is_empty()) {
-                            *val = Json::String(REDACTION_MARKER.to_string());
-                        }
+                    if private.contains(k) {
+                        *val = Json::String(REDACTION_MARKER.to_string());
                     } else if k == "oth" {
                         if let Json::Array(items) = val {
                             for item in items.iter_mut() {

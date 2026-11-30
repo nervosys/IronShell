@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (round 68a)
+
+- Base64 of a private key that was split by separators (spaces, tabs, commas, quotes, `" + "`, a JSON array of pieces, a line break inside the first 14 characters, dots, `%20`, no-break and zero-width spaces) is refused on read and redacted whole in output. The scan drops the separators before it looks for the marker and still decodes at most 512 characters.
+- A JSON Web Key is judged object by object, replacing the "any `kty` in the text" test: private when an object has `kty` and a `d`/`p`/`q`/`dp`/`dq`/`qi` (`k` for `oct`) that is a base64url string of 8 or more characters, or has `d` with `n` and `e`, `crv`, or `x` and `y` and no `kty`. It covers JWK sets, a JWK inside a JSON string (one or two levels of escaping), YAML and TOML mappings, and member names written with `\u0064`, for `cat` and `open`. A file with a `kty` and unrelated `d`/`p`/`q`/`k` fields elsewhere, or a public JWK set, is no longer refused. Files up to 4 MiB are read whole for this, larger files in their 64 KiB windows.
+- `search_code` and any `file.ext:N:text` line keep their line number and first word when the file is named `auth.py`, `token.txt` or `password.md`.
+- `ish -b` `export`, `X=v cmd` prefixes and inherited variables apply the rule `set_env` applies (one function): `export TZ=/x` and `export TERM=a/b` are refused. The steering list gains `PGHOST`, `PGSERVICEFILE`, `PG*` connection and SSL variables, `MYSQL_*`, `SQLITE_*`, `VAULT_*`, `CONSUL_*`, `REDISCLI_*`, `FPATH`, `SVN_SSH` and `CVS_RSH`, for `set_env` too.
+- A marker written as short octal (`\55`), `\u{2d}` or form-encoded `+` is decoded by the key scan. Hex, base32, ascii85 and rot13 text of a key remain known limits.
+- Redaction: a YAML block scalar after an anchor or tag, `sshpass -p` with an escaped quote, and `redis-cli -a` are redacted; `${PW}` in URL credentials is kept.
+- A refused or unapproved `ish -b` command is no longer audited as `write_local allow` for its redirection targets; the entry is written when the file is opened.
+
 ### POSIX subset (round 67c)
 
 - `ish -b` expands a tilde prefix as bash does outside POSIX mode: after `export` (`export P=~/b`, `export PATH=~/bin:$PATH`), in a word that looks like an assignment even as an argument (`echo a=~`), after a `:` in an assignment value, and at the start of the operand of `${x:-w}`, `${x:=w}` and `${x:+w}`. `~+` is `$PWD`, `~-` is `$OLDPWD`, and `~name` is that user's home directory (the current user's `$HOME`, or on Unix another user's from `/etc/passwd`); an unknown name, and on Windows any other user, stays literal as in bash. On Windows `$HOME` is now written with `/` separators, as `$PWD` is, and `~` and `~/x` follow it, so `~` is exactly `$HOME` (`[ ~ = "$HOME" ]` holds and `${P#"$HOME"}` strips) whether HOME is set with backslashes or falls back to the profile directory. A child program still gets the environment's own `HOME` unless the script assigns it.
