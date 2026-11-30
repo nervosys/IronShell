@@ -2793,11 +2793,15 @@ impl Shell {
             return Some(logical_pwd());
         }
         match std::env::var(name).ok().filter(|_| !was_unset) {
+            // On Windows `$HOME` is written with `/`, as `$PWD` is, so that `~`,
+            // `~/x` and `$HOME` agree. A child still gets the environment's own
+            // spelling; a script that assigns HOME keeps what it wrote.
+            Some(v) if name == "HOME" && cfg!(windows) => Some(posix_path(&v)),
             Some(v) => Some(v),
             // Windows has no HOME; the platform's home directory stands in for it
             // (only here, the process environment is left alone).
             None if name == "HOME" && !was_unset => {
-                dirs::home_dir().map(|p| p.to_string_lossy().into_owned())
+                dirs::home_dir().map(|p| posix_path(&p.to_string_lossy()))
             }
             // The variables a bash always has, which a Windows environment
             // lacks or spells differently. `OLDPWD` stays unset until a `cd`.
@@ -3538,14 +3542,14 @@ impl Shell {
     /// `name`: the current user's `$HOME`, or on Unix another user's from
     /// `/etc/passwd`. A name with no such user stays literal, as in bash. On
     /// Windows only the current user is known, so `~root` stays literal there.
-    /// A Windows path has its backslashes written as `/`, so `~` and `~/x` are
-    /// one uniform path.
+    /// On Windows `$HOME` is already written with `/` (see `var`), so `~` is
+    /// exactly `$HOME` and `~/x` is one uniform path.
     fn tilde_value(&self, name: &str) -> Option<String> {
         let v = match name {
             "" => {
                 let home = self.var("HOME").or_else(|| {
                     if cfg!(windows) {
-                        std::env::var("USERPROFILE").ok()
+                        std::env::var("USERPROFILE").ok().map(|v| posix_path(&v))
                     } else {
                         None
                     }
@@ -3566,11 +3570,7 @@ impl Shell {
                 }
             }
         };
-        Some(if cfg!(windows) {
-            v.replace('\\', "/")
-        } else {
-            v
-        })
+        Some(v)
     }
 
     /// The unquoted literal `s` with its tilde prefixes expanded. A prefix is a
