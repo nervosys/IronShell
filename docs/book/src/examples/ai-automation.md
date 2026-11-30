@@ -9,8 +9,8 @@ Examples of using IronShell's AI capabilities for automation tasks.
 ls "src"
   | where(fn(f) => f.extension == "rs")
   | map(fn(f) => {
-      let code = cat f.path
-      let doc = ai "Write a brief module-level doc comment for this Rust file. Include purpose, key types, and public API:\n\n${code}" {
+      let text = cat f.path
+      let doc = ai "Write a brief module-level doc comment for this Rust file. Include purpose, key types, and public API:\n\n${text}" {
         model: "openai:gpt-4o-mini"
       }
       { file: f.name, documentation: doc }

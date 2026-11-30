@@ -115,7 +115,7 @@ items = [1, 2, 3]
 mut list = []
 
 # Records
-user = {name: "Bob", age: 30}
+person = {name: "Bob", age: 30}
 mut config = {debug: false}
 
 # Functions

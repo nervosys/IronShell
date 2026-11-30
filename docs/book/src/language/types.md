@@ -39,7 +39,7 @@ Strings support `${expr}` interpolation:
 ```ish
 let name = "world"
 let greeting = "Hello, ${name}!"    # => "Hello, world!"
-let math = "2 + 2 = ${2 + 2}"      # => "2 + 2 = 4"
+let sum = "2 + 2 = ${2 + 2}"       # => "2 + 2 = 4"
 ```
 
 String concatenation works with `+` between two Strings. A String and a number do not combine: that is refused, and the other operand is converted with interpolation or `str()`:

@@ -47,8 +47,8 @@ in `src/ai.rs`.
 a variable and put it in the prompt:
 
 ```ironshell
-code = file.read("src/main.rs")
-ai("Review this code for security issues: ${code}")
+src = file.read("src/main.rs")
+ai("Review this code for security issues: ${src}")
 ```
 
 ## Multimodal

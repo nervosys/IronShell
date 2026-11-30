@@ -45,7 +45,7 @@ let s = "hello"      # String
 let b = true         # Bool
 
 # Collections
-let arr = [1, 2, 3]           # Array[Int]
+let nums = [1, 2, 3]          # Array[Int]
 let rec = { x: 1, y: 2 }      # Record
 let table = [[1,"a"], [2,"b"]] # Table
 

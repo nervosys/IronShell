@@ -226,10 +226,10 @@ MCP detection works seamlessly with AI backend detection:
 ```ironshell
 // Auto-detect both systems
 let ai_model = ai_detect()       // "ollama:codellama:7b"
-let mcp = mcp_detect()           // First available server
+let server = mcp_detect()        // First available server
 
 // Use together
-agent("Analyze files", ai_model, mcp.tools)
+agent("Analyze files", ai_model, server.tools)
 ```
 
 ## Performance Characteristics

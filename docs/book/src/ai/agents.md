@@ -73,7 +73,7 @@ forward, put it in the next goal:
 
 ```ironshell
 let plan = agent("Break down building a CLI todo app into steps")
-let code = agent("Implement this plan: " + plan, ["write", "cat"])
+let result = agent("Implement this plan: " + plan, ["write", "cat"])
 ```
 
 This is also how multiple agents are composed; see

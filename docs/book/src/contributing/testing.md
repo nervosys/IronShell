@@ -168,8 +168,8 @@ For complex scenarios, use `.ish` test scripts in `test-scripts/`:
 let x = 42
 assert(x == 42)
 
-let arr = [1, 2, 3]
-assert(len(arr) == 3)
+let nums = [1, 2, 3]
+assert(len(nums) == 3)
 
 let s = upper("hello")
 assert(s == "HELLO")
