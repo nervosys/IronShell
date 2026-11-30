@@ -11752,10 +11752,33 @@ fn grep_long_context(a: &str) -> Option<(&'static str, Option<String>)> {
     None
 }
 
-/// `--byte-offset`, or an abbreviation of it (`--byte`): the flag `-b`.
+/// The short flag a long grep option without a value stands for, when the
+/// in-process grep has it: `--byte-offset` (`-b`), `--with-filename` (`-H`) and
+/// `--no-filename` (`-h`). A name may be abbreviated as GNU allows, to any
+/// prefix that names one option (`--byte`, `--no-f`). Without this the long
+/// forms went to the platform's grep, so `grep --no-filename -H` printed what
+/// BSD grep prints on macOS and GNU grep prints elsewhere.
 fn grep_long_flag(a: &str) -> Option<char> {
     let name = a.strip_prefix("--")?;
-    (name.len() >= 2 && "byte-offset".starts_with(name)).then_some('b')
+    if name.is_empty() || name.contains('=') {
+        return None;
+    }
+    let full = if GREP_LONG.contains(&name) {
+        name
+    } else {
+        let mut hits = GREP_LONG.iter().filter(|l| l.starts_with(name));
+        let first = hits.next()?;
+        if hits.next().is_some() {
+            return None;
+        }
+        first
+    };
+    match full {
+        "byte-offset" => Some('b'),
+        "with-filename" => Some('H'),
+        "no-filename" => Some('h'),
+        _ => None,
+    }
 }
 
 /// The lines of context `grep -A/-B/-C/-NUM` ask for.
@@ -12158,11 +12181,8 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         .iter()
         .take_while(|a| a.as_str() != "--")
         .filter_map(|a| match a.as_str() {
-            "--with-filename" => Some('H'),
-            "--no-filename" => Some('h'),
-            s if s.starts_with('-') && !s.starts_with("--") => {
-                s.chars().skip(1).filter(|c| matches!(c, 'h' | 'H')).last()
-            }
+            s if s.starts_with("--") => grep_long_flag(s).filter(|c| matches!(c, 'h' | 'H')),
+            s if s.starts_with('-') => s.chars().skip(1).filter(|c| matches!(c, 'h' | 'H')).last(),
             _ => None,
         })
         .last();
