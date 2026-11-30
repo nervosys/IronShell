@@ -2414,8 +2414,8 @@ enum ErrMode {
 /// Refuse, in agent mode, to set or export a variable that steers a child
 /// program (see `safety::env_name_steers_children`). Prints the refusal to the
 /// shell's error stream and returns true when the change must not be made.
-fn refuse_steering(sink: &mut Sink, name: &str) -> bool {
-    if !crate::safety::env_change_refused(name) {
+fn refuse_steering(sink: &mut Sink, name: &str, value: Option<&str>) -> bool {
+    if crate::safety::env_set_refusal(name, value).is_none() {
         return false;
     }
     let refusal = crate::safety::policy_deny(
@@ -2427,6 +2427,46 @@ fn refuse_steering(sink: &mut Sink, name: &str) -> bool {
     );
     sink.eline(&refusal.to_string());
     true
+}
+
+/// The refusal, in agent mode, for `env NAME=value ... program`: the program
+/// `env` starts gets those variables, so each is judged by the rule `set_env`
+/// applies. `None` when `argv` is no `env` command or nothing in it is refused.
+fn env_program_refusal(argv: &[String]) -> Option<String> {
+    let program = argv.first()?.rsplit(['/', '\\']).next()?;
+    if !program.eq_ignore_ascii_case("env") && !program.eq_ignore_ascii_case("env.exe") {
+        return None;
+    }
+    let mut args = argv[1..].iter();
+    while let Some(a) = args.next() {
+        if matches!(
+            a.as_str(),
+            "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"
+        ) {
+            args.next();
+        } else if a.starts_with('-') && a != "-" {
+            continue;
+        } else if let Some((name, value)) = a.split_once('=') {
+            if valid_name(name) && crate::safety::env_set_refusal(name, Some(value)).is_some() {
+                return Some(steering_refusal_text(name));
+            }
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// The refusal text for a variable a child may not be given.
+fn steering_refusal_text(name: &str) -> String {
+    crate::safety::policy_deny(
+        "posix",
+        format!(
+            "{name}: an agent may not pass this variable to a child process: it steers the programs, libraries or network destinations the child uses"
+        ),
+        "variables that steer child programs are set by whoever launches the agent, not by the agent",
+    )
+    .to_string()
 }
 
 /// What the reader of a pipeline stage will take of the output of the stage
@@ -4838,10 +4878,13 @@ impl Shell {
             let name = &name;
             // A prefix assignment on a command reaches that command's
             // environment; a bare assignment stays in the shell.
-            if !argv.is_empty() && refuse_steering(sink, name) {
+            if !argv.is_empty() && refuse_steering(sink, name, None) {
                 return Flow::Next(POLICY_DENY_STATUS);
             }
             let mut v = self.expand_assign(w, stdin);
+            if !argv.is_empty() && refuse_steering(sink, name, Some(&v)) {
+                return Flow::Next(POLICY_DENY_STATUS);
+            }
             if append {
                 v = self.var(name).unwrap_or_default() + &v;
             }
@@ -4955,7 +4998,8 @@ impl Shell {
                         status = 1;
                         continue;
                     }
-                    if refuse_steering(sink, &n) {
+                    let shown = v.clone().or_else(|| self.var(&n));
+                    if refuse_steering(sink, &n, shown.as_deref()) {
                         return Flow::Next(POLICY_DENY_STATUS);
                     }
                     if let Some(mut v) = v {
@@ -4973,7 +5017,7 @@ impl Shell {
                     // Removing a variable the operator set (`HTTPS_PROXY`,
                     // `GIT_CONFIG_GLOBAL`) changes what children get, so an
                     // agent may no more unset a steering name than export one.
-                    if refuse_steering(sink, a) {
+                    if refuse_steering(sink, a, None) {
                         return Flow::Next(POLICY_DENY_STATUS);
                     }
                     self.vars.remove(a);
@@ -5562,7 +5606,7 @@ impl Shell {
             ));
             return 2;
         }
-        if refuse_steering(sink, &name) {
+        if refuse_steering(sink, &name, None) {
             return POLICY_DENY_STATUS;
         }
         let mut cap = Sink::new(ErrMode::Capture);
@@ -5888,6 +5932,10 @@ impl Shell {
         let child_env: Vec<(String, String)> = deduped.into_iter().collect();
         let removed = self.removed_env(&child_env);
         let redirs = EXEC_REDIRS.with(|r| r.borrow().clone());
+        if let Some(refusal) = env_program_refusal(argv) {
+            sink.eline(&refusal);
+            return POLICY_DENY_STATUS;
+        }
         if let Err(e) = crate::safety::guard_exec_env(
             "posix",
             argv.join(" "),
@@ -5965,20 +6013,13 @@ impl Shell {
         // `IRONSHELL_*` variable set by an assignment prefix or an export, which
         // can set the gate of the child (`IRONSHELL_MODE=human ish -c 'apply(..)'`
         // is ungated), so no such variable reaches a child in agent mode.
-        let name = self
-            .exported
-            .iter()
-            .map(String::as_str)
-            .chain(env.iter().map(|(n, _)| n.as_str()))
-            .find(|n| crate::safety::env_name_steers_children(n))?;
-        let refusal = crate::safety::policy_deny(
-            "posix",
-            format!(
-                "{name}: an agent may not pass this variable to a child process: it steers the programs, libraries or network destinations the child uses"
-            ),
-            "variables that steer child programs are set by whoever launches the agent, not by the agent",
-        );
-        Some(refusal.to_string())
+        let exported = self.exported.iter().map(|n| (n.clone(), self.var(n)));
+        let passed = env.iter().map(|(n, v)| (n.clone(), Some(v.clone())));
+        let name = exported
+            .chain(passed)
+            .find(|(n, v)| crate::safety::env_set_refusal(n, v.as_deref()).is_some())?
+            .0;
+        Some(steering_refusal_text(&name))
     }
 
     /// Run a shell script (see [`shell_script_command`]) in a child `ish -b`,
@@ -7799,7 +7840,7 @@ fn check_write(path: &str) -> Result<String, String> {
 /// links, since writing through one could change a file outside the workspace.
 /// `mkdir` creates nothing in place and uses [`check_write`].
 fn check_write_in_place(path: &str) -> Result<String, String> {
-    let resolved = check_write(path)?;
+    let resolved = crate::safety::defer_write_audit(|| check_write(path))?;
     crate::safety::refuse_hard_linked_write("posix", path).map_err(|e| e.to_string())?;
     Ok(resolved)
 }

@@ -1267,6 +1267,21 @@ fn decode_key_escapes(buf: &[u8]) -> (Vec<u8>, bool) {
             out.push(s);
             i += 2;
             changed = true;
+        } else if n == b'u'
+            && buf.get(i + 2) == Some(&b'{')
+            && buf[i + 3..buf.len().min(i + 11)]
+                .iter()
+                .position(|c| *c == b'}')
+                .is_some_and(|close| close > 0 && hex(&buf[i + 3..i + 3 + close]).is_some())
+        {
+            // Rust and JavaScript write a code point in braces: `\u{2d}`.
+            let close = buf[i + 3..].iter().position(|c| *c == b'}').unwrap_or(0);
+            let cp = hex(&buf[i + 3..i + 3 + close]).unwrap_or(0x3f);
+            let ch = char::from_u32(cp).unwrap_or('?');
+            let mut tmp = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+            i += close + 4;
+            changed = true;
         } else if n == b'u' && i + 6 <= buf.len() && hex(&buf[i + 2..i + 6]).is_some() {
             let cp = hex(&buf[i + 2..i + 6]).unwrap_or(0x3f);
             let ch = char::from_u32(cp).unwrap_or('?');
@@ -1295,6 +1310,24 @@ fn decode_key_escapes(buf: &[u8]) -> (Vec<u8>, bool) {
                 + u32::from(buf[i + 3] - b'0');
             out.push(v as u8);
             i += 4;
+            changed = true;
+        } else if (b'0'..=b'7').contains(&n) {
+            // A short octal escape: a backslash and one or two octal digits
+            // (`\55` is `-`), as C and Python read it.
+            let two = buf
+                .get(i + 2)
+                .filter(|d| (b'0'..=b'7').contains(*d))
+                .map(|d| u32::from(n - b'0') * 8 + u32::from(d - b'0'));
+            match two {
+                Some(v) => {
+                    out.push(v as u8);
+                    i += 3;
+                }
+                None => {
+                    out.push(n - b'0');
+                    i += 2;
+                }
+            }
             changed = true;
         } else {
             out.push(c);
@@ -1359,11 +1392,19 @@ fn join_key_literals(buf: &[u8]) -> Vec<u8> {
 /// has no backslash and no quote, which keeps the cost of the second view to the
 /// chunks that could hold a hidden marker.
 fn normalize_key_text(buf: &[u8]) -> Option<Vec<u8>> {
-    const HINTS: [&[u8]; 21] = [
+    const HINTS: [&[u8]; 29] = [
         b"-----",
         b"\\u00",
+        b"\\u{",
         b"\\x",
         b"\\0",
+        b"\\1",
+        b"\\2",
+        b"\\3",
+        b"\\4",
+        b"\\5",
+        b"\\6",
+        b"\\7",
         b"\\U",
         b"&#",
         b"&dash;",
@@ -1399,6 +1440,14 @@ fn normalize_key_text(buf: &[u8]) -> Option<Vec<u8>> {
         text = t2;
         if !(c1 || c2) {
             break;
+        }
+    }
+    // A form-encoded text writes a space as `+`: `-----BEGIN+PRIVATE+KEY-----`.
+    if memchr::memmem::find(&text, b"BEGIN+").is_some() {
+        for c in text.iter_mut() {
+            if *c == b'+' {
+                *c = b' ';
+            }
         }
     }
     Some(join_key_literals(&text))
@@ -1577,23 +1626,92 @@ fn decoded_opens_key(dec: &[u8]) -> bool {
         .any(|p| key_marker_at(&dec[p..], 0, true, true, true) == Some(true))
 }
 
+/// How many bytes at `buf[i..]` are a separator that may sit inside base64 text
+/// that was split into pieces: white space, a comma, a quote, a bracket, a dot,
+/// a semicolon, a backslash escape of a line break or tab, a no-break space, a
+/// zero-width character, `%20`, and a `+` that stands alone between pieces
+/// (`"abc" + "def"`). `0` when `buf[i]` is no separator.
+fn b64_gap_len(buf: &[u8], i: usize) -> usize {
+    let edge = |c: u8| matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'');
+    match buf[i] {
+        b' ' | b'\t' | b'\r' | b'\n' | b',' | b'"' | b'\'' | b'[' | b']' | b'.' | b';' => 1,
+        b'\\' if matches!(buf.get(i + 1), Some(b'n' | b'r' | b't')) => 2,
+        0xC2 if buf.get(i + 1) == Some(&0xA0) => 2,
+        0xE2 if matches!(
+            buf.get(i + 1..i + 3),
+            Some([0x80, 0x8B..=0x8D] | [0x81, 0xA0])
+        ) =>
+        {
+            3
+        }
+        0xEF if buf.get(i + 1..i + 3) == Some(&[0xBB, 0xBF][..]) => 3,
+        b'%' if buf.get(i + 1..i + 3) == Some(&b"20"[..]) => 3,
+        b'+' if i > 0 && i + 1 < buf.len() && edge(buf[i - 1]) && edge(buf[i + 1]) => 1,
+        _ => 0,
+    }
+}
+
+/// `buf` with every separator of [`b64_gap_len`] taken out, so base64 that was
+/// split into pieces reads as one run.
+fn squeeze_b64(buf: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(buf.len());
+    let mut i = 0usize;
+    while i < buf.len() {
+        let g = b64_gap_len(buf, i);
+        if g > 0 {
+            i += g;
+        } else {
+            out.push(buf[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The index in `buf` of the byte that is byte `target` of [`squeeze_b64`]`(buf)`.
+fn unsqueezed_pos(buf: &[u8], target: usize) -> usize {
+    let (mut i, mut n) = (0usize, 0usize);
+    while i < buf.len() {
+        let g = b64_gap_len(buf, i);
+        if g > 0 {
+            i += g;
+            continue;
+        }
+        if n == target {
+            return i;
+        }
+        n += 1;
+        i += 1;
+    }
+    buf.len()
+}
+
 /// The base64 text hits in `buf` that decode to a private key: `(hit, start)`,
 /// where `hit` is where the encoded marker begins and `start` where its group of
-/// four characters begins.
+/// four characters begins. Separators between pieces of the text (see
+/// [`b64_gap_len`]) are skipped; the decode still stops at [`B64_PEM_WINDOW`]
+/// characters, so the cost of a hit is bounded as before.
 fn base64_pem_hits(buf: &[u8]) -> Vec<(usize, usize)> {
+    let sq = squeeze_b64(buf);
+    let plain = sq.len() == buf.len();
     let mut hits = Vec::new();
     for needle in B64_PEM_STARTS {
-        for at in memchr::memmem::find_iter(buf, needle) {
+        for at in memchr::memmem::find_iter(&sq, needle) {
             for back in 0..4usize {
-                if at < back || !buf[at - back..at].iter().all(|c| b64_value(*c).is_some()) {
+                if at < back || !sq[at - back..at].iter().all(|c| b64_value(*c).is_some()) {
                     continue;
                 }
-                let dec = decode_b64_window(buf, at - back, B64_PEM_WINDOW);
+                let dec = decode_b64_window(&sq, at - back, B64_PEM_WINDOW);
                 if decoded_opens_key(&dec) {
                     hits.push((at, at - back));
                     break;
                 }
             }
+        }
+    }
+    if !plain {
+        for h in hits.iter_mut() {
+            *h = (unsqueezed_pos(buf, h.0), unsqueezed_pos(buf, h.1));
         }
     }
     hits.sort_unstable();
@@ -1606,10 +1724,106 @@ fn buffer_holds_base64_pem(buf: &[u8]) -> bool {
     !base64_pem_hits(buf).is_empty()
 }
 
+/// Where the run of base64 pieces that starts at `start` ends: pieces are joined
+/// across separators (see [`b64_gap_len`]). The pieces that make up the first 64
+/// characters belong to the hit whatever their size; after that a piece joins
+/// when it is as long as the first one past that point, and one shorter last
+/// piece joins when at least two full ones went before it and a quote, bracket,
+/// line break or the end of the text follows it. Padding ends the run. So the
+/// words after an unpadded run stay readable.
+fn separated_run_end(buf: &[u8], start: usize) -> usize {
+    let alpha_end = |mut i: usize| {
+        while i < buf.len() {
+            if b64_value(buf[i]).is_some() {
+                i += 1;
+            } else if buf[i] == b'\\' && buf.get(i + 1) == Some(&b'/') {
+                i += 2;
+            } else {
+                break;
+            }
+        }
+        i
+    };
+    let mut pieces: Vec<(usize, usize)> = Vec::new();
+    let mut padded_end = None;
+    let mut i = start;
+    while pieces.len() < 100_000 {
+        let j = alpha_end(i);
+        if j == i {
+            break;
+        }
+        pieces.push((i, j));
+        let mut k = j;
+        while k < buf.len() && buf[k] == b'=' {
+            k += 1;
+        }
+        if k > j {
+            padded_end = Some(k);
+            break;
+        }
+        let mut g = j;
+        while g < buf.len() {
+            let n = b64_gap_len(buf, g);
+            if n == 0 {
+                break;
+            }
+            g += n;
+        }
+        if g == j {
+            break;
+        }
+        i = g;
+    }
+    let Some(first) = pieces.first() else {
+        return start;
+    };
+    let mut end = first.1;
+    let mut chars = first.1 - first.0;
+    let mut k = 1usize;
+    while k < pieces.len() && chars < 64 {
+        end = pieces[k].1;
+        chars += pieces[k].1 - pieces[k].0;
+        k += 1;
+    }
+    {
+        // The last piece taken above sets the size: later pieces join only when
+        // they are as long (a run of wrapped lines), so a word after one long
+        // piece is not part of it.
+        let full = pieces[k - 1].1 - pieces[k - 1].0;
+        let mut regular = 0usize;
+        while k < pieces.len() {
+            let len = pieces[k].1 - pieces[k].0;
+            if len == full {
+                end = pieces[k].1;
+                regular += 1;
+            } else {
+                let last = k + 1 == pieces.len();
+                let at = pieces[k].1;
+                let is_name =
+                    matches!(buf.get(at), Some(b'"' | b'\'')) && buf.get(at + 1) == Some(&b':');
+                let boundary = !is_name
+                    && (at == buf.len() || matches!(buf[at], b'"' | b'\'' | b']' | b'\r' | b'\n'));
+                if len < full && last && (padded_end.is_some() || (regular >= 1 && boundary)) {
+                    end = pieces[k].1;
+                }
+                break;
+            }
+            k += 1;
+        }
+    }
+    if let Some(p) = padded_end {
+        if end == pieces[pieces.len() - 1].1 {
+            end = p;
+        }
+    }
+    end
+}
+
 /// The byte ranges of `text` that are base64 of a private key, to be redacted:
 /// the run of base64 characters from the start of the group that holds the
 /// encoded marker, with the lines that continue a wrapped run (full lines of at
-/// least 60 characters, as `base64` writes them, and the last short one).
+/// least 60 characters, as `base64` writes them, and the last short one), and
+/// the pieces of a run that was split by separators ([`separated_run_end`]).
 pub fn base64_pem_spans(text: &str) -> Vec<(usize, usize)> {
     let buf = text.as_bytes();
     let alphabet = |c: u8| b64_value(c).is_some();
@@ -1651,51 +1865,595 @@ pub fn base64_pem_spans(text: &str) -> Vec<(usize, usize)> {
             i = nl + len;
             prev = len;
         }
+        i = i.max(separated_run_end(buf, start));
         spans.push((start, i));
     }
     spans
 }
 
-/// Whether `buf` holds a JSON Web Key with a private member: a `"kty"` and,
-/// within 8 KiB of it, `d`, `p`, `q`, `dp`, `dq`, `qi` or `k` with a base64url
-/// string of at least 8 characters. A JWK private key is a private key.
-fn buffer_holds_private_jwk(buf: &[u8]) -> bool {
-    const MEMBERS: [&[u8]; 7] = [
-        b"\"d\"", b"\"p\"", b"\"q\"", b"\"dp\"", b"\"dq\"", b"\"qi\"", b"\"k\"",
-    ];
-    for at in memchr::memmem::find_iter(buf, b"\"kty\"") {
-        let w = &buf[at.saturating_sub(8192)..(at + 8192).min(buf.len())];
-        for name in MEMBERS {
-            for p in memchr::memmem::find_iter(w, name) {
-                let mut j = p + name.len();
-                let skip = |j: &mut usize| {
-                    while w.get(*j).is_some_and(|c| c.is_ascii_whitespace()) {
-                        *j += 1;
-                    }
-                };
-                skip(&mut j);
-                if w.get(j) != Some(&b':') {
-                    continue;
+/// Files up to this size are scanned whole for JSON Web Key objects, so the
+/// members of one object may lie anywhere in the file. A larger file is judged
+/// window by window, in the chunk scan, as before: an object must then fit in a
+/// window (64 KiB and 2 KiB of overlap).
+const JWK_WHOLE_MAX: u64 = 4 * 1024 * 1024;
+
+/// A value in the tolerant reader of JSON, YAML flow and TOML inline tables
+/// that finds JSON Web Keys: a string or bare scalar (the byte range of its
+/// text, quotes left out), an object, an array, or anything else.
+enum JNode {
+    Str(usize, usize),
+    Obj(Vec<(String, JNode)>),
+    Arr(Vec<JNode>),
+    Other,
+}
+
+/// The text of a JSON string with its escapes decoded: `\" \\ \/ \b \f \n \r \t`
+/// and `\uXXXX` (a surrogate pair too). Any other backslash stays.
+fn json_unescape(raw: &[u8]) -> Vec<u8> {
+    let hex4 = |s: &[u8]| -> Option<u32> {
+        if s.len() < 4 || !s[..4].iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u32::from_str_radix(std::str::from_utf8(&s[..4]).ok()?, 16).ok()
+    };
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] != b'\\' || i + 1 >= raw.len() {
+            out.push(raw[i]);
+            i += 1;
+            continue;
+        }
+        let simple = match raw[i + 1] {
+            b'"' => Some(b'"'),
+            b'\\' => Some(b'\\'),
+            b'/' => Some(b'/'),
+            b'b' => Some(8),
+            b'f' => Some(12),
+            b'n' => Some(b'\n'),
+            b'r' => Some(b'\r'),
+            b't' => Some(b'\t'),
+            _ => None,
+        };
+        if let Some(c) = simple {
+            out.push(c);
+            i += 2;
+        } else if raw[i + 1] == b'u' {
+            let Some(mut cp) = hex4(&raw[i + 2..]) else {
+                out.push(raw[i]);
+                i += 1;
+                continue;
+            };
+            i += 6;
+            if (0xD800..0xDC00).contains(&cp) && raw.get(i..i + 2) == Some(&b"\\u"[..]) {
+                if let Some(lo) = hex4(&raw[i + 2..]).filter(|l| (0xDC00..0xE000).contains(l)) {
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    i += 6;
                 }
-                j += 1;
-                skip(&mut j);
-                if w.get(j) != Some(&b'"') {
-                    continue;
+            }
+            let ch = char::from_u32(cp).unwrap_or('?');
+            let mut tmp = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// A tolerant reader of objects in JSON, YAML flow (`{kty: RSA, d: x}`) and TOML
+/// inline tables (`{kty = "RSA"}`). `work` counts the bytes it has looked at in
+/// all its attempts; past `limit` it gives up.
+struct JParser<'a> {
+    b: &'a [u8],
+    i: usize,
+    work: usize,
+    limit: usize,
+}
+
+impl JParser<'_> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
+            self.i += 1;
+        }
+    }
+
+    fn quoted(&mut self) -> Option<(usize, usize)> {
+        let q = self.b[self.i];
+        let s = self.i + 1;
+        let mut j = s;
+        while j < self.b.len() {
+            if self.b[j] == b'\\' && q == b'"' {
+                j += 2;
+                continue;
+            }
+            if self.b[j] == q {
+                self.work += j - s;
+                self.i = j + 1;
+                return Some((s, j));
+            }
+            j += 1;
+        }
+        None
+    }
+
+    fn name(&mut self) -> Option<String> {
+        match self.b.get(self.i)? {
+            b'"' | b'\'' => {
+                let (s, e) = self.quoted()?;
+                Some(String::from_utf8_lossy(&json_unescape(&self.b[s..e])).into_owned())
+            }
+            _ => {
+                let s = self.i;
+                while self.i < self.b.len()
+                    && (self.b[self.i].is_ascii_alphanumeric()
+                        || matches!(self.b[self.i], b'_' | b'-' | b'.'))
+                {
+                    self.i += 1;
                 }
-                j += 1;
-                let n = w[j..]
-                    .iter()
-                    .take_while(|c| {
-                        c.is_ascii_alphanumeric() || matches!(**c, b'-' | b'_' | b'+' | b'/' | b'=')
-                    })
-                    .count();
-                if n >= 8 && w.get(j + n) == Some(&b'"') {
-                    return true;
+                (self.i > s).then(|| String::from_utf8_lossy(&self.b[s..self.i]).into_owned())
+            }
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Option<JNode> {
+        self.ws();
+        match *self.b.get(self.i)? {
+            b'{' => self.obj(depth + 1),
+            b'[' => self.arr(depth + 1),
+            b'"' | b'\'' => self.quoted().map(|(s, e)| JNode::Str(s, e)),
+            _ => {
+                let s = self.i;
+                while self.i < self.b.len()
+                    && !matches!(self.b[self.i], b',' | b'}' | b']' | b'\n' | b'\r')
+                {
+                    self.i += 1;
+                }
+                let mut e = self.i;
+                while e > s && matches!(self.b[e - 1], b' ' | b'\t') {
+                    e -= 1;
+                }
+                self.work += self.i - s;
+                (e > s).then_some(JNode::Str(s, e))
+            }
+        }
+    }
+
+    fn arr(&mut self, depth: usize) -> Option<JNode> {
+        if depth > 24 || self.work > self.limit {
+            return None;
+        }
+        self.i += 1;
+        let mut items = Vec::new();
+        loop {
+            self.ws();
+            match self.b.get(self.i)? {
+                b']' => {
+                    self.i += 1;
+                    return Some(JNode::Arr(items));
+                }
+                b',' => self.i += 1,
+                _ => {
+                    self.work += 1;
+                    items.push(self.value(depth)?);
                 }
             }
         }
     }
+
+    fn obj(&mut self, depth: usize) -> Option<JNode> {
+        if depth > 24 || self.work > self.limit {
+            return None;
+        }
+        self.i += 1;
+        let mut members = Vec::new();
+        loop {
+            self.ws();
+            match self.b.get(self.i)? {
+                b'}' => {
+                    self.i += 1;
+                    return Some(JNode::Obj(members));
+                }
+                b',' => self.i += 1,
+                _ => {
+                    self.work += 1;
+                    let name = self.name()?;
+                    self.ws();
+                    if !matches!(self.b.get(self.i)?, b':' | b'=') {
+                        return None;
+                    }
+                    self.i += 1;
+                    let v = self.value(depth)?;
+                    members.push((name, v));
+                }
+            }
+        }
+    }
+}
+
+/// Which members of an object are the private members of a JSON Web Key, as
+/// indexes into `members` (name, and the text when the value is a string). The
+/// object is judged on its own: it needs a `kty` member and, as a private
+/// member, `d`, `p`, `q`, `dp`, `dq` or `qi` (and `k` when `kty` is `oct`) whose
+/// value is a base64url string of at least 8 characters. Without `kty` it is
+/// still a private key when it has a `d` of that kind with `n` and `e` (RSA) or
+/// `crv` or `x` and `y` (EC and OKP): a key with the name left off is a key.
+/// Empty when the object is no private JWK.
+pub fn jwk_private_indices(members: &[(&str, Option<&str>)]) -> Vec<usize> {
+    let plausible = |v: Option<&str>| {
+        v.is_some_and(|s| {
+            s.len() >= 8
+                && s.bytes().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'+' | b'/' | b'=')
+                })
+        })
+    };
+    let has = |n: &str| members.iter().any(|(k, _)| *k == n);
+    let kty = members
+        .iter()
+        .find(|(k, _)| *k == "kty")
+        .and_then(|(_, v)| *v)
+        .filter(|s| !s.is_empty());
+    if kty.is_none() {
+        let d_ok = members.iter().any(|(k, v)| *k == "d" && plausible(*v));
+        if !(d_ok && ((has("n") && has("e")) || has("crv") || (has("x") && has("y")))) {
+            return Vec::new();
+        }
+    }
+    let oct = kty == Some("oct");
+    members
+        .iter()
+        .enumerate()
+        .filter(|(_, (k, v))| {
+            (matches!(*k, "d" | "p" | "q" | "dp" | "dq" | "qi") || (oct && *k == "k"))
+                && plausible(*v)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The ranges of the private values of the JWK object `members`, with the
+/// private fields of its `oth` entries.
+fn jwk_judge_members(members: &[(String, JNode)], buf: &[u8], spans: &mut Vec<(usize, usize)>) {
+    // A value written without quotes (YAML, TOML inline) is a private member only
+    // when it is as long as a key and mixes letters and digits: a struct literal
+    // `P { d: distance_value, n: name_value, e: edge_value }` holds no key.
+    let strong = |t: &[u8]| {
+        t.len() >= 20 && t.iter().any(u8::is_ascii_digit) && t.iter().any(u8::is_ascii_alphabetic)
+    };
+    let vals: Vec<Option<Vec<u8>>> = members
+        .iter()
+        .map(|(name, v)| match v {
+            JNode::Str(s, e) => {
+                let text = json_unescape(&buf[*s..*e]);
+                let quoted = *s > 0 && matches!(buf[*s - 1], b'"' | b'\'');
+                let private_name =
+                    matches!(name.as_str(), "d" | "p" | "q" | "dp" | "dq" | "qi" | "k");
+                if private_name && !quoted && !strong(&text) {
+                    None
+                } else {
+                    Some(text)
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    let view: Vec<(&str, Option<&str>)> = members
+        .iter()
+        .zip(&vals)
+        .map(|((n, _), v)| {
+            (
+                n.as_str(),
+                v.as_deref().and_then(|b| std::str::from_utf8(b).ok()),
+            )
+        })
+        .collect();
+    let idx = jwk_private_indices(&view);
+    // The `oth` entries of a multi-prime RSA key hold private `d`, `r` and `t`:
+    // an object with a `kty` and such an entry is a private key too.
+    let has_kty = view
+        .iter()
+        .any(|(k, v)| *k == "kty" && v.is_some_and(|s| !s.is_empty()));
+    let mut oth_spans = Vec::new();
+    if has_kty {
+        for (name, v) in members {
+            let JNode::Arr(items) = v else { continue };
+            if name != "oth" {
+                continue;
+            }
+            for item in items {
+                let JNode::Obj(entry) = item else { continue };
+                for (k, kv) in entry {
+                    if let (true, JNode::Str(s, e)) = (matches!(k.as_str(), "d" | "r" | "t"), kv) {
+                        if e - s >= 8 {
+                            oth_spans.push((*s, *e));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if idx.is_empty() && oth_spans.is_empty() {
+        return;
+    }
+    for i in idx {
+        if let JNode::Str(s, e) = members[i].1 {
+            spans.push((s, e));
+        }
+    }
+    spans.extend(oth_spans);
+}
+
+/// Collect the private-value ranges of every JWK object in `node`, and of a
+/// string value that holds one (one level of escaping, `depth` of them at most).
+fn jwk_collect(node: &JNode, buf: &[u8], depth: u8, spans: &mut Vec<(usize, usize)>) {
+    match node {
+        JNode::Obj(members) => {
+            jwk_judge_members(members, buf, spans);
+            for (_, v) in members {
+                jwk_collect(v, buf, depth, spans);
+            }
+        }
+        JNode::Arr(items) => {
+            for v in items {
+                jwk_collect(v, buf, depth, spans);
+            }
+        }
+        JNode::Str(s, e) => {
+            let raw = &buf[*s..*e];
+            if depth < 2 && raw.len() >= 24 && raw.contains(&b'{') {
+                let inner = json_unescape(raw);
+                if !jwk_scan(&inner, depth + 1).is_empty() {
+                    spans.push((*s, *e));
+                }
+            }
+        }
+        JNode::Other => {}
+    }
+}
+
+/// The first non-blank line at `pos` or later: its indent and trimmed range.
+fn jwk_next_line(buf: &[u8], mut pos: usize) -> Option<(usize, usize, usize)> {
+    while pos < buf.len() {
+        let eol = memchr::memchr(b'\n', &buf[pos..]).map_or(buf.len(), |o| pos + o);
+        let mut s = pos;
+        while s < eol && matches!(buf[s], b' ' | b'\t') {
+            s += 1;
+        }
+        let mut e = eol;
+        while e > s && matches!(buf[e - 1], b' ' | b'\t' | b'\r') {
+            e -= 1;
+        }
+        if e > s {
+            return Some((s - pos, s, e));
+        }
+        pos = eol + 1;
+    }
+    None
+}
+
+/// JWKs written as YAML or TOML mappings, a member to a line (`kty: RSA`,
+/// `d = "..."`): lines at one indent under one parent make one object, a `- `
+/// starts a new one, and a TOML table header or `---` ends them all.
+fn jwk_lines(buf: &[u8], spans: &mut Vec<(usize, usize)>) {
+    struct Group {
+        indent: usize,
+        members: Vec<(String, JNode)>,
+    }
+    let mut stack: Vec<Group> = Vec::new();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        let eol = memchr::memchr(b'\n', &buf[pos..]).map_or(buf.len(), |o| pos + o);
+        let line_start = pos;
+        let mut line_end = eol;
+        if line_end > line_start && buf[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        pos = eol + 1;
+        let mut i = line_start;
+        let mut indent = 0usize;
+        while i < line_end && matches!(buf[i], b' ' | b'\t') {
+            i += 1;
+            indent += 1;
+        }
+        if i >= line_end || buf[i] == b'#' {
+            continue;
+        }
+        let mut item = false;
+        while i + 1 < line_end && buf[i] == b'-' && matches!(buf[i + 1], b' ' | b'\t') {
+            item = true;
+            i += 2;
+            indent += 2;
+            while i < line_end && matches!(buf[i], b' ' | b'\t') {
+                i += 1;
+                indent += 1;
+            }
+        }
+        if i >= line_end {
+            continue;
+        }
+        if buf[i] == b'['
+            || buf[i..line_end].starts_with(b"---")
+            || buf[i..line_end].starts_with(b"...")
+        {
+            while let Some(g) = stack.pop() {
+                jwk_judge_members(&g.members, buf, spans);
+            }
+            continue;
+        }
+        let ks = i;
+        while i < line_end && (buf[i].is_ascii_alphanumeric() || matches!(buf[i], b'_' | b'-')) {
+            i += 1;
+        }
+        if i == ks || !(buf[ks].is_ascii_alphabetic() || buf[ks] == b'_') {
+            continue;
+        }
+        let name = String::from_utf8_lossy(&buf[ks..i]).into_owned();
+        let mut j = i;
+        while j < line_end && matches!(buf[j], b' ' | b'\t') {
+            j += 1;
+        }
+        if j >= line_end || !matches!(buf[j], b':' | b'=') {
+            continue;
+        }
+        let sep = buf[j];
+        j += 1;
+        if sep == b':' && j < line_end && !matches!(buf[j], b' ' | b'\t') {
+            continue;
+        }
+        while j < line_end && matches!(buf[j], b' ' | b'\t') {
+            j += 1;
+        }
+        let node = if j >= line_end {
+            JNode::Other
+        } else {
+            match buf[j] {
+                b'"' | b'\'' => {
+                    let q = buf[j];
+                    let mut k = j + 1;
+                    while k < line_end && buf[k] != q {
+                        if buf[k] == b'\\' && q == b'"' {
+                            k += 1;
+                        }
+                        k += 1;
+                    }
+                    if k < line_end {
+                        JNode::Str(j + 1, k)
+                    } else {
+                        JNode::Other
+                    }
+                }
+                b'{' | b'[' => JNode::Other,
+                b'|' | b'>' => match jwk_next_line(buf, pos) {
+                    Some((ind, s, e)) if ind > indent => JNode::Str(s, e),
+                    _ => JNode::Other,
+                },
+                _ => {
+                    let mut e = j;
+                    while e < line_end && !(buf[e] == b'#' && matches!(buf[e - 1], b' ' | b'\t')) {
+                        e += 1;
+                    }
+                    while e > j && matches!(buf[e - 1], b' ' | b'\t') {
+                        e -= 1;
+                    }
+                    JNode::Str(j, e)
+                }
+            }
+        };
+        if item {
+            while stack.last().is_some_and(|g| g.indent >= indent) {
+                if let Some(g) = stack.pop() {
+                    jwk_judge_members(&g.members, buf, spans);
+                }
+            }
+            stack.push(Group {
+                indent,
+                members: Vec::new(),
+            });
+        } else {
+            while stack.last().is_some_and(|g| g.indent > indent) {
+                if let Some(g) = stack.pop() {
+                    jwk_judge_members(&g.members, buf, spans);
+                }
+            }
+            if stack.last().is_none_or(|g| g.indent < indent) {
+                stack.push(Group {
+                    indent,
+                    members: Vec::new(),
+                });
+            }
+        }
+        if let Some(g) = stack.last_mut() {
+            g.members.push((name, node));
+        }
+    }
+    while let Some(g) = stack.pop() {
+        jwk_judge_members(&g.members, buf, spans);
+    }
+}
+
+/// Whether `buf` could hold a JWK at all: a cheap test that keeps the object
+/// reader off text that has no such member name.
+fn jwk_hint(buf: &[u8]) -> bool {
+    [
+        &b"kty"[..],
+        b"\\u00",
+        b"\"d\"",
+        b"'d'",
+        b"d:",
+        b"d =",
+        b"d=",
+    ]
+    .iter()
+    .any(|h| memchr::memmem::find(buf, h).is_some())
+}
+
+/// The ranges in `buf` of the private values of every JSON Web Key in it: each
+/// JSON object (or YAML flow mapping, or TOML inline table) is judged on its own
+/// by [`jwk_private_indices`], so a JWK set and a JWK inside a JSON string are
+/// found, and a `d` or `k` in an unrelated object is not. A JWK written as a
+/// YAML or TOML mapping, a member to a line, is found too. The reader's work is
+/// capped at 16 times the size of `buf`. `depth` counts the levels of JSON
+/// string escaping unwrapped so far.
+fn jwk_scan(buf: &[u8], depth: u8) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    if !jwk_hint(buf) {
+        return spans;
+    }
+    let mut p = JParser {
+        b: buf,
+        i: 0,
+        work: 0,
+        limit: buf.len().saturating_mul(16).saturating_add(4096),
+    };
+    let mut at = 0usize;
+    while let Some(off) = memchr::memchr(b'{', &buf[at..]) {
+        let s = at + off;
+        p.i = s;
+        match p.obj(0) {
+            Some(node) => {
+                jwk_collect(&node, buf, depth, &mut spans);
+                at = p.i.max(s + 1);
+            }
+            None => at = s + 1,
+        }
+        if p.work > p.limit {
+            break;
+        }
+    }
+    jwk_lines(buf, &mut spans);
+    spans.sort_unstable();
+    spans.dedup();
+    spans
+}
+
+/// The ranges in `text` of the private values of the JSON Web Keys in it, for
+/// redaction.
+pub fn jwk_private_spans(text: &str) -> Vec<(usize, usize)> {
+    jwk_scan(text.as_bytes(), 0)
+}
+
+/// Whether `text` could hold a JWK: see [`jwk_private_spans`].
+pub fn jwk_text_hint(text: &str) -> bool {
+    jwk_hint(text.as_bytes())
+}
+
+/// Whether `buf` holds a private JSON Web Key (see [`jwk_scan`]), also written
+/// inside a JSON string: the text is unescaped once or twice and read again.
+fn buffer_holds_private_jwk_at(buf: &[u8], depth: u8) -> bool {
+    if !jwk_scan(buf, depth).is_empty() {
+        return true;
+    }
+    if depth < 2 && memchr::memmem::find(buf, b"\\\"").is_some() {
+        let inner = json_unescape(buf);
+        return inner.len() != buf.len() && buffer_holds_private_jwk_at(&inner, depth + 1);
+    }
     false
+}
+
+fn buffer_holds_private_jwk(buf: &[u8]) -> bool {
+    buffer_holds_private_jwk_at(buf, 0)
 }
 
 /// For text in UTF-16, with or without a BOM, a view of its ASCII: the NUL bytes
@@ -1760,7 +2518,21 @@ pub fn file_holds_private_key(path: &str) -> bool {
     let Ok(file) = fs::File::open(path) else {
         return false;
     };
-    let mut file = file.take(KEY_SCAN_MAX);
+    // A file of up to JWK_WHOLE_MAX is read whole, so a JSON Web Key object is
+    // judged with all its members however far apart they lie; a larger file is
+    // read in windows, and an object must fit in one.
+    let mut file: Box<dyn Read> = if meta.len() <= JWK_WHOLE_MAX {
+        let mut data = Vec::with_capacity(meta.len() as usize);
+        if file.take(JWK_WHOLE_MAX).read_to_end(&mut data).is_err() {
+            return false;
+        }
+        if buffer_holds_private_jwk(&data) {
+            return true;
+        }
+        Box::new(std::io::Cursor::new(data))
+    } else {
+        Box::new(file.take(KEY_SCAN_MAX))
+    };
     let mut buf: Vec<u8> = Vec::with_capacity(KEY_SCAN_CHUNK + KEY_SCAN_OVERLAP);
     let mut chunk = vec![0u8; KEY_SCAN_CHUNK];
     let mut file_start = true;
