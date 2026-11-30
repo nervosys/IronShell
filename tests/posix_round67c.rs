@@ -552,6 +552,37 @@ fn small_differences_in_printf_head_grep_and_tee() {
     );
 }
 
+/// `~` is exactly `$HOME`: `[ ~ = "$HOME" ]` holds and `${P#"$HOME"}` strips,
+/// with HOME set to a backslash path and with it unset (on Windows `$HOME` is
+/// written with `/`, as `$PWD` is).
+#[test]
+fn tilde_and_home_agree() {
+    let dir = scratch("home");
+    let script = r#"[ ~ = "$HOME" ] && echo same; P=~/b; echo "${P#"$HOME"}""#;
+    for home in [Some(r"C:\Users\someone"), None] {
+        let work = dir.join("w");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ish"));
+        cmd.args(["-b", "-c", script])
+            .current_dir(&work)
+            .env("NO_COLOR", "1")
+            .env("IRONSHELL_SESSION_DIR", dir.join("state"))
+            .env("IRONSHELL_WORKSPACE", &work)
+            .env_remove("IRONSHELL_MODE");
+        match home {
+            Some(h) => cmd.env("HOME", h),
+            None => cmd.env_remove("HOME"),
+        };
+        let out = cmd.output().expect("run ish");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+            "same\n/b\n",
+            "HOME {home:?}: stderr {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `--timeout` that stops a pipeline does not print what an earlier stage had
 /// buffered for the next one: `timeout 2 bash -c 'while true; do echo y; done
 /// | wc -l'` prints nothing, and the earlier stage's output is not dumped.

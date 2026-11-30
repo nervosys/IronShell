@@ -48,8 +48,9 @@ fn tilde_expands_to_the_home_directory_without_home() {
     let (_, out, _) = ish(&d, "echo ~/x", true);
     // A Windows home directory has backslashes; before a `/` they are `/`.
     assert_eq!(out.trim_end(), format!("{}/x", home.replace('\\', "/")));
+    // `$HOME` is what `~` is (on Windows written with `/`, as `$PWD` is).
     let (_, out, _) = ish(&d, "echo $HOME", true);
-    assert_eq!(out.trim_end(), home);
+    assert_eq!(out.trim_end(), home.replace('\\', "/"));
 }
 
 #[test]

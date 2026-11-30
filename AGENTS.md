@@ -95,7 +95,7 @@ script by its own status (`set -e; for f in a b; do [ -f "$f" ] && echo "$f"; do
 ends the script with status 1, as in bash). `set -x`
 and other `set` options are refused before anything runs, naming the option.
 
-`$UID` and `$EUID` (the user id; 1000 on Windows, which has none, so a test for root takes the user path), `$OSTYPE` (`msys` on Windows, as Git for Windows' bash reports, `linux-gnu`, or `darwin`), `$BASH_VERSION` (`5.2.0(1)-ish`, so a script that tests for bash finds one) and `$HOSTNAME` are set too. `$PWD`, `$USER`, `$SHELL`, `$PPID`, `$LINENO`, `$OPTIND` (1), `$IFS` (space, tab, newline) and `$RANDOM` (0..32767) are always set (`$OLDPWD` after the first `cd`), and on Windows `pwd`, `$PWD`, `basename` and `dirname` use `/`; a command a policy refuses, such as a steering variable in agent mode, exits 77.
+`$UID` and `$EUID` (the user id; 1000 on Windows, which has none, so a test for root takes the user path), `$OSTYPE` (`msys` on Windows, as Git for Windows' bash reports, `linux-gnu`, or `darwin`), `$BASH_VERSION` (`5.2.0(1)-ish`, so a script that tests for bash finds one) and `$HOSTNAME` are set too. `$PWD`, `$USER`, `$SHELL`, `$PPID`, `$LINENO`, `$OPTIND` (1), `$IFS` (space, tab, newline) and `$RANDOM` (0..32767) are always set (`$OLDPWD` after the first `cd`), and on Windows `pwd`, `$PWD`, `$HOME`, `~`, `basename` and `dirname` use `/` (so `~` is exactly `$HOME`, as in bash; a child program still gets the environment's own `HOME`, unless the script assigns it); a command a policy refuses, such as a steering variable in agent mode, exits 77.
 
 In the subset, `uniq` drops only adjacent duplicates, as Unix `uniq` does
 (`sort | uniq` drops all of them); the `arr.unique` builtin drops all duplicates.
