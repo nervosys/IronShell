@@ -251,14 +251,16 @@ sso.init("okta", {client_id: "..."})
 
 ### 5.10 ML (`nn`, `evo`, `rl`)
 ```ish
-net = nn.create("policy", [8, 16, 4])
-output = nn.forward(net, [0.1, 0.2, ...])
+model = nn.create("policy", [8, 16, 4])
+output = nn.forward(model, [0.1, 0.2, ...])
 pop = evo.population(100, "nn", {layers: [4, 8, 2]})
-agent = rl.agent("q-learner", 16, 4, {epsilon: 0.1})
+learner = rl.agent("q-learner", 16, 4, {epsilon: 0.1})
 ```
 
 ### 5.11 All Module Names
-`file`, `sys`, `proc`, `fs`, `net`, `http`, `gui`, `web`, `crypto`, `db`, `svc`, `cron`, `archive`, `user`, `perm`, `pkg`, `hw`, `clip`, `input`, `ai`, `agent`, `math`, `str`, `arr`, `json`, `mcp`, `shell`, `platform`, `a2ui`, `a2a`, `nanda`, `rbac`, `audit`, `sso`, `cluster`, `nn`, `evo`, `rl`
+These 108 names are bound to the modules, so none of them can be a variable name: `net = 1` or `code = file.read("x")` fails with E_BAD_STATE ("is the name of a built-in module and cannot be used as a variable name"). Pick another name (`model`, `src`, `owner`).
+
+`a2a`, `a2ui`, `age`, `agent`, `ai`, `ansible`, `archive`, `arr`, `asdf`, `audit`, `buildah`, `bun`, `cargo`, `clip`, `cloud`, `cluster`, `cmake`, `code`, `cron`, `crypto`, `db`, `deno`, `devenv`, `diag`, `direnv`, `docker`, `docs`, `evo`, `file`, `fs`, `gdb`, `gh`, `git`, `glab`, `go`, `gpg`, `gui`, `helm`, `http`, `hw`, `input`, `iperf3`, `jq`, `json`, `just`, `k8s`, `kubectl`, `make`, `marketplace`, `math`, `mcp`, `mise`, `monitor`, `nanda`, `nc`, `net`, `netcat`, `ninja`, `nmap`, `nn`, `node`, `npm`, `objdump`, `openssl`, `perm`, `pipx`, `pkg`, `platform`, `pnpm`, `podman`, `poetry`, `pre_commit`, `proc`, `project`, `rbac`, `readelf`, `refactor`, `repl`, `rg`, `rl`, `rsync`, `ruff`, `rustup`, `scp`, `screen`, `search`, `session`, `shell`, `skopeo`, `ssh`, `sso`, `str`, `svc`, `sys`, `taskfile`, `telemetry`, `terraform`, `test`, `tmux`, `trivy`, `user`, `uv`, `valgrind`, `web`, `workspace`, `yarn`, `yq`, `zoxide`
 
 ---
 
