@@ -13097,7 +13097,7 @@ fn bi_from_yaml(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                     "from_yaml",
                     message,
                     &format!(
-                        "the document uses {construct}, which is outside IronShell's YAML subset; convert it to JSON and use from_json, or rewrite it without that construct"
+                        "the document uses {construct}, which is outside IronShell's YAML subset; rewrite it without that construct (block scalars, anchors, aliases and `<<` merge keys are supported)"
                     ),
                 ),
                 None => {
@@ -13146,7 +13146,7 @@ fn bi_from_yaml_all(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             let message = format!("{B}: {e}");
             let hint = match yaml_unsupported_construct(&message) {
                 Some(construct) => format!(
-                    "a document uses {construct}, which is outside IronShell's YAML subset; convert it to JSON and use from_json, or rewrite it without that construct"
+                    "a document uses {construct}, which is outside IronShell's YAML subset; rewrite it without that construct (block scalars, anchors, aliases and `<<` merge keys are supported)"
                 ),
                 None => "each document is a mapping (`key: value` lines) or a sequence (`- item` lines), indented with spaces; the message names the line of the whole text it could not read".to_string(),
             };
@@ -36579,11 +36579,12 @@ fn bi_open(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
                         .message
                         .strip_prefix("from_yaml: ")
                         .unwrap_or(&se.message);
-                    return crate::safety::value_not_representable(
-                        "open",
-                        format!("open: {path}: {detail}"),
-                        &se.hint,
-                    );
+                    let message = format!("open: {path}: {detail}");
+                    return if se.code == crate::safety::ErrorCode::BudgetExceeded {
+                        crate::safety::budget_exceeded("open", message, &se.hint)
+                    } else {
+                        crate::safety::value_not_representable("open", message, &se.hint)
+                    };
                 }
                 // The YAML parser's messages already start with `line N:`.
                 unparsed_data(

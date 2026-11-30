@@ -1158,26 +1158,26 @@ mcp.servers()
 
 # Connect to external MCP server (e.g., SiliconMonitor for hardware metrics)
 # Start server first: silicon-monitor --mcp --port 3006
-monitor = mcp.connect("http://localhost:3006")
-print(monitor.available)                 # => true
-print(monitor.tools)                     # => ["cpu_usage", "memory_info", ...]
+mon = mcp.connect("http://localhost:3006")
+print(mon.available)                     # => true
+print(mon.tools)                         # => ["cpu_usage", "memory_info", ...]
 
 # Create agent with external tool access
 # The second argument is the tool list, not a model. Pick the model with
 # IRONSHELL_AGENT_MODEL_URI; a model string here would be read as a tool name.
 agent(
     "Monitor system health and alert on high CPU usage",
-    monitor.tools,                       # Give agent access to metrics
+    mon.tools,                           # Give agent access to metrics
     5                                    # Max reasoning steps
 )
 
 # Connect multiple MCP servers
 fs_server = mcp.connect("http://localhost:3001")      # Filesystem
 git_server = mcp.connect("http://localhost:3002")     # Git operations
-monitor = mcp.connect("http://localhost:3006")        # Hardware metrics
+mon = mcp.connect("http://localhost:3006")            # Hardware metrics
 
 # Combine tools for powerful agents
-all_tools = fs_server.tools + git_server.tools + monitor.tools
+all_tools = fs_server.tools + git_server.tools + mon.tools
 agent(
     "Analyze codebase performance impact on system resources",
     all_tools,
@@ -1185,7 +1185,7 @@ agent(
 )
 
 # Agent with MCP endpoint
-agent.with_mcp("Check system health", monitor.tools, "http://localhost:3006")
+agent.with_mcp("Check system health", mon.tools, "http://localhost:3006")
 ```
 
 ### Environment Variables
@@ -1265,8 +1265,8 @@ sso.auth(callback_data)   # refused with E_UNIMPLEMENTED: the callback is not ve
 
 ```ish
 # Neural networks
-net = nn.create("policy", [8, 16, 4])
-output = nn.forward(net, [0.1, 0.2, ...])
+model = nn.create("policy", [8, 16, 4])
+output = nn.forward(model, [0.1, 0.2, ...])
 
 # Evolution
 pop = evo.population(100, "nn", {layers: [4, 8, 2]})
@@ -1274,9 +1274,9 @@ pop = evo.evolve(pop, fitness_fn, 50)
 best = evo.best(pop)
 
 # Reinforcement learning
-agent = rl.agent("q-learner", 16, 4, {epsilon: 0.1})
-action = rl.action(agent, state)
-agent = rl.update(agent, state, action, reward, next_state)
+learner = rl.agent("q-learner", 16, 4, {epsilon: 0.1})
+action = rl.action(learner, state)
+learner = rl.update(learner, state, action, reward, next_state)
 ```
 
 ---

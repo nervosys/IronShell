@@ -28,11 +28,16 @@
 //!   `\xhh`, `\uhhhh` and `\Uhhhhhhhh`
 //! - `#` comments, blank lines, leading `---` and trailing `...`
 //! - Flow collections that are valid JSON (`[1, 2]`, `{"a": 1}`)
+//! - Block scalars, literal (`|`) and folded (`>`), with the chomping
+//!   indicators (`-`, `+`) and an explicit indentation indicator, as a mapping
+//!   value or a sequence item
+//! - Anchors (`&a`) and aliases (`*a`), and merge keys (`<<: *a`,
+//!   `<<: [*a, *b]`). The nodes the aliases of one document expand to are
+//!   capped at [`MAX_ALIAS_NODES`], so a billion-laughs document is refused.
 //!
 //! Rejected with a clear error (rather than mis-parsed):
-//! - Anchors and aliases (`&anchor`, `*alias`), merge keys (`<<`)
-//! - Block scalars (`|`, `>`)
 //! - Explicit tags (`!!str`, `!Custom`)
+//! - An anchor or alias on a mapping key
 //! - Multiple documents in one string
 //!
 //! # Example
@@ -52,7 +57,276 @@
 
 use crate::value::Value;
 use anyhow::{anyhow, Result};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+
+/// The most nodes (scalars, sequence items and mapping values) the aliases of one
+/// document may expand to: 1,000,000. Each use of an alias is charged the size
+/// of the node it names, so nested aliases that multiply at every level
+/// (a billion-laughs document) stop at E_BUDGET_EXCEEDED, not in memory.
+pub const MAX_ALIAS_NODES: usize = 1_000_000;
+
+/// The key a pending `<<` merge is kept under until its mapping is complete.
+const MERGE_KEY: &str = "\u{1}<<";
+
+#[derive(Default)]
+struct Anchors {
+    defined: HashMap<String, (Value, usize)>,
+    expanded: usize,
+}
+
+thread_local! {
+    static ANCHORS: RefCell<Anchors> = RefCell::new(Anchors::default());
+}
+
+/// How many nodes `v` holds, itself included.
+fn node_count(v: &Value) -> usize {
+    match v {
+        Value::Array(a) => 1 + a.iter().map(node_count).sum::<usize>(),
+        Value::Record(r) => 1 + r.values().map(node_count).sum::<usize>(),
+        _ => 1,
+    }
+}
+
+/// Remember `value` under the anchor `name` (a later anchor of the same name
+/// replaces it, as in YAML).
+fn define_anchor(name: &str, value: &Value) {
+    let n = node_count(value);
+    ANCHORS.with(|a| {
+        a.borrow_mut()
+            .defined
+            .insert(name.to_string(), (value.clone(), n));
+    });
+}
+
+/// The value of the alias `*name`, charged against [`MAX_ALIAS_NODES`].
+fn resolve_alias(name: &str, number: usize) -> Result<Value> {
+    ANCHORS.with(|a| {
+        let mut a = a.borrow_mut();
+        let Some((v, n)) = a.defined.get(name).cloned() else {
+            return Err(anyhow!(
+                "line {number}: the alias *{name} names no anchor (&{name}) earlier in the document"
+            ));
+        };
+        a.expanded = a.expanded.saturating_add(n);
+        if a.expanded > MAX_ALIAS_NODES {
+            return Err(crate::safety::budget_exceeded(
+                "from_yaml",
+                format!(
+                    "line {number}: the aliases expand to more than {MAX_ALIAS_NODES} nodes (aliases that contain aliases)"
+                ),
+                "write the repeated part out, or split the document; a document that expands to this many nodes is not read",
+            ));
+        }
+        Ok(v)
+    })
+}
+
+/// The length of a leading `&name` and the spaces after it; 0 when `s` has none.
+fn anchor_len(s: &str) -> usize {
+    if !s.starts_with('&') {
+        return 0;
+    }
+    let end = s.find([' ', '\t']).unwrap_or(s.len());
+    let rest = &s[end..];
+    end + rest.len() - rest.trim_start().len()
+}
+
+/// Split a leading anchor from a value: the anchor's name and the rest.
+fn split_anchor(v: &str, number: usize) -> Result<(Option<String>, &str)> {
+    let v = v.trim();
+    if let Some(body) = v.strip_prefix('&') {
+        let name = body.split([' ', '\t']).next().unwrap_or("");
+        if name.is_empty() || name.contains([',', '[', ']', '{', '}']) {
+            return Err(anyhow!("line {number}: an anchor (&) needs a name"));
+        }
+        let rest = body[name.len()..].trim();
+        if rest.starts_with('!') {
+            return Err(tag_error(number));
+        }
+        return Ok((Some(name.to_string()), rest));
+    }
+    if v.starts_with('!') {
+        return Err(tag_error(number));
+    }
+    Ok((None, v))
+}
+
+fn tag_error(number: usize) -> anyhow::Error {
+    anyhow!(
+        "line {number}: explicit tags (!!type) are not supported by IronShell's YAML subset; \
+         remove the tag, and the value is read as plain data"
+    )
+}
+
+/// The alias name when `v` is exactly `*name` (a ` #` comment may follow).
+fn alias_name(v: &str) -> Option<&str> {
+    let body = v.strip_prefix('*')?;
+    let name = body.split([' ', '\t']).next().unwrap_or("");
+    let rest = body[name.len()..].trim();
+    (!name.is_empty() && (rest.is_empty() || rest.starts_with('#'))).then_some(name)
+}
+
+/// Queue the merge sources a `<<` key names, to apply when its mapping is done.
+fn queue_merge(map: &mut BTreeMap<String, Value>, v: Value, number: usize) -> Result<()> {
+    let mut sources = match v {
+        Value::Record(_) => vec![v],
+        Value::Array(items) if items.iter().all(|i| matches!(i, Value::Record(_))) => items,
+        _ => {
+            return Err(anyhow!(
+                "line {number}: a merge key (<<) takes a mapping or a list of mappings"
+            ))
+        }
+    };
+    if let Some(Value::Array(old)) = map.remove(MERGE_KEY) {
+        sources.extend(old);
+    }
+    map.insert(MERGE_KEY.to_string(), Value::Array(sources));
+    Ok(())
+}
+
+/// Apply the queued merges: a key the mapping writes itself wins, then the
+/// earlier of the merged mappings.
+fn apply_merges(map: &mut BTreeMap<String, Value>) {
+    if let Some(Value::Array(sources)) = map.remove(MERGE_KEY) {
+        for src in sources {
+            if let Value::Record(r) = src {
+                for (k, v) in r {
+                    map.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
+}
+
+/// A block scalar header (`|`, `>-`, `|2+`, with an optional comment).
+struct BlockHeader {
+    folded: bool,
+    strip: bool,
+    keep: bool,
+    indent: Option<usize>,
+}
+
+/// Read a block scalar header from the start of `v`, after any anchor. `None`
+/// when `v` is not one; an error when it starts like one and is malformed.
+fn block_header(v: &str, number: usize) -> Result<Option<BlockHeader>> {
+    let v = &v[anchor_len(v)..];
+    let mut chars = v.chars();
+    let folded = match chars.next() {
+        Some('|') => false,
+        Some('>') => true,
+        _ => return Ok(None),
+    };
+    let mut h = BlockHeader {
+        folded,
+        strip: false,
+        keep: false,
+        indent: None,
+    };
+    let mut rest = chars.as_str();
+    while let Some(c) = rest.chars().next() {
+        match c {
+            '-' if !h.strip && !h.keep => h.strip = true,
+            '+' if !h.strip && !h.keep => h.keep = true,
+            '1'..='9' if h.indent.is_none() => h.indent = Some(c as usize - '0' as usize),
+            _ => break,
+        }
+        rest = &rest[1..];
+    }
+    let t = rest.trim_start();
+    if !t.is_empty() && !(t.starts_with('#') && rest.len() > t.len()) {
+        return Err(anyhow!(
+            "line {number}: a block scalar header ({}) may hold only a chomping indicator (-, +), an indentation digit 1-9 and a comment, found {:?}",
+            if folded { ">" } else { "|" },
+            rest.trim()
+        ));
+    }
+    Ok(Some(h))
+}
+
+/// Read the lines of a block scalar from `rows`, and give its text. `parent` is
+/// the indentation of the mapping or sequence that holds it (-1 for none).
+fn read_block_scalar(
+    h: &BlockHeader,
+    parent: i64,
+    rows: &mut std::iter::Enumerate<std::str::Lines<'_>>,
+) -> String {
+    let min_indent = (parent + 1).max(1) as usize;
+    let mut indent = h.indent.map(|m| parent.max(0) as usize + m);
+    let mut lines: Vec<String> = Vec::new(); // an empty string is a blank line
+    loop {
+        let mut peek = rows.clone();
+        let Some((_, l)) = peek.next() else { break };
+        let spaces = l.bytes().take_while(|b| *b == b' ').count();
+        let blank_text = l.trim().is_empty();
+        match indent {
+            None => {
+                if blank_text {
+                    lines.push(String::new());
+                    *rows = peek;
+                    continue;
+                }
+                if spaces < min_indent {
+                    break;
+                }
+                indent = Some(spaces);
+            }
+            Some(c) => {
+                if blank_text && l.len() <= c {
+                    lines.push(String::new());
+                    *rows = peek;
+                    continue;
+                }
+                if spaces < c {
+                    break;
+                }
+            }
+        }
+        let c = indent.unwrap_or(0);
+        lines.push(l.get(c..).unwrap_or("").to_string());
+        *rows = peek;
+    }
+    let trailing = lines.iter().rev().take_while(|l| l.is_empty()).count();
+    lines.truncate(lines.len() - trailing);
+    let mut out = String::new();
+    if h.folded {
+        let mut prev_normal: Option<bool> = None;
+        let mut blanks = 0usize;
+        for l in &lines {
+            if l.is_empty() {
+                blanks += 1;
+                continue;
+            }
+            let normal = !l.starts_with([' ', '\t']);
+            match prev_normal {
+                None => out.push_str(&"\n".repeat(blanks)),
+                Some(true) if normal => {
+                    if blanks == 0 {
+                        out.push(' ');
+                    } else {
+                        out.push_str(&"\n".repeat(blanks));
+                    }
+                }
+                Some(_) => out.push_str(&"\n".repeat(blanks + 1)),
+            }
+            out.push_str(l);
+            prev_normal = Some(normal);
+            blanks = 0;
+        }
+    } else {
+        out = lines.join("\n");
+    }
+    let has_content = !lines.is_empty();
+    if h.keep {
+        if has_content {
+            out.push('\n');
+        }
+        out.push_str(&"\n".repeat(trailing));
+    } else if has_content && !h.strip {
+        out.push('\n');
+    }
+    out
+}
 
 /// One significant line: its indentation depth and its content.
 #[derive(Debug, Clone)]
@@ -152,6 +426,13 @@ pub fn parse(src: &str) -> Result<Value> {
 /// [`parse`] for a document that starts `offset` lines into its stream: the line
 /// numbers in an error count from there.
 fn parse_at(src: &str, offset: usize) -> Result<Value> {
+    ANCHORS.with(|a| *a.borrow_mut() = Anchors::default());
+    let out = parse_document(src, offset);
+    ANCHORS.with(|a| *a.borrow_mut() = Anchors::default());
+    out
+}
+
+fn parse_document(src: &str, offset: usize) -> Result<Value> {
     let lines = significant_lines(src, offset)?;
     if lines.is_empty() {
         return Ok(Value::Null);
@@ -232,6 +513,14 @@ fn significant_lines(src: &str, offset: usize) -> Result<Vec<Line>> {
                 _ => break,
             }
         }
+        if let Some(line) = block_scalar_line(content, indent, number, &mut rows)? {
+            out.push(Line {
+                indent,
+                content: line,
+                number,
+            });
+            continue;
+        }
         let content = if flow_starts(content) {
             join_flow_lines(content, &mut rows, number)?
         } else {
@@ -244,6 +533,39 @@ fn significant_lines(src: &str, offset: usize) -> Result<Vec<Line>> {
         });
     }
     Ok(out)
+}
+
+/// A line whose value is a block scalar header (`key: |`, `- >-`, `k: &a |`),
+/// read with the lines under it: the same line with the value as a double-quoted
+/// scalar. `None` when the line holds no block scalar.
+fn block_scalar_line(
+    content: &str,
+    indent: usize,
+    number: usize,
+    rows: &mut std::iter::Enumerate<std::str::Lines<'_>>,
+) -> Result<Option<String>> {
+    // A leading `- ` belongs to the line; what follows is the entry.
+    let dash = if content.starts_with("- ") {
+        content.len() - content[1..].trim_start().len()
+    } else {
+        0
+    };
+    let inner = &content[dash..];
+    let (value, parent) = match split_key(inner) {
+        Some((_, v)) => (v, (indent + dash) as i64),
+        None => (inner.to_string(), if dash > 0 { indent as i64 } else { -1 }),
+    };
+    let Some(header) = block_header(&value, number)? else {
+        return Ok(None);
+    };
+    let text = read_block_scalar(&header, parent, rows);
+    let al = anchor_len(&value);
+    let head = &content[..content.len() - value.len()];
+    Ok(Some(format!(
+        "{head}{}\"{}\"",
+        &value[..al],
+        escape_double(&text)
+    )))
 }
 
 /// Whether the value on this line (the whole line, or what follows `key:`)
@@ -261,13 +583,15 @@ fn flow_offset(content: &str) -> Option<usize> {
         start += content[start..].len() - content[start..].trim_start().len();
     }
     let rest = &content[start..];
-    if rest.starts_with(['{', '[']) {
-        return Some(start);
+    let skip = anchor_len(rest);
+    if rest[skip..].starts_with(['{', '[']) {
+        return Some(start + skip);
     }
     let (_, value) = split_key(rest)?;
-    value
+    let skip = anchor_len(&value);
+    value[skip..]
         .starts_with(['{', '['])
-        .then(|| content.len() - value.len())
+        .then(|| content.len() - value.len() + skip)
 }
 
 /// Bracket and quote state while reading a flow collection, which may run over
@@ -358,7 +682,7 @@ fn join_flow_lines(
     Ok(joined.trim_end().to_string())
 }
 
-/// Reject YAML features this parser does not implement, by name.
+/// Reject YAML features this parser does not implement, by name: explicit tags.
 fn reject_unsupported(line: &str, number: usize) -> Result<()> {
     // Look at the value side of `key:` when there is one, else the whole line.
     let value_part: String = match split_key(line) {
@@ -366,27 +690,9 @@ fn reject_unsupported(line: &str, number: usize) -> Result<()> {
         None => line.trim_start_matches("- ").trim().to_string(),
     };
     let value_part = value_part.as_str();
-
-    let unsupported = [
-        ("&", "anchors (&name)"),
-        ("*", "aliases (*name)"),
-        ("!", "explicit tags (!!type)"),
-        ("|", "block scalars (|)"),
-        (">", "folded block scalars (>)"),
-    ];
-    for (marker, name) in unsupported {
-        if value_part.starts_with(marker) {
-            return Err(anyhow!(
-                "line {number}: {name} are not supported by IronShell's YAML \
-                 subset. Convert the document to JSON, or simplify it."
-            ));
-        }
-    }
-    if line.starts_with("<<") {
-        return Err(anyhow!(
-            "line {number}: merge keys (<<) are not supported by IronShell's \
-             YAML subset."
-        ));
+    let after_anchor = &value_part[anchor_len(value_part)..];
+    if value_part.starts_with('!') || after_anchor.starts_with('!') {
+        return Err(tag_error(number));
     }
     Ok(())
 }
@@ -425,15 +731,29 @@ fn parse_sequence(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Valu
         if !(line.content.starts_with("- ") || line.content == "-") {
             break;
         }
-        let rest = line.content[1..].trim().to_string();
+        let after_dash = line.content[1..].trim().to_string();
         *pos += 1;
+        let (anchor, rest_value) = split_anchor(&after_dash, line.number)?;
+        let rest = rest_value.to_string();
 
         if rest.is_empty() || rest.starts_with('#') {
             // `-` alone: the item is the nested block beneath it.
-            items.push(parse_nested(lines, pos, indent)?);
+            let item = parse_nested(lines, pos, indent)?;
+            if let Some(a) = &anchor {
+                define_anchor(a, &item);
+            }
+            items.push(item);
+        } else if let Some(name) = alias_name(&rest) {
+            items.push(resolve_alias(name, line.number)?);
         } else if let Some((key, value)) =
             split_key(&rest).filter(|_| !rest.starts_with(['{', '[']))
         {
+            if anchor.is_some() {
+                return Err(anyhow!(
+                    "line {}: an anchor on a mapping key (`- &a key: value`) is not supported; put the anchor on its own line after the dash",
+                    line.number
+                ));
+            }
             // `- key: value` — a mapping that starts on the dash line. Its
             // logical indent is where the key text begins.
             let inner_indent = indent + (line.content.len() - rest.len());
@@ -448,9 +768,14 @@ fn parse_sequence(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Valu
                 *pos += 1;
                 insert_entry(&mut map, k, v, lines, pos, inner_indent, n)?;
             }
+            apply_merges(&mut map);
             items.push(Value::Record(map));
         } else {
-            items.push(parse_scalar(&rest, line.number)?);
+            let item = parse_scalar(&rest, line.number)?;
+            if let Some(a) = &anchor {
+                define_anchor(a, &item);
+            }
+            items.push(item);
         }
     }
     Ok(Value::Array(items))
@@ -470,6 +795,7 @@ fn parse_mapping(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Value
         *pos += 1;
         insert_entry(&mut map, key, value, lines, pos, indent, line.number)?;
     }
+    apply_merges(&mut map);
     Ok(Value::Record(map))
 }
 
@@ -484,7 +810,10 @@ fn insert_entry(
     indent: usize,
     number: usize,
 ) -> Result<()> {
+    let is_merge = key.trim() == "<<";
     let key = key_name(&key, number)?;
+    let (anchor, value) = split_anchor(&value, number)?;
+    let value = value.to_string();
     let parsed = if value.trim().is_empty() || value.trim().starts_with('#') {
         // A block sequence may sit at the key's own indentation (`a:\n- 1`),
         // as PyYAML writes it.
@@ -496,9 +825,17 @@ fn insert_entry(
         } else {
             parse_nested(lines, pos, indent)?
         }
+    } else if let Some(name) = alias_name(value.trim()) {
+        resolve_alias(name, number)?
     } else {
         parse_scalar(value.trim(), number)?
     };
+    if let Some(a) = &anchor {
+        define_anchor(a, &parsed);
+    }
+    if is_merge {
+        return queue_merge(map, parsed, number);
+    }
     if map.insert(key.clone(), parsed).is_some() {
         // Duplicate keys are a YAML error, and silently keeping the last one
         // is precisely the sort of quiet data loss this module exists to stop.
@@ -564,6 +901,11 @@ fn byte_index(s: &str, n: usize) -> usize {
 /// decodes its escapes the same way a double-quoted value does.
 fn key_name(raw: &str, number: usize) -> Result<String> {
     let t = raw.trim();
+    if t.starts_with(['&', '*']) {
+        return Err(anyhow!(
+            "line {number}: an anchor or alias on a mapping key ({t:?}) is not supported by IronShell's YAML subset; use it on the value"
+        ));
+    }
     if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
         unescape_double(&t[1..t.len() - 1], number)
     } else if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
@@ -683,6 +1025,19 @@ fn parse_scalar(raw: &str, number: usize) -> Result<Value> {
         };
     }
 
+    // `&`, `*`, `!`, `|` and `>` cannot start a plain scalar. Where an anchor, alias
+    // or block scalar is read they are taken before this point, so one that gets
+    // here sits somewhere this parser does not read it.
+    if s.starts_with(['&', '*', '|', '>']) {
+        return Err(anyhow!(
+            "line {number}: {s:?} starts with an anchor, alias or block scalar indicator where this YAML subset does not read one; \
+             anchors and aliases go on a mapping value or a sequence item, a block scalar on `key: |` or `- |`"
+        ));
+    }
+    if s.starts_with('!') {
+        return Err(tag_error(number));
+    }
+
     // A plain scalar cannot start a sequence entry (`a: - b`).
     if s.starts_with("- ") {
         return Err(anyhow!(
@@ -747,6 +1102,27 @@ fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<
         ));
     }
     flow_skip_ws(c, i);
+    if matches!(c.get(*i), Some('&') | Some('*')) {
+        let marker = c[*i];
+        let start = *i + 1;
+        let mut j = start;
+        while j < c.len() && !c[j].is_whitespace() && !matches!(c[j], ',' | ']' | '}') {
+            j += 1;
+        }
+        let name: String = c[start..j].iter().collect();
+        if name.is_empty() {
+            return Err(anyhow!(
+                "line {number}: an anchor or alias (&, *) needs a name"
+            ));
+        }
+        *i = j;
+        if marker == '*' {
+            return resolve_alias(&name, number);
+        }
+        let v = flow_value(c, i, number, depth + 1)?;
+        define_anchor(&name, &v);
+        return Ok(v);
+    }
     match c.get(*i) {
         Some('[') => {
             *i += 1;
@@ -778,11 +1154,13 @@ fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<
                 match c.get(*i) {
                     Some('}') => {
                         *i += 1;
+                        apply_merges(&mut map);
                         return Ok(Value::Record(map));
                     }
                     None => return Err(anyhow::Error::new(FlowSyntax)),
                     _ => {}
                 }
+                let plain_key = !matches!(c.get(*i), Some('"') | Some('\''));
                 let key = match c.get(*i) {
                     Some('"') | Some('\'') => match flow_quoted(c, i, number)? {
                         Value::Str(k) => k,
@@ -800,7 +1178,9 @@ fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<
                     Some(',') | Some('}') => Value::Null,
                     _ => flow_value(c, i, number, depth + 1)?,
                 };
-                if map.insert(key.clone(), value).is_some() {
+                if plain_key && key == "<<" {
+                    queue_merge(&mut map, value, number)?;
+                } else if map.insert(key.clone(), value).is_some() {
                     return Err(anyhow!("line {number}: duplicate key {key:?}"));
                 }
                 flow_skip_ws(c, i);
@@ -818,10 +1198,13 @@ fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<
             if text.is_empty() {
                 return Err(anyhow::Error::new(FlowSyntax));
             }
-            if text.starts_with(['&', '*', '!', '|', '>']) {
+            if text.starts_with('!') {
+                return Err(tag_error(number));
+            }
+            if text.starts_with(['|', '>']) {
                 return Err(anyhow!(
-                    "line {number}: anchors, aliases, tags and block scalars are not \
-                     supported by IronShell's YAML subset. Convert the document to JSON, or simplify it."
+                    "line {number}: a block scalar (| or >) cannot sit inside a flow collection; \
+                     write the text as a quoted scalar there"
                 ));
             }
             if split_key(text).is_some() {
@@ -1443,12 +1826,12 @@ mod tests {
     #[test]
     fn rejects_unsupported_constructs_by_name() {
         for (src, expect) in [
-            ("a: &anchor 1\n", "anchors"),
-            ("a: *alias\n", "aliases"),
+            ("a: *alias\n", "names no anchor"),
             ("a: !!str 1\n", "tags"),
-            ("a: |\n  block\n", "block scalars"),
-            ("a: >\n  folded\n", "folded"),
-            ("<<: base\n", "merge keys"),
+            ("&k a: 1\n", "mapping key"),
+            ("a: |x\n  t\n", "block scalar header"),
+            ("<<: base\n", "merge key"),
+            ("a: [|]\n", "flow collection"),
             ("a: 1\n---\nb: 2\n", "multiple YAML documents"),
         ] {
             let err = parse(src).unwrap_err().to_string();
@@ -1457,6 +1840,62 @@ mod tests {
                 "parsing {src:?} should name {expect:?}, said: {err}"
             );
         }
+    }
+
+    fn text(s: &str) -> Value {
+        Value::Str(s.to_string())
+    }
+
+    #[test]
+    fn block_scalars_follow_the_chomping_and_folding_rules() {
+        let get = |src: &str| match parse(src).unwrap() {
+            Value::Record(r) => r["k"].clone(),
+            other => panic!("not a record: {other:?}"),
+        };
+        assert_eq!(get("k: |\n  a\n  b\n"), text("a\nb\n"));
+        assert_eq!(get("k: |-\n  a\n  b\n"), text("a\nb"));
+        assert_eq!(get("k: |+\n  a\n\n\nz: 1\n"), text("a\n\n\n"));
+        assert_eq!(get("k: >\n  a\n  b\n\n  c\n"), text("a b\nc\n"));
+        assert_eq!(get("k: >-\n  a\n   b\n  c\n"), text("a\n b\nc"));
+        assert_eq!(get("k: |2\n    a\n  b\n"), text("  a\nb\n"));
+        assert_eq!(get("k: | # note\n  a: b # kept\n"), text("a: b # kept\n"));
+        let seq = parse("- |\n  one\n- >\n  two\n  three\n- k: |\n    deep\n").unwrap();
+        let Value::Array(items) = seq else { panic!() };
+        assert_eq!(items[0], text("one\n"));
+        assert_eq!(items[1], text("two three\n"));
+    }
+
+    #[test]
+    fn anchors_aliases_and_merge_keys() {
+        let v = parse("base: &b {a: 1, b: 2}\nd:\n  <<: *b\n  b: 3\nl: [*b, &c x, *c]\n").unwrap();
+        let Value::Record(r) = v else { panic!() };
+        let Value::Record(d) = &r["d"] else { panic!() };
+        assert_eq!(d["a"], Value::Int(1));
+        assert_eq!(d["b"], Value::Int(3));
+        let Value::Array(l) = &r["l"] else { panic!() };
+        assert_eq!(l[2], text("x"));
+        // The earlier mapping of a merge list wins, an explicit key wins over both.
+        let v = parse("x: &x {a: 1}\ny: &y {a: 2, b: 2}\nz:\n  <<: [*x, *y]\n").unwrap();
+        let Value::Record(r) = v else { panic!() };
+        let Value::Record(z) = &r["z"] else { panic!() };
+        assert_eq!(
+            (z["a"].clone(), z["b"].clone()),
+            (Value::Int(1), Value::Int(2))
+        );
+    }
+
+    #[test]
+    fn alias_expansion_is_capped() {
+        let mut src = String::from("a: &a [x, x, x, x, x, x, x, x, x]\n");
+        let mut prev = 'a';
+        for c in 'b'..='i' {
+            let items = vec![format!("*{prev}"); 9].join(", ");
+            src.push_str(&format!("{c}: &{c} [{items}]\n"));
+            prev = c;
+        }
+        let err = parse(&src).unwrap_err();
+        let se = err.downcast_ref::<crate::safety::SafetyError>().unwrap();
+        assert_eq!(se.code, crate::safety::ErrorCode::BudgetExceeded);
     }
 
     #[test]
