@@ -240,8 +240,9 @@ fn item10_tilde_slash_is_uniform_and_expands_in_assignments() {
     let want = if cfg!(windows) { "C:/h/u" } else { home };
     let (_, out, err) = ish_b("echo ~/x", Some(home));
     assert_eq!(out, format!("{want}/x\n"), "{err}");
+    // Every `~` is `$HOME`, which on Windows is written with `/` (round 67).
     let (_, out, err) = ish_b("x=a:~/q:~; echo $x", Some(home));
-    assert_eq!(out, format!("a:{want}/q:{home}\n"), "{err}");
+    assert_eq!(out, format!("a:{want}/q:{want}\n"), "{err}");
 }
 
 // ---- item 11: documentation ----
