@@ -62,14 +62,62 @@ pub(crate) fn project_dir(builtin: &str, value: Option<&Value>) -> Result<PathBu
     if !crate::safety::within_workspace(&path.to_string_lossy()) {
         return Err(crate::safety::outside_workspace(builtin, raw));
     }
-    if !path.is_dir() || !path.join("Cargo.toml").is_file() {
-        return Err(crate::safety::not_found(
+    if !path.is_dir() {
+        return Err(crate::safety::not_found_with(
             builtin,
-            "project (a directory holding Cargo.toml)",
-            raw,
+            format!("{builtin}: no directory named '{raw}'"),
+            "name a project directory inside the workspace; ls(\".\") lists them",
         ));
     }
+    if !path.join("Cargo.toml").is_file() {
+        return Err(not_a_cargo_project(builtin, raw, &path));
+    }
     Ok(path)
+}
+
+/// The directory exists but holds no `Cargo.toml`: say what it does hold and
+/// how to run its tests, since these builtins run cargo only.
+fn not_a_cargo_project(builtin: &str, raw: &str, path: &Path) -> anyhow::Error {
+    let has = |f: &str| path.join(f).is_file();
+    let (kind, instead) = if has("pyproject.toml")
+        || has("pytest.ini")
+        || has("setup.py")
+        || has("setup.cfg")
+        || has("requirements.txt")
+    {
+        (
+            "a Python project",
+            format!("run its tests with pytest_run(), or ish -b -c 'cd {raw} && python -m pytest'"),
+        )
+    } else if has("package.json") {
+        (
+            "a Node project (package.json)",
+            format!(
+                "run its tests with npm.run(\"test\", {{cwd: \"{raw}\"}}), or ish -b -c 'cd {raw} && npm test'"
+            ),
+        )
+    } else if has("go.mod") {
+        (
+            "a Go project (go.mod)",
+            format!("run its tests with go.test(), or ish -b -c 'cd {raw} && go test ./...'"),
+        )
+    } else {
+        (
+            "not a Cargo project",
+            "name a directory that holds a Cargo.toml".to_string(),
+        )
+    };
+    crate::safety::not_found_with(
+        builtin,
+        format!("{builtin}: '{raw}' holds no Cargo.toml (it is {kind}); {builtin} runs cargo only"),
+        &instead,
+    )
+}
+
+/// Refuse a cargo-only test builtin whose directory is no Cargo project,
+/// before the approval gate asks for a token that could never be used.
+pub(crate) fn preflight(builtin: &str, value: Option<&Value>) -> Result<()> {
+    project_dir(builtin, value).map(|_| ())
 }
 
 /// A path argument that must lie inside the workspace, returned absolute.

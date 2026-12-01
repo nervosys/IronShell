@@ -197,7 +197,7 @@ fn budget_pages_arrays_and_tables_without_changing_rendering_or_input() {
         assert_eq!(fields(&result)["total"], Value::Int(3));
         assert_eq!(fields(&result)["elided"], Value::Int(0));
         assert_eq!(fields(&result)["next_cursor"], Value::Null);
-        assert_eq!(fields(&result)["truncated"], Value::Bool(true));
+        assert_eq!(fields(&result)["truncated"], Value::Bool(false));
     }
     assert_eq!(
         fields(&budget_value(&array, 1000, 0))["shown"],

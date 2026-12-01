@@ -166,6 +166,79 @@ fn get_in<'a>(doc: &'a Value, keys: &[String]) -> Option<&'a Value> {
     Some(cur)
 }
 
+/// Why a key path that `edit` called `NotFound` is not editable: it runs
+/// through a list (list items are not addressable), or it is probably a typo
+/// of existing key paths, or nothing more is known.
+#[derive(Debug, PartialEq)]
+pub enum Missing {
+    /// The path enters the list at this key path.
+    List(String),
+    /// Nearest existing key paths.
+    Typo(Vec<String>),
+    Plain,
+}
+
+/// Split `name[3]` segments into `name`, `3` (for diagnosis only).
+fn expand_indices(keys: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for k in keys {
+        if let Some(open) = k.find('[') {
+            if k.ends_with(']') && open > 0 {
+                out.push(k[..open].to_string());
+                for part in k[open + 1..k.len() - 1].split("][") {
+                    out.push(part.to_string());
+                }
+                continue;
+            }
+        }
+        out.push(k.clone());
+    }
+    out
+}
+
+fn leaf_paths(v: &Value, prefix: &str, out: &mut Vec<String>) {
+    if let Value::Record(r) = v {
+        for (k, child) in r {
+            let p = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            out.push(p.clone());
+            leaf_paths(child, &p, out);
+        }
+    }
+}
+
+/// Explain a `NotFound`: read the document and say whether the path goes
+/// through a list, or which existing key paths it nearly spells.
+pub fn explain_missing(text: &str, format: Format, keys: &[String]) -> Missing {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let Ok(doc) = parse(text, format) else {
+        return Missing::Plain;
+    };
+    let walk = expand_indices(keys);
+    let mut cur = &doc;
+    for (i, k) in walk.iter().enumerate() {
+        match cur {
+            Value::Record(r) => match r.get(k) {
+                Some(next) => cur = next,
+                None => break,
+            },
+            Value::Array(_) => return Missing::List(walk[..i].join(".")),
+            _ => break,
+        }
+    }
+    let mut paths = Vec::new();
+    leaf_paths(&doc, "", &mut paths);
+    let near = crate::builtins::nearest_names(&keys.join("."), paths.iter().map(String::as_str));
+    if near.is_empty() {
+        Missing::Plain
+    } else {
+        Missing::Typo(near)
+    }
+}
+
 /// Parse a document of `format` as a Value.
 fn parse(text: &str, format: Format) -> Result<Value, String> {
     match format {

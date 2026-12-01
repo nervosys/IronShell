@@ -88,3 +88,21 @@ GET /api/v1/schema/ollama     - Ollama local format
 GET /api/v1/schema/lmstudio   - LM Studio local format
 GET /api/v1/schema            - Full JSON Schema ontology
 ```
+
+## Run IronShell as an Agent (CLI)
+
+Start every agent session with `--agent` (compact typed output, secrets redacted, risky calls gated) and a workspace folder that jails file access:
+
+```bash
+ish --agent --workspace . --timeout 60 -c 'ls("src") | where(.size > 1024) | map(.name)'
+ish --agent --workspace . script.ish        # a script file; a shell script runs with `ish -b`
+ish --agent --budget 400 -c 'cat("app.log") | lines'   # cap the output at ~400 tokens
+```
+
+- Syntax: `x = 42`; `fn(x) => x * 2`; pipelines `a | where(.n > 5) | map(.name)`; record `{k: v}`; `${x}` interpolation; no `for`/`while` (use map/where/reduce/each). Read a config with `open("Cargo.toml").package.version`.
+- Output: a Record prints `{k=v}`, an Array of Records a TSV table; a large result becomes an `@handle` (narrow it with `handle("h1") | where(...) | take(5)`).
+- Paging: with `--budget N` a long Array prints a page and `@page ... next_cursor=K`; end the same expression with `| budget(N, K)` for the next page. The last page has `next_cursor=null` and `truncated=false`.
+- Approval: a call that runs a program, deletes, or uses the network fails with `E_NEEDS_APPROVAL` (exit 75) and an `apv_...` token. Only the operator approves it, by putting the token in `IRONSHELL_APPROVE` (comma-separated); it grants that exact action on that exact target. `E_POLICY_DENY` (77) is never lifted by a token.
+- Edit safely: `file.replace(path, old, new)`, `file_patch` (several patches, all or nothing), `config_edit("Cargo.toml", "package.version", "1.2.0")` (one TOML/YAML/JSON scalar, comments and order kept; list items such as `deps[0]` are refused with E_BAD_STATE). Every write is journaled: `journal().steps`, `undo(n)`.
+- Run tests: Rust `test_run("dir")` (Cargo projects only); Python `pytest_run()` or `ish -b -c 'python -m pytest'`; Node `npm.run("test", {cwd: "web"})` (without `cwd` npm runs in the shell's current directory).
+- Discover: `ish --help`, `ish agent schema`, `ontology_describe("Testing")`, `help("name")`. The full agent guide is AGENTS.md.
