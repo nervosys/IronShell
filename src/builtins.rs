@@ -28858,23 +28858,54 @@ fn redact_array(items: &[Value]) -> Value {
 
 /// The names that, in a record, say which environment variable or setting the
 /// `value` field belongs to: `{name: "DB_PASSWORD", value: "..."}`, as Kubernetes,
-/// ECS and GitHub list them.
-const PAIR_NAME_FIELDS: &[&str] = &["name", "key", "variable", "var", "env"];
-/// The fields that hold the value of a name/value pair.
-const PAIR_VALUE_FIELDS: &[&str] = &["value", "val", "secret", "data"];
+/// ECS and GitHub list them. Round 77: also `path` and `field`, which name the
+/// setting a change record is about: `diff_values` rows are
+/// `{path: "db.password", old, new}` and `config_edit` answers
+/// `{key: "api_token", old, new}`.
+const PAIR_NAME_FIELDS: &[&str] = &["name", "key", "variable", "var", "env", "path", "field"];
+/// The fields that hold the value of a name/value pair, or the values before
+/// and after a change of one (round 77: `old`, `new`, `before`, `after`,
+/// `old_value`, `new_value`).
+const PAIR_VALUE_FIELDS: &[&str] = &[
+    "value",
+    "val",
+    "secret",
+    "data",
+    "old",
+    "new",
+    "before",
+    "after",
+    "old_value",
+    "new_value",
+];
 
 /// The name of a name/value pair record, when it is a secret name.
 fn pair_secret_name(m: &std::collections::BTreeMap<String, Value>) -> Option<&str> {
     m.iter().find_map(|(k, v)| match v {
-        Value::Str(s)
-            if PAIR_NAME_FIELDS.contains(&k.to_ascii_lowercase().as_str())
-                && crate::safety::is_secret_name(s)
-                && crate::safety::secret_name_hides_number(s) =>
-        {
-            Some(s.as_str())
+        Value::Str(s) if PAIR_NAME_FIELDS.contains(&k.to_ascii_lowercase().as_str()) => {
+            // A `path` or `field` names a setting by its place (`db.password`,
+            // `items[2].token`, `spec/env/API_KEY`): its last segment is the
+            // name. A file path (`src/token.rs`) ends in an extension, which
+            // is no secret name, so a change record about a file is left.
+            let name = if matches!(k.to_ascii_lowercase().as_str(), "path" | "field") {
+                pair_path_leaf(s)
+            } else {
+                s.as_str()
+            };
+            (crate::safety::is_secret_name(name) && crate::safety::secret_name_hides_number(name))
+                .then_some(name)
         }
         _ => None,
     })
+}
+
+/// The last segment of a dotted, indexed or `/`-separated setting path:
+/// `db.password` is `password`, `items[2].token` is `token`, `a/b/API_KEY` is
+/// `API_KEY`.
+fn pair_path_leaf(s: &str) -> &str {
+    s.rsplit(['.', '/', '\\', '[', ']'])
+        .find(|seg| !seg.is_empty() && !seg.bytes().all(|c| c.is_ascii_digit()))
+        .unwrap_or(s)
 }
 
 /// Redact a record/row field map: secret-named fields become the marker;
@@ -28970,6 +29001,17 @@ fn redact_field_map(
             && matches!(val, Value::Array(_) | Value::Record(_) | Value::Table(_))
         {
             out.insert(k.clone(), redact_value(&redact_under_secret(k, val)));
+        } else if let Some(pair_name) = pair_secret.filter(|_| {
+            PAIR_VALUE_FIELDS.contains(&k.to_ascii_lowercase().as_str())
+                && matches!(val, Value::Array(_) | Value::Record(_) | Value::Table(_))
+        }) {
+            // A list or record that is the value of a secret-named setting
+            // (`{path: "db.passwords", old: ["a", "b"]}`) is hidden as one
+            // under that name would be.
+            out.insert(
+                k.clone(),
+                redact_value(&redact_under_secret(pair_name, val)),
+            );
         } else {
             out.insert(k.clone(), redact_value(val));
         }
@@ -42997,6 +43039,99 @@ fn member_arg_error(builtin: &str, expected: &str, v: &Value) -> anyhow::Error {
     crate::safety::bad_arg(builtin, expected, v.type_name())
 }
 
+/// The `{exclude: [...]}` option of `zip_create`, `zip_add` and `tar_create`
+/// (round 77): a Record as the last argument, whose `exclude` is a String or an
+/// Array of Strings, names or globs (`*`, `?`, `[...]`). Returns the other
+/// arguments and the patterns. Any other key is E_BAD_ARG.
+fn archive_options(builtin: &str, mut args: Vec<Value>) -> Result<(Vec<Value>, Vec<String>)> {
+    let Some(Value::Record(opts)) = args.last() else {
+        return Ok((args, Vec::new()));
+    };
+    let mut exclude = Vec::new();
+    for (k, v) in opts.iter() {
+        if k != "exclude" {
+            return Err(crate::safety::bad_arg_with_hint(
+                builtin,
+                "an options Record with only `exclude`",
+                &format!("the option `{k}`"),
+                &format!(
+                    "{builtin} takes {{exclude: [\"name or glob\", ...]}} as its last argument"
+                ),
+            ));
+        }
+        match v {
+            Value::Str(s) => exclude.push(s.clone()),
+            Value::Array(items) => {
+                for it in items.iter() {
+                    match it {
+                        Value::Str(s) => exclude.push(s.clone()),
+                        other => {
+                            return Err(crate::safety::bad_arg(
+                                builtin,
+                                "exclude: an Array of Strings (names or globs)",
+                                other.type_name(),
+                            ))
+                        }
+                    }
+                }
+            }
+            other => {
+                return Err(crate::safety::bad_arg(
+                    builtin,
+                    "exclude: a String or an Array of Strings (names or globs)",
+                    other.type_name(),
+                ))
+            }
+        }
+    }
+    args.pop();
+    Ok((args, exclude))
+}
+
+/// Whether an archive entry (`/`-separated, as it is stored) is left out by an
+/// `exclude` pattern: a pattern matches the stored name (`bundle/server.key`)
+/// or its last component (`server.key`). A folder that matches is left out with
+/// everything in it.
+fn archive_excluded(exclude: &[String], entry: &str) -> bool {
+    if exclude.is_empty() {
+        return false;
+    }
+    let entry = entry.trim_end_matches('/');
+    let leaf = entry.rsplit('/').next().unwrap_or(entry);
+    exclude.iter().any(|p| {
+        let p = p.replace('\\', "/");
+        let p = p.trim_start_matches("./").trim_end_matches('/');
+        crate::posix::glob_match(p, entry) || crate::posix::glob_match(p, leaf)
+    })
+}
+
+/// The refusal of an archive whose members hold private keys (round 77): it
+/// names each (the first 20) and says how to leave them out. Nothing is
+/// written.
+fn archive_keys_refused(builtin: &str, keys: &[String]) -> anyhow::Error {
+    let shown: Vec<&str> = keys.iter().take(20).map(String::as_str).collect();
+    let more = if keys.len() > shown.len() {
+        format!(" and {} more", keys.len() - shown.len())
+    } else {
+        String::new()
+    };
+    let quoted: Vec<String> = shown.iter().map(|k| format!("\"{k}\"")).collect();
+    crate::safety::policy_deny(
+        builtin,
+        format!(
+            "access denied: {} {} a private key (judged by its content, not its name) and {} not archived: {}{more}; nothing was written",
+            keys.len(),
+            if keys.len() == 1 { "member holds" } else { "members hold" },
+            if keys.len() == 1 { "is" } else { "are" },
+            shown.join(", ")
+        ),
+        format!(
+            "this is a security policy, not a malformed call; leave them out with {{exclude: [{}]}} as the last argument (names or globs, matched against each entry's stored name and its last component), or name the other members one by one",
+            quoted.join(", ")
+        ),
+    )
+}
+
 fn zip_file_args(builtin: &str, args: &[Value]) -> Result<Vec<String>> {
     let files = args
         .iter()
@@ -43040,6 +43175,11 @@ struct ZipBuild {
     root: Option<std::path::PathBuf>,
     /// The links not stored because they lead out of the archived tree.
     skipped: Vec<String>,
+    /// The caller's `{exclude: [...]}` patterns (round 77).
+    exclude: Vec<String>,
+    /// The entries left out because they hold a private key: the call is
+    /// refused naming them, after the walk, so every one is named at once.
+    keys: Vec<String>,
 }
 
 /// Whether `path` is a symbolic link (or a junction on Windows) whose target
@@ -43151,6 +43291,9 @@ fn zip_add_tree(
     st: &mut ZipBuild,
 ) -> Result<()> {
     crate::safety::check_deadline_now()?;
+    if archive_excluded(&st.exclude, entry_name) {
+        return Ok(());
+    }
     let shown = fs_path.to_string_lossy().into_owned();
     let meta =
         std::fs::metadata(fs_path).map_err(|e| crate::safety::fs_error(builtin, &shown, &e))?;
@@ -43205,8 +43348,13 @@ fn zip_add_tree(
         }
     }
     // A file found in a folder member is judged as a named member is: one that
-    // holds a private key is not compressed into an archive in agent mode.
-    crate::security::refuse_key_edit(builtin, &shown)?;
+    // holds a private key is not compressed into an archive in agent mode. It
+    // is noted and left out, and the call is refused once the walk has named
+    // every such file (round 77: the refusal named none).
+    if crate::security::refuse_key_edit(builtin, &shown).is_err() {
+        st.keys.push(entry_name.to_string());
+        return Ok(());
+    }
     zip_claim_name(builtin, st, entry_name)?;
     #[cfg(unix)]
     let opts = {
@@ -43238,6 +43386,7 @@ fn zip_write_archive(
     old: Option<&str>,
     members: &[String],
     skip: &[&str],
+    exclude: &[String],
 ) -> Result<()> {
     let mut w = zip::ZipWriter::new(out);
     let mut st = ZipBuild {
@@ -43250,6 +43399,8 @@ fn zip_write_archive(
             .collect(),
         root: None,
         skipped: Vec::new(),
+        exclude: exclude.to_vec(),
+        keys: Vec::new(),
     };
     let cwd = crate::journal::normalized_path(&crate::safety::resolve_path_str("."));
     for m in members {
@@ -43316,6 +43467,9 @@ fn zip_write_archive(
                 .map_err(|e| zip_write_error(builtin, e))?;
         }
     }
+    if !st.keys.is_empty() {
+        return Err(archive_keys_refused(builtin, &st.keys));
+    }
     w.finish().map_err(|e| zip_write_error(builtin, e))?;
     note_skipped_links(builtin, &st.skipped);
     Ok(())
@@ -43366,6 +43520,7 @@ fn zip_resolve_members(builtin: &str, files: &[String]) -> Result<Vec<String>> {
 fn bi_zip_create(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     refuse_piped("zip_create", &input)?;
     check_source_date_epoch("zip_create")?;
+    let (args, exclude) = archive_options("zip_create", args)?;
     let archive = match args.first() {
         Some(Value::Str(s)) => s.clone(),
         other => {
@@ -43398,7 +43553,14 @@ fn bi_zip_create(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     // The archive is new (refused above if it exists), so rollback removes it.
     crate::tx::snapshot(&archive);
     let out = create_new_output("zip_create", &archive)?;
-    if let Err(e) = zip_write_archive("zip_create", out, None, &members, &[archive.as_str()]) {
+    if let Err(e) = zip_write_archive(
+        "zip_create",
+        out,
+        None,
+        &members,
+        &[archive.as_str()],
+        &exclude,
+    ) {
         remove_partial(&archive);
         return Err(e);
     }
@@ -44576,6 +44738,7 @@ fn zip_not_an_archive(builtin: &str, archive: &str, e: impl std::fmt::Display) -
 // archive is rewritten beside itself and moved into place, so a failed run
 // leaves the original untouched.
 fn bi_zip_add(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    let (args, exclude) = archive_options("zip_add", args)?;
     refuse_piped("zip_add", &input)?;
     check_source_date_epoch("zip_add")?;
     let archive = match args.first() {
@@ -44616,6 +44779,7 @@ fn bi_zip_add(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         Some(&archive),
         &members,
         &[archive.as_str(), tmp.as_str()],
+        &exclude,
     ) {
         remove_partial(&tmp);
         return Err(e);
@@ -44639,6 +44803,7 @@ fn bi_zip_add(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 fn bi_tar_create(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     refuse_piped("tar_create", &input)?;
     check_source_date_epoch("tar_create")?;
+    let (args, exclude) = archive_options("tar_create", args)?;
     let archive = match args.first() {
         Some(Value::Str(s)) => s.clone(),
         other => {
@@ -44743,6 +44908,7 @@ fn bi_tar_create(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         archive_kind(&archive) == Some("tar.gz"),
         &members,
         &placed,
+        &exclude,
     );
     if let Err(e) = written {
         remove_partial(&out);
@@ -44798,6 +44964,10 @@ struct TarBuild {
     root: Option<std::path::PathBuf>,
     /// The links not stored because they lead out of the archived tree.
     skipped: Vec<String>,
+    /// The caller's `{exclude: [...]}` patterns (round 77).
+    exclude: Vec<String>,
+    /// The entries left out because they hold a private key (see ZipBuild).
+    keys: Vec<String>,
 }
 
 /// Add `fs_path`, a file, a link or a whole folder, to `b` under `name`
@@ -44811,6 +44981,9 @@ fn tar_add_tree<W: std::io::Write>(
     st: &mut TarBuild,
 ) -> Result<()> {
     const B: &str = "tar_create";
+    if !name.is_empty() && archive_excluded(&st.exclude, name) {
+        return Ok(());
+    }
     let shown = fs_path.to_string_lossy().into_owned();
     let meta =
         std::fs::symlink_metadata(fs_path).map_err(|e| crate::safety::fs_error(B, &shown, &e))?;
@@ -44873,9 +45046,11 @@ fn tar_add_tree<W: std::io::Write>(
         }
     }
     // A file found in a folder member is judged as a named member is: one that
-    // holds a private key is not put into an archive in agent mode.
-    if meta.is_file() {
-        crate::security::refuse_key_edit(B, &shown)?;
+    // holds a private key is not put into an archive in agent mode. It is noted
+    // and left out; the call is refused naming every one (round 77).
+    if meta.is_file() && crate::security::refuse_key_edit(B, &shown).is_err() {
+        st.keys.push(name.to_string());
+        return Ok(());
     }
     if let (Some(t), true) = (epoch, meta.is_file()) {
         let mut f =
@@ -45033,12 +45208,15 @@ fn tar_write_archive(
     gzip: bool,
     members: &[String],
     placed: &[(String, String)],
+    exclude: &[String],
 ) -> Result<()> {
     let mut st = TarBuild {
         entries: 0,
         skip: std::fs::canonicalize(out_path).ok(),
         root: None,
         skipped: Vec::new(),
+        exclude: exclude.to_vec(),
+        keys: Vec::new(),
     };
     let capped = CappedWriter {
         inner: out,
@@ -45069,6 +45247,9 @@ fn tar_write_members<W: std::io::Write>(
         let name = if name == "." { "" } else { name };
         st.root = std::fs::canonicalize(m).ok().filter(|c| c.is_dir());
         tar_add_tree(&mut b, std::path::Path::new(m), name, st)?;
+    }
+    if !st.keys.is_empty() {
+        return Err(archive_keys_refused("tar_create", &st.keys));
     }
     b.into_inner().map_err(|e| tar_io_error(out_path, &e))
 }
@@ -46046,6 +46227,7 @@ fn bi_bzip2_compress(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     // gzip_compress's is; the input is resolved the same way, so the file
     // bzip2 writes is the one the jail judged.
     let file = crate::safety::resolve_path_str(&file);
+    crate::security::refuse_key_source("bzip2_compress", &file)?;
     let out = guard_local_write("bzip2_compress", &format!("{file}.bz2"))?;
     crate::tx::snapshot(&out); // absent until written: bzip2 will not replace it
 
@@ -46133,6 +46315,7 @@ fn bi_xz_compress(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     refuse_option("xz_compress", &file)?;
     let input = crate::safety::resolve_path_str(&file);
     regular_file_arg("xz_compress", &input)?;
+    crate::security::refuse_key_source("xz_compress", &input)?;
     let out = guard_local_write("xz_compress", &format!("{input}.xz"))?;
     tool_to_new_file("xz_compress", "xz", &["-z", "-c", input.as_str()], &out)?;
     Ok(Value::Bool(true))
@@ -46182,6 +46365,7 @@ fn bi_zstd_compress(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     refuse_option("zstd_compress", &file)?;
     let input = crate::safety::resolve_path_str(&file);
     regular_file_arg("zstd_compress", &input)?;
+    crate::security::refuse_key_source("zstd_compress", &input)?;
     let out = guard_local_write("zstd_compress", &format!("{input}.zst"))?;
     tool_to_new_file("zstd_compress", "zstd", &["-q", "-c", input.as_str()], &out)?;
     Ok(Value::Bool(true))
@@ -56674,6 +56858,7 @@ fn bi_db_csv_to_sqlite(args: Vec<Value>, _input: Option<Value>) -> Result<Value>
             "the shell's read policy refuses this file; choose a file it permits",
         )
     })?;
+    crate::security::refuse_key_source(NAME, &source.to_string_lossy())?;
     let metadata =
         std::fs::metadata(&source).map_err(|e| crate::safety::fs_error(NAME, &csv_path, &e))?;
     crate::security::check_file_size_limit(metadata.len()).map_err(|e| {
@@ -61140,6 +61325,9 @@ fn bi_file_copy(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                     .map_err(|e| crate::safety::fs_error("file_copy", entry.path(), &e))?
                     .len();
                 bytes = bytes.saturating_add(size);
+                // A file in a folder being copied is judged as a named source
+                // is: one that holds a private key is not copied (round 77).
+                crate::security::refuse_key_source("file_copy", &entry.path().to_string_lossy())?;
             }
             plan.push((
                 entry.path().to_path_buf(),
@@ -65623,6 +65811,13 @@ fn bi_docs_search(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
         for p in entries {
             if entry_is_dir("docs_search", &p)? {
                 stack.push(p);
+                continue;
+            }
+            // A file that holds a private key is skipped, as search_code
+            // skips it (round 77).
+            if crate::security::refuse_private_key_read("docs_search", &p.to_string_lossy())
+                .is_err()
+            {
                 continue;
             }
             // Capped like every whole-file read: a doc over the limit is an
@@ -82691,6 +82886,12 @@ fn bi_rg_search(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let command = run.command.clone();
     let text = stdout_with_exit1(B, run)?;
     let mut matches = Vec::new();
+    // Round 77: rg walks a folder itself, so a file in it that holds a private
+    // key was searched and its body lines returned, while `search_code` and
+    // `grep -r` skip such a file. Each file rg names is judged by the same
+    // content rule, once, and its matches are dropped in agent mode; a match
+    // whose path rg could not print as text is dropped there too.
+    let mut judged: HashMap<String, bool> = HashMap::new();
     for line in text.lines().filter(|l| !l.is_empty()) {
         let parsed = serde_json::from_str::<serde_json::Value>(line).map_err(|e| {
             crate::safety::tool_failed(
@@ -82706,15 +82907,18 @@ fn bi_rg_search(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         let Some(data) = parsed.get("data") else {
             continue;
         };
+        let path_text = data
+            .get("path")
+            .and_then(|p| p.get("text"))
+            .and_then(|t| t.as_str());
+        if rg_names_key_file(B, &mut judged, path_text) {
+            continue;
+        }
         if matches.len() >= SEARCH_MAX_RESULTS {
             return Err(search_budget(B));
         }
         let mut rec = BTreeMap::new();
-        if let Some(p) = data
-            .get("path")
-            .and_then(|p| p.get("text"))
-            .and_then(|t| t.as_str())
-        {
+        if let Some(p) = path_text {
             rec.insert("file".to_string(), Value::Str(p.to_string()));
         }
         if let Some(n) = data.get("line_number").and_then(|n| n.as_i64()) {
@@ -86420,6 +86624,30 @@ fn bi_fzf_select(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 // --- rga (1035) ---
 
 /// rga — ripgrep-all: search in PDFs, archives, etc.
+/// Whether a file that ripgrep (or rga) named in its `--json` output holds a
+/// private key, judged by the same content rule a read uses (round 77). The
+/// path is tried as printed and resolved against the shell's directory; each
+/// is judged once per call. Outside agent mode nothing is judged.
+fn rg_names_key_file(
+    builtin: &str,
+    judged: &mut HashMap<String, bool>,
+    path: Option<&str>,
+) -> bool {
+    if crate::safety::current_mode() != crate::safety::Mode::Agent {
+        return false;
+    }
+    // A path rg could not print as text cannot be judged: dropped.
+    let Some(p) = path else { return true };
+    *judged.entry(p.to_string()).or_insert_with(|| {
+        crate::security::refuse_private_key_read(builtin, p).is_err()
+            || crate::security::refuse_private_key_read(
+                builtin,
+                &crate::safety::resolve_path_str(p),
+            )
+            .is_err()
+    })
+}
+
 fn bi_rga_search(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "rga_search";
     k8s_no_input(B, &input)?;
@@ -86439,6 +86667,7 @@ fn bi_rga_search(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let text = stdout_with_exit1(B, run)?;
     let mut out = Vec::new();
     let mut matches = 0usize;
+    let mut judged: HashMap<String, bool> = HashMap::new();
     for line in text.lines().filter(|l| !l.is_empty()) {
         let value = serde_json::from_str::<serde_json::Value>(line).map_err(|e| {
             crate::safety::tool_failed(
@@ -86448,6 +86677,18 @@ fn bi_rga_search(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                 &format!("printed a line that is not JSON ({e})"),
             )
         })?;
+        // Round 77: a file in the folder that holds a private key is not
+        // shown, as search_code skips it; its begin, match, context and end
+        // lines are all dropped.
+        if let Some(data) = value.get("data").filter(|d| d.get("path").is_some()) {
+            let p = data
+                .get("path")
+                .and_then(|p| p.get("text"))
+                .and_then(|t| t.as_str());
+            if rg_names_key_file(B, &mut judged, p) {
+                continue;
+            }
+        }
         if value.get("type").and_then(|t| t.as_str()) == Some("match") {
             matches += 1;
             if matches > SEARCH_MAX_RESULTS {

@@ -897,6 +897,61 @@ fn extraction_refusal(builtin: &str, literals: &[String]) -> Option<String> {
     crate::builtins::explain_extraction_refusal(builtin, archive, dest)
 }
 
+/// The refusal of a call whose path argument names a file the run will not
+/// read or edit because of what it holds: a private key, a PKCS#12 container or
+/// a registry hive, judged by the same function the run uses (round 77: the
+/// explanation said `allow` for a call the run refused with E_POLICY_DENY). A
+/// folder given to an archive or copy builtin is walked for such a file, unless
+/// the call has an argument that is not a literal (an `{exclude: [...]}` Record
+/// may leave the file out).
+fn key_refusal(
+    builtin: &str,
+    effect: Effect,
+    literals: &[(LiteralSlot, String)],
+    piped: bool,
+    positional: Option<&Vec<Option<String>>>,
+) -> Option<String> {
+    let opaque = positional.is_some_and(|p| p.iter().any(Option::is_none));
+    for path in crate::security::judged_path_literals(builtin, literals, piped) {
+        if opaque && std::path::Path::new(&crate::safety::resolve_path_str(&path)).is_dir() {
+            continue;
+        }
+        if let Some(why) = crate::security::explain_key_refusal(builtin, effect, &path) {
+            return Some(why);
+        }
+    }
+    None
+}
+
+/// The run's refusal of an `ish -b` utility reading a file operand that holds a
+/// private key (round 77): the utilities that print or transform content do;
+/// `wc`, `ls`, `find` and `test` read none.
+fn posix_key_read_refusal(head: &str, f: &str) -> Option<String> {
+    if !matches!(
+        head,
+        "cat" | "head" | "tail" | "grep" | "sort" | "uniq" | "cut" | "sed"
+    ) {
+        return None;
+    }
+    crate::security::explain_key_refusal("cat", Effect::ReadLocal, f)
+}
+
+/// The run's refusal of an `ish -b` write that edits a file in place (`>>`,
+/// `2>>`, `tee -a`, `sed -i`) when the file holds a private key (round 77). A
+/// `>` replaces the file whole and is not refused.
+fn posix_key_edit_refusal(op: &str, args: &[String], target: &str) -> Option<String> {
+    let edits = op.ends_with(">>")
+        || op == "sed"
+        || (op == "tee"
+            && args
+                .iter()
+                .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('a')));
+    if !edits {
+        return None;
+    }
+    crate::security::explain_key_refusal("file_append", Effect::WriteLocal, target)
+}
+
 fn rank(decision: &str) -> u8 {
     match decision {
         "allow" => 0,
@@ -956,7 +1011,8 @@ pub fn explain(code: &str) -> Result<Value> {
                     .or_else(|| jail_refusal(b, effect, literals, piped))
                     .or_else(|| glob_refusal(b, w.positional.get(&i)))
                     .or_else(|| rm_separator_refusal(b, w.positional.get(&i)))
-                    .or_else(|| extraction_refusal(b, &plain));
+                    .or_else(|| extraction_refusal(b, &plain))
+                    .or_else(|| key_refusal(b, effect, literals, piped, w.positional.get(&i)));
                 let decision = if refused.is_some() {
                     "deny"
                 } else {
@@ -1119,7 +1175,15 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                 }
                 continue;
             }
-            if crate::security::outside_read_jail(&f) {
+            let reason = if crate::security::outside_read_jail(&f) {
+                Some(format!("'{f}' is outside the workspace root"))
+            } else if shown.starts_with('<') {
+                // A `<` file is read whole, as `cat` reads it (round 77).
+                crate::security::explain_key_refusal("cat", Effect::ReadLocal, &f)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
                 let mut fr = BTreeMap::new();
                 fr.insert("call".to_string(), Value::Str(shown));
                 fr.insert(
@@ -1128,10 +1192,7 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                 );
                 fr.insert("target".to_string(), Value::Str(f.clone()));
                 fr.insert("decision".to_string(), Value::Str("deny".to_string()));
-                fr.insert(
-                    "reason".to_string(),
-                    Value::Str(format!("'{f}' is outside the workspace root")),
-                );
+                fr.insert("reason".to_string(), Value::Str(reason));
                 effects.insert(Effect::ReadLocal as u8, Effect::ReadLocal.as_str());
                 verdict = "deny";
                 calls.push(Value::Record(fr));
@@ -1193,7 +1254,8 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                 // The jail judges the path the write goes to, as the run's
                 // guard does for a `>` target or a `tee`, `mkdir` or `touch` file.
                 let resolved = crate::safety::resolve_path_str(&target);
-                let refusal = crate::safety::write_jail_refusal(&resolved);
+                let refusal = crate::safety::write_jail_refusal(&resolved)
+                    .or_else(|| posix_key_edit_refusal(&op, &cmd.args, &target));
                 let decision = if refusal.is_some() {
                     "deny"
                 } else {
@@ -1260,7 +1322,12 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                                 decision = "unknown";
                                 continue;
                             }
-                            if crate::security::outside_read_jail(f) {
+                            let reason = if crate::security::outside_read_jail(f) {
+                                Some(format!("'{f}' is outside the workspace root"))
+                            } else {
+                                posix_key_read_refusal(&head, f)
+                            };
+                            if let Some(reason) = reason {
                                 let mut fr = BTreeMap::new();
                                 fr.insert("call".to_string(), Value::Str(format!("{head} {f}")));
                                 fr.insert(
@@ -1269,10 +1336,7 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                                 );
                                 fr.insert("target".to_string(), Value::Str(f.clone()));
                                 fr.insert("decision".to_string(), Value::Str("deny".to_string()));
-                                fr.insert(
-                                    "reason".to_string(),
-                                    Value::Str(format!("'{f}' is outside the workspace root")),
-                                );
+                                fr.insert("reason".to_string(), Value::Str(reason));
                                 effects.insert(Effect::ReadLocal as u8, Effect::ReadLocal.as_str());
                                 if rank("deny") > rank(verdict) {
                                     verdict = "deny";
