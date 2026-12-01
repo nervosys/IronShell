@@ -31,6 +31,10 @@ fn ish_raw(script: &str, dir: &Path, agent: bool) -> (Vec<u8>, String, i32) {
     cmd.args(["-b", "-c", script])
         .current_dir(&work)
         .env("NO_COLOR", "1")
+        // The expected bytes are GNU sort's in C.UTF-8: byte order for ties. A
+        // runner whose LANG collates (macOS: en_US.UTF-8) would use strcoll, as
+        // GNU sort does there.
+        .env("LC_ALL", "C.UTF-8")
         .env("IRONSHELL_SESSION_DIR", dir.join("state"))
         .env("IRONSHELL_WORKSPACE", &work)
         .env("IRONSHELL_TIMEOUT", "60")
