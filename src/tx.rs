@@ -345,6 +345,275 @@ lazy_static! {
     static ref TX: Mutex<Option<TxState>> = Mutex::new(None);
 }
 
+// ── On-disk record, for a run that ends without rolling back ─────────────
+//
+// Each transaction directory holds `owner.json` (the pid and start time of the
+// process that holds it) and `undo.jsonl` (one line per recorded change, in the
+// order recorded, with the name of its backup in the directory). A process
+// that dies with the transaction open (killed, or crashed) leaves both behind;
+// the next process lists it as stale in `tx_status()` and `tx_rollback()`
+// replays it, newest change first, as the dead process would have.
+
+const OWNER_FILE: &str = "owner.json";
+const UNDO_FILE: &str = "undo.jsonl";
+
+/// The start time (seconds since 1970) of process `pid`, or `None` when there
+/// is no such process now.
+fn process_start(pid: u32) -> Option<u64> {
+    let spid = sysinfo::Pid::from_u32(pid);
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[spid]), true);
+    sys.process(spid).map(|p| p.start_time())
+}
+
+fn write_owner(dir: &Path) {
+    let pid = std::process::id();
+    let owner = serde_json::json!({
+        "pid": pid,
+        "start_time": process_start(pid).unwrap_or(0),
+        "began": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    });
+    let _ = std::fs::write(dir.join(OWNER_FILE), owner.to_string());
+}
+
+fn system_time_nanos(t: Option<std::time::SystemTime>) -> serde_json::Value {
+    t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| serde_json::Value::from(d.as_nanos() as u64))
+        .unwrap_or(serde_json::Value::Null)
+}
+
+fn nanos_time(v: &serde_json::Value) -> Option<std::time::SystemTime> {
+    v.as_u64()
+        .map(|n| std::time::UNIX_EPOCH + std::time::Duration::from_nanos(n))
+}
+
+/// Append `u` to the transaction's on-disk record. Best effort: the in-memory
+/// record is what this process rolls back with.
+fn persist_undo(dir: &Path, u: &Undo) {
+    use std::io::Write as _;
+    let mut line = serde_json::json!({
+        "original": u.original.to_string_lossy(),
+        "backup": u.backup.as_ref().and_then(|b| b.file_name()).map(|n| n.to_string_lossy().into_owned()),
+        "existed": u.existed,
+        "is_dir": u.is_dir,
+    });
+    if let Some(m) = &u.meta {
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            serde_json::Value::from(m.permissions.mode())
+        };
+        #[cfg(not(unix))]
+        let mode = serde_json::Value::Null;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut meta = serde_json::json!({
+            "readonly": m.permissions.readonly(),
+            "mode": mode,
+            "modified": system_time_nanos(m.modified),
+            "accessed": system_time_nanos(m.accessed),
+        });
+        #[cfg(unix)]
+        {
+            meta["uid"] = serde_json::Value::from(m.uid);
+            meta["gid"] = serde_json::Value::from(m.gid);
+        }
+        line["meta"] = meta;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(UNDO_FILE))
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// The records of a transaction directory, in the order recorded. `None` when
+/// it has no readable record (a directory left by an older version).
+fn load_undos(dir: &Path) -> Option<Vec<Undo>> {
+    let text = std::fs::read_to_string(dir.join(UNDO_FILE)).ok()?;
+    let mut out = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        let original = PathBuf::from(v.get("original")?.as_str()?);
+        let meta = match v.get("meta") {
+            Some(m) if m.is_object() => {
+                // The permissions object is built from the path's current
+                // metadata, then set to what was recorded.
+                let mut permissions = std::fs::metadata(&original).ok()?.permissions();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Some(mode) = m.get("mode").and_then(|x| x.as_u64()) {
+                        permissions.set_mode(mode as u32);
+                    }
+                }
+                #[cfg(not(unix))]
+                permissions.set_readonly(m.get("readonly").and_then(|x| x.as_bool()) == Some(true));
+                Some(MetaSnap {
+                    permissions,
+                    #[cfg(unix)]
+                    uid: m.get("uid").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    #[cfg(unix)]
+                    gid: m.get("gid").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    modified: m.get("modified").and_then(nanos_time),
+                    accessed: m.get("accessed").and_then(nanos_time),
+                })
+            }
+            _ => None,
+        };
+        out.push(Undo {
+            original,
+            backup: v
+                .get("backup")
+                .and_then(|b| b.as_str())
+                .map(|name| dir.join(name)),
+            existed: v.get("existed").and_then(|x| x.as_bool()).unwrap_or(false),
+            is_dir: v.get("is_dir").and_then(|x| x.as_bool()).unwrap_or(false),
+            meta,
+        });
+    }
+    Some(out)
+}
+
+/// A transaction left open by a process that is gone.
+pub struct Stale {
+    pub id: String,
+    pub dir: PathBuf,
+    pub pid: Option<u32>,
+    /// The recorded changes, or `None` when the directory has no readable
+    /// record and cannot be rolled back.
+    pub operations: Option<usize>,
+    /// When it began (seconds since 1970), for ordering.
+    pub began: u64,
+}
+
+/// The transactions under this workspace's `.ironshell/tx` whose process is
+/// gone (no process with that pid, or one that started at another time),
+/// newest first. The transaction this process holds is never among them.
+pub fn stale() -> Vec<Stale> {
+    let root = crate::safety::workspace_root()
+        .join(".ironshell")
+        .join("tx");
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mine = TX
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|t| t.dir.clone()));
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let dir = e.path();
+        if !dir.is_dir() || Some(&dir) == mine.as_ref() {
+            continue;
+        }
+        let id = e.file_name().to_string_lossy().into_owned();
+        let owner: Option<serde_json::Value> = std::fs::read_to_string(dir.join(OWNER_FILE))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok());
+        let pid = owner
+            .as_ref()
+            .and_then(|o| o.get("pid"))
+            .and_then(|p| p.as_u64())
+            .map(|p| p as u32)
+            // An older directory has no owner file: its id names the pid.
+            .or_else(|| id.strip_prefix("tx_")?.split('_').next()?.parse().ok());
+        let start = owner
+            .as_ref()
+            .and_then(|o| o.get("start_time"))
+            .and_then(|p| p.as_u64());
+        let live = match pid {
+            Some(p) if p == std::process::id() => true,
+            Some(p) => match (process_start(p), start) {
+                (None, _) => false,
+                (Some(now), Some(then)) if then != 0 => now == then,
+                (Some(_), _) => true,
+            },
+            None => false,
+        };
+        if live {
+            continue;
+        }
+        let began = owner
+            .as_ref()
+            .and_then(|o| o.get("began"))
+            .and_then(|p| p.as_u64())
+            .unwrap_or(0);
+        out.push(Stale {
+            id,
+            operations: load_undos(&dir).map(|u| u.len()),
+            dir,
+            pid,
+            began,
+        });
+    }
+    out.sort_by(|a, b| b.began.cmp(&a.began).then(b.id.cmp(&a.id)));
+    out
+}
+
+/// Roll back every stale transaction (see [`stale`]) that has a record,
+/// newest first, replaying each one's changes newest first, and remove its
+/// directory. Returns the ids rolled back and the paths restored. A change
+/// that cannot be put back is E_IO naming it; that transaction's directory is
+/// kept.
+pub fn recover_stale() -> Result<(Vec<String>, usize)> {
+    let mut ids = Vec::new();
+    let mut restored = 0usize;
+    let mut failures = Vec::new();
+    let mut kept = None;
+    for s in stale() {
+        let Some(undos) = load_undos(&s.dir) else {
+            continue;
+        };
+        let before = failures.len();
+        for u in undos.iter().rev() {
+            match restore_one(u) {
+                Ok(true) => restored += 1,
+                Ok(false) => {}
+                Err(why) => failures.push(why),
+            }
+        }
+        if failures.len() == before {
+            discard_journal(&s.dir);
+        } else {
+            kept = Some(s.dir.clone());
+        }
+        ids.push(s.id);
+    }
+    if !failures.is_empty() {
+        return Err(rollback_incomplete(
+            "tx_rollback",
+            &failures,
+            kept.as_deref(),
+        ));
+    }
+    Ok((ids, restored))
+}
+
+/// End of a run (`ish -c`, a script file): a transaction still open was never
+/// committed, so it is rolled back, every frame, newest change first, as
+/// `tx_rollback()` would. Returns the outermost id and how many paths were
+/// restored, or `None` when no transaction was open. A failure to put a path
+/// back is returned as the error `tx_rollback` gives.
+pub fn end_of_run() -> Option<Result<(String, usize)>> {
+    let id = {
+        let g = TX.lock().ok()?;
+        g.as_ref()?.frames.first()?.id.clone()
+    };
+    let mut restored = 0usize;
+    while is_active() {
+        match rollback() {
+            Ok(n) => restored += n,
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    Some(Ok((id, restored)))
+}
+
 fn absolutize(path: &str) -> PathBuf {
     let p = Path::new(path);
     if p.is_absolute() {
@@ -728,6 +997,7 @@ pub fn begin() -> Result<String> {
                 std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
                     .map_err(|e| crate::safety::fs_error("tx_begin", &dir, &e))?;
             }
+            write_owner(&dir);
             *g = Some(TxState {
                 dir,
                 undos: Vec::new(),
@@ -783,13 +1053,15 @@ pub fn snapshot(path: &str) {
     } else {
         None
     };
-    tx.undos.push(Undo {
+    let undo = Undo {
         original: abs,
         backup,
         existed,
         is_dir,
         meta: None,
-    });
+    };
+    persist_undo(&tx.dir, &undo);
+    tx.undos.push(undo);
 }
 
 /// Record the permissions, the modified and accessed times (and, on Unix,
@@ -824,7 +1096,7 @@ pub fn snapshot_metadata(path: &str) {
         use std::os::unix::fs::MetadataExt;
         (md.uid(), md.gid())
     };
-    tx.undos.push(Undo {
+    let undo = Undo {
         original: abs,
         backup: None,
         existed: true,
@@ -838,7 +1110,9 @@ pub fn snapshot_metadata(path: &str) {
             modified: md.modified().ok(),
             accessed: md.accessed().ok(),
         }),
-    });
+    };
+    persist_undo(&tx.dir, &undo);
+    tx.undos.push(undo);
 }
 
 /// Commit the innermost frame. A **nested** commit keeps the frame's changes but

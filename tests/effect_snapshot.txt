@@ -224,6 +224,7 @@ compliance_report	ReadLocal
 compress	WriteLocal
 concat	Pure
 config	ReadLocal
+config_edit	WriteLocal
 config_get	ReadLocal
 config_init	WriteLocal
 config_path	ReadLocal

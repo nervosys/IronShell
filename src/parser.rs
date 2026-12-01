@@ -2411,7 +2411,11 @@ impl Parser {
             members.push(member.text.clone());
             k += 2;
         }
-        let parens = self.toks.get(k).map(|t| t.kind) == Some(Tok::LParen);
+        // A `(` on the next line starts a new statement, not this call's list.
+        let parens = match (self.toks.get(k), self.toks.get(k - 1)) {
+            (Some(open), Some(prev)) => open.kind == Tok::LParen && open.line == prev.line,
+            _ => false,
+        };
         if members.is_empty() || (!parens && !module_head) {
             return None;
         }
@@ -2465,7 +2469,9 @@ impl Parser {
             let callee = primary;
             // If the next token is a parenthesis, parse a normal call with
             // comma-separated expressions (handles e.g. map(fn(x)=>..., 0)).
-            if self.check(Tok::LParen) {
+            // A `(` that starts the next line starts a new statement: `x |
+            // flatten` then `(z + [3])` is two statements, not `flatten(...)`.
+            if self.check(Tok::LParen) && self.peek().line == primary_line {
                 let args = self.parse_paren_call_args()?;
                 return Ok(Expr::Call {
                     callee: Box::new(callee),

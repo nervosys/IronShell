@@ -218,7 +218,10 @@ fn dispatch_rows(src: &str) -> Vec<String> {
             break;
         }
         let t = t.strip_prefix("move ").unwrap_or(t);
-        if t.starts_with('|') {
+        // A row is a closure, or a function named directly (`bi_try_repair,`
+        // at 1140): before round 71 the latter was not counted, so every row
+        // after it was read as the row before.
+        if t.starts_with('|') || t.starts_with("bi_") {
             rows.push(t.to_string());
         }
     }

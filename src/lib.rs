@@ -281,6 +281,9 @@ pub mod tui;
 /// Transactions — filesystem checkpoint/rollback journal for undoable actions.
 #[cfg(feature = "native")]
 pub mod tx;
+/// Config edits — change one value of a TOML, YAML or JSON file in place.
+#[cfg(feature = "native")]
+pub mod config_edit;
 /// Workflows — the shell-facing builtins over the workflow engine.
 #[cfg(feature = "native")]
 pub mod workflow_builtins;

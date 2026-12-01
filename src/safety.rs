@@ -1221,6 +1221,8 @@ fn classified_effect(name: &str) -> Option<Effect> {
         // and `undo()` left the replacement in place (AS-2026-27). Its two
         // aliases are named too, rather than inheriting through the group.
         | "file_replace" | "text_replace" | "str_replace_in_file"
+        // Rewrites one value of a config file in place.
+        | "config_edit"
         | "write_file" | "write_json" | "text_write" | "save_json"
         | "gui_dialog_file_save"
         | "chmod" | "fs_chmod" | "fs_chown"
@@ -4003,6 +4005,65 @@ pub fn fold_env_name(name: &str) -> String {
     }
 }
 
+/// The workspace files an approved program wrote during this run (a word of
+/// its command or a `>` target of it, modified after it started), by canonical
+/// path, with the content hash each had when the program ended. An exec
+/// approval binds such a file by its path, not its content, while its content
+/// is still that hash (see [`bind_exec_context`]). Kept for this process only.
+static RUN_PRODUCTS: Mutex<std::collections::BTreeMap<String, String>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// What an approval binds for a file in [`RUN_PRODUCTS`] in place of its hash.
+const RUN_PRODUCT_BINDING: &str = "written-by-this-run";
+
+/// Record the files the program `argv` wrote: each word that names a regular
+/// file inside the workspace (also inside `--opt=FILE`), and each `>`, `>>`,
+/// `2>` or `&>` target in `redirs`, whose modification time is at or after
+/// `started`. Call after an approved program has run.
+pub fn note_exec_products(argv: &[String], redirs: &[String], started: std::time::SystemTime) {
+    let mut names: Vec<String> = Vec::new();
+    for word in argv.iter().skip(1) {
+        operand_candidates(word, &mut names);
+    }
+    for r in redirs {
+        let path = r
+            .strip_prefix("&>")
+            .or_else(|| r.strip_prefix("2>>"))
+            .or_else(|| r.strip_prefix("2>"))
+            .or_else(|| r.strip_prefix(">>"))
+            .or_else(|| r.strip_prefix('>'));
+        if let Some(p) = path {
+            names.push(p.to_string());
+        }
+    }
+    // A file system may store times more coarsely than the clock reads them.
+    let since = started
+        .checked_sub(std::time::Duration::from_millis(50))
+        .unwrap_or(started);
+    let mut products = RUN_PRODUCTS.lock().unwrap_or_else(|e| e.into_inner());
+    for name in names {
+        if name.is_empty() || name.starts_with('-') || names_a_remote_share(&name) {
+            continue;
+        }
+        let p = std::path::Path::new(&name);
+        let Ok(md) = std::fs::metadata(p) else {
+            continue;
+        };
+        if !md.is_file() || !within_workspace(&name) {
+            continue;
+        }
+        if md.modified().map_or(true, |t| t < since) {
+            continue;
+        }
+        let Ok(canon) = std::fs::canonicalize(p) else {
+            continue;
+        };
+        if let Some(hash) = file_hash16(&name) {
+            products.insert(canon.to_string_lossy().into_owned(), hash);
+        }
+    }
+}
+
 /// Hex of the first 8 bytes of the SHA-256 of a file's bytes, read in chunks.
 fn file_hash16(path: &str) -> Option<String> {
     use std::io::Read as _;
@@ -4345,7 +4406,7 @@ fn bind_exec_context(builtin: &str, radius: &mut Json) -> Result<(), SafetyError
         let file = std::fs::canonicalize(&operand)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| operand.clone());
-        if !files.insert(file) {
+        if !files.insert(file.clone()) {
             continue;
         }
         if hashes.len() >= OPERAND_HASH_LIMIT {
@@ -4361,8 +4422,23 @@ fn bind_exec_context(builtin: &str, radius: &mut Json) -> Result<(), SafetyError
         // (reached through a link, or named by an absolute path) is bound by its
         // size and modification time only: a content hash in a token the agent
         // sees would let it confirm guesses about a file it may not read.
+        // A file an approved program wrote earlier in this run, and that has
+        // not changed since, is bound by its path: its content is the product
+        // of that approved command (`tar -cf out/a.tar src` then `sha256sum
+        // out/a.tar`), and differs from run to run, so a content hash would
+        // never let the operator approve the script once.
         let hash = if within_workspace(&operand) {
-            file_hash16(&operand).unwrap_or_else(|| "unreadable".to_string())
+            let hash = file_hash16(&operand).unwrap_or_else(|| "unreadable".to_string());
+            let product = RUN_PRODUCTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&file)
+                .is_some_and(|h| *h == hash);
+            if product {
+                RUN_PRODUCT_BINDING.to_string()
+            } else {
+                hash
+            }
         } else {
             std::fs::metadata(&operand)
                 .map(|m| {
@@ -9876,6 +9952,7 @@ pub const SELF_GUARDED: &[&str] = &[
     "cd",
     "cloud_instance_destroy",
     "code_format",
+    "config_edit",
     "cron_add",
     "cron_disable",
     "cron_enable",

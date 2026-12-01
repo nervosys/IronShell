@@ -4286,10 +4286,13 @@ pub static SIGNATURES: &[Signature] = &[
         subject_required: false,
         aliases: &[],
         subject: None,
-        params: &[],
-        returns: "String",
-        doc: "The project version from its manifest.",
-        examples: &[("typeof(project_version())", "String")],
+        params: &[opt("options", Ty::Record, "{all: true} lists every version found, with the file and key it came from")],
+        returns: "String|Array",
+        doc: "The project version from the manifest in the working directory, read in this order: Cargo.toml (package.version), package.json (version), pyproject.toml ([project].version, then [tool.poetry].version), Chart.yaml (version). With {all: true} it is an Array of {file, key, version} rows, one per version found, so a monorepo release can compare them; Chart.yaml's appVersion is its own row. No manifest is E_NOT_FOUND; a manifest with no version (pyproject.toml whose version is dynamic) is E_BAD_STATE. To change one value in place, keeping comments, use config_edit(path, key, value). Takes no pipeline input.",
+        examples: &[
+            ("typeof(project_version())", "String"),
+            (r#"(try { project_version({each: true}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+        ],
     },
     // ---- Read-only status and inspection ---------------------------------
     //
@@ -4484,6 +4487,25 @@ pub static SIGNATURES: &[Signature] = &[
             (r#"hex_to_base64("ff00fe")"#, "/wD+"),
             (r#"hex_to_base64("68656c6c6f")"#, "aGVsbG8="),
             (r#"(try { hex_to_base64("abc") } catch e { e.error.code })"#, "E_BAD_ARG"),
+        ],
+    },
+    Signature {
+        name: "config_edit",
+        category: None,
+        subject_required: false,
+        aliases: &[],
+        subject: None,
+        params: &[
+            req("path", Ty::Str, "a .toml, .yaml, .yml or .json file"),
+            req("key", Ty::Str, "the key path, joined with dots: \"package.version\", \"tool.poetry.version\", \"image.tag\"; quote a key that holds a dot (tool.\"my.key\"); a JSON array element is its index (\"items.0.v\")"),
+            req("value", Ty::Any, "the new value: a String, Int, finite Float or Bool (null too in YAML and JSON)"),
+            opt("options", Ty::Record, "{dry_run: true} writes nothing and returns the diff"),
+        ],
+        returns: "Record",
+        doc: "Change one value of a TOML, YAML or JSON file in place, keeping comments, key order, quoting, indentation and line ends: only the characters of that one value change, so a dependency pinned at the same version is left alone (file.replace would change every copy). Returns {path, key, old, new, changed, written, diff}; with {dry_run: true} nothing is written and diff shows the change. The edit is checked by parsing the result: it stands only when the new document equals the old one with that one value changed. A key that is not written in the file is E_NOT_FOUND; a value it cannot edit in place (a mapping, array or inline table, a YAML block scalar, anchor, alias, tag or flow collection, a TOML multi-line string, a plain scalar over several lines, a value shared through an anchor or merge, a file with several YAML documents) is E_BAD_STATE; a file that does not parse is E_BAD_VALUE; any other extension is E_BAD_ARG. Nothing is written in any of these cases. A write is journaled and taken back by a transaction rollback, as file.write is. Takes no pipeline input.",
+        examples: &[
+            (r#"(try { config_edit("notes.txt", "a", 1) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { config_edit("x.toml", "a..b", 1) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
     },
     Signature {
