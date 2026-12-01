@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 
+mod ctype;
 mod wcwidth;
 
 // ════════════════════════════════════════════════════════════════════════
@@ -626,6 +627,9 @@ impl<'a> Lexer<'a> {
     /// `$`): backslash escapes are decoded, the closing `'` is consumed.
     fn ansi_c_quoted(&mut self, open: usize) -> PResult<String> {
         let mut q = String::new();
+        // Where a NUL (`\x00`, `\0`) cut the text: bash ends the word at the
+        // first one, and the rest of the quote is read and dropped.
+        let mut cut: Option<usize> = None;
         loop {
             let Some(c) = self.peek() else {
                 return unterminated("unterminated quote", open, "a `'`");
@@ -635,7 +639,12 @@ impl<'a> Lexer<'a> {
                 // The bytes `\xHH` and `\NNN` give are joined into the
                 // characters they form (`$'\xc3\xa9'` is `é`); a byte that is
                 // no part of one is held as that byte (see `shell_text`).
-                '\'' => return Ok(rejoin_held(q)),
+                '\'' => {
+                    if let Some(n) = cut {
+                        q.truncate(n);
+                    }
+                    return Ok(rejoin_held(q));
+                }
                 '\\' => {
                     let Some(e) = self.peek() else {
                         return unterminated("unterminated quote", open, "a `'`");
@@ -662,6 +671,9 @@ impl<'a> Lexer<'a> {
                                     None => break,
                                 }
                             }
+                            if v & 0xff == 0 {
+                                cut.get_or_insert(q.len());
+                            }
                             q.push(byte_char((v & 0xff) as u8));
                         }
                         'x' => {
@@ -680,6 +692,9 @@ impl<'a> Lexer<'a> {
                             if n == 0 {
                                 q.push_str("\\x");
                             } else {
+                                if v == 0 {
+                                    cut.get_or_insert(q.len());
+                                }
                                 q.push(byte_char(v as u8));
                             }
                         }
@@ -9030,19 +9045,11 @@ fn collate_in(natural: bool, a: &str, b: &str) -> std::cmp::Ordering {
 /// that is no class.
 fn posix_class(name: &str, c: char) -> Option<bool> {
     Some(match name {
-        "alpha" => c.is_alphabetic(),
         "digit" => c.is_ascii_digit(),
-        "alnum" => c.is_alphanumeric(),
-        "upper" => c.is_uppercase(),
-        "lower" => c.is_lowercase(),
-        "space" => matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r'),
-        "blank" => matches!(c, ' ' | '\t'),
-        "punct" => c.is_ascii_punctuation(),
-        "print" => !c.is_control(),
-        "graph" => !c.is_control() && !c.is_whitespace(),
-        "cntrl" => c.is_control(),
         "xdigit" => c.is_ascii_hexdigit(),
-        _ => return None,
+        // A held byte (an invalid byte of the input) is in no class.
+        _ if is_held(c) => ctype::table(name).map(|_| false)?,
+        _ => ctype::is_class(name, c)?,
     })
 }
 
@@ -10853,7 +10860,15 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                                 e: 0,
                             }
                         } else {
-                            match LongDouble::parse(&arg) {
+                            // A leading quote is the code of the character after it.
+                            let quoted;
+                            let text: &str = if arg.starts_with(['\'', '"']) {
+                                quoted = printf_int_parts(&arg).1.to_string();
+                                &quoted
+                            } else {
+                                &arg
+                            };
+                            match LongDouble::parse(text) {
                                 Some(ld) => ld,
                                 None => return Util::Decline,
                             }
@@ -11015,7 +11030,11 @@ fn printf_int_parts(arg: &str) -> (bool, u128, Option<&'static str>) {
     if let Some(rest) = arg.strip_prefix(['\'', '"']) {
         return (
             false,
-            rest.chars().next().map_or(0, |c| c as u32 as u128),
+            // An invalid first byte (a held character) is that byte's value.
+            rest.chars().next().map_or(0, |c| match held_byte(c) {
+                Some(b) => u128::from(b),
+                None => c as u32 as u128,
+            }),
             None,
         );
     }
@@ -13594,17 +13613,29 @@ fn wc(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         rows.first().map_or(1, |r| r[3].to_string().len())
     } else if from_stdin
         || files.iter().any(|f| {
-            f == "-" || f == "/dev/null" || std::fs::metadata(f).is_ok_and(|m| !m.is_file())
+            (f == "-" && !stdin.file)
+                || f == "/dev/null"
+                || (f != "-" && std::fs::metadata(f).is_ok_and(|m| !m.is_file()))
         })
     {
         7
     } else {
-        let sizes: u64 = files
+        // Standard input redirected from a regular file counts as that file.
+        let stdin_bytes: u64 = items
             .iter()
-            .filter_map(|f| std::fs::metadata(f).ok())
-            .filter(|m| m.is_file())
-            .map(|m| m.len())
+            .filter_map(|i| match i {
+                Item::Row(Some(n), r) if n == "-" => Some(r[3] as u64),
+                _ => None,
+            })
             .sum();
+        let sizes: u64 = stdin_bytes
+            + files
+                .iter()
+                .filter(|f| *f != "-")
+                .filter_map(|f| std::fs::metadata(f).ok())
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+                .sum::<u64>();
         sizes.to_string().len().max(1)
     };
     let line = |vals: Vec<usize>, name: Option<&str>| -> Vec<u8> {
@@ -13663,8 +13694,82 @@ fn wc_max_width(d: &[u8]) -> usize {
 /// A `^` is an anchor only at the start of the regex or after `\(` or `\|`, and
 /// a `$` only at its end or before `\)` or `\|`; anywhere else (`a$b`, `$HOME`,
 /// `a^b`) each is an ordinary character, as in GNU sed and grep.
-pub(crate) fn bre_to_regex(p: &str) -> Option<String> {
-    bre_translate(p, false)
+pub(crate) fn bre_to_regex(p: &str, icase: bool) -> Option<String> {
+    bre_translate(p, false).map(|r| unicode_classes(&r, icase))
+}
+
+/// `re` with each `[:name:]` inside a bracket expression written out as the
+/// code points glibc's `C.UTF-8` puts in that class (`[[:alpha:]]` matches `é`
+/// and `中`, as GNU sed and grep do), where the regex crate's own `[:alpha:]`
+/// is ASCII only. A held byte (an invalid byte of the input) is in no class.
+fn unicode_classes(re: &str, icase: bool) -> String {
+    if !re.contains("[:") {
+        return re.to_string();
+    }
+    let chars: Vec<char> = re.chars().collect();
+    let mut out = String::with_capacity(re.len());
+    let mut i = 0;
+    let mut in_bracket = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            out.push(c);
+            if let Some(&n) = chars.get(i + 1) {
+                out.push(n);
+            }
+            i += 2;
+            continue;
+        }
+        if !in_bracket {
+            if c == '[' {
+                in_bracket = true;
+                out.push(c);
+                i += 1;
+                if chars.get(i) == Some(&'^') {
+                    out.push('^');
+                    i += 1;
+                }
+                // A `]` first in the bracket is a member.
+                if chars.get(i) == Some(&']') {
+                    out.push_str("\\]");
+                    i += 1;
+                }
+                continue;
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == ']' {
+            in_bracket = false;
+        } else if c == '[' && chars.get(i + 1) == Some(&':') {
+            if let Some(len) = chars[i + 2..].windows(2).position(|w| w == [':', ']']) {
+                let mut name: String = chars[i + 2..i + 2 + len].iter().collect();
+                // GNU grep -i reads `[:upper:]` and `[:lower:]` as `[:alpha:]`.
+                if icase && (name == "upper" || name == "lower") {
+                    name = "alpha".to_string();
+                }
+                if let Some(runs) = ctype::table(&name) {
+                    for &(lo, hi) in runs {
+                        let hi = hi.min(0x10FF7F);
+                        if lo <= hi {
+                            out.push_str(&format!("\\x{{{lo:X}}}-\\x{{{hi:X}}}"));
+                        }
+                    }
+                    i += len + 4;
+                    continue;
+                }
+                if matches!(name.as_str(), "digit" | "xdigit") {
+                    out.push_str(if name == "digit" { "0-9" } else { "0-9A-Fa-f" });
+                    i += len + 4;
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 /// `bre_to_regex`, optionally keeping a back-reference (`\1` to `\9`) in the
@@ -13773,7 +13878,11 @@ pub(crate) fn bre_translate(p: &str, keep_backrefs: bool) -> Option<String> {
 
 /// An extended regex: already close to Rust's, but back-references are not,
 /// and `` \` `` and `\'` are the start and end of the text.
-fn ere_to_regex(p: &str) -> Option<String> {
+fn ere_to_regex(p: &str, icase: bool) -> Option<String> {
+    ere_translate(p).map(|r| unicode_classes(&r, icase))
+}
+
+fn ere_translate(p: &str) -> Option<String> {
     if p.contains("\\1") || p.contains("\\2") {
         return None;
     }
@@ -14268,9 +14377,9 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         let r = if f('F') {
             Some(regex::escape(p))
         } else if f('E') {
-            ere_to_regex(p)
+            ere_to_regex(p, f('i'))
         } else {
-            bre_to_regex(p)
+            bre_to_regex(p, f('i'))
         };
         let Some(mut r) = r else { return Util::Decline };
         if f('w') {
@@ -15375,6 +15484,7 @@ fn sort(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     let mut status = 0;
     let mut lines: Vec<Vec<u8>> = Vec::new();
     let mut inputs: Vec<Vec<u8>> = Vec::new();
+    let mut dir_error: Option<String> = None;
     if spec.files.is_empty() {
         inputs.push(stdin.read_all());
     }
@@ -15391,19 +15501,24 @@ fn sort(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         // GNU sort stops at the first input it cannot read and writes none of
         // the lines it has: an input that is missing or a directory fails the
         // whole sort (status 2).
+        // GNU opens every operand before it reads one, so a missing operand after
+        // a directory is the one named.
         match read_file(f) {
             Ok(d) => inputs.push(d),
             Err(e)
                 if e.kind() == std::io::ErrorKind::IsADirectory || e.raw_os_error() == Some(21) =>
             {
-                sink.eline(&format!("sort: read failed: {f}: {}", io_reason(&e)));
-                return Util::Done(2);
+                dir_error.get_or_insert(format!("sort: read failed: {f}: {}", io_reason(&e)));
             }
             Err(e) => {
                 sink.eline(&format!("sort: cannot read: {f}: {}", io_reason(&e)));
                 return Util::Done(2);
             }
         }
+    }
+    if let Some(m) = dir_error {
+        sink.eline(&m);
+        return Util::Done(2);
     }
     // Lines are bytes, as GNU sort reads them: text that is not UTF-8 passes
     // through unchanged.
@@ -15665,7 +15780,18 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         for (_, data) in read_inputs("cut", one, stdin, sink, &mut status) {
             // Fields are split on the delimiter byte, and the bytes between pass
             // through as they are, as GNU cut passes them.
-            for line in lines_of(&data) {
+            // With `-d` a newline, the line end is the delimiter too: GNU cut
+            // reads the whole input as one record whose fields are its lines.
+            let records = if fields.is_some() && chars.is_none() && delim == b'\n' {
+                if data.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![data.strip_suffix(b"\n").unwrap_or(&data[..])]
+                }
+            } else {
+                lines_of(&data)
+            };
+            for line in records {
                 if let Some(r) = &chars {
                     // GNU cut counts bytes for `-c` as for `-b`, even in a UTF-8
                     // locale, and passes the chosen bytes through as they are.
@@ -15911,11 +16037,6 @@ fn sed_in_place(
         if quit {
             break;
         }
-        if f == "-" {
-            sink.eline("sed: couldn't edit -: not a regular file");
-            status = 4;
-            continue;
-        }
         let resolved = match check_write_in_place(f) {
             Ok(p) => p,
             Err(msg) => {
@@ -15927,6 +16048,11 @@ fn sed_in_place(
         if let Some(refusal) = jail_refusal("sed", f) {
             sink.eline(&refusal);
             status = 1;
+            continue;
+        }
+        if Path::new(&resolved).is_dir() {
+            sink.eline(&format!("sed: couldn't edit {f}: not a regular file"));
+            status = 4;
             continue;
         }
         let data = match std::fs::read(&resolved) {
@@ -16233,9 +16359,9 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
             return None;
         }
         let r = if ere {
-            ere_to_regex(&p)?
+            ere_to_regex(&p, false)?
         } else {
-            bre_to_regex(&p)?
+            bre_to_regex(&p, false)?
         };
         // The pattern space can hold several lines (`N`, `G`), and in sed `.`
         // matches a newline there.
