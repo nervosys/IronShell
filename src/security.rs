@@ -1072,15 +1072,29 @@ fn reads_text(builtin: &str) -> bool {
 }
 
 /// The most bytes of one file that [`file_holds_private_key`] scans: 256 MiB.
-/// A file is read in 64 KiB chunks and searched with `memchr`, so the whole of a
+/// A file is read in 256 KiB chunks and searched with `memchr`, so the whole of a
 /// normal file is covered (a certificate chain before the key, a service-account
 /// JSON); a file past the cap is judged by its first 256 MiB only, which bounds
 /// the cost of a `head` of a multi-gigabyte log.
 const KEY_SCAN_MAX: u64 = 256 * 1024 * 1024;
-const KEY_SCAN_CHUNK: usize = 64 * 1024;
-/// Bytes kept from one chunk to the next, so a marker split across two chunks is
-/// still seen whole. A marker and the text that decides it are well under this.
-const KEY_SCAN_OVERLAP: usize = 2048;
+const KEY_SCAN_CHUNK: usize = 256 * 1024;
+/// Bytes kept from one chunk to the next, so a key that straddles two chunks is
+/// still seen whole in the window that holds the later one. Round 73: 32 KiB, not
+/// 2 KiB. What a marker rule needs is bounded: a PEM marker line and the first
+/// characters of its body; the base64 of one (about 142 characters) with at most
+/// [`B64_GAP_MAX`] bytes of separators between two of them (27 KiB); a marker
+/// written with escapes or as string literals joined over at most
+/// [`JOIN_GAP_MAX`] bytes of white space. Each fits in the overlap, so it is found
+/// at any offset. A JSON Web Key has no such bound and is found by its markers
+/// instead (see [`file_holds_private_key`]). Files up to [`JWK_WHOLE_MAX`] are
+/// judged whole, with no windows at all.
+const KEY_SCAN_OVERLAP: usize = 32 * 1024;
+/// The most white space on either side of the `,` or `+` between two string
+/// literals that [`join_key_literals`] joins.
+const JOIN_GAP_MAX: usize = 96;
+/// The most separator bytes between two base64 characters that
+/// [`squeeze_b64`] joins: farther apart, they are two runs.
+const B64_GAP_MAX: usize = 192;
 
 /// Whether the marker found at `at` in `buf` opens a private key. `file_start`
 /// is whether `buf[0]` is the first byte of the file; `at_end` whether `buf`
@@ -1341,10 +1355,15 @@ fn decode_key_escapes(buf: &[u8]) -> (Vec<u8>, bool) {
 /// or `+`, white space and an opening quote vanish, so `"-----BEGIN " + "PRIVATE
 /// KEY-----"`, `"a" "b"` and the items of an array read as one text. A gap that
 /// holds a comma or a line break after a run of five dashes (the end of a marker
-/// line) becomes a line break, so an array of lines keeps its lines.
+/// line) becomes a line break, so an array of lines keeps its lines. Literals
+/// more than [`JOIN_GAP_MAX`] bytes of white space apart are not joined.
 fn join_key_literals(buf: &[u8]) -> Vec<u8> {
     fn skip_ws(buf: &[u8], j: &mut usize, item_break: &mut bool) {
-        while *j < buf.len() && matches!(buf[*j], b' ' | b'\t' | b'\r' | b'\n') {
+        let from = *j;
+        while *j < buf.len()
+            && *j - from < JOIN_GAP_MAX
+            && matches!(buf[*j], b' ' | b'\t' | b'\r' | b'\n')
+        {
             if buf[*j] == b'\n' {
                 *item_break = true;
             }
@@ -1732,14 +1751,22 @@ fn b64_gap_len(buf: &[u8], i: usize) -> usize {
 
 /// `buf` with every separator of [`b64_gap_len_in`] taken out, so base64 that
 /// was split into pieces reads as one run.
+/// A run of separators longer than [`B64_GAP_MAX`] stays as one `!`, which no
+/// base64 text holds, so the characters on its two sides are not joined.
 fn squeeze_b64(buf: &[u8], strict: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(buf.len());
     let mut i = 0usize;
+    let mut gap = 0usize;
     while i < buf.len() {
         let g = b64_gap_len_in(buf, i, strict);
         if g > 0 {
             i += g;
+            gap += g;
         } else {
+            if gap > B64_GAP_MAX {
+                out.push(b'!');
+            }
+            gap = 0;
             out.push(buf[i]);
             i += 1;
         }
@@ -1749,13 +1776,22 @@ fn squeeze_b64(buf: &[u8], strict: bool) -> Vec<u8> {
 
 /// The index in `buf` of the byte that is byte `target` of [`squeeze_b64`]`(buf)`.
 fn unsqueezed_pos(buf: &[u8], target: usize, strict: bool) -> usize {
-    let (mut i, mut n) = (0usize, 0usize);
+    let (mut i, mut n, mut gap) = (0usize, 0usize, 0usize);
     while i < buf.len() {
         let g = b64_gap_len_in(buf, i, strict);
         if g > 0 {
             i += g;
+            gap += g;
             continue;
         }
+        if gap > B64_GAP_MAX {
+            // The `!` that stands for a long run of separators.
+            if n == target {
+                return i;
+            }
+            n += 1;
+        }
+        gap = 0;
         if n == target {
             return i;
         }
@@ -2097,9 +2133,11 @@ struct JParser<'a> {
 
 impl JParser<'_> {
     fn ws(&mut self) {
+        let from = self.i;
         while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
             self.i += 1;
         }
+        self.work += self.i - from;
     }
 
     fn quoted(&mut self) -> Option<(usize, usize)> {
@@ -2118,6 +2156,8 @@ impl JParser<'_> {
             }
             j += 1;
         }
+        // A string that does not close was read to the end: that is work too.
+        self.work += j - s;
         None
     }
 
@@ -2480,6 +2520,8 @@ fn jwk_lines(buf: &[u8], spans: &mut Vec<(usize, usize)>) {
     // The anchor of a key with no value on its line (`base: &b`), and that
     // key's indent: the mapping under it takes the anchor.
     let mut pending: Option<(String, usize)> = None;
+    // The key of a `? key` line and its indent, for the `: value` line below.
+    let mut explicit: Option<(String, usize)> = None;
     // TOML dotted keys, by the prefix before the last dot.
     let mut dotted: std::collections::HashMap<String, Vec<(String, JNode)>> =
         std::collections::HashMap::new();
@@ -2541,8 +2583,48 @@ fn jwk_lines(buf: &[u8], spans: &mut Vec<(usize, usize)>) {
             pending = None;
             continue;
         }
-        let merge = buf[i..line_end].starts_with(b"<<");
-        let name = if merge {
+        // A tag or an anchor on the key (`!!str d: x`, `&k d: x`) is not part
+        // of its name.
+        while i < line_end && matches!(buf[i], b'!' | b'&') {
+            let (_, k) = jwk_anchor_name(buf, i + 1, line_end);
+            i = k;
+            while i < line_end && matches!(buf[i], b' ' | b'\t') {
+                i += 1;
+            }
+        }
+        if i >= line_end {
+            continue;
+        }
+        // An explicit key: `? d` on one line, then `: value` at its indent.
+        if buf[i] == b'?' && (i + 1 == line_end || matches!(buf[i + 1], b' ' | b'\t')) {
+            let mut k = i + 1;
+            while k < line_end && matches!(buf[k], b' ' | b'\t') {
+                k += 1;
+            }
+            while k < line_end && matches!(buf[k], b'!' | b'&') {
+                let (_, e) = jwk_anchor_name(buf, k + 1, line_end);
+                k = e;
+                while k < line_end && matches!(buf[k], b' ' | b'\t') {
+                    k += 1;
+                }
+            }
+            explicit = jwk_key_name(buf, k, line_end).map(|(n, _)| (n, indent));
+            continue;
+        }
+        let explicit_name =
+            if buf[i] == b':' && (i + 1 == line_end || matches!(buf[i + 1], b' ' | b'\t')) {
+                explicit
+                    .take()
+                    .filter(|(_, ind)| *ind == indent)
+                    .map(|(n, _)| n)
+            } else {
+                explicit = None;
+                None
+            };
+        let merge = explicit_name.is_none() && buf[i..line_end].starts_with(b"<<");
+        let name = if let Some(n) = explicit_name {
+            n
+        } else if merge {
             i += 2;
             "<<".to_string()
         } else {
@@ -2882,6 +2964,7 @@ fn jwk_hint(buf: &[u8]) -> bool {
         b"d:",
         b"d =",
         b"d=",
+        b"? d",
     ]
     .iter()
     .any(|h| memchr::memmem::find(buf, h).is_some())
@@ -3179,7 +3262,7 @@ fn pjwk_judge(members: &[(String, PNode)], plain: bool, out: &mut Vec<(String, S
 }
 
 /// Walk a parsed document for JWK objects; a string that holds a JSON object
-/// is parsed and walked too, `strings` levels deep at most.
+/// is parsed and walked too, four levels deep at most (round 73: was two).
 fn pjwk_walk(node: &PNode, plain: bool, strings: u8, out: &mut Vec<(String, String)>) {
     match node {
         PNode::Obj(members) => {
@@ -3195,7 +3278,7 @@ fn pjwk_walk(node: &PNode, plain: bool, strings: u8, out: &mut Vec<(String, Stri
         }
         PNode::Str(s) => {
             let t = s.trim();
-            if strings < 2 && t.len() >= 24 && t.starts_with('{') {
+            if strings < 4 && t.len() >= 24 && t.starts_with('{') {
                 if let Ok(j) = serde_json::from_str::<serde_json::Value>(t) {
                     let mut budget = PNODE_MAX;
                     pjwk_walk(
@@ -3369,24 +3452,34 @@ pub fn file_holds_private_key(path: &str) -> bool {
     let Ok(file) = fs::File::open(path) else {
         return false;
     };
-    // A file of up to JWK_WHOLE_MAX is read whole, so a JSON Web Key object is
-    // judged with all its members however far apart they lie; a larger file is
-    // read in windows, and an object must fit in one.
-    let mut file: Box<dyn Read> = if meta.len() <= JWK_WHOLE_MAX {
+    // A file of up to JWK_WHOLE_MAX is read and judged whole: no windows, so no
+    // key can straddle one, and a JSON Web Key object is judged with all its
+    // members however far apart they lie.
+    if meta.len() <= JWK_WHOLE_MAX {
         let mut data = Vec::with_capacity(meta.len() as usize);
         if file.take(JWK_WHOLE_MAX).read_to_end(&mut data).is_err() {
             return false;
         }
-        if buffer_holds_private_jwk(&data) || parsed_holds_private_jwk(&data) {
-            return true;
-        }
-        Box::new(std::io::Cursor::new(data))
-    } else {
-        Box::new(file.take(KEY_SCAN_MAX))
+        return bytes_hold_private_key(&data);
+    }
+    // A larger file is read in windows of KEY_SCAN_CHUNK that overlap by
+    // KEY_SCAN_OVERLAP, which holds any PEM, base64 or escaped marker whole. A
+    // JSON Web Key object is not bounded by that, so each JWK marker found in a
+    // window (`kty`, a `d` member, ...) has the object or block that holds it
+    // read from the file and judged on its own (see JwkAround), wherever the
+    // windows fall.
+    let Ok(regions) = fs::File::open(path) else {
+        return false;
     };
+    let scan_len = meta.len().min(KEY_SCAN_MAX);
+    let mut around = JwkAround::new(regions, scan_len);
+    let mut file = file.take(KEY_SCAN_MAX);
     let mut buf: Vec<u8> = Vec::with_capacity(KEY_SCAN_CHUNK + KEY_SCAN_OVERLAP);
     let mut chunk = vec![0u8; KEY_SCAN_CHUNK];
     let mut file_start = true;
+    // Bytes read so far; the next marker to judge must lie past `last_hit`.
+    let mut read: u64 = 0;
+    let mut last_hit: Option<u64> = None;
     loop {
         let n = match file.read(&mut chunk) {
             Ok(n) => n,
@@ -3395,8 +3488,20 @@ pub fn file_holds_private_key(path: &str) -> bool {
         };
         let at_end = n == 0;
         buf.extend_from_slice(&chunk[..n]);
+        read += n as u64;
         if buffer_holds_key(&buf, file_start, at_end) {
             return true;
+        }
+        let base = read - buf.len() as u64;
+        for h in jwk_marker_hits(&buf) {
+            let abs = base + h as u64;
+            if last_hit.is_some_and(|l| abs <= l) {
+                continue;
+            }
+            last_hit = Some(abs);
+            if around.holds(abs) {
+                return true;
+            }
         }
         if at_end {
             return false;
@@ -3409,11 +3514,350 @@ pub fn file_holds_private_key(path: &str) -> bool {
     }
 }
 
+/// The largest JSON Web Key object, or YAML or TOML block, the large-file
+/// reading promises to find around a marker: it is judged on its own however the
+/// scan's windows fall.
+const JWK_OBJECT_MAX: usize = 256 * 1024;
+
+/// The offsets in `buf` of the text a private JSON Web Key cannot be written
+/// without: the `kty` member name, a `crv`, a quoted `"d"` or `'d'`, a bare `d`
+/// key (`d:`, `d =`, `d=` with no letter, digit, `_` or `-` before it), an
+/// escape that spells a lower-case letter (`k`, `\x64`, `\U00000064`), and
+/// the UTF-16 spellings of `kty`, `crv` and `"d"`. Sorted, without repeats.
+fn jwk_marker_hits(buf: &[u8]) -> Vec<usize> {
+    const MARKERS: [&[u8]; 14] = [
+        b"kty",
+        b"? d",
+        b"crv",
+        b"\"d\"",
+        b"'d'",
+        b"\\u006",
+        b"\\u007",
+        b"\\x6",
+        b"\\x7",
+        b"\\U0000006",
+        b"\\U0000007",
+        b"k\0t\0y",
+        b"c\0r\0v",
+        b"\"\0d\0\"",
+    ];
+    let mut hits = Vec::new();
+    for m in MARKERS {
+        hits.extend(memchr::memmem::find_iter(buf, m));
+    }
+    for m in [&b"d:"[..], b"d=", b"d ="] {
+        for at in memchr::memmem::find_iter(buf, m) {
+            let word = at > 0 && {
+                let c = buf[at - 1];
+                c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+            };
+            if !word {
+                hits.push(at);
+            }
+        }
+    }
+    hits.sort_unstable();
+    hits.dedup();
+    hits
+}
+
+/// The large-file reading of JSON Web Keys: for each marker (see
+/// [`jwk_marker_hits`]) at an offset of the file, the text around it is read
+/// from the file (a cached region, read again only when a marker nears its end)
+/// and two things are judged on their own: the JSON object that encloses the
+/// marker ([`jwk_enclosing_holds`]) and, when the marker's line is a key line of
+/// YAML or TOML, the block that holds it ([`jwk_block_around`]). Each reaches
+/// at most [`JWK_OBJECT_MAX`] on either side of the marker, so a key of that
+/// size is found wherever it lies; a marker inside an object or block already
+/// judged is not judged again. On UTF-16 text the whole region's view is
+/// judged. All the reading together is bounded by 32 times the file's size and
+/// 64 MiB; past that, or when the file cannot be read again, the file is taken
+/// as holding a key (fail closed).
+struct JwkAround {
+    file: fs::File,
+    len: u64,
+    start: u64,
+    region: Vec<u8>,
+    braces: Vec<usize>,
+    utf16: bool,
+    covered_to: u64,
+    work: usize,
+    budget: usize,
+}
+
+impl JwkAround {
+    fn new(file: fs::File, len: u64) -> JwkAround {
+        JwkAround {
+            file,
+            len,
+            start: 0,
+            region: Vec::new(),
+            braces: Vec::new(),
+            utf16: false,
+            covered_to: 0,
+            work: 0,
+            budget: (len as usize).saturating_mul(32).saturating_add(64 << 20),
+        }
+    }
+
+    /// Whether the marker at offset `h` of the file is part of a private key.
+    fn holds(&mut self, h: u64) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+        if h < self.covered_to {
+            return false;
+        }
+        let need_from = h.saturating_sub(JWK_OBJECT_MAX as u64);
+        let need_to = (h + JWK_OBJECT_MAX as u64).min(self.len);
+        let cached_to = self.start + self.region.len() as u64;
+        if self.region.is_empty() || need_from < self.start || need_to > cached_to {
+            // A new region: the object's reach before the marker, and 1 MiB
+            // after it, so the markers that follow are judged from memory.
+            let a = need_from;
+            let b = (h + (1 << 20) + JWK_OBJECT_MAX as u64).min(self.len);
+            let mut reg = Vec::with_capacity((b - a) as usize);
+            let read = self
+                .file
+                .seek(SeekFrom::Start(a))
+                .and_then(|_| (&mut self.file).take(b - a).read_to_end(&mut reg));
+            if read.is_err() {
+                return true;
+            }
+            self.work += reg.len();
+            self.start = a;
+            self.braces = memchr::memchr_iter(b'{', &reg).collect();
+            self.utf16 = utf16_ascii_view(&reg).is_some();
+            self.region = reg;
+        }
+        let rel = ((h - self.start) as usize).min(self.region.len());
+        let reg = &self.region;
+        // A region that may cut a line at its start: when the file goes on
+        // before it, the reading starts at its first line.
+        let at_file_start = self.start == 0;
+        if let Some(view) = self.utf16.then(|| utf16_ascii_view(reg)).flatten() {
+            self.covered_to = self.start + reg.len().saturating_sub(JWK_OBJECT_MAX / 2) as u64;
+            self.work += reg.len();
+            return bytes_hold_private_jwk(&view) || self.work > self.budget;
+        }
+        let mut covered = rel + 1;
+        let mut judged = (0usize, 0usize);
+        let mut work = 0usize;
+        match jwk_enclosing_holds(reg, &self.braces, rel, &mut work, &mut judged) {
+            Some(true) | None => return true,
+            Some(false) => covered = covered.max(judged.1),
+        }
+        self.work += work;
+        if let Some((bs, be)) = jwk_block_around(reg, rel, at_file_start) {
+            let block = &reg[bs..be];
+            self.work += 4 * block.len();
+            if buffer_holds_private_jwk(block) || parsed_holds_private_jwk(block) {
+                return true;
+            }
+            covered = covered.max(be);
+        }
+        self.covered_to = self.start + covered as u64;
+        self.work > self.budget
+    }
+}
+
+/// The YAML or TOML block that holds offset `h` of `buf`, when `h`'s line is a
+/// key line (not a JSON line that opens or closes an object or array): the
+/// lines at its indent or deeper above and below it (blank lines and comments
+/// too), with the line of lower indent above them (its parent key, or the item
+/// `- ` that opens the mapping) and a TOML table header above them, each way up
+/// to [`JWK_OBJECT_MAX`] bytes. A line that starts with `[`, `---` or `...` ends
+/// the block. `file_start` says `buf[0]` starts a line.
+fn jwk_block_around(buf: &[u8], h: usize, file_start: bool) -> Option<(usize, usize)> {
+    let line_start = |at: usize| {
+        buf[..at]
+            .iter()
+            .rposition(|c| *c == b'\n')
+            .map_or(0, |p| p + 1)
+    };
+    let line_end = |at: usize| memchr::memchr(b'\n', &buf[at..]).map_or(buf.len(), |o| at + o + 1);
+    // The indent of a line, counted to its key: blanks, then `- ` marks.
+    let shape = |s: usize| -> (usize, Option<u8>) {
+        let e = line_end(s);
+        let mut i = s;
+        while i < e && matches!(buf[i], b' ' | b'\t') {
+            i += 1;
+        }
+        while i + 1 < e && buf[i] == b'-' && matches!(buf[i + 1], b' ' | b'\t') {
+            i += 2;
+            while i < e && matches!(buf[i], b' ' | b'\t') {
+                i += 1;
+            }
+        }
+        let first = buf[i..e]
+            .iter()
+            .copied()
+            .find(|c| !matches!(c, b'\r' | b'\n'));
+        (i - s, first)
+    };
+    let hs = line_start(h);
+    if hs == 0 && !file_start {
+        return None;
+    }
+    let (indent, first) = shape(hs);
+    if matches!(first, None | Some(b'{' | b'}' | b'[' | b']')) {
+        return None;
+    }
+    let lo = h.saturating_sub(JWK_OBJECT_MAX);
+    let hi = (h + JWK_OBJECT_MAX).min(buf.len());
+    let ends_block = |s: usize| {
+        let rest = &buf[s..line_end(s)];
+        let t = rest.trim_ascii_start();
+        t.starts_with(b"[") || t.starts_with(b"---") || t.starts_with(b"...")
+    };
+    let blank = |s: usize| {
+        let t = buf[s..line_end(s)].trim_ascii();
+        t.is_empty() || t.starts_with(b"#")
+    };
+    let mut start = hs;
+    while start > lo {
+        let prev = line_start(start - 1);
+        if prev < lo || (prev == 0 && !file_start) {
+            break;
+        }
+        if blank(prev) {
+            start = prev;
+            continue;
+        }
+        let (ind, _) = shape(prev);
+        if ends_block(prev) {
+            // A TOML table header belongs to the block it opens.
+            if buf[prev..line_end(prev)]
+                .trim_ascii_start()
+                .starts_with(b"[")
+            {
+                start = prev;
+            }
+            break;
+        }
+        start = prev;
+        if ind < indent {
+            break;
+        }
+        if prev == 0 {
+            break;
+        }
+    }
+    let mut end = line_end(hs);
+    while end < hi {
+        if blank(end) {
+            end = line_end(end);
+            continue;
+        }
+        let (ind, _) = shape(end);
+        if ind < indent || ends_block(end) {
+            break;
+        }
+        end = line_end(end);
+    }
+    Some((start, end.min(buf.len())))
+}
+
+/// Whether the object that encloses offset `h` of `buf` is, or holds, a
+/// private JSON Web Key: the `{` before `h` (`braces`, the offsets of every `{`
+/// in `buf`; up to [`JWK_OBJECT_MAX`] back, nearest first, 64 of them at most)
+/// are read as objects on their own, and the first that reaches past `h` is
+/// judged with all it holds. Reading starts at the object, so the text before
+/// it (padding, an unrelated document) cannot change how it reads. The work
+/// done is added to `work`; `judged` is set to the range of the object judged.
+/// `None` when one marker's reading went past its bound (16 times
+/// [`JWK_OBJECT_MAX`]).
+fn jwk_enclosing_holds(
+    buf: &[u8],
+    braces: &[usize],
+    h: usize,
+    work: &mut usize,
+    judged: &mut (usize, usize),
+) -> Option<bool> {
+    let lo = h.saturating_sub(JWK_OBJECT_MAX);
+    let hi = (h + JWK_OBJECT_MAX).min(buf.len());
+    let slice = &buf[..hi];
+    let mut k = braces.partition_point(|&p| p < h);
+    let mut mine = 0usize;
+    for _ in 0..64 {
+        if k == 0 || braces[k - 1] < lo {
+            break;
+        }
+        k -= 1;
+        let s = braces[k];
+        let mut p = JParser {
+            b: slice,
+            i: s,
+            work: 0,
+            limit: 4 * JWK_OBJECT_MAX,
+        };
+        let node = p.obj(0);
+        let w = p.work.max(p.i.saturating_sub(s)) + 1;
+        *work += w;
+        mine += w;
+        if mine > 16 * JWK_OBJECT_MAX {
+            return None;
+        }
+        if let Some(node) = node {
+            if p.i > h {
+                *judged = (s, p.i);
+                let mut spans = Vec::new();
+                jwk_collect(&node, slice, 0, &mut spans);
+                return Some(!spans.is_empty());
+            }
+        }
+    }
+    Some(false)
+}
+
+/// Whether the object around any JWK marker of `buf` holds a private key (see
+/// [`jwk_enclosing_holds`]). Each marker's object is read on its own, so text
+/// that wears out the whole-buffer reader before the key cannot hide it. A
+/// marker inside an object already judged (with all it holds) is not read
+/// again. `true` also when the work of all the readings passes 32 times the
+/// size of `buf` (fail closed: no ordinary text costs that much).
+fn jwk_markers_hold(buf: &[u8]) -> bool {
+    let hits = jwk_marker_hits(buf);
+    if hits.is_empty() {
+        return false;
+    }
+    let braces: Vec<usize> = memchr::memchr_iter(b'{', buf).collect();
+    if braces.is_empty() {
+        return false;
+    }
+    let budget = buf.len().saturating_mul(32).saturating_add(16 << 20);
+    let mut work = 0usize;
+    let mut judged = (0usize, 0usize);
+    for h in hits {
+        if judged.0 < h && h < judged.1 {
+            continue;
+        }
+        match jwk_enclosing_holds(buf, &braces, h, &mut work, &mut judged) {
+            Some(true) | None => return true,
+            Some(false) => {}
+        }
+        if work > budget {
+            return true;
+        }
+    }
+    false
+}
+
+/// Every JWK rule on one buffer judged whole: the object and line readers,
+/// with JSON string unescaping ([`buffer_holds_private_jwk`]), the parsed
+/// reading ([`parsed_holds_private_jwk`]), the object around each marker
+/// ([`jwk_markers_hold`]), and the same on the UTF-16 view.
+fn bytes_hold_private_jwk(buf: &[u8]) -> bool {
+    buffer_holds_private_jwk(buf)
+        || parsed_holds_private_jwk(buf)
+        || jwk_markers_hold(buf)
+        || utf16_ascii_view(buf)
+            .is_some_and(|v| buffer_holds_private_jwk(&v) || jwk_markers_hold(&v))
+}
+
 /// Whether text held in memory (a decompressed file, say) holds a private key,
 /// by the rule [`file_holds_private_key`] applies to a file's bytes: a marker at
 /// the start of a line, or mid-line before a line break and the key's body.
 pub fn bytes_hold_private_key(buf: &[u8]) -> bool {
-    buffer_holds_key(buf, true, true) || parsed_holds_private_jwk(buf)
+    buffer_holds_key(buf, true, true) || bytes_hold_private_jwk(buf)
 }
 
 /// Refuse the output of a decoding builtin (`base64_decode`, `url_decode`,

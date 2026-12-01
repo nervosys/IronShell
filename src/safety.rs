@@ -10933,6 +10933,20 @@ fn segment_secret_name_exact(name: &str) -> bool {
         "secs",
         "minutes",
         "age",
+        "days",
+        "hours",
+        "duration",
+        "lifetime",
+        "interval",
+        "period",
+        "rotation",
+        "digits",
+        "bits",
+        "limit",
+        "retries",
+        "attempts",
+        "version",
+        "window",
     ];
     let segs = name_segments(name);
     for (i, seg) in segs.iter().enumerate() {
@@ -10993,7 +11007,174 @@ fn substring_secret_name_exact(name: &str) -> bool {
     // Suffixes, not substrings: `_AUTH` inside `GIT_AUTHOR_NAME` and `_PAT`
     // inside `LD_LIBRARY_PATH` are not secrets.
     const SUFFIXES: &[&str] = &["_PAT", "_CREDS", "_CREDENTIALS", "_AUTH"];
-    NEEDLES.iter().any(|needle| n.contains(needle)) || SUFFIXES.iter().any(|s| n.ends_with(s))
+    let hit = |needle: &str| match needle {
+        // `SECRETARY`, `SECRETARIAT`: the word, not a secret.
+        "SECRET" => n
+            .match_indices("SECRET")
+            .any(|(at, _)| !n[at + 6..].starts_with("AR")),
+        // `PRIMARY_KEY`, `FOREIGN_KEY`, `SORT_KEY`, `PARTITION_KEY`: a column of
+        // a schema, not a key that opens anything.
+        "_KEY" => n.match_indices("_KEY").any(|(at, _)| {
+            let word = n[..at].rsplit('_').next().unwrap_or("");
+            !NOT_A_SECRET_KEY.contains(&word)
+        }),
+        _ => n.contains(needle),
+    };
+    NEEDLES.iter().any(|needle| hit(needle)) || SUFFIXES.iter().any(|s| n.ends_with(s))
+}
+
+/// The words before `_KEY` that name a key of a table, an index or a cache, not
+/// a credential: `primary_key`, `foreign_key`, `sort_key`, `partition_key`.
+const NOT_A_SECRET_KEY: &[&str] = &[
+    "PRIMARY",
+    "FOREIGN",
+    "SORT",
+    "PARTITION",
+    "RANGE",
+    "CLUSTER",
+    "CLUSTERING",
+    "COMPOSITE",
+    "SURROGATE",
+    "NATURAL",
+    "CANDIDATE",
+    "UNIQUE",
+    "INDEX",
+    "CACHE",
+    "LOOKUP",
+    "ROW",
+    "SHARD",
+    "ROUTING",
+    "DEDUP",
+    "DEDUPE",
+    "IDEMPOTENCY",
+    "GROUP",
+    "ORDER",
+    "JOIN",
+    "MAP",
+    "DICT",
+    "HOT",
+];
+
+/// Whether the last word of `name` (or a `min` or `max` before another word)
+/// says the field holds a setting about a secret, not the secret:
+/// `token_ttl`, `password_min_length`, `secret_rotation_days`, `token_count`,
+/// `secret_enabled`, `token_required`. A number or a Bool under such a name is
+/// shown, and so is a string that does not look like a secret (`1h`, `Bearer`);
+/// a string that does (`abc123def456`) is still hidden.
+pub fn names_a_secret_setting(name: &str) -> bool {
+    const TAIL: &[&str] = &[
+        "count",
+        "counts",
+        "total",
+        "len",
+        "length",
+        "size",
+        "num",
+        "number",
+        "ttl",
+        "timeout",
+        "timeouts",
+        "expiry",
+        "expires",
+        "expire",
+        "expiration",
+        "expired",
+        "days",
+        "day",
+        "hours",
+        "hour",
+        "minutes",
+        "minute",
+        "mins",
+        "seconds",
+        "second",
+        "secs",
+        "sec",
+        "ms",
+        "millis",
+        "milliseconds",
+        "age",
+        "duration",
+        "lifetime",
+        "interval",
+        "period",
+        "window",
+        "rotation",
+        "rotate",
+        "enabled",
+        "disabled",
+        "enable",
+        "disable",
+        "required",
+        "optional",
+        "type",
+        "kind",
+        "policy",
+        "policies",
+        "name",
+        "names",
+        "header",
+        "headers",
+        "digits",
+        "bits",
+        "bytes",
+        "chars",
+        "characters",
+        "limit",
+        "limits",
+        "retries",
+        "attempts",
+        "threshold",
+        "version",
+        "algorithm",
+        "algo",
+        "alg",
+        "format",
+        "strength",
+        "complexity",
+        "history",
+        "uses",
+        "set",
+        "present",
+        "exists",
+        "valid",
+        "validity",
+        "status",
+        "mode",
+        "flag",
+        "flags",
+        "level",
+        "strategy",
+        "provider",
+        "url",
+        "uri",
+        "endpoint",
+        "path",
+        "file",
+        "dir",
+        "host",
+        "port",
+        "min",
+        "max",
+        "minimum",
+        "maximum",
+    ];
+    let segs = name_segments(&fold_confusables(name));
+    if segs.last().is_some_and(|s| TAIL.contains(&s.as_str())) {
+        return true;
+    }
+    segs.iter()
+        .rev()
+        .skip(1)
+        .any(|s| matches!(s.as_str(), "min" | "max" | "minimum" | "maximum"))
+}
+
+/// Whether a string held under a setting name ([`names_a_secret_setting`])
+/// still looks like a secret: the test a string literal in code takes (8 or
+/// more characters, no white space, letters mixed with digits or with an inner
+/// capital).
+pub fn setting_string_looks_secret(value: &str) -> bool {
+    literal_looks_secret(value.trim())
 }
 
 /// Whether reading the env var `name` should be replaced with an opaque handle:
@@ -11975,7 +12156,12 @@ fn redact_yaml_secret_nodes(text: &str) -> (String, usize) {
                         continue;
                     }
                 }
-                if v.is_empty() || yaml_value_stays(inner_name, v) {
+                let own_number = !std::ptr::eq(inner_name, name)
+                    && !v.is_empty()
+                    && v.chars()
+                        .all(|c| c.is_ascii_digit() || c == '.' || c == '-')
+                    && !secret_name_hides_number(inner_name);
+                if v.is_empty() || yaml_value_stays(inner_name, v) || own_number {
                     out.push_str(l);
                 } else {
                     hide_from(&mut out, k, v_at);
@@ -12793,6 +12979,13 @@ fn redact_assignments(text: &str) -> (String, usize) {
             pos = val.start();
             continue;
         }
+        // `session:` then `  max_age: 3600` on the next line: what follows the
+        // line break is the next key, not the value of `session` (a key name is
+        // never redacted).
+        if !quoted && caps[1].contains('\n') && value.ends_with(':') {
+            pos = val.start();
+            continue;
+        }
         let is_code = !quoted && value_is_code(value);
         // The value is code under a secret name: a string literal later in the
         // statement (`os.getenv("S", "Zk3p...")`, `get() or "..."`) may still be
@@ -12980,10 +13173,18 @@ fn redact_env_and_flags(text: &str) -> (String, usize) {
             .replace_all(&cur, |caps: &regex::Captures| {
                 let name = &caps[2];
                 let value = &caps[3];
+                let number = value
+                    .trim_end_matches([';', ',', ')'])
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '.');
                 if !is_secret_name(name)
                     || flag_names_no_secret(name)
                     || setting_value_is_no_secret(value)
                     || text_assignment_stoplisted(value)
+                    // `--max-tokens 100`, `--token-ttl=3600`: a count or a
+                    // setting, not a token.
+                    || (number && !secret_name_hides_number(name))
+                    || (names_a_secret_setting(name) && !setting_string_looks_secret(value))
                 {
                     return caps[0].to_string();
                 }
@@ -13083,6 +13284,9 @@ fn redact_json_pairs(text: &str) -> (String, usize) {
 /// under them a short value with no digit (`session: active`) stays.
 fn text_assignment_hides(name: &str, word: &str) -> bool {
     if !is_secret_name(name) {
+        return false;
+    }
+    if names_a_secret_setting(name) && !setting_string_looks_secret(word) {
         return false;
     }
     let segs = name_segments(&fold_confusables(name));
@@ -13316,6 +13520,7 @@ fn redact_delimited(text: &str) -> Option<(String, usize)> {
                     || is_capability_token(value)
                     || (value.chars().all(|c| c.is_ascii_digit() || c == '.')
                         && !secret_name_hides_number(names[col]))
+                    || (names_a_secret_setting(names[col]) && !setting_string_looks_secret(value))
                 {
                     continue;
                 }
@@ -13378,6 +13583,8 @@ pub fn is_capability_token(s: &str) -> bool {
 pub fn secret_name_hides_number(name: &str) -> bool {
     is_secret_name(name)
         && !name.to_ascii_lowercase().contains("tokens")
+        // `token_ttl: 3600`, `password_min_length: 12`: a setting about one.
+        && !names_a_secret_setting(name)
         // `cookie_count` and `pass_len` hold numbers about a secret, not one.
         && !(names_a_count(name) && !substring_secret_name(name))
 }
@@ -13475,9 +13682,14 @@ pub fn redact_json(v: &mut Json) {
             }
             for (k, val) in map.iter_mut() {
                 // A label under a name ending in `type`, or a variable
-                // reference, is no secret.
+                // reference, is no secret; nor is a short word under a setting
+                // name (`token_ttl: "1h"`).
                 if let Json::String(sv) = val {
-                    if is_secret_name(k) && value_is_no_secret_reference(k, sv) {
+                    if is_secret_name(k)
+                        && (value_is_no_secret_reference(k, sv)
+                            || (names_a_secret_setting(k) && !setting_string_looks_secret(sv)))
+                    {
+                        redact_json(val);
                         continue;
                     }
                 }
@@ -14494,7 +14706,8 @@ mod tests {
         // A count named after a cookie is a number, not a cookie.
         assert!(!secret_name_hides_number("cookie_count"));
         assert!(secret_name_hides_number("pwd"));
-        assert!(secret_name_hides_number("api_key_count"));
+        // Round 73: a trailing count word makes it a setting about a key.
+        assert!(!secret_name_hides_number("api_key_count"));
     }
 
     #[test]

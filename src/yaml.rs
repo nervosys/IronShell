@@ -34,9 +34,12 @@
 //! - Anchors (`&a`) and aliases (`*a`), and merge keys (`<<: *a`,
 //!   `<<: [*a, *b]`). The nodes the aliases of one document expand to are
 //!   capped at [`MAX_ALIAS_NODES`], so a billion-laughs document is refused.
+//! - Explicit keys: `? key` on one line, then `: value` at the same indent
+//! - A tag on a key (`!!str d: x` is the key `d`); every key is a string
 //!
 //! Rejected with a clear error (rather than mis-parsed):
-//! - Explicit tags (`!!str`, `!Custom`)
+//! - Explicit tags on a value (`!!str`, `!Custom`)
+//! - A complex key (`?` with a collection, or a key over several lines)
 //! - An anchor or alias on a mapping key
 //! - Multiple documents in one string
 //!
@@ -1062,6 +1065,9 @@ fn parse_sequence(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Valu
             let mut map = BTreeMap::new();
             insert_entry(&mut map, key, value, lines, pos, inner_indent, line.number)?;
             while *pos < lines.len() && lines[*pos].indent == inner_indent {
+                if explicit_entry(&mut map, lines, pos, inner_indent)? {
+                    continue;
+                }
                 let l = &lines[*pos];
                 let Some((k, v)) = split_key(&l.content) else {
                     break;
@@ -1086,6 +1092,9 @@ fn parse_sequence(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Valu
 fn parse_mapping(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Value> {
     let mut map = BTreeMap::new();
     while *pos < lines.len() && lines[*pos].indent == indent {
+        if explicit_entry(&mut map, lines, pos, indent)? {
+            continue;
+        }
         let line = lines[*pos].clone();
         let Some((key, value)) = split_key(&line.content) else {
             return Err(anyhow!(
@@ -1099,6 +1108,56 @@ fn parse_mapping(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Value
     }
     apply_merges(&mut map);
     Ok(Value::Record(map))
+}
+
+/// An explicit mapping entry at `lines[*pos]`: `? key` on one line, then
+/// `: value` (or `:` and a nested block) on the next line at the same indent,
+/// as YAML writes a key with the `?` indicator. Without the `:` line the value
+/// is null. Only a scalar key on the `?` line is read; a collection or a key
+/// over several lines is refused by name. `Ok(false)` when the line is not one.
+fn explicit_entry(
+    map: &mut BTreeMap<String, Value>,
+    lines: &[Line],
+    pos: &mut usize,
+    indent: usize,
+) -> Result<bool> {
+    let line = &lines[*pos];
+    let c = line.content.as_str();
+    if !(c == "?" || c.starts_with("? ") || c.starts_with("?\t")) {
+        return Ok(false);
+    }
+    let number = line.number;
+    let key = c[1..].trim();
+    let key = match key.find(" #") {
+        Some(i) if !key.starts_with(['"', '\'']) => key[..i].trim(),
+        _ => key,
+    };
+    if key.is_empty() || key.starts_with(['[', '{', '-', '|', '>']) {
+        return Err(anyhow!(
+            "line {number}: a complex mapping key (`?` with a collection or a key over several lines) \
+             is not supported by IronShell's YAML subset; write the key as a scalar on the `?` line"
+        ));
+    }
+    *pos += 1;
+    let value_line = lines.get(*pos).filter(|l| {
+        l.indent == indent
+            && (l.content == ":" || l.content.starts_with(": ") || l.content.starts_with(":\t"))
+    });
+    match value_line {
+        Some(l) => {
+            let value = l.content[1..].trim().to_string();
+            let n = l.number;
+            *pos += 1;
+            insert_entry(map, key.to_string(), value, lines, pos, indent, n)?;
+        }
+        None => {
+            let name = key_name(key, number)?;
+            if map.insert(name.clone(), Value::Null).is_some() {
+                return Err(anyhow!("line {number}: duplicate key {name:?}"));
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Insert one `key: value` entry, descending into a nested block when the
@@ -1203,7 +1262,15 @@ fn byte_index(s: &str, n: usize) -> usize {
 /// The name of a mapping key: quotes are stripped, and a double-quoted key
 /// decodes its escapes the same way a double-quoted value does.
 fn key_name(raw: &str, number: usize) -> Result<String> {
-    let t = raw.trim();
+    let mut t = raw.trim();
+    // A tag on a key (`!!str d: x`): every key here is a string, so the tag is
+    // dropped and the key is the text after it, as YAML reads `!!str d` as `d`.
+    if t.starts_with('!') {
+        match t.find([' ', '\t']) {
+            Some(i) => t = t[i..].trim_start(),
+            None => return Err(tag_error(number)),
+        }
+    }
     if t.starts_with(['&', '*']) {
         return Err(anyhow!(
             "line {number}: an anchor or alias on a mapping key ({t:?}) is not supported by IronShell's YAML subset; use it on the value"

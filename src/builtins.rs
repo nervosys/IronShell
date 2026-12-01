@@ -28678,6 +28678,9 @@ fn redactable_by_name(name: &str, v: &Value) -> bool {
             !s.is_empty()
                 && !crate::safety::is_capability_token(s)
                 && !crate::safety::value_is_no_secret_reference(name, s)
+                // `token_ttl: "1h"`: a short word under a setting name.
+                && !(crate::safety::names_a_secret_setting(name)
+                    && !crate::safety::setting_string_looks_secret(s))
         }
         // A number under a secret name is a secret (`{token: 99999}`), unless
         // the name is a count such as `full_tokens`. A bool or null prints as

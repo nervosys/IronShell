@@ -583,10 +583,25 @@ pub fn recover_stale() -> Result<(Vec<String>, usize)> {
     let mut restored = 0usize;
     let mut failures = Vec::new();
     let mut kept = None;
+    let workspace = crate::safety::workspace_root();
     for s in stale() {
         let Some(undos) = load_undos(&s.dir) else {
             continue;
         };
+        // The record is a file on disk, not this process's memory: every path
+        // in it is judged again before anything is written or removed. One
+        // record that names a path outside the workspace, or a backup outside
+        // the transaction's directory, refuses the whole transaction, which is
+        // left on disk as it is.
+        let refused: Vec<String> = undos
+            .iter()
+            .filter_map(|u| record_refusal(u, &s.dir, &workspace))
+            .collect();
+        if !refused.is_empty() {
+            failures.extend(refused);
+            kept = Some(s.dir.clone());
+            continue;
+        }
         let before = failures.len();
         for u in undos.iter().rev() {
             match restore_one(u) {
@@ -610,6 +625,84 @@ pub fn recover_stale() -> Result<(Vec<String>, usize)> {
         ));
     }
     Ok((ids, restored))
+}
+
+/// Why the record `u` of the stale transaction in `dir` may not be replayed in
+/// the workspace `workspace`, if it may not. The record came from a file, which
+/// a process other than this shell may have written, so nothing in it is
+/// trusted: the path must be absolute with no `..`, not a network share, its
+/// folder must resolve inside the workspace (links resolved, so a link or
+/// junction that leads out is out), it must not be the workspace itself or the
+/// shell's own `.ironshell` state, and a link at the path itself is never
+/// followed for a write: one that leads out is refused. A backup must be a
+/// `b<n>` or `d<n>` file directly in `dir`.
+fn record_refusal(u: &Undo, dir: &Path, workspace: &Path) -> Option<String> {
+    let at = u.original.display().to_string();
+    let refuse = |why: &str| {
+        Some(format!(
+            "`{at}`: the transaction record {why}, so it was not replayed (the record is kept)"
+        ))
+    };
+    let text = u.original.to_string_lossy();
+    if crate::safety::names_a_remote_share(&text) {
+        return refuse("names a network share");
+    }
+    if !u.original.is_absolute() {
+        return refuse("names a relative path");
+    }
+    if u.original
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return refuse("names a path with `..`");
+    }
+    let Some(parent) = u.original.parent() else {
+        return refuse("names no file");
+    };
+    if !crate::safety::within_root(&parent.to_string_lossy(), workspace) {
+        return refuse("names a path outside the workspace");
+    }
+    let Ok(root) = workspace.canonicalize() else {
+        return refuse("belongs to a workspace that cannot be resolved");
+    };
+    // Where the path lands, its folder's links resolved: the deepest folder
+    // that exists now, canonical, and the rest as written (it holds no `..`).
+    // An earlier record of the same transaction may put the rest back.
+    let Some(leaf) = u.original.file_name() else {
+        return refuse("names no file");
+    };
+    let resolved = parent
+        .ancestors()
+        .find_map(|anc| {
+            let canon = anc.canonicalize().ok()?;
+            Some(canon.join(parent.strip_prefix(anc).ok()?))
+        })
+        .map(|p| p.join(leaf));
+    let Some(resolved) = resolved else {
+        return refuse("names a path that cannot be resolved");
+    };
+    if resolved == root || !resolved.starts_with(&root) {
+        return refuse("names the workspace itself, or a path outside it");
+    }
+    if resolved.starts_with(root.join(".ironshell")) {
+        return refuse("names the shell's own state");
+    }
+    let is_link = std::fs::symlink_metadata(&u.original).is_ok_and(|m| m.file_type().is_symlink());
+    // Removing what the transaction created removes a link itself and never
+    // follows it; restoring content or metadata would follow it.
+    if is_link && (u.existed || u.meta.is_some()) && !crate::safety::within_root(&text, workspace) {
+        return refuse("names a link that leads outside the workspace");
+    }
+    if let Some(b) = &u.backup {
+        let name = b.file_name().map(|n| n.to_string_lossy().into_owned());
+        let well_formed = name.as_deref().is_some_and(|n| {
+            n.len() > 1 && n.starts_with(['b', 'd']) && n[1..].bytes().all(|c| c.is_ascii_digit())
+        });
+        if b.parent() != Some(dir) || !well_formed {
+            return refuse("names a backup outside its transaction's directory");
+        }
+    }
+    None
 }
 
 /// End of a run (`ish -c`, a script file): a transaction still open was never
