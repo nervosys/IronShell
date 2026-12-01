@@ -2304,6 +2304,10 @@ thread_local! {
     /// words yet; their files are opened when it has (`fire_deferred`).
     static DEFERRED_PRE: std::cell::RefCell<Option<Vec<Cmd>>> =
         const { std::cell::RefCell::new(None) };
+    /// The later stages whose `>` files are open but whose `tee` operands
+    /// wait for the first program (see `fire_deferred_redirs`).
+    static DEFERRED_TEE: std::cell::RefCell<Option<Vec<Cmd>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Open the file of a `>` (create or truncate) or `>>` (create) before its
@@ -2425,7 +2429,7 @@ fn refuse_steering(sink: &mut Sink, name: &str, value: Option<&str>) -> bool {
         ),
         "variables that steer child programs are set by whoever launches the agent, not by the agent",
     );
-    sink.eline(&refusal.to_string());
+    sink.refusal_line(&refusal.to_string());
     true
 }
 
@@ -2890,6 +2894,17 @@ impl Sink {
     }
     fn eline(&mut self, s: &str) {
         self.ewrite(format!("{s}\n").as_bytes());
+    }
+
+    /// A refusal of the shell's own, by the approval gate or the steering
+    /// rule: the request for approval with its token, or the reason nothing
+    /// ran. It is not the command's output, so no redirection takes it: it
+    /// goes to the shell's own standard error in every context (a group, a
+    /// loop, an `if`, a pipeline stage, a `$( )`), where the agent that must
+    /// approve or rewrite the command reads it. A `2>` file around a group or
+    /// loop is opened before it runs, as bash opens it, and stays empty.
+    fn refusal_line(&mut self, s: &str) {
+        let _ = std::io::stderr().write_all(&redacted(format!("{s}\n").as_bytes()));
     }
 }
 
@@ -3774,9 +3789,16 @@ impl Shell {
             return fail(self, refusal);
         }
         match read_file(path) {
-            Ok(d) => {
+            Ok(mut d) => {
                 self.last = 0;
-                let mut s = String::from_utf8_lossy(&d).into_owned();
+                if d.contains(&0) {
+                    d.retain(|&b| b != 0);
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "{SHELL_NAME}: warning: command substitution: ignored null byte in input"
+                    );
+                }
+                let mut s = shell_text(d);
                 while s.ends_with('\n') {
                     s.pop();
                 }
@@ -3791,7 +3813,7 @@ impl Shell {
         // Bash forks for a command substitution while the later stages of
         // the pipeline start: they have opened their files when it runs, but
         // a glob expanded before it in the first stage did not see them.
-        self.fire_deferred();
+        self.fire_deferred_redirs();
         // On the clock of `bash_time` a substitution costs its fork and wait,
         // whatever it runs.
         let clock = bash_time::now();
@@ -3855,7 +3877,15 @@ impl Shell {
             Flow::Next(c) | Flow::Exit(c) => c,
             _ => 0,
         };
-        let mut s = String::from_utf8_lossy(&sink.out).into_owned();
+        let mut out = std::mem::take(&mut sink.out);
+        if out.contains(&0) {
+            out.retain(|&b| b != 0);
+            let _ = writeln!(
+                std::io::stderr(),
+                "{SHELL_NAME}: warning: command substitution: ignored null byte in input"
+            );
+        }
+        let mut s = shell_text(out);
         // Windows programs (`jq`, `tar`, `git`) end their lines with CRLF, and
         // a script written for Linux compares `$(jq -r .a)` with `b`, not with
         // `b\r`. When a program ran inside the substitution, its CRLF line
@@ -4139,8 +4169,8 @@ impl Shell {
     }
 
     /// Open the files a later stage of a pipeline writes, when its redirections
-    /// and `tee` operands name them as plain text.
-    fn preopen_stage(&mut self, cmd: &Cmd) {
+    /// (`redirs_now`) and `tee` operands (`tee_now`) name them as plain text.
+    fn preopen_stage(&mut self, cmd: &Cmd, redirs_now: bool, tee_now: bool) {
         let (redirs, words) = match cmd {
             Cmd::Simple { redirs, words, .. } => (redirs, Some(words)),
             Cmd::If { redirs, .. }
@@ -4163,7 +4193,7 @@ impl Shell {
                 }
             }
         }
-        for r in redirs {
+        for r in redirs.iter().filter(|_| redirs_now) {
             let (target, append) = match r {
                 Redir::Out { target, append, .. } => (target, *append),
                 Redir::Both(target) => (target, false),
@@ -4181,7 +4211,7 @@ impl Shell {
                 }
             }
         }
-        let Some(words) = words else {
+        let Some(words) = words.filter(|_| tee_now) else {
             return;
         };
         let argv: Option<Vec<String>> = words.iter().map(|w| self.plain_word(w)).collect();
@@ -4213,7 +4243,25 @@ impl Shell {
     fn fire_deferred(&mut self) {
         let cmds = DEFERRED_PRE.with(|d| d.borrow_mut().take());
         for later in cmds.iter().flatten() {
-            self.preopen_stage(later);
+            self.preopen_stage(later, true, true);
+        }
+        let tees = DEFERRED_TEE.with(|d| d.borrow_mut().take());
+        for later in tees.iter().flatten() {
+            self.preopen_stage(later, false, true);
+        }
+    }
+
+    /// At a command substitution of the first stage: the later stages' shells
+    /// have opened their `>` files by then, but a `tee` opens its own only
+    /// once it has started as a program, which is later than a substitution
+    /// of builtins (`{ echo $(echo *); } | tee o` does not list `o`).
+    fn fire_deferred_redirs(&mut self) {
+        let cmds = DEFERRED_PRE.with(|d| d.borrow_mut().take());
+        for later in cmds.iter().flatten() {
+            self.preopen_stage(later, true, false);
+        }
+        if let Some(cmds) = cmds {
+            DEFERRED_TEE.with(|d| d.borrow_mut().get_or_insert_with(Vec::new).extend(cmds));
         }
     }
 
@@ -4304,6 +4352,7 @@ impl Shell {
             // first of those (`fire_deferred`), so a glob expanded before it
             // does not see them (`{ echo *; echo $(pwd); } | cat > o`).
             let outer_deferred = DEFERRED_PRE.with(|d| d.borrow_mut().take());
+            let outer_tee = DEFERRED_TEE.with(|d| d.borrow_mut().take());
             DEFERRED_PRE.with(|d| *d.borrow_mut() = Some(p.cmds[1..].to_vec()));
             while k < n {
                 let cmd = &p.cmds[k];
@@ -4401,6 +4450,7 @@ impl Shell {
                 k += 1;
             }
             DEFERRED_PRE.with(|d| *d.borrow_mut() = outer_deferred);
+            DEFERRED_TEE.with(|d| *d.borrow_mut() = outer_tee);
             PREOPENED.with(|x| x.borrow_mut().truncate(pre_len));
             OPENED.with(|o| o.borrow_mut().truncate(opened_len));
             if crate::journal::mark() > jmark {
@@ -4666,7 +4716,7 @@ impl Shell {
                             *used = false;
                         }
                     }
-                    local_in = Some(Input::buf(text.into_bytes()));
+                    local_in = Some(Input::buf(shell_bytes(text.as_bytes()).into_owned()));
                 }
                 Redir::Out { fd, append, target } => {
                     let path = match self.redirect_target(target, stdin, sink) {
@@ -4993,7 +5043,6 @@ impl Shell {
                 if let Some(flow) = self.glob_refusal(sink) {
                     return flow;
                 }
-                self.fire_deferred();
                 let mut status = 0;
                 for v in values {
                     if let Some(flow) = self.deadline_stop(sink) {
@@ -5080,6 +5129,13 @@ impl Shell {
         stdin: &mut Input,
         sink: &mut Sink,
     ) -> Flow {
+        // bash runs every command substitution of the words before it
+        // expands a glob among them, and the substitution forks: the later
+        // stages of a pipeline have opened their files by then, so
+        // `printf '%s\n' * $(pwd) | wc -l > o` counts `o`.
+        if words.iter().any(|w| word_substitutes(w)) {
+            self.fire_deferred_redirs();
+        }
         let mut argv = Vec::new();
         for w in words {
             // `export NAME=$value` is an assignment: bash does not split or
@@ -5860,7 +5916,7 @@ impl Shell {
         sink.ewrite(&cap.err);
         match done {
             Util::Done(c) => {
-                self.set_var(&name, String::from_utf8_lossy(&cap.out).into_owned());
+                self.set_var(&name, shell_text(cap.out));
                 c
             }
             _ => {
@@ -6027,7 +6083,9 @@ impl Shell {
                 }
             }
         }
-        let line = String::from_utf8_lossy(&line).into_owned();
+        // bash drops NUL bytes from what `read` reads.
+        line.retain(|&b| b != 0);
+        let line = shell_text(line);
         // Without -r a backslash quotes the next character, and is removed:
         // a quoted character is never a separator. Each character carries
         // whether it was quoted.
@@ -6184,7 +6242,7 @@ impl Shell {
         // expansion error does. Sent to a `2>` file that is not created until
         // approval, an approval request and its token were lost.
         if let Some(refusal) = env_program_refusal(argv) {
-            sink.expansion_eline(&refusal);
+            sink.refusal_line(&refusal);
             return POLICY_DENY_STATUS;
         }
         if let Err(e) = crate::safety::guard_exec_env(
@@ -6195,11 +6253,11 @@ impl Shell {
             &removed,
             &redirs,
         ) {
-            sink.expansion_eline(&e.to_string());
+            sink.refusal_line(&e.to_string());
             return e.code.exit_code();
         }
         if let Some(refusal) = self.steering_refusal(env) {
-            sink.expansion_eline(&refusal);
+            sink.refusal_line(&refusal);
             return POLICY_DENY_STATUS;
         }
         // Approved: the redirections' files are created or truncated now, as
@@ -6312,7 +6370,7 @@ impl Shell {
             return POLICY_DENY_STATUS;
         }
         if let Some(refusal) = self.steering_refusal(env) {
-            sink.eline(&refusal);
+            sink.refusal_line(&refusal);
             return POLICY_DENY_STATUS;
         }
         // A script that runs itself would nest children until memory ran out.
@@ -6424,8 +6482,17 @@ impl Shell {
         // 'NR==3{exit}'` does, and the prefix was enough (see `endless_plan`).
         let watch = ENDLESS_USED.with(|f| f.get());
         let reader_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let prog_args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let (mut fed_len, mut fed_head) = (0, Vec::new());
         let writer = if feed {
             let data = stdin.read_all();
+            if matches!(name, "awk" | "gawk" | "mawk") {
+                fed_len = data.len();
+                fed_head = data[..data.len().min(1 << 20)].to_vec();
+            }
             let grace = std::time::Duration::from_millis(match data.len() {
                 0..=0x10400 => 1000,
                 0x10401..=0x100400 => 2000,
@@ -6433,20 +6500,27 @@ impl Shell {
             });
             let done = std::sync::Arc::clone(&reader_done);
             child.stdin.take().map(|mut w| {
-                std::thread::spawn(move || -> bool {
-                    if w.write_all(&data).is_err() {
-                        return true;
+                // Whether the program stopped reading (by itself, or the pipe
+                // broke), and how many bytes it was given before that.
+                std::thread::spawn(move || -> (bool, usize, usize) {
+                    let total = data.len();
+                    let mut given = 0;
+                    for chunk in data.chunks(PIPE_WRITE_CHUNK) {
+                        if w.write_all(chunk).is_err() {
+                            return (true, given, total);
+                        }
+                        given += chunk.len();
                     }
                     if watch {
                         let t = std::time::Instant::now();
                         while t.elapsed() < grace {
                             if done.load(std::sync::atomic::Ordering::SeqCst) {
-                                return true;
+                                return (true, given, total);
                             }
                             std::thread::sleep(std::time::Duration::from_millis(5));
                         }
                     }
-                    false
+                    (false, given, total)
                 })
             })
         } else {
@@ -6557,7 +6631,9 @@ impl Shell {
             };
             reader_done.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(w) = writer {
-                let _ = w.join();
+                if let Ok(fed) = w.join() {
+                    note_stopped_reader(stdin, fed);
+                }
             }
             sink.out
                 .extend_from_slice(&native_text(&program_name, stdout));
@@ -6586,8 +6662,22 @@ impl Shell {
         };
         reader_done.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(w) = writer {
-            if w.join().unwrap_or(false) && watch {
-                LIMIT_HIT.with(|f| f.set(true));
+            if let Ok(fed) = w.join() {
+                if fed.0 && watch {
+                    LIMIT_HIT.with(|f| f.set(true));
+                }
+                note_stopped_reader(stdin, fed);
+            }
+        }
+        // An `awk` that exits at line N read only the 4 KiB blocks up to that
+        // line, though here the whole input may have fitted in the pipe (or
+        // more of it than in bash, as the pipe's size differs).
+        if fed_len > 0 && matches!(name, "awk" | "gawk" | "mawk") {
+            if let Some(n) = awk_exit_line(&prog_args) {
+                if let Some(end) = fed_data_line_end(&fed_head, n) {
+                    let taken = end.div_ceil(PIPE_WRITE_CHUNK) * PIPE_WRITE_CHUNK;
+                    stdin.left = stdin.left.max(fed_len.saturating_sub(taken));
+                }
             }
         }
         sink.out
@@ -6596,6 +6686,83 @@ impl Shell {
             sink.ewrite(&out.stderr);
         }
         exit_status_code(&out.status)
+    }
+}
+
+/// The line at which an `awk` program stops reading: `NR==N{...exit...}`,
+/// `NR>=N{...}`, `NR>N{...}` (line N+1) or a rule with no pattern whose
+/// action exits (line 1), as its first rule that exits; `None` when the
+/// program is anything else (`-f`, other options, `END`/`BEGIN` exits).
+fn awk_exit_line(args: &[String]) -> Option<usize> {
+    let [script] = args else {
+        return None;
+    };
+    if script.contains("BEGIN") || script.contains("END") || script.contains("getline") {
+        return None;
+    }
+    let s: String = script.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut rest = s.as_str();
+    while !rest.is_empty() {
+        let open = rest.find('{')?;
+        let close = open + rest[open..].find('}')?;
+        let (pat, action) = (&rest[..open], &rest[open + 1..close]);
+        if action.contains('{') {
+            return None;
+        }
+        let exits = action
+            .split(';')
+            .any(|a| a == "exit" || a.starts_with("exit"));
+        if exits {
+            let line = if pat.is_empty() {
+                Some(1)
+            } else if let Some(n) = pat.strip_prefix("NR==") {
+                n.parse().ok()
+            } else if let Some(n) = pat.strip_prefix("NR>=") {
+                n.parse().ok()
+            } else if let Some(n) = pat.strip_prefix("NR>") {
+                n.parse::<usize>().ok().map(|n| n + 1)
+            } else {
+                None
+            };
+            return line.filter(|&n| n > 0);
+        }
+        rest = rest[close + 1..].trim_start_matches(';');
+    }
+    None
+}
+
+/// Whether a word holds a command substitution, also inside a `${x:-...}`
+/// word or `$(( ))`.
+fn word_substitutes(w: &[Part]) -> bool {
+    w.iter().any(|p| match p {
+        Part::Cmd(..) => true,
+        Part::Var(_, Some((_, inner)), _) | Part::Arith(inner, _) => word_substitutes(inner),
+        _ => false,
+    })
+}
+
+/// The byte just after line `n` (1-based) of `data`; `None` when it has fewer.
+fn fed_data_line_end(data: &[u8], n: usize) -> Option<usize> {
+    data.iter()
+        .enumerate()
+        .filter(|(_, &b)| b == b'\n')
+        .nth(n - 1)
+        .map(|(i, _)| i + 1)
+}
+
+/// The size of each write of a program's standard input, so that how much of
+/// it the program took before it stopped reading is known to a block.
+const PIPE_WRITE_CHUNK: usize = 4096;
+
+/// A program that stopped reading its standard input before the end (`awk
+/// 'NR==2{exit}'`, `head -1` run as a program) left the rest unread, as a
+/// stopping reader does: the stage before it is judged by that (see
+/// `pipe_sigpipe`). It took at most what it was given, less what the pipe
+/// held for it.
+fn note_stopped_reader(stdin: &mut Input, (stopped, given, total): (bool, usize, usize)) {
+    if stopped && given < total {
+        let taken = given.saturating_sub(PIPE_WRITE_CHUNK);
+        stdin.left = stdin.left.max(total - taken);
     }
 }
 
@@ -7071,8 +7238,19 @@ mod bash_time {
     pub const FILE: f64 = 15.0;
     /// The block in which a tool that writes as it goes writes.
     pub const BLOCK: usize = 4096;
+    /// bash's own `printf` writes each line as it goes (bash line-buffers its
+    /// standard output), so a reader that is waiting has the first lines at
+    /// once.
+    pub const PRINTF_BLOCK: usize = 16;
+    /// A reader woken by each of those small writes exits that much later
+    /// than one that reads a block.
+    pub const LINE_WAKE: f64 = 4.0;
     /// How long `sort` takes per line it sorts before it writes.
     pub const SORT_LINE: f64 = 0.025;
+    /// How fast `sort` writes what it has sorted, in bytes per microsecond,
+    /// once its input has all come (`seq 1 9000 | sort | grep -m1 x` is done
+    /// before `grep` has gone; 16,384 lines are not).
+    pub const SORT_OUT: f64 = 350.0;
 
     thread_local! {
         static CLOCK: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
@@ -7140,6 +7318,13 @@ mod bash_time {
         exit: 255.0,
         takes: 0,
     };
+    /// `awk` (or another program) that stops reading early, as
+    /// `awk 'NR==2{exit}'` does: it reads 4 KiB at a time.
+    pub const AWK: Reader = Reader {
+        ready: EXEC,
+        exit: 480.0,
+        takes: 4096,
+    };
 }
 
 /// When each byte of a stage's output is written, on the clock of
@@ -7149,6 +7334,8 @@ struct Timeline {
     /// When a tool starts to write, and how fast (`None`: all at once).
     start: f64,
     rate: Option<f64>,
+    /// The size of its writes when it writes as it goes.
+    block: usize,
     total: usize,
     /// The writes of a compound stage, as it ran: bytes written by then,
     /// and when.
@@ -7156,6 +7343,9 @@ struct Timeline {
     /// The stage before, when this one passes on what it reads (scaled from
     /// its own output to its input) or reads all of it first (`sort`).
     input: Option<(Box<Timeline>, f64, bool)>,
+    /// For a tool that reads all its input first: the time from its last
+    /// read to its first write (`sort`'s sorting).
+    after_input: f64,
 }
 
 impl Timeline {
@@ -7172,8 +7362,8 @@ impl Timeline {
                 None => self.start,
                 Some(v) => {
                     let n = x
-                        .div_ceil(bash_time::BLOCK)
-                        .saturating_mul(bash_time::BLOCK)
+                        .div_ceil(self.block)
+                        .saturating_mul(self.block)
                         .min(self.total);
                     self.start + n as f64 / v
                 }
@@ -7187,7 +7377,14 @@ impl Timeline {
             .min(self.total);
         match &self.input {
             None => own,
-            Some((before, _, true)) => own.max(before.last()),
+            // It sorts once its input has all come, then writes as it goes.
+            Some((before, _, true)) => {
+                let n = x
+                    .div_ceil(self.block)
+                    .saturating_mul(self.block)
+                    .min(self.total);
+                own.max(before.last() + self.after_input + n as f64 / bash_time::SORT_OUT)
+            }
             Some((_, _, false)) if block_end >= self.total => own.max(self.input_last()),
             Some((before, scale, false)) => own.max(before.at((block_end as f64 * scale) as usize)),
         }
@@ -7210,13 +7407,24 @@ impl Timeline {
         if !self.steps.is_empty() {
             return self.steps.iter().map(|p| p.1).find(|&w| w > t).unwrap_or(t);
         }
-        let mut x = bash_time::BLOCK;
+        if self.input.is_none() && self.steps.is_empty() {
+            if let Some(v) = self.rate {
+                // The first block boundary written after `t`.
+                let n = (((t - self.start) * v / self.block as f64).floor().max(0.0) as usize + 1)
+                    .saturating_mul(self.block);
+                if n < self.total {
+                    return self.at(n);
+                }
+                return self.last().max(t);
+            }
+        }
+        let mut x = self.block;
         while x < self.total {
             let w = self.at(x);
             if w > t {
                 return w;
             }
-            x += bash_time::BLOCK;
+            x += self.block;
         }
         self.last().max(t)
     }
@@ -7237,9 +7445,11 @@ fn stage_timeline(
     let mut tl = Timeline {
         start: fork + bash_time::SUBSHELL,
         rate: None,
+        block: bash_time::BLOCK,
         total,
         steps: steps.to_vec(),
         input: None,
+        after_input: 0.0,
     };
     let Cmd::Simple { .. } = cmd else {
         return tl;
@@ -7252,25 +7462,62 @@ fn stage_timeline(
     let name = words.first().map(String::as_str).unwrap_or("");
     tl.steps.clear();
     tl.rate = bash_time::rate(name, &words[1.min(words.len())..]);
+    // The stage's subshell runs each command substitution in its words
+    // before the command (`printf '%s\n' $(cat f)`).
+    let substs = match cmd {
+        Cmd::Simple { assigns, words, .. } => words
+            .iter()
+            .chain(assigns.iter().map(|(_, w)| w))
+            .flatten()
+            .filter(|p| matches!(p, Part::Cmd(..)))
+            .count(),
+        _ => 0,
+    };
+    let subst = substs as f64 * bash_time::SUBST;
     if name.is_empty() || bash_builtin(name) {
-        tl.start += bash_time::BUILTIN;
-        if name != "printf" {
+        tl.start += bash_time::BUILTIN + subst;
+        if name == "printf" {
+            tl.block = bash_time::PRINTF_BLOCK;
+        } else {
             tl.rate = None;
         }
         return tl;
     }
-    tl.start = fork + bash_time::EXEC;
+    tl.start = fork + bash_time::EXEC + subst;
     if name == "sort" {
-        tl.start += lines as f64 * bash_time::SORT_LINE;
+        tl.after_input = lines as f64 * bash_time::SORT_LINE;
+        tl.start += tl.after_input;
     }
     if let Some((prev, prev_total)) = before {
-        let passes_on = is_plain_cat(cmd) || filter_stage(cmd).is_some() || is_streaming_stage(cmd);
+        let passes_on = is_plain_cat(cmd)
+            || filter_stage(cmd).is_some()
+            || is_streaming_stage(cmd)
+            || tail_from_line(cmd).is_some();
         if name == "sort" || passes_on {
             let scale = prev_total as f64 / total.max(1) as f64;
             tl.input = Some((Box::new(prev), scale, name == "sort"));
         }
     }
     tl
+}
+
+/// `tail -n +N` (also `-n+N` and `+N` forms of `-c`): it passes what it reads on
+/// as it reads it, from line (or byte) N; `None` for any other command.
+fn tail_from_line(cmd: &Cmd) -> Option<usize> {
+    let w: Vec<String> = simple_words(cmd)?.into_iter().collect::<Option<_>>()?;
+    if w.first().map(String::as_str) != Some("tail") {
+        return None;
+    }
+    let value = match &w[1..] {
+        [o, v] if o == "-n" || o == "-c" => v.as_str(),
+        [o] => o.strip_prefix("-n").or_else(|| o.strip_prefix("-c"))?,
+        _ => return None,
+    };
+    value
+        .strip_prefix('+')
+        .filter(|d| all_digits(d))?
+        .parse()
+        .ok()
 }
 
 /// When stage `k`, a stopping reader, is ready, how long it takes to exit,
@@ -7297,6 +7544,7 @@ fn reader_timing_of(cmd: &Cmd, k: usize) -> bash_time::Reader {
                 match words.first().and_then(|w| w.as_deref()) {
                     Some("sed") => bash_time::SED,
                     Some("grep") => bash_time::GREP,
+                    Some("awk" | "gawk" | "mawk") => bash_time::AWK,
                     _ => bash_time::HEAD,
                 }
             }
@@ -7357,7 +7605,12 @@ fn pipe_sigpipe(
                 None
             } else {
                 let taken = total.saturating_sub(unread);
-                let exit = r.ready.max(lines[j].at(taken)) + r.exit;
+                let wake = if lines[j].block < bash_time::BLOCK {
+                    bash_time::LINE_WAKE
+                } else {
+                    0.0
+                };
+                let exit = r.ready.max(lines[j].at(taken)) + r.exit + wake;
                 if unread.saturating_sub(r.takes) > PIPE_CAPACITY {
                     Some(exit)
                 } else if lines[j].last() > exit {
@@ -9170,6 +9423,79 @@ fn has_terminal() -> bool {
         || std::io::stderr().is_terminal()
 }
 
+/// The words GNU `wc -w` counts in a UTF-8 locale: runs of anything but
+/// white space, which is the ASCII blanks (`\v` and `\f` too) and the Unicode
+/// spaces, the no-break ones included (U+0085 is no space). A byte that is not
+/// UTF-8 is part of a word.
+fn wc_words(d: &[u8]) -> usize {
+    let mut words = 0;
+    let mut in_word = false;
+    let mut step = |space: bool| {
+        if space {
+            in_word = false;
+        } else if !in_word {
+            in_word = true;
+            words += 1;
+        }
+    };
+    for chunk in d.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            step(c.is_whitespace() && c != '\u{85}');
+        }
+        for _ in chunk.invalid() {
+            step(false);
+        }
+    }
+    words
+}
+
+/// Bytes as the text of a shell variable. A shell variable holds bytes, but
+/// here it is a Rust string, so each byte that is not part of valid UTF-8 is
+/// kept as one character of its own (U+10FF80 to U+10FFFF, private use: byte
+/// 0x80 + n is U+10FF80 + n), which [`shell_bytes`] turns back into that byte
+/// when the text is written (`echo`, `printf`, a here-string). `x=$(cat f)`
+/// and `read l` then pass any bytes through, as bash does, and the length of
+/// such a value counts an invalid byte as one character, as bash does in a
+/// UTF-8 locale.
+fn shell_text(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            let bytes = e.into_bytes();
+            let mut s = String::with_capacity(bytes.len() + 8);
+            for chunk in bytes.utf8_chunks() {
+                s.push_str(chunk.valid());
+                for &b in chunk.invalid() {
+                    s.push(char::from_u32(0x10FF00 + u32::from(b)).unwrap_or('\u{FFFD}'));
+                }
+            }
+            s
+        }
+    }
+}
+
+/// The bytes text written by the shell stands for: each character
+/// [`shell_text`] made of a byte is that byte again.
+fn shell_bytes(text: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    // U+10FF80..U+10FFFF is F4 8F BE 80 .. F4 8F BF BF.
+    let held = |w: &[u8]| matches!(w, [0xF4, 0x8F, 0xBE | 0xBF, 0x80..=0xBF]);
+    if !text.windows(4).any(held) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = Vec::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        if text.len() - i >= 4 && held(&text[i..i + 4]) {
+            out.push(0x80 + ((text[i + 2] & 1) << 6) + (text[i + 3] & 0x3F));
+            i += 4;
+        } else {
+            out.push(text[i]);
+            i += 1;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn lines_of(data: &[u8]) -> Vec<&[u8]> {
     if data.is_empty() {
         return Vec::new();
@@ -9747,7 +10073,7 @@ fn echo(args: &[String], sink: &mut Sink) -> Util {
     } else {
         text.into_bytes()
     };
-    sink.out.extend_from_slice(&bytes);
+    sink.out.extend_from_slice(&shell_bytes(&bytes));
     if newline {
         sink.out.push(b'\n');
     }
@@ -9885,7 +10211,7 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
             // A format that ends inside a conversion: what came before it is
             // printed, then bash's complaint, and the status is 1.
             let Some(&conv) = fmt.get(i) else {
-                sink.out.extend_from_slice(&out);
+                sink.out.extend_from_slice(&shell_bytes(&out));
                 let spec_text: String = fmt[pct..].iter().collect();
                 sink.eline(&format!(
                     "{SHELL_NAME}: printf: `{spec_text}': missing format character"
@@ -10121,7 +10447,7 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
     for (c, _) in &complaints {
         sink.eline(c);
     }
-    sink.out.extend_from_slice(&out);
+    sink.out.extend_from_slice(&shell_bytes(&out));
     Util::Done(if complaints.iter().any(|(_, fatal)| *fatal) {
         1
     } else {
@@ -12096,7 +12422,13 @@ fn rm_utility(name: &str, args: &[String], sink: &mut Sink) -> Util {
     let mut status = 0;
     for operand in &operands {
         if let Err((code, msg)) = rm_operand(name, operand, recursive, force) {
-            sink.eline(&msg);
+            // A request for approval is the gate's, not rm's (see
+            // `Sink::refusal_line`).
+            if code == 75 {
+                sink.refusal_line(&msg);
+            } else {
+                sink.eline(&msg);
+            }
             status = code;
             // A request for approval or a policy refusal ends the command, as
             // the exec gate's refusal of `cp` does; it is not one operand's.
@@ -12175,23 +12507,57 @@ fn rm_operand(
     .map_err(failed)
 }
 
-/// The characters of a `tr` set: ranges (`a-z`), the classes `[:upper:]`,
-/// `[:lower:]`, `[:digit:]`, `[:space:]`, `[:alpha:]`, `[:alnum:]`, and the
-/// escapes `\n`, `\t`, `\r`, `\\`. `None` for anything else (`[=c=]`, `[c*n]`,
-/// octal escapes), so the caller declines.
-fn tr_set(spec: &str) -> Option<Vec<char>> {
+/// The bytes of a `tr` set: ranges (`a-z`), the classes `[:upper:]`,
+/// `[:lower:]`, `[:digit:]`, `[:space:]`, `[:alpha:]`, `[:alnum:]` and the
+/// rest, and the escapes `\n`, `\t`, `\r`, `\a`, `\b`, `\f`, `\v`, `\\`,
+/// `\-` and `\NNN` (octal). GNU tr works on bytes in every locale, so a
+/// character of several bytes is that many members (`tr é e` maps both bytes
+/// of `é`). `None` for anything else (`[=c=]`, `[c*n]`), so the caller
+/// declines.
+fn tr_set(spec: &str) -> Option<Vec<u8>> {
     Some(tr_items(spec)?.into_iter().flat_map(|(_, c)| c).collect())
 }
 
+/// One member of a `tr` set at `i`: a byte or an escape, and its width.
+fn tr_byte(s: &[u8], i: usize) -> Option<(u8, usize)> {
+    if s[i] != b'\\' {
+        return Some((s[i], 1));
+    }
+    let e = *s.get(i + 1)?;
+    let b = match e {
+        b'n' => b'\n',
+        b't' => b'\t',
+        b'r' => b'\r',
+        b'a' => 0x07,
+        b'b' => 0x08,
+        b'f' => 0x0c,
+        b'v' => 0x0b,
+        b'\\' => b'\\',
+        b'-' => b'-',
+        b'0'..=b'7' => {
+            let mut v: u32 = 0;
+            let mut w = 1;
+            while w <= 3 && s.get(i + w).is_some_and(|c| (b'0'..=b'7').contains(c)) {
+                v = v * 8 + u32::from(s[i + w] - b'0');
+                w += 1;
+            }
+            // Past \377 GNU takes two digits and warns: its program says so.
+            return Some((u8::try_from(v).ok()?, w));
+        }
+        _ => return None,
+    };
+    Some((b, 2))
+}
+
 /// A set as its items: a character class (with its name) or a run of plain
-/// characters, each with the characters it stands for.
-fn tr_items(spec: &str) -> Option<Vec<(Option<String>, Vec<char>)>> {
-    let chars: Vec<char> = spec.chars().collect();
-    let mut out: Vec<(Option<String>, Vec<char>)> = Vec::new();
+/// bytes, each with the bytes it stands for.
+fn tr_items(spec: &str) -> Option<Vec<(Option<String>, Vec<u8>)>> {
+    let s = spec.as_bytes();
+    let mut out: Vec<(Option<String>, Vec<u8>)> = Vec::new();
     let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '[' && chars.get(i + 1) == Some(&':') {
-            let rest: String = chars[i..].iter().collect();
+    while i < s.len() {
+        if s[i] == b'[' && s.get(i + 1) == Some(&b':') {
+            let rest = &spec[i..];
             let end = rest.find(":]")?;
             let class = &rest[2..end];
             // Each class in byte order, as GNU tr walks it in the C locale, so
@@ -12211,37 +12577,25 @@ fn tr_items(spec: &str) -> Option<Vec<(Option<String>, Vec<char>)>> {
                 "print" => |b| b.is_ascii_graphic() || *b == b' ',
                 _ => return None,
             };
-            let members: Vec<char> = (0u8..=127).filter(test).map(char::from).collect();
+            let members: Vec<u8> = (0u8..=127).filter(test).collect();
             out.push((Some(class.to_string()), members));
-            i += rest[..end + 2].chars().count();
+            i += end + 2;
             continue;
         }
-        if chars[i] == '[' {
+        if s[i] == b'[' {
             // `[c*n]` and `[=c=]` are not supported.
-            if chars.get(i + 1) == Some(&'=') || chars[i + 1..].contains(&'*') {
+            if s.get(i + 1) == Some(&b'=') || s[i + 1..].contains(&b'*') {
                 return None;
             }
         }
-        let (c, width) = if chars[i] == '\\' {
-            let e = match chars.get(i + 1)? {
-                'n' => '\n',
-                't' => '\t',
-                'r' => '\r',
-                '\\' => '\\',
-                '-' => '-',
-                _ => return None,
-            };
-            (e, 2)
-        } else {
-            (chars[i], 1)
-        };
-        if chars.get(i + width) == Some(&'-') && i + width + 1 < chars.len() {
-            let hi = chars[i + width + 1];
-            if hi == '\\' || hi < c {
+        let (c, width) = tr_byte(s, i)?;
+        if s.get(i + width) == Some(&b'-') && i + width + 1 < s.len() {
+            let (hi, hw) = tr_byte(s, i + width + 1)?;
+            if hi < c {
                 return None;
             }
             out.push((None, (c..=hi).collect()));
-            i += width + 2;
+            i += width + 1 + hw;
         } else {
             out.push((None, vec![c]));
             i += width;
@@ -12321,7 +12675,7 @@ fn tr(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         sink.eline("tr: missing operand\nTry 'tr --help' for more information.");
         return Util::Done(1);
     }
-    let parsed: Option<Vec<Vec<char>>> = sets.iter().map(|s| tr_set(s)).collect();
+    let parsed: Option<Vec<Vec<u8>>> = sets.iter().map(|s| tr_set(s)).collect();
     let Some(parsed) = parsed else {
         return Util::Decline;
     };
@@ -12344,36 +12698,41 @@ fn tr(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         }
         _ => return Util::Decline,
     };
-    let text = String::from_utf8_lossy(&stdin.read_all()).into_owned();
+    // GNU tr reads bytes in every locale: a byte that is not UTF-8 passes
+    // through as it is, unless a set names it.
+    let text = stdin.read_all();
     let translate = !delete && !set2.is_empty();
-    let mut map = std::collections::HashMap::new();
+    let mut map: [u8; 256] = std::array::from_fn(|b| b as u8);
     if translate {
-        let last = *set2.last().unwrap_or(&' ');
-        for (k, c) in set1.iter().enumerate() {
-            // The first mapping of a repeated character wins, as in GNU tr.
-            map.entry(*c).or_insert(*set2.get(k).unwrap_or(&last));
+        let last = *set2.last().unwrap_or(&b' ');
+        for (k, &c) in set1.iter().enumerate() {
+            // The last mapping of a repeated byte wins, as in GNU tr.
+            map[usize::from(c)] = *set2.get(k).unwrap_or(&last);
         }
     }
-    // -s squeezes runs of the characters of the last set given.
-    let squeeze_set: &[char] = if translate { &set2 } else { &set1 };
-    let mut out = String::with_capacity(text.len());
-    let mut prev: Option<char> = None;
-    for c in text.chars() {
-        if delete && set1.contains(&c) != complement {
+    let mut in_set1 = [false; 256];
+    for &c in &set1 {
+        in_set1[usize::from(c)] = true;
+    }
+    // -s squeezes runs of the bytes of the last set given.
+    let mut in_squeeze = [false; 256];
+    for &c in if translate { &set2 } else { &set1 } {
+        in_squeeze[usize::from(c)] = true;
+    }
+    let mut out = Vec::with_capacity(text.len());
+    let mut prev: Option<u8> = None;
+    for &c in &text {
+        if delete && in_set1[usize::from(c)] != complement {
             continue;
         }
-        let c = if translate {
-            *map.get(&c).unwrap_or(&c)
-        } else {
-            c
-        };
-        if squeeze && prev == Some(c) && squeeze_set.contains(&c) {
+        let c = if translate { map[usize::from(c)] } else { c };
+        if squeeze && prev == Some(c) && in_squeeze[usize::from(c)] {
             continue;
         }
         out.push(c);
         prev = Some(c);
     }
-    sink.out.extend_from_slice(out.as_bytes());
+    sink.out.extend_from_slice(&out);
     Util::Done(0)
 }
 
@@ -12569,12 +12928,13 @@ fn wc(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     let from_stdin = files.is_empty();
     // Standard input is a regular file (`< f`), also when `-` names it.
     let stdin_file = stdin.file && (from_stdin || files == ["-"]);
+    // `-m` counts characters; a byte that is not UTF-8 is none, as GNU wc
+    // counts in a UTF-8 locale.
     let count = |d: &[u8]| -> [usize; 4] {
-        let text = String::from_utf8_lossy(d);
         [
             d.iter().filter(|&&b| b == b'\n').count(),
-            text.split_ascii_whitespace().count(),
-            text.chars().count(),
+            wc_words(d),
+            d.utf8_chunks().map(|c| c.valid().chars().count()).sum(),
             d.len(),
         ]
     };
@@ -12922,7 +13282,7 @@ fn grep_cluster(a: &str) -> Result<GrepCluster, char> {
             }
             context.push(('C', Some(digits)));
             continue;
-        } else if "rRnclLivEFwoqshHxb".contains(c) {
+        } else if "rRnclLivEFwoqshHxba".contains(c) {
             plain.push(c);
         } else {
             return Err(c);
@@ -12983,6 +13343,7 @@ fn grep_long_flag(a: &str) -> Option<char> {
         "byte-offset" => Some('b'),
         "with-filename" => Some('H'),
         "no-filename" => Some('h'),
+        "text" => Some('a'),
         _ => None,
     }
 }
@@ -13318,9 +13679,14 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         return Util::Decline;
     };
 
-    // Collect (display name, path or stdin) in GNU's order.
+    // Collect (display name, path or stdin) in GNU's order. An operand that
+    // fails (missing, a directory, outside the jail) is a note printed when
+    // the search reaches it, so its error comes between the output of the
+    // files around it, as GNU grep prints it (`notes` holds the index of the
+    // target it comes before).
     let mut status_err = false;
     let mut targets: Vec<(String, Option<String>)> = Vec::new();
+    let mut notes: Vec<(usize, GrepNote)> = Vec::new();
     if ops.is_empty() {
         if recursive {
             if let Some(refusal) = jail_refusal("grep", ".") {
@@ -13339,8 +13705,7 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             } else if let Some(refusal) = jail_refusal("grep", op) {
                 // Refused before the operand is looked at, so an outside directory
                 // is not walked and an outside file is not stat'd.
-                sink.eline(&refusal);
-                status_err = true;
+                notes.push((targets.len(), GrepNote::Line(refusal, false)));
             } else if p.is_dir() {
                 if filter.skips_dir(&operand_names(op)) {
                     // `--exclude-dir` leaves out a directory named on the
@@ -13349,11 +13714,9 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                     walk_files(op, op, &mut targets, false, &filter);
                 } else {
                     // GNU grep says so (unless `-s`) and exits 2, as for a
-                    // file it cannot read.
-                    if !f('s') {
-                        sink.eline(&format!("grep: {op}: Is a directory"));
-                    }
-                    status_err = true;
+                    // file it cannot read, and counts it as a file with no
+                    // match (`-c` prints `d:0`, `-L` its name).
+                    notes.push((targets.len(), GrepNote::Dir(op.clone())));
                 }
             } else if (p.exists() || op == "/dev/null") && filter.skips_file(&operand_names(op)) {
                 // `--include` and `--exclude` judge a file named on the command
@@ -13361,13 +13724,8 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             } else if p.exists() || op == "/dev/null" {
                 targets.push((op.clone(), Some(op.clone())));
             } else {
-                if !f('s') {
-                    sink.eline(&format!(
-                        "grep: {}: No such file or directory",
-                        gnu_quote(op)
-                    ));
-                }
-                status_err = true;
+                let line = format!("grep: {}: No such file or directory", gnu_quote(op));
+                notes.push((targets.len(), GrepNote::Line(line, f('s'))));
             }
         }
     }
@@ -13406,7 +13764,42 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     let out_file = STDOUT_FILE.with(|s| s.borrow().clone());
     let guards_output =
         !(f('c') || f('q') || f('l') || f('L')) && context.max.is_none_or(|m| m > 1);
-    for (name, path) in &targets {
+    let mut next_note = 0;
+    // Print the notes that come before target `upto` (all of them at the end).
+    let mut emit_notes = |upto: usize, sink: &mut Sink, status_err: &mut bool| {
+        while let Some((at, note)) = notes.get(next_note) {
+            if *at > upto {
+                break;
+            }
+            next_note += 1;
+            *status_err = true;
+            match note {
+                GrepNote::Line(line, quiet) => {
+                    if !quiet {
+                        sink.eline(line);
+                    }
+                }
+                GrepNote::Dir(name) => {
+                    if !f('s') {
+                        sink.eline(&format!("grep: {name}: Is a directory"));
+                    }
+                    if f('q') || f('l') {
+                    } else if f('L') {
+                        sink.out.extend_from_slice(format!("{name}\n").as_bytes());
+                    } else if f('c') {
+                        let line = if prefix {
+                            format!("{name}:0\n")
+                        } else {
+                            "0\n".to_string()
+                        };
+                        sink.out.extend_from_slice(line.as_bytes());
+                    }
+                }
+            }
+        }
+    };
+    for (k, (name, path)) in targets.iter().enumerate() {
+        emit_notes(k, sink, &mut status_err);
         if let (true, Some(out)) = (guards_output, &out_file) {
             let src = match path {
                 Some(p) => Some(p.as_str()),
@@ -13442,7 +13835,29 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             },
             None => stdin.read_all(),
         };
-        let binary = data.iter().take(32 * 1024).any(|&b| b == 0);
+        // A file with a NUL byte is binary (unless `-a`): GNU grep prints no
+        // line of it, only that it matches, and reads each NUL as the end of a
+        // line, so `-c` counts the pieces between NULs too.
+        let binary = !f('a') && data.iter().take(32 * 1024).any(|&b| b == 0);
+        let data = if binary {
+            data.iter()
+                .map(|&b| if b == 0 { b'\n' } else { b })
+                .collect()
+        } else {
+            data
+        };
+        // A line (or `-o` match) to print that is not UTF-8 is not printed
+        // (unless `-a`), as GNU grep omits it in a UTF-8 locale, and the file
+        // is said to be a binary file that matches once its output is done.
+        let encoding_error = std::cell::Cell::new(false);
+        let printable = |bytes: &[u8]| {
+            if f('a') || std::str::from_utf8(bytes).is_ok() {
+                true
+            } else {
+                encoding_error.set(true);
+                false
+            }
+        };
         let mut count = 0usize;
         let mut out = Vec::new();
         let all_lines = lines_of(&data);
@@ -13487,14 +13902,14 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             if only_matching {
                 // `-b` gives each match's own offset, as GNU does under `-o`.
                 for m in re.find_iter(line) {
-                    if m.as_bytes().is_empty() {
+                    if m.as_bytes().is_empty() || !printable(m.as_bytes()) {
                         continue;
                     }
                     out.extend_from_slice(&lead_of(n, sep, m.start()));
                     out.extend_from_slice(m.as_bytes());
                     out.push(b'\n');
                 }
-            } else {
+            } else if printable(line) {
                 out.extend_from_slice(&lead_of(n, sep, 0));
                 out.extend_from_slice(line);
                 out.push(b'\n');
@@ -13602,8 +14017,12 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             }
         } else {
             sink.out.extend_from_slice(&out);
+            if encoding_error.get() {
+                sink.eline(&format!("grep: {name}: binary file matches"));
+            }
         }
     }
+    emit_notes(targets.len(), sink, &mut status_err);
     Util::Done(if status_err && !(any && f('q')) {
         2
     } else if any {
@@ -13611,6 +14030,14 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     } else {
         1
     })
+}
+
+/// An operand of `grep` that is not searched, reported where the search
+/// reaches it: an error line (with whether `-s` silences it; a refusal by the
+/// jail is always printed), or a directory named without `-r`.
+enum GrepNote {
+    Line(String, bool),
+    Dir(String),
 }
 
 /// Files beneath `dir` in directory order, depth first, as GNU grep -r and
@@ -13657,17 +14084,453 @@ fn walk_files(
     }
 }
 
-fn numeric_prefix(s: &str) -> f64 {
-    let t = s.trim_start();
-    let mut end = 0;
-    for (i, c) in t.char_indices() {
-        if c.is_ascii_digit() || c == '.' || (i == 0 && c == '-') {
-            end = i + c.len_utf8();
-        } else {
-            break;
+/// The number GNU `sort -n` reads at the start of `s`: leading blanks, an
+/// optional `-`, digits, and one `.` with more digits; reading stops at the
+/// first byte that does not fit (so `2.0.0-rc1` is 2.0 and `1,234` is 1, as
+/// the C locale has no thousands separator; a leading `+` is no number). The
+/// result is the sign, the integer digits without leading zeros and the
+/// fraction digits without trailing zeros, so two numbers compare exactly,
+/// whatever their length; no number at all is zero.
+fn sort_number(s: &[u8]) -> (bool, &[u8], &[u8]) {
+    let mut i = 0;
+    while i < s.len() && matches!(s[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let neg = s.get(i) == Some(&b'-');
+    if neg {
+        i += 1;
+    }
+    let start = i;
+    while i < s.len() && s[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut int = &s[start..i];
+    while int.first() == Some(&b'0') {
+        int = &int[1..];
+    }
+    let mut frac: &[u8] = &[];
+    if s.get(i) == Some(&b'.') {
+        let f = i + 1;
+        let mut j = f;
+        while j < s.len() && s[j].is_ascii_digit() {
+            j += 1;
+        }
+        frac = &s[f..j];
+        while frac.last() == Some(&b'0') {
+            frac = &frac[..frac.len() - 1];
         }
     }
-    t[..end].parse().unwrap_or(0.0)
+    // `-0`, `-`, `-.0` are zero, which has no sign.
+    let neg = neg && !(int.is_empty() && frac.is_empty());
+    (neg, int, frac)
+}
+
+/// GNU `sort -n`'s comparison of the numbers at the start of `a` and `b`.
+fn sort_numeric_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (na, ia, fa) = sort_number(a);
+    let (nb, ib, fb) = sort_number(b);
+    if na != nb {
+        return if na {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+    }
+    let magnitude = ia
+        .len()
+        .cmp(&ib.len())
+        .then_with(|| ia.cmp(ib))
+        .then_with(|| fa.cmp(fb));
+    if na {
+        magnitude.reverse()
+    } else {
+        magnitude
+    }
+}
+
+/// The order of magnitude GNU `sort -h` gives the unit after a number (`K`
+/// or `k` 1, `M` 2, `G` 3, ... `Q` 10; none 0), negative for a negative
+/// number and 0 for a zero one. The number takes one `.`, so `7.K` and `1.5K`
+/// have the unit `K`, and `1.2.3K` and `1..2K` have none.
+fn sort_unit_order(s: &[u8]) -> i32 {
+    let mut i = 0;
+    while i < s.len() && matches!(s[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let neg = s.get(i) == Some(&b'-');
+    if neg {
+        i += 1;
+    }
+    let mut max_digit = b'0';
+    let mut any = false;
+    let mut point = false;
+    let unit = loop {
+        while i < s.len() && s[i].is_ascii_digit() {
+            max_digit = max_digit.max(s[i]);
+            any = true;
+            i += 1;
+        }
+        match s.get(i) {
+            Some(b'.') if !point => {
+                point = true;
+                i += 1;
+            }
+            other => break other.copied(),
+        }
+    };
+    let order = match unit {
+        Some(b'K' | b'k') => 1,
+        Some(b'M') => 2,
+        Some(b'G') => 3,
+        Some(b'T') => 4,
+        Some(b'P') => 5,
+        Some(b'E') => 6,
+        Some(b'Z') => 7,
+        Some(b'Y') => 8,
+        Some(b'R') => 9,
+        Some(b'Q') => 10,
+        _ => 0,
+    };
+    if !any || max_digit == b'0' {
+        0
+    } else if neg {
+        -order
+    } else {
+        order
+    }
+}
+
+/// GNU `sort -h`: by the unit's order, then as `-n`.
+fn sort_human_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    sort_unit_order(a)
+        .cmp(&sort_unit_order(b))
+        .then_with(|| sort_numeric_cmp(a, b))
+}
+
+/// What `strtold` reads at the start of a key for GNU `sort -g`.
+#[derive(Clone, Copy)]
+enum SortGeneral {
+    /// No number: these sort first.
+    None,
+    /// A NaN, `-nan` before `nan` (GNU compares their `%Lf` text).
+    Nan(bool),
+    /// An infinity, with its sign.
+    Inf(bool),
+    /// A finite value: sign, 64-bit mantissa and exponent (`m * 2^e`).
+    Num(bool, u64, i32),
+}
+
+/// The longest prefix of `s` that `strtold` reads, as a [`SortGeneral`]:
+/// leading white space, a sign, then `inf`/`infinity`, `nan` (with an
+/// optional `(...)`), a `0x` hexadecimal number with an optional `p`
+/// exponent, or a decimal number with an optional `e` exponent.
+fn sort_general(s: &[u8]) -> SortGeneral {
+    let mut i = 0;
+    while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+        i += 1;
+    }
+    let neg = s.get(i) == Some(&b'-');
+    if matches!(s.get(i), Some(b'-' | b'+')) {
+        i += 1;
+    }
+    let rest = &s[i..];
+    let starts = |w: &[u8]| rest.len() >= w.len() && rest[..w.len()].eq_ignore_ascii_case(w);
+    if starts(b"inf") {
+        return SortGeneral::Inf(neg);
+    }
+    if starts(b"nan") {
+        return SortGeneral::Nan(neg);
+    }
+    let hex_digit = |c: u8| (c as char).to_digit(16);
+    if starts(b"0x")
+        && (rest.get(2).copied().and_then(hex_digit).is_some()
+            || (rest.get(2) == Some(&b'.') && rest.get(3).copied().and_then(hex_digit).is_some()))
+    {
+        // Up to 32 hex digits are kept; the rest only scale the value.
+        let mut m: u128 = 0;
+        let mut kept = 0;
+        let mut e: i64 = 0;
+        let mut sticky = false;
+        let mut j = 2;
+        let mut point = false;
+        while j < rest.len() {
+            let c = rest[j];
+            if c == b'.' && !point {
+                point = true;
+            } else if let Some(d) = hex_digit(c) {
+                if kept < 31 {
+                    if m != 0 || d != 0 {
+                        kept += 1;
+                    }
+                    m = m * 16 + u128::from(d);
+                    if point {
+                        e -= 4;
+                    }
+                } else {
+                    sticky |= d != 0;
+                    if !point {
+                        e += 4;
+                    }
+                }
+            } else {
+                break;
+            }
+            j += 1;
+        }
+        if matches!(rest.get(j), Some(b'p' | b'P')) {
+            let mut k = j + 1;
+            let eneg = rest.get(k) == Some(&b'-');
+            if matches!(rest.get(k), Some(b'-' | b'+')) {
+                k += 1;
+            }
+            if rest.get(k).is_some_and(u8::is_ascii_digit) {
+                let mut x: i64 = 0;
+                while k < rest.len() && rest[k].is_ascii_digit() {
+                    x = (x * 10 + i64::from(rest[k] - b'0')).min(1_000_000);
+                    k += 1;
+                }
+                e += if eneg { -x } else { x };
+            }
+        }
+        if m == 0 {
+            return SortGeneral::Num(neg, 0, 0);
+        }
+        let bits = 128 - m.leading_zeros() as i64;
+        let (mut mant, mut exp) = if bits > 64 {
+            let sh = bits - 64;
+            let low = m & ((1u128 << sh) - 1);
+            let half = 1u128 << (sh - 1);
+            let mut top = m >> sh;
+            if low > half || (low == half && (sticky || top & 1 == 1)) {
+                top += 1;
+            }
+            (top, e + sh)
+        } else {
+            (m, e)
+        };
+        if mant >> 64 != 0 {
+            mant >>= 1;
+            exp += 1;
+        }
+        if exp + 64 > i64::from(LD_MAX_TOP) + 1 {
+            return SortGeneral::Inf(neg);
+        }
+        return SortGeneral::Num(neg, mant as u64, exp.max(i64::from(i32::MIN / 2)) as i32);
+    }
+    // A decimal number: digits with one point (at least one digit), then an
+    // exponent when digits follow it.
+    let mut j = 0;
+    let mut digits = 0;
+    while j < rest.len() && rest[j].is_ascii_digit() {
+        j += 1;
+        digits += 1;
+    }
+    if rest.get(j) == Some(&b'.') {
+        j += 1;
+        while j < rest.len() && rest[j].is_ascii_digit() {
+            j += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return SortGeneral::None;
+    }
+    if matches!(rest.get(j), Some(b'e' | b'E')) {
+        let mut k = j + 1;
+        if matches!(rest.get(k), Some(b'-' | b'+')) {
+            k += 1;
+        }
+        if rest.get(k).is_some_and(u8::is_ascii_digit) {
+            while k < rest.len() && rest[k].is_ascii_digit() {
+                k += 1;
+            }
+            j = k;
+        }
+    }
+    let text = std::str::from_utf8(&rest[..j]).unwrap_or("0");
+    match LongDouble::parse(text) {
+        Some(v) => SortGeneral::Num(neg, v.m, v.e),
+        // Past the largest long double: strtold gives infinity.
+        None => SortGeneral::Inf(neg),
+    }
+}
+
+/// GNU `sort -g`'s order: no number, then NaNs, then numbers from `-inf` to
+/// `inf`, `-0` equal to `0`.
+fn sort_general_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    use SortGeneral as G;
+    // A number's place on the line: -inf, negatives, zero, positives, inf,
+    // each finite one by its magnitude (top bit position, then mantissa).
+    let key = |g: SortGeneral| -> (i32, i64, u64) {
+        match g {
+            G::None => (0, 0, 0),
+            G::Nan(neg) => (1, i64::from(!neg), 0),
+            G::Inf(true) => (2, 0, 0),
+            G::Num(_, 0, _) => (4, 0, 0),
+            G::Num(neg, m, e) => {
+                let top = i64::from(e) + 63 - i64::from(m.leading_zeros());
+                let norm = m << m.leading_zeros();
+                if neg {
+                    (3, -top, !norm)
+                } else {
+                    (5, top, norm)
+                }
+            }
+            G::Inf(false) => (6, 0, 0),
+        }
+    };
+    key(sort_general(a)).cmp(&key(sort_general(b)))
+}
+
+/// GNU `sort -V` (gnulib's `filenvercmp`): empty first, then `.`, `..` and
+/// other names that start with `.`; otherwise the names without their file
+/// suffixes (`(\.[A-Za-z~][A-Za-z0-9~]*)*$`) compared as Debian versions,
+/// and the whole names when those are equal.
+fn sort_version_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if a.is_empty() || b.is_empty() {
+        return (!a.is_empty()).cmp(&!b.is_empty());
+    }
+    if a[0] == b'.' || b[0] == b'.' {
+        if a[0] != b'.' {
+            return Ordering::Greater;
+        }
+        if b[0] != b'.' {
+            return Ordering::Less;
+        }
+        let rank = |s: &[u8]| match s {
+            b"." => 0,
+            b".." => 1,
+            _ => 2,
+        };
+        match rank(a).cmp(&rank(b)) {
+            Ordering::Equal if rank(a) < 2 => return Ordering::Equal,
+            Ordering::Equal => {}
+            o => return o,
+        }
+    }
+    let prefix_len = |s: &[u8]| -> usize {
+        let n = s.len();
+        let mut prefix = 0;
+        let mut i = 0;
+        loop {
+            if i == n {
+                return prefix;
+            }
+            i += 1;
+            prefix = i;
+            while i + 1 < n && s[i] == b'.' && (s[i + 1].is_ascii_alphabetic() || s[i + 1] == b'~')
+            {
+                i += 2;
+                while i < n && (s[i].is_ascii_alphanumeric() || s[i] == b'~') {
+                    i += 1;
+                }
+            }
+        }
+    };
+    let (pa, pb) = (prefix_len(a), prefix_len(b));
+    let first = version_rev_cmp(&a[..pa], &b[..pb]);
+    if first != 0 || (pa == a.len() && pb == b.len()) {
+        return first.cmp(&0);
+    }
+    version_rev_cmp(a, b).cmp(&0)
+}
+
+/// dpkg's `verrevcmp`, as gnulib has it: runs of non-digits compared by
+/// [`version_order`], runs of digits as numbers.
+fn version_rev_cmp(s1: &[u8], s2: &[u8]) -> i32 {
+    let order = |s: &[u8], pos: usize| -> i32 {
+        match s.get(pos) {
+            None => -1,
+            Some(c) if c.is_ascii_digit() => 0,
+            Some(c) if c.is_ascii_alphabetic() => i32::from(*c),
+            Some(b'~') => -2,
+            Some(c) => i32::from(*c) + 256,
+        }
+    };
+    let (mut p1, mut p2) = (0, 0);
+    while p1 < s1.len() || p2 < s2.len() {
+        let mut first_diff = 0;
+        while (p1 < s1.len() && !s1[p1].is_ascii_digit())
+            || (p2 < s2.len() && !s2[p2].is_ascii_digit())
+        {
+            let (c1, c2) = (order(s1, p1), order(s2, p2));
+            if c1 != c2 {
+                return c1 - c2;
+            }
+            p1 += 1;
+            p2 += 1;
+        }
+        while p1 < s1.len() && s1[p1] == b'0' {
+            p1 += 1;
+        }
+        while p2 < s2.len() && s2[p2] == b'0' {
+            p2 += 1;
+        }
+        while p1 < s1.len() && p2 < s2.len() && s1[p1].is_ascii_digit() && s2[p2].is_ascii_digit() {
+            if first_diff == 0 {
+                first_diff = i32::from(s1[p1]) - i32::from(s2[p2]);
+            }
+            p1 += 1;
+            p2 += 1;
+        }
+        if p1 < s1.len() && s1[p1].is_ascii_digit() {
+            return 1;
+        }
+        if p2 < s2.len() && s2[p2].is_ascii_digit() {
+            return -1;
+        }
+        if first_diff != 0 {
+            return first_diff;
+        }
+    }
+    0
+}
+
+/// How `sort` compares a key: as text, or as `-n`, `-g`, `-h` or `-V` read it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SortMode {
+    #[default]
+    Text,
+    Numeric,
+    General,
+    Human,
+    Version,
+}
+
+impl SortMode {
+    fn of(c: char) -> Option<SortMode> {
+        Some(match c {
+            'n' => SortMode::Numeric,
+            'g' => SortMode::General,
+            'h' => SortMode::Human,
+            'V' => SortMode::Version,
+            _ => return None,
+        })
+    }
+    /// The comparison of two keys in this mode; `None` for text.
+    fn cmp(self, a: &[u8], b: &[u8]) -> Option<std::cmp::Ordering> {
+        match self {
+            SortMode::Text => None,
+            SortMode::Numeric => Some(sort_numeric_cmp(a, b)),
+            SortMode::General => Some(sort_general_cmp(a, b)),
+            SortMode::Human => Some(sort_human_cmp(a, b)),
+            SortMode::Version => Some(sort_version_cmp(a, b)),
+        }
+    }
+}
+
+/// [`collate`] over bytes: text that is not UTF-8 is compared byte by byte,
+/// as `strcoll` falls back to in glibc.
+fn collate_bytes(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    if !locale_collates() {
+        return a.cmp(b);
+    }
+    match (std::str::from_utf8(a), std::str::from_utf8(b)) {
+        (Ok(x), Ok(y)) => collate_in(true, x, y),
+        _ => a.cmp(b),
+    }
 }
 
 /// One `-k` key: fields `start` through `end` (1-based; no `end` means to the
@@ -13676,10 +14539,11 @@ fn numeric_prefix(s: &str) -> f64 {
 struct SortKey {
     start: usize,
     end: Option<usize>,
-    numeric: bool,
+    mode: SortMode,
     reverse: bool,
-    /// The key has an ordering option of its own (`n` or `r`), so the global
-    /// `-n`, `-f` and `-r` do not apply to it, as in GNU sort.
+    /// The key has an ordering option of its own (`n`, `g`, `h`, `V` or `r`),
+    /// so the global `-n`, `-g`, `-h`, `-V`, `-f` and `-r` do not apply to it,
+    /// as in GNU sort.
     own: bool,
 }
 
@@ -13688,18 +14552,20 @@ struct SortKey {
 /// options runs instead.
 #[derive(Debug, Default)]
 struct SortSpec {
-    numeric: bool,
+    mode: SortMode,
     fold: bool,
     reverse: bool,
     unique: bool,
     stable: bool,
-    sep: Option<char>,
+    sep: Option<u8>,
     keys: Vec<SortKey>,
     files: Vec<String>,
 }
 
-/// One field of a `-k` spec: a 1-based number and its `n`/`r` options.
-fn sort_field(text: &str) -> Option<(usize, bool, bool)> {
+/// One field of a `-k` spec: a 1-based number, its ordering option (`n`, `g`,
+/// `h`, `V`) and whether it has `r`. Two different ordering options are GNU's
+/// error to give.
+fn sort_field(text: &str) -> Option<(usize, Option<SortMode>, bool)> {
     let digits = text
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(text.len());
@@ -13707,15 +14573,15 @@ fn sort_field(text: &str) -> Option<(usize, bool, bool)> {
     if n == 0 {
         return None;
     }
-    let (mut numeric, mut reverse) = (false, false);
+    let (mut mode, mut reverse) = (None, false);
     for c in text[digits..].chars() {
-        match c {
-            'n' => numeric = true,
-            'r' => reverse = true,
+        match (c, SortMode::of(c)) {
+            ('r', _) => reverse = true,
+            (_, Some(m)) if mode.is_none_or(|x| x == m) => mode = Some(m),
             _ => return None,
         }
     }
-    Some((n, numeric, reverse))
+    Some((n, mode, reverse))
 }
 
 /// `F[opts][,F[opts]]`, the `-k` argument.
@@ -13733,14 +14599,18 @@ fn sort_key(spec: &str) -> Option<SortKey> {
             }
             (Some(e), n, r)
         }
-        None => (None, false, false),
+        None => (None, None, false),
     };
+    if n1.is_some() && n2.is_some() && n1 != n2 {
+        return None;
+    }
+    let mode = n1.or(n2);
     Some(SortKey {
         start,
         end,
-        numeric: n1 || n2,
+        mode: mode.unwrap_or_default(),
         reverse: r1 || r2,
-        own: n1 || n2 || r1 || r2,
+        own: mode.is_some() || r1 || r2,
     })
 }
 
@@ -13763,7 +14633,14 @@ impl SortSpec {
                 while j < chars.len() {
                     match chars[j] {
                         'r' => spec.reverse = true,
-                        'n' => spec.numeric = true,
+                        c @ ('n' | 'g' | 'h' | 'V') => {
+                            // Two different ones are GNU's error to give.
+                            let m = SortMode::of(c)?;
+                            if spec.mode != SortMode::Text && spec.mode != m {
+                                return None;
+                            }
+                            spec.mode = m;
+                        }
                         'f' => spec.fold = true,
                         'u' => spec.unique = true,
                         's' => spec.stable = true,
@@ -13778,12 +14655,12 @@ impl SortSpec {
                             if c == 'k' {
                                 spec.keys.push(sort_key(&value)?);
                             } else {
-                                let mut it = value.chars();
-                                let sep = it.next()?;
-                                if it.next().is_some() {
+                                // GNU sort takes one byte; anything else is
+                                // its error to give.
+                                let [sep] = value.as_bytes() else {
                                     return None;
-                                }
-                                spec.sep = Some(sep);
+                                };
+                                spec.sep = Some(*sep);
                             }
                             break;
                         }
@@ -13801,22 +14678,22 @@ impl SortSpec {
 /// The byte ranges of the fields of `line`. With a separator, fields are the
 /// pieces between it. Without one, GNU's default: a field is a run of blanks
 /// followed by a run of non-blanks, so its leading blanks belong to it.
-fn sort_fields(line: &str, sep: Option<char>) -> Vec<(usize, usize)> {
+fn sort_fields(line: &[u8], sep: Option<u8>) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut start = 0;
     match sep {
         Some(c) => {
-            for (i, ch) in line.char_indices() {
+            for (i, &ch) in line.iter().enumerate() {
                 if ch == c {
                     out.push((start, i));
-                    start = i + ch.len_utf8();
+                    start = i + 1;
                 }
             }
         }
         None => {
             let mut prev_nonblank = false;
-            for (i, ch) in line.char_indices() {
-                let blank = ch == ' ' || ch == '\t';
+            for (i, &ch) in line.iter().enumerate() {
+                let blank = ch == b' ' || ch == b'\t';
                 if blank && prev_nonblank {
                     out.push((start, i));
                     start = i;
@@ -13831,9 +14708,9 @@ fn sort_fields(line: &str, sep: Option<char>) -> Vec<(usize, usize)> {
 
 /// The text of `key` in a line whose fields are `fields`. A field that does not
 /// exist is empty, and an `end` past the last field runs to the end of the line.
-fn sort_key_text<'a>(line: &'a str, fields: &[(usize, usize)], key: &SortKey) -> &'a str {
+fn sort_key_text<'a>(line: &'a [u8], fields: &[(usize, usize)], key: &SortKey) -> &'a [u8] {
     let Some(&(s, _)) = fields.get(key.start - 1) else {
-        return "";
+        return b"";
     };
     let e = match key.end {
         None => line.len(),
@@ -13889,7 +14766,7 @@ fn sort(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     // GNU sort: an unreadable input is reported as "cannot read" and makes the
     // exit status 2 (read_inputs would say 1, which is what cat and grep say).
     let mut status = 0;
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines: Vec<Vec<u8>> = Vec::new();
     let mut inputs: Vec<Vec<u8>> = Vec::new();
     if spec.files.is_empty() {
         inputs.push(stdin.read_all());
@@ -13912,13 +14789,12 @@ fn sort(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             }
         }
     }
+    // Lines are bytes, as GNU sort reads them: text that is not UTF-8 passes
+    // through unchanged.
     for d in inputs {
-        lines.extend(
-            lines_of(&d)
-                .iter()
-                .map(|l| String::from_utf8_lossy(l).into_owned()),
-        );
+        lines.extend(lines_of(&d).iter().map(|l| l.to_vec()));
     }
+    let fold = |s: &[u8]| s.to_ascii_uppercase();
     let fields: Vec<Vec<(usize, usize)>> = if spec.keys.is_empty() {
         Vec::new()
     } else {
@@ -13929,29 +14805,25 @@ fn sort(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     let by_keys = |i: usize, j: usize| -> std::cmp::Ordering {
         if spec.keys.is_empty() {
             let (a, b) = (&lines[i], &lines[j]);
-            return if spec.numeric {
-                numeric_prefix(a)
-                    .partial_cmp(&numeric_prefix(b))
-                    .unwrap_or(std::cmp::Ordering::Equal)
+            return if let Some(o) = spec.mode.cmp(a, b) {
+                o
             } else if spec.fold {
-                collate(&a.to_uppercase(), &b.to_uppercase())
+                collate_bytes(&fold(a), &fold(b))
             } else {
-                collate(a, b)
+                collate_bytes(a, b)
             };
         }
         for key in &spec.keys {
             let a = sort_key_text(&lines[i], &fields[i], key);
             let b = sort_key_text(&lines[j], &fields[j], key);
             // A key with an option of its own takes none of the global ones.
-            let numeric = key.numeric || (!key.own && spec.numeric);
-            let o = if numeric {
-                numeric_prefix(a)
-                    .partial_cmp(&numeric_prefix(b))
-                    .unwrap_or(std::cmp::Ordering::Equal)
+            let mode = if key.own { key.mode } else { spec.mode };
+            let o = if let Some(o) = mode.cmp(a, b) {
+                o
             } else if spec.fold && !key.own {
-                collate(&a.to_uppercase(), &b.to_uppercase())
+                collate_bytes(&fold(a), &fold(b))
             } else {
-                collate(a, b)
+                collate_bytes(a, b)
             };
             let reverse = if key.own { key.reverse } else { spec.reverse };
             let o = if reverse { o.reverse() } else { o };
@@ -13974,7 +14846,7 @@ fn sort(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         let k = if spec.keys.is_empty() { global(k) } else { k };
         k.then_with(|| {
             if last_resort {
-                global(collate(&lines[i], &lines[j]))
+                global(collate_bytes(&lines[i], &lines[j]))
             } else {
                 std::cmp::Ordering::Equal
             }
@@ -13984,7 +14856,7 @@ fn sort(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         order.dedup_by(|&mut j, &mut i| by_keys(i, j) == std::cmp::Ordering::Equal);
     }
     for i in order {
-        sink.out.extend_from_slice(lines[i].as_bytes());
+        sink.out.extend_from_slice(&lines[i]);
         sink.out.push(b'\n');
     }
     Util::Done(status)
@@ -14082,7 +14954,7 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         sink.eline(&msg);
         return Util::Done(1);
     }
-    let mut delim = '\t';
+    let mut delim = b'\t';
     let mut fields = None;
     let mut chars = None;
     let mut only_delimited = false;
@@ -14105,7 +14977,7 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 sink.eline("cut: the delimiter must be a single character\nTry 'cut --help' for more information.");
                 return Util::Done(1);
             }
-            match d.and_then(|d| d.chars().next()) {
+            match d.and_then(|d| d.bytes().next()) {
                 Some(c) => delim = c,
                 None => return Util::Decline,
             }
@@ -14167,8 +15039,9 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         |ranges: &[(usize, usize)], n: usize| ranges.iter().any(|&(a, b)| a <= n && n <= b);
     let mut status = 0;
     for (_, data) in read_inputs("cut", &files, stdin, sink, &mut status) {
+        // Fields are split on the delimiter byte, and the bytes between pass
+        // through as they are, as GNU cut passes them.
         for line in lines_of(&data) {
-            let text = String::from_utf8_lossy(line);
             if let Some(r) = &chars {
                 // GNU cut counts bytes for `-c` as for `-b`, even in a UTF-8
                 // locale, and passes the chosen bytes through as they are.
@@ -14180,21 +15053,20 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 );
                 sink.out.push(b'\n');
             } else if let Some(r) = &fields {
-                if !text.contains(delim) {
+                if !line.contains(&delim) {
                     if !only_delimited {
                         sink.out.extend_from_slice(line);
                         sink.out.push(b'\n');
                     }
                     continue;
                 }
-                let picked: Vec<&str> = text
-                    .split(delim)
+                let picked: Vec<&[u8]> = line
+                    .split(|&b| b == delim)
                     .enumerate()
                     .filter(|(k, _)| within(r, k + 1))
                     .map(|(_, f)| f)
                     .collect();
-                sink.out
-                    .extend_from_slice(picked.join(&delim.to_string()).as_bytes());
+                sink.out.extend_from_slice(&picked.join(&delim));
                 sink.out.push(b'\n');
             }
         }
@@ -14292,14 +15164,18 @@ fn expand_rep(items: &[RepItem], caps: &regex::bytes::Captures, out: &mut Vec<u8
             out.extend_from_slice(piece);
             continue;
         }
-        for ch in String::from_utf8_lossy(piece).chars() {
-            // The one-shot case applies to this character alone, then the held one.
-            let mapped: String = match (next.take(), hold) {
-                (Some('u'), _) | (None, Some('U')) => ch.to_uppercase().collect(),
-                (Some(_), _) | (None, Some(_)) => ch.to_lowercase().collect(),
-                (None, None) => ch.to_string(),
-            };
-            out.extend_from_slice(mapped.as_bytes());
+        // A byte that is not UTF-8 has no case: it passes through as it is.
+        for chunk in piece.utf8_chunks() {
+            for ch in chunk.valid().chars() {
+                // The one-shot case applies to this character alone, then the held one.
+                let mapped: String = match (next.take(), hold) {
+                    (Some('u'), _) | (None, Some('U')) => ch.to_uppercase().collect(),
+                    (Some(_), _) | (None, Some(_)) => ch.to_lowercase().collect(),
+                    (None, None) => ch.to_string(),
+                };
+                out.extend_from_slice(mapped.as_bytes());
+            }
+            out.extend_from_slice(chunk.invalid());
         }
     }
 }
@@ -15474,13 +16350,19 @@ fn sed_run(
                     std::mem::swap(&mut chomped, &mut hold_chomped);
                 }
                 SedCmd::Trans(map) => {
-                    let text = String::from_utf8_lossy(&pattern).into_owned();
-                    let mapped: String = text
-                        .chars()
-                        .map(|ch| map.iter().find(|(f, _)| *f == ch).map_or(ch, |(_, t)| *t))
-                        .collect();
-                    if mapped != text {
-                        pattern = mapped.into_bytes();
+                    // A byte that is not UTF-8 is no character `y` names, and
+                    // passes through as it is.
+                    let mut mapped: Vec<u8> = Vec::with_capacity(pattern.len());
+                    for chunk in pattern.utf8_chunks() {
+                        for ch in chunk.valid().chars() {
+                            let to = map.iter().find(|(f, _)| *f == ch).map_or(ch, |(_, t)| *t);
+                            let mut buf = [0u8; 4];
+                            mapped.extend_from_slice(to.encode_utf8(&mut buf).as_bytes());
+                        }
+                        mapped.extend_from_slice(chunk.invalid());
+                    }
+                    if mapped != pattern {
+                        pattern = mapped;
                     }
                 }
                 SedCmd::Next | SedCmd::NextAppend => {
