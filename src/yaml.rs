@@ -360,6 +360,10 @@ const MAX_DOCUMENTS: usize = 100_000;
 /// line of the whole stream.
 pub fn parse_all(src: &str) -> Result<Vec<Value>> {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    parse_stream(src).map_err(|e| scrub_secret_error(src, e))
+}
+
+fn parse_stream(src: &str) -> Result<Vec<Value>> {
     let mut docs = Vec::new();
     let mut start = 0usize; // line index of the first line of the current document
     let mut body = String::new();
@@ -420,7 +424,92 @@ pub fn parse_all(src: &str) -> Result<Vec<Value>> {
 /// Returns an error naming the unsupported construct rather than guessing —
 /// see the module docs for the supported subset.
 pub fn parse(src: &str) -> Result<Value> {
-    parse_at(src, 0)
+    parse_at(src, 0).map_err(|e| scrub_secret_error(src, e))
+}
+
+/// The line number an error message starts with (`line N: ...`), anywhere in
+/// the message (a builtin's name may come first).
+fn error_line(message: &str) -> Option<usize> {
+    let at = message.find("line ")? + 5;
+    let digits: String = message[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// `message` with each double-quoted part (as `{:?}` writes a value) replaced
+/// with the redaction marker, and `value` (the text of the line's value) too.
+fn scrub_message(message: &str, value: &str) -> String {
+    let marker = crate::safety::REDACTION_MARKER;
+    let mut out = String::with_capacity(message.len());
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            out.push(c);
+            continue;
+        }
+        // A quoted part: skip to its closing quote, past escapes.
+        let mut escaped = false;
+        for d in chars.by_ref() {
+            if escaped {
+                escaped = false;
+            } else if d == '\\' {
+                escaped = true;
+            } else if d == '"' {
+                break;
+            }
+        }
+        out.push('"');
+        out.push_str(marker);
+        out.push('"');
+    }
+    let value = value.trim().trim_matches(['"', '\'']);
+    if value.len() >= 4 {
+        out = out.replace(value, marker);
+    }
+    out
+}
+
+/// In agent mode, an error whose line holds a secret (by the output redaction
+/// rule, or under a secret name such as `password:`) does not quote that
+/// line's text: each quoted
+/// part of the message, and the value, become `[REDACTED]`. A parse error is
+/// read by the agent, and the message text alone (`the quoted scalar "abc" is
+/// not closed`) carries no secret name for the output filter to go by.
+fn scrub_secret_error(src: &str, e: anyhow::Error) -> anyhow::Error {
+    if crate::safety::current_mode() != crate::safety::Mode::Agent {
+        return e;
+    }
+    let se = e.downcast_ref::<crate::safety::SafetyError>().cloned();
+    let message = se
+        .as_ref()
+        .map_or_else(|| e.to_string(), |s| s.message.clone());
+    let Some(number) = error_line(&message) else {
+        return e;
+    };
+    let Some(line) = src.lines().nth(number.saturating_sub(1)) else {
+        return e;
+    };
+    // A secret by the redaction rule, or a value under a secret name however it
+    // is written (`password: "abc" trailing ...` has too short a first part).
+    let (key, value) = line.split_once(':').unwrap_or(("", line));
+    let key = key
+        .trim()
+        .trim_start_matches("- ")
+        .trim()
+        .trim_matches(['"', '\'']);
+    if !crate::safety::text_holds_secret(line) && !crate::safety::is_secret_name(key) {
+        return e;
+    }
+    match se {
+        Some(mut s) => {
+            s.message = scrub_message(&s.message, value);
+            s.hint = scrub_message(&s.hint, value);
+            anyhow::Error::new(s)
+        }
+        None => anyhow!("{}", scrub_message(&message, value)),
+    }
 }
 
 /// [`parse`] for a document that starts `offset` lines into its stream: the line

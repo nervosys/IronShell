@@ -721,6 +721,9 @@ fn run(mut cli: Cli) -> Result<()> {
 
     // `--explain`: the static effect set, instead of running anything.
     if cli.explain {
+        if let (None, Some(f)) = (&cli.command, &file) {
+            refuse_key_script("explain", f);
+        }
         let code = match (&cli.command, &file) {
             (Some(c), _) => c.clone(),
             (None, Some(f)) => match fs::read_to_string(f) {
@@ -1502,7 +1505,19 @@ fn strip_bom(text: String) -> String {
     }
 }
 
+/// Refuse, in agent mode, to run or explain a script file that holds a private
+/// key, by the content rule `cat` applies (E_POLICY_DENY, exit 77), before any
+/// of it is parsed: each line of a key run as a script became a command whose
+/// error quoted the line.
+fn refuse_key_script(builtin: &str, path: &str) {
+    if let Err(err) = iron_shell::security::refuse_private_key_read(builtin, path) {
+        iron_shell::repl::report_error(&err);
+        std::process::exit(iron_shell::repl::exit_status_for(&err));
+    }
+}
+
 fn run_file(path: &str, explicit_mode: Option<TranspileMode>) -> Result<()> {
+    refuse_key_script("ish", path);
     let mut code = match fs::read_to_string(path).map(strip_bom) {
         Ok(code) => code,
         // A script that does not exist is E_NOT_FOUND (exit 66), as a missing

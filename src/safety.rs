@@ -10469,6 +10469,13 @@ lazy_static! {
         r#"^([ \t]*(?:-[ \t]+)?)([\p{L}\p{N}_.\-]+|"[^"]*"|'[^']*')[ \t]*:[ \t]*(?:[&!][^\s|>]*[ \t]+)*[|>][+-]?[0-9]?[ \t]*(?:#.*)?$"#
     ).unwrap();
 
+    /// A YAML key with no value on its line, after an optional anchor or tag
+    /// (`password:`, `password: &p`): the line before a sequence. Group 1 is
+    /// the indent and any `- `, group 2 the key.
+    static ref YAML_LIST_KEY_RE: regex::Regex = regex::Regex::new(
+        r#"^([ \t]*(?:-[ \t]+)?)([\p{L}\p{N}_.\-]+|"[^"]*"|'[^']*')[ \t]*:(?:[ \t]+[&!][^\s]*)*[ \t]*(?:#.*)?$"#
+    ).unwrap();
+
     /// `key = secret` / `key: secret` assignment forms (case-insensitive key,
     /// value ≥6 chars to skip trivial placeholders). Group 1 (key + separator)
     /// is kept; group 2 (the value) is redacted.
@@ -10484,7 +10491,8 @@ lazy_static! {
         // the name, group 3 the value.
         // Round 65: `=>` and `:=` also separate; a YAML tag (`!!str`) and a
         // string prefix (`f"..."`, `b'...'`) may stand before the value.
-        r#"(?i)(([\p{L}\p{N}_.\-]+)["']?\s*(?:=>|:=|[:=])\s*(?:![A-Za-z0-9!:/._-]*[ \t]+)?(?:[rbfu]{1,2}["']|["']?))((?:[^\s"',}\\]|\\[^nrtbfu"\\/\s]){4,})"#
+        // Round 69: so may a YAML anchor (`&p`), alone or with a tag.
+        r#"(?i)(([\p{L}\p{N}_.\-]+)["']?\s*(?:=>|:=|[:=])\s*(?:[!&][A-Za-z0-9!:/._-]*[ \t]+){0,2}(?:[rbfu]{1,2}["']|["']?))((?:[^\s"',}\\]|\\[^nrtbfu"\\/\s]){4,})"#
     ).unwrap();
 
     /// A JSON object whose `name` (or `key`, `variable`, `var`, `env`) member
@@ -11106,6 +11114,16 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "LOCALE_ARCHIVE",
         "MALLOC_CONF",
         "_RJEM_MALLOC_CONF",
+        // Round 69: the sanitizer runtimes read options that name log and
+        // suppression files and run a symbolizer; Hugging Face tools load
+        // models and code from `HF_HOME`; a shell reads `MAILPATH`.
+        "ASAN_OPTIONS",
+        "MSAN_OPTIONS",
+        "UBSAN_OPTIONS",
+        "LSAN_OPTIONS",
+        "TSAN_OPTIONS",
+        "HF_HOME",
+        "MAILPATH",
         "TCLLIBPATH",
         "TCL_LIBRARY",
         "TK_LIBRARY",
@@ -11388,7 +11406,7 @@ fn names_a_run_control_file(upper: &str) -> bool {
 }
 
 /// Whether `value` makes the variable `name` name a file: a `TZ` that starts
-/// with `:` or `/`, or holds `..` or a backslash (or a drive letter), makes the
+/// with `:`, `/` or `.`, or holds `..` or a backslash (or a drive letter), makes the
 /// C library read that file as the zone; a `TERM` with a path separator or `..`
 /// makes a terminal library look for its description there; `LANG`, `LANGUAGE`
 /// and `LC_*` with a separator or `..` make it load locale data from there. A
@@ -11397,7 +11415,7 @@ pub(crate) fn env_value_names_a_path(name: &str, value: &str) -> bool {
     let upper = name.trim().to_ascii_uppercase();
     match upper.as_str() {
         "TZ" => {
-            value.starts_with([':', '/', '\u{5c}'])
+            value.starts_with([':', '/', '\u{5c}', '.'])
                 || value.contains("..")
                 || value.contains('\u{5c}')
                 || value.chars().nth(1) == Some(':')
@@ -11459,6 +11477,11 @@ pub fn redact_str(s: &str) -> (String, bool) {
     let (cur, n) = redact_str_counted(s);
     add_redactions(n);
     (cur, n > 0)
+}
+
+/// Whether [`redact_str`] would replace anything in `s`; nothing is counted.
+pub fn text_holds_secret(s: &str) -> bool {
+    redact_str_counted(s).1 > 0
 }
 
 thread_local! {
@@ -11574,6 +11597,64 @@ fn redact_yaml_block_scalars(text: &str) -> (String, usize) {
     (out, count)
 }
 
+/// Redact a YAML sequence of scalars under a secret name (`password:`, also
+/// after an anchor or a tag, `password: &p`, then `- value` lines): each item's
+/// text becomes the marker. An item that is a mapping (`- name: x`) or a nested
+/// collection is left to the other rules.
+fn redact_yaml_secret_lists(text: &str) -> (String, usize) {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(text.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        out.push_str(line);
+        i += 1;
+        let body = line.trim_end_matches(['\r', '\n']);
+        let Some(caps) = YAML_LIST_KEY_RE.captures(body) else {
+            continue;
+        };
+        let name = caps[2].trim_matches(['"', '\'']);
+        if !is_secret_name(name) {
+            continue;
+        }
+        let key_indent = indent_of(body);
+        while i < lines.len() {
+            let next = lines[i];
+            let nb = next.trim_end_matches(['\r', '\n']);
+            if nb.trim().is_empty() {
+                out.push_str(next);
+                i += 1;
+                continue;
+            }
+            let ind = indent_of(nb);
+            let rest = &nb[ind..];
+            // YAML lets a sequence sit at its key's indent.
+            if ind < key_indent || !(rest.starts_with("- ") || rest == "-") {
+                break;
+            }
+            let item = rest[1..].trim_start();
+            let start = nb.len() - item.len();
+            let scalar = !item.is_empty()
+                && !item.starts_with(['[', '{', '|', '>', '*'])
+                && !item.contains(": ")
+                && !item.ends_with(':')
+                && item != REDACTION_MARKER
+                && !value_is_no_secret_reference(name, item.trim_matches(['"', '\'']));
+            if scalar {
+                out.push_str(&nb[..start]);
+                out.push_str(REDACTION_MARKER);
+                out.push_str(&next[nb.len()..]);
+                count += 1;
+            } else {
+                out.push_str(next);
+            }
+            i += 1;
+        }
+    }
+    (out, count)
+}
+
 /// Redact a TOML multi-line string (triple double or single quotes) under a
 /// secret name: each non-blank line of its text becomes the marker.
 fn redact_toml_multiline(text: &str) -> (String, usize) {
@@ -11684,6 +11765,11 @@ fn redact_str_counted(s: &str) -> (String, usize) {
     }
     if cur.contains(':') && (cur.contains('|') || cur.contains('>')) {
         let (text, n) = redact_yaml_block_scalars(&cur);
+        cur = text;
+        count += n;
+    }
+    if cur.contains(':') && cur.contains("- ") {
+        let (text, n) = redact_yaml_secret_lists(&cur);
         cur = text;
         count += n;
     }

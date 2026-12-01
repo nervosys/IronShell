@@ -1627,27 +1627,78 @@ fn decoded_opens_key(dec: &[u8]) -> bool {
 }
 
 /// How many bytes at `buf[i..]` are a separator that may sit inside base64 text
-/// that was split into pieces: white space, a comma, a quote, a bracket, a dot,
-/// a semicolon, a backslash escape of a line break or tab, a no-break space, a
-/// zero-width character, `%20`, and a `+` that stands alone between pieces
-/// (`"abc" + "def"`). `0` when `buf[i]` is no separator.
+/// that was split into pieces. Any byte outside the base64 alphabet and its
+/// padding is one: white space of any kind, punctuation (`,`, `|`, quotes,
+/// brackets, `;`), a control byte, and each byte of a character that is not
+/// ASCII (a no-break, em or ideographic space, a zero-width or direction mark,
+/// a soft hyphen). So is an escape or a piece of markup that spells a separator
+/// with letters or digits: a backslash escape (`\n`, `\t`, `\x20`, ` `,
+/// `\U00000020`, octal `\040`), an HTML entity (`&#32;`, `&nbsp;`), a tag
+/// (`<br>`, `<br/>`), percent-encoding (`%20`, `%0A`), a `/* ... */` comment,
+/// the `- ` of a YAML sequence item at the start of a line, and a `+` that
+/// stands alone between pieces (`"abc" + "def"`). `0` when `buf[i]` is part of
+/// the base64 text. Every rule looks at most 66 bytes ahead.
 fn b64_gap_len(buf: &[u8], i: usize) -> usize {
     let edge = |c: u8| matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'');
-    match buf[i] {
-        b' ' | b'\t' | b'\r' | b'\n' | b',' | b'"' | b'\'' | b'[' | b']' | b'.' | b';' => 1,
-        b'\\' if matches!(buf.get(i + 1), Some(b'n' | b'r' | b't')) => 2,
-        0xC2 if buf.get(i + 1) == Some(&0xA0) => 2,
-        0xE2 if matches!(
-            buf.get(i + 1..i + 3),
-            Some([0x80, 0x8B..=0x8D] | [0x81, 0xA0])
-        ) =>
-        {
-            3
+    let hex_run = |from: usize, n: usize| {
+        buf.get(from..from + n)
+            .is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit))
+    };
+    let c = buf[i];
+    match c {
+        b'=' => 0,
+        b'\\' => match buf.get(i + 1) {
+            Some(b'n' | b'r' | b't' | b'f' | b'v' | b'a' | b'b' | b'e' | b'\\') => 2,
+            Some(b'x') if hex_run(i + 2, 2) => 4,
+            Some(b'u') if hex_run(i + 2, 4) => 6,
+            Some(b'U') if hex_run(i + 2, 8) => 10,
+            Some(b'0'..=b'7') => {
+                1 + buf[i + 1..]
+                    .iter()
+                    .take(3)
+                    .take_while(|d| matches!(d, b'0'..=b'7'))
+                    .count()
+            }
+            // `\/` is a JSON escape of `/`: the backslash goes, the slash stays.
+            _ => 1,
+        },
+        b'&' => {
+            let body = buf[i + 1..]
+                .iter()
+                .take(12)
+                .take_while(|d| d.is_ascii_alphanumeric() || **d == b'#')
+                .count();
+            if body > 0 && buf.get(i + 1 + body) == Some(&b';') {
+                body + 2
+            } else {
+                1
+            }
         }
-        0xEF if buf.get(i + 1..i + 3) == Some(&[0xBB, 0xBF][..]) => 3,
-        b'%' if buf.get(i + 1..i + 3) == Some(&b"20"[..]) => 3,
+        b'%' if hex_run(i + 1, 2) => 3,
+        b'<' => buf[i + 1..]
+            .iter()
+            .take(64)
+            .position(|d| matches!(d, b'<' | b'>' | b'\r' | b'\n'))
+            .filter(|p| buf[i + 1 + p] == b'>')
+            .map_or(1, |p| p + 2),
+        b'/' if buf.get(i + 1) == Some(&b'*') => {
+            memchr::memmem::find(&buf[i + 2..buf.len().min(i + 66)], b"*/").map_or(0, |p| p + 4)
+        }
+        b'-' if matches!(buf.get(i + 1), Some(b' ' | b'\t'))
+            && matches!(
+                buf[..i]
+                    .iter()
+                    .rev()
+                    .take(64)
+                    .find(|d| !matches!(d, b' ' | b'\t')),
+                None | Some(b'\n')
+            ) =>
+        {
+            1
+        }
         b'+' if i > 0 && i + 1 < buf.len() && edge(buf[i - 1]) && edge(buf[i + 1]) => 1,
-        _ => 0,
+        _ if b64_value(c).is_some() => 0,
+        _ => 1,
     }
 }
 
@@ -1732,9 +1783,11 @@ fn buffer_holds_base64_pem(buf: &[u8]) -> bool {
 /// line break or the end of the text follows it. Padding ends the run. So the
 /// words after an unpadded run stay readable.
 fn separated_run_end(buf: &[u8], start: usize) -> usize {
+    // A piece stops where a separator starts, also one that opens with a
+    // base64 character (`/*c*/`, the `- ` of a YAML item).
     let alpha_end = |mut i: usize| {
         while i < buf.len() {
-            if b64_value(buf[i]).is_some() {
+            if b64_value(buf[i]).is_some() && b64_gap_len(buf, i) == 0 {
                 i += 1;
             } else if buf[i] == b'\\' && buf.get(i + 1) == Some(&b'/') {
                 i += 2;
@@ -1761,8 +1814,10 @@ fn separated_run_end(buf: &[u8], start: usize) -> usize {
             padded_end = Some(k);
             break;
         }
+        // Separators between two pieces: at most 256 bytes of them, so pieces
+        // far apart are not joined.
         let mut g = j;
-        while g < buf.len() {
+        while g < buf.len() && g - j < 256 {
             let n = b64_gap_len(buf, g);
             if n == 0 {
                 break;
@@ -1880,6 +1935,7 @@ const JWK_WHOLE_MAX: u64 = 4 * 1024 * 1024;
 /// A value in the tolerant reader of JSON, YAML flow and TOML inline tables
 /// that finds JSON Web Keys: a string or bare scalar (the byte range of its
 /// text, quotes left out), an object, an array, or anything else.
+#[derive(Clone)]
 enum JNode {
     Str(usize, usize),
     Obj(Vec<(String, JNode)>),
@@ -2122,6 +2178,14 @@ fn jwk_judge_members(members: &[(String, JNode)], buf: &[u8], spans: &mut Vec<(u
     let strong = |t: &[u8]| {
         t.len() >= 20 && t.iter().any(u8::is_ascii_digit) && t.iter().any(u8::is_ascii_alphabetic)
     };
+    // An object whose `kty` names a JWK key type (`RSA`, `EC`, `OKP`, `oct`) is
+    // a JWK however its values are written: YAML and TOML leave them unquoted
+    // (`kty: EC` / `d: ...`), and no struct literal has such a `kty`.
+    let kty_known = members.iter().any(|(name, v)| {
+        name == "kty"
+            && matches!(v, JNode::Str(s, e)
+                if matches!(&json_unescape(&buf[*s..*e])[..], b"RSA" | b"EC" | b"OKP" | b"oct"))
+    });
     let vals: Vec<Option<Vec<u8>>> = members
         .iter()
         .map(|(name, v)| match v {
@@ -2130,7 +2194,7 @@ fn jwk_judge_members(members: &[(String, JNode)], buf: &[u8], spans: &mut Vec<(u
                 let quoted = *s > 0 && matches!(buf[*s - 1], b'"' | b'\'');
                 let private_name =
                     matches!(name.as_str(), "d" | "p" | "q" | "dp" | "dq" | "qi" | "k");
-                if private_name && !quoted && !strong(&text) {
+                if private_name && !quoted && !kty_known && !strong(&text) {
                     None
                 } else {
                     Some(text)
@@ -2233,15 +2297,108 @@ fn jwk_next_line(buf: &[u8], mut pos: usize) -> Option<(usize, usize, usize)> {
     None
 }
 
+/// An object the line reader of [`jwk_lines`] is gathering: the members of one
+/// YAML or TOML mapping, and the anchor (`key: &a`) it is stored under.
+struct JwkGroup {
+    indent: usize,
+    members: Vec<(String, JNode)>,
+    anchor: Option<String>,
+}
+
+/// The anchors of a YAML text as [`jwk_lines`] reads them: mappings (block or
+/// flow) by name, for a merge key (`<<: *a`), and scalars, for an alias.
+#[derive(Default)]
+struct JwkAnchors {
+    maps: std::collections::HashMap<String, Vec<(String, JNode)>>,
+    scalars: std::collections::HashMap<String, (usize, usize)>,
+}
+
+/// Judge the object `g` (see [`jwk_judge_members`]) and keep its members under
+/// its anchor, if it has one.
+fn jwk_close_group(
+    g: JwkGroup,
+    buf: &[u8],
+    anchors: &mut JwkAnchors,
+    spans: &mut Vec<(usize, usize)>,
+) {
+    jwk_judge_members(&g.members, buf, spans);
+    if let Some(a) = g.anchor {
+        if anchors.maps.len() < 4096 {
+            anchors.maps.insert(a, g.members);
+        }
+    }
+}
+
+/// The name of a YAML anchor or alias that starts at `buf[at]` (after its `&`
+/// or `*`), and where it ends.
+fn jwk_anchor_name(buf: &[u8], at: usize, end: usize) -> (String, usize) {
+    let mut k = at;
+    while k < end && !matches!(buf[k], b' ' | b'\t' | b',' | b']' | b'}' | b'[' | b'{') {
+        k += 1;
+    }
+    (String::from_utf8_lossy(&buf[at..k]).into_owned(), k)
+}
+
+/// The members of the flow mapping (`{kty: RSA, n: a}`) that starts at `at`.
+fn jwk_flow_members(buf: &[u8], at: usize) -> Option<Vec<(String, JNode)>> {
+    let mut p = JParser {
+        b: buf,
+        i: at,
+        work: 0,
+        limit: 1 << 16,
+    };
+    match p.obj(0)? {
+        JNode::Obj(m) => Some(m),
+        _ => None,
+    }
+}
+
+/// The value of a TOML multi-line string (`"""` or `'''`) whose delimiter
+/// starts at `j`: its first line of text, as a block scalar is read.
+fn jwk_toml_multiline(buf: &[u8], j: usize, line_end: usize, next: usize) -> JNode {
+    let delim = &buf[j..j + 3];
+    let k = j + 3;
+    let (s, e) = if buf[k..line_end]
+        .iter()
+        .all(|c| matches!(c, b' ' | b'\t' | b'\\'))
+    {
+        match jwk_next_line(buf, next) {
+            Some((_, s, e)) => (s, e),
+            None => return JNode::Other,
+        }
+    } else {
+        (k, line_end)
+    };
+    let e = memchr::memmem::find(&buf[s..e], delim).map_or(e, |o| s + o);
+    if e > s {
+        JNode::Str(s, e)
+    } else {
+        JNode::Other
+    }
+}
+
 /// JWKs written as YAML or TOML mappings, a member to a line (`kty: RSA`,
 /// `d = "..."`): lines at one indent under one parent make one object, a `- `
-/// starts a new one, and a TOML table header or `---` ends them all.
+/// starts a new one, and a TOML table header or `---` ends them all. A value
+/// may carry an anchor or a tag (`&a`, `!!str`), an alias stands for the scalar
+/// of its anchor, a merge key (`<<: *a`, `<<: [*a, *b]`) brings in the members
+/// of an anchored mapping, TOML dotted keys (`key.d = ...`) make one object per
+/// prefix, and a TOML multi-line string is read from its first line.
 fn jwk_lines(buf: &[u8], spans: &mut Vec<(usize, usize)>) {
-    struct Group {
-        indent: usize,
-        members: Vec<(String, JNode)>,
-    }
-    let mut stack: Vec<Group> = Vec::new();
+    let mut stack: Vec<JwkGroup> = Vec::new();
+    let mut anchors = JwkAnchors::default();
+    // The anchor of a key with no value on its line (`base: &b`), and that
+    // key's indent: the mapping under it takes the anchor.
+    let mut pending: Option<(String, usize)> = None;
+    // TOML dotted keys, by the prefix before the last dot.
+    let mut dotted: std::collections::HashMap<String, Vec<(String, JNode)>> =
+        std::collections::HashMap::new();
+    let flush_dotted = |dotted: &mut std::collections::HashMap<String, Vec<(String, JNode)>>,
+                        spans: &mut Vec<(usize, usize)>| {
+        for (_, members) in dotted.drain() {
+            jwk_judge_members(&members, buf, spans);
+        }
+    };
     let mut pos = 0usize;
     while pos < buf.len() {
         let eol = memchr::memchr(b'\n', &buf[pos..]).map_or(buf.len(), |o| pos + o);
@@ -2278,16 +2435,25 @@ fn jwk_lines(buf: &[u8], spans: &mut Vec<(usize, usize)>) {
             || buf[i..line_end].starts_with(b"...")
         {
             while let Some(g) = stack.pop() {
-                jwk_judge_members(&g.members, buf, spans);
+                jwk_close_group(g, buf, &mut anchors, spans);
             }
+            flush_dotted(&mut dotted, spans);
+            pending = None;
             continue;
         }
         let ks = i;
-        while i < line_end && (buf[i].is_ascii_alphanumeric() || matches!(buf[i], b'_' | b'-')) {
-            i += 1;
-        }
-        if i == ks || !(buf[ks].is_ascii_alphabetic() || buf[ks] == b'_') {
-            continue;
+        let merge = buf[i..line_end].starts_with(b"<<");
+        if merge {
+            i += 2;
+        } else {
+            while i < line_end
+                && (buf[i].is_ascii_alphanumeric() || matches!(buf[i], b'_' | b'-' | b'.'))
+            {
+                i += 1;
+            }
+            if i == ks || !(buf[ks].is_ascii_alphabetic() || buf[ks] == b'_') {
+                continue;
+            }
         }
         let name = String::from_utf8_lossy(&buf[ks..i]).into_owned();
         let mut j = i;
@@ -2305,10 +2471,76 @@ fn jwk_lines(buf: &[u8], spans: &mut Vec<(usize, usize)>) {
         while j < line_end && matches!(buf[j], b' ' | b'\t') {
             j += 1;
         }
+        // An anchor or a tag before the value (`&a`, `!!str`, both), kept aside.
+        let mut anchor = None;
+        while j < line_end && matches!(buf[j], b'&' | b'!') && sep == b':' {
+            let (n, k) = jwk_anchor_name(buf, j + 1, line_end);
+            if buf[j] == b'&' && !n.is_empty() {
+                anchor = Some(n);
+            }
+            j = k;
+            while j < line_end && matches!(buf[j], b' ' | b'\t') {
+                j += 1;
+            }
+        }
+        // Close the groups this line is not part of, and give a pending block
+        // anchor to the mapping that opens below its key.
+        if item {
+            while stack.last().is_some_and(|g| g.indent >= indent) {
+                if let Some(g) = stack.pop() {
+                    jwk_close_group(g, buf, &mut anchors, spans);
+                }
+            }
+        } else {
+            while stack.last().is_some_and(|g| g.indent > indent) {
+                if let Some(g) = stack.pop() {
+                    jwk_close_group(g, buf, &mut anchors, spans);
+                }
+            }
+        }
+        let opens = item || stack.last().is_none_or(|g| g.indent < indent);
+        let taken = match pending.take() {
+            Some((a, key_indent)) if opens && indent > key_indent => Some(a),
+            _ => None,
+        };
+        if opens {
+            stack.push(JwkGroup {
+                indent,
+                members: Vec::new(),
+                anchor: taken,
+            });
+        }
+        if merge {
+            // `<<: *a` or `<<: [*a, *b]`: the members of each anchored mapping.
+            let mut k = j;
+            while k < line_end {
+                if buf[k] == b'*' {
+                    let (n, e) = jwk_anchor_name(buf, k + 1, line_end);
+                    if let (Some(m), Some(g)) = (anchors.maps.get(&n), stack.last_mut()) {
+                        if g.members.len() < 4096 {
+                            g.members.extend(m.iter().cloned());
+                        }
+                    }
+                    k = e.max(k + 1);
+                } else {
+                    k += 1;
+                }
+            }
+            continue;
+        }
         let node = if j >= line_end {
+            if let Some(a) = anchor.take() {
+                pending = Some((a, indent));
+            }
             JNode::Other
         } else {
             match buf[j] {
+                b'"' | b'\''
+                    if buf[j..line_end].starts_with(b"\"\"\"")
+                        || buf[j..line_end].starts_with(b"'''") =>
+                {
+                    jwk_toml_multiline(buf, j, line_end, pos)
+                }
                 b'"' | b'\'' => {
                     let q = buf[j];
                     let mut k = j + 1;
@@ -2324,11 +2556,26 @@ fn jwk_lines(buf: &[u8], spans: &mut Vec<(usize, usize)>) {
                         JNode::Other
                     }
                 }
-                b'{' | b'[' => JNode::Other,
+                b'{' => {
+                    if let Some(a) = anchor.take() {
+                        if let Some(m) = jwk_flow_members(buf, j) {
+                            anchors.maps.insert(a, m);
+                        }
+                    }
+                    JNode::Other
+                }
+                b'[' => JNode::Other,
                 b'|' | b'>' => match jwk_next_line(buf, pos) {
                     Some((ind, s, e)) if ind > indent => JNode::Str(s, e),
                     _ => JNode::Other,
                 },
+                b'*' => {
+                    let (n, _) = jwk_anchor_name(buf, j + 1, line_end);
+                    match anchors.scalars.get(&n) {
+                        Some(&(s, e)) => JNode::Str(s, e),
+                        None => JNode::Other,
+                    }
+                }
                 _ => {
                     let mut e = j;
                     while e < line_end && !(buf[e] == b'#' && matches!(buf[e - 1], b' ' | b'\t')) {
@@ -2341,27 +2588,21 @@ fn jwk_lines(buf: &[u8], spans: &mut Vec<(usize, usize)>) {
                 }
             }
         };
-        if item {
-            while stack.last().is_some_and(|g| g.indent >= indent) {
-                if let Some(g) = stack.pop() {
-                    jwk_judge_members(&g.members, buf, spans);
-                }
+        if let (Some(a), JNode::Str(s, e)) = (&anchor, &node) {
+            if anchors.scalars.len() < 4096 {
+                anchors.scalars.insert(a.clone(), (*s, *e));
             }
-            stack.push(Group {
-                indent,
-                members: Vec::new(),
-            });
-        } else {
-            while stack.last().is_some_and(|g| g.indent > indent) {
-                if let Some(g) = stack.pop() {
-                    jwk_judge_members(&g.members, buf, spans);
+        }
+        // A TOML dotted key (`key.d = "..."`) is a member of the object its
+        // prefix names.
+        if sep == b'=' {
+            if let Some((prefix, last)) = name.rsplit_once('.') {
+                if let Some(members) = dotted.get_mut(prefix) {
+                    members.push((last.to_string(), node));
+                } else if dotted.len() < 4096 {
+                    dotted.insert(prefix.to_string(), vec![(last.to_string(), node)]);
                 }
-            }
-            if stack.last().is_none_or(|g| g.indent < indent) {
-                stack.push(Group {
-                    indent,
-                    members: Vec::new(),
-                });
+                continue;
             }
         }
         if let Some(g) = stack.last_mut() {
@@ -2369,8 +2610,9 @@ fn jwk_lines(buf: &[u8], spans: &mut Vec<(usize, usize)>) {
         }
     }
     while let Some(g) = stack.pop() {
-        jwk_judge_members(&g.members, buf, spans);
+        jwk_close_group(g, buf, &mut anchors, spans);
     }
+    flush_dotted(&mut dotted, spans);
 }
 
 /// Whether `buf` could hold a JWK at all: a cheap test that keeps the object

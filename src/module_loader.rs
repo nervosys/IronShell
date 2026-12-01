@@ -539,6 +539,9 @@ pub(crate) fn read_for_explain(source: &str) -> std::result::Result<(PathBuf, St
 /// Read a module's source, refusing anything over `MAX_MODULE_BYTES`.
 fn read_module(path: &Path) -> Result<String> {
     let shown = display(path);
+    // A private key is not read as a module, as `cat` does not read it: a parse
+    // error would quote its text.
+    crate::security::refuse_private_key_read("import", &path.to_string_lossy())?;
     let file = File::open(path).map_err(|e| {
         safety::bad_state_with_hint(
             "import",

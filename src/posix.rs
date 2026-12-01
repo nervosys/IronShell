@@ -2437,27 +2437,123 @@ fn env_program_refusal(argv: &[String]) -> Option<String> {
     if !program.eq_ignore_ascii_case("env") && !program.eq_ignore_ascii_case("env.exe") {
         return None;
     }
-    let mut args = argv[1..].iter();
-    while let Some(a) = args.next() {
-        if matches!(
-            a.as_str(),
-            "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"
-        ) {
-            args.next();
-        } else if a.starts_with('-') && a != "-" {
+    env_words_refusal(&argv[1..], 0)
+}
+
+/// The words of `env -S STRING` (`--split-string`), as GNU env splits them:
+/// at white space outside quotes, with the quotes taken off and `\_` read as
+/// a space. Only the variables in it are judged, so the split need not be
+/// exact: a word that holds `=` is a candidate however it was quoted.
+fn env_split_string(s: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), _) if c == q => quote = None,
+            (None, c) if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            (_, '\\') => match chars.next() {
+                Some('_') if quote.is_none() => {
+                    if !cur.is_empty() {
+                        words.push(std::mem::take(&mut cur));
+                    }
+                }
+                Some('_') => cur.push(' '),
+                Some(n) => cur.push(n),
+                None => {}
+            },
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+/// [`env_program_refusal`] for the words after `env`: its options (a `-S`
+/// string is split and read in place, as env does), its `NAME=value`
+/// assignments, and an `env` it runs in turn (`env env X=v prog`), to a depth
+/// of 16.
+fn env_words_refusal(args: &[String], depth: usize) -> Option<String> {
+    if depth > 16 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-" {
+            i += 1;
             continue;
-        } else if let Some((name, value)) = a.split_once('=') {
+        }
+        // `-S STRING`, `-SSTRING`, `--split-string=STRING`, `--split-string
+        // STRING`, and `-S` at the end of a cluster of flags (`-iS STRING`):
+        // the words of STRING stand in its place.
+        let split = if let Some(s) = a.strip_prefix("--split-string=") {
+            Some((s.to_string(), 1))
+        } else if a == "--split-string" {
+            Some((args.get(i + 1).cloned().unwrap_or_default(), 2))
+        } else if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
+            // The first of `S`, `u` or `C` in a cluster takes the rest of the
+            // word, or the next word, as its value.
+            let flags = &a[1..];
+            match flags.find(['S', 'u', 'C']) {
+                Some(k) if flags.as_bytes()[k] == b'S' => {
+                    let rest = &flags[k + 1..];
+                    if rest.is_empty() {
+                        Some((args.get(i + 1).cloned().unwrap_or_default(), 2))
+                    } else {
+                        Some((rest.to_string(), 1))
+                    }
+                }
+                Some(k) => {
+                    i += if k + 1 == flags.len() { 2 } else { 1 };
+                    continue;
+                }
+                None => {
+                    i += 1;
+                    continue;
+                }
+            }
+        } else if a.starts_with("--") {
+            i += if matches!(a, "--unset" | "--chdir") {
+                2
+            } else {
+                1
+            };
+            continue;
+        } else {
+            None
+        };
+        if let Some((text, used)) = split {
+            let mut words = env_split_string(&text);
+            words.extend(args[(i + used).min(args.len())..].iter().cloned());
+            return env_words_refusal(&words, depth + 1);
+        }
+        if let Some((name, value)) = a.split_once('=') {
             if valid_name(name) && crate::safety::env_set_refusal(name, Some(value)).is_some() {
                 return Some(steering_refusal_text(name));
             }
-        } else {
-            break;
+            i += 1;
+            continue;
         }
+        // The program env runs: another `env` gets the same reading.
+        let program = a.rsplit(['/', '\\']).next().unwrap_or(a);
+        if program.eq_ignore_ascii_case("env") || program.eq_ignore_ascii_case("env.exe") {
+            return env_words_refusal(&args[i + 1..], depth + 1);
+        }
+        return None;
     }
     None
 }
 
-/// The refusal text for a variable a child may not be given.
+// The refusal text for a variable a child may not be given.
 fn steering_refusal_text(name: &str) -> String {
     crate::safety::policy_deny(
         "posix",
@@ -6053,6 +6149,12 @@ impl Shell {
         if let Some(refusal) = jail_refusal("sh", script) {
             sink.eline(&refusal);
             return 1;
+        }
+        // A private key is not run as a script, as `cat` does not read it: each
+        // of its lines would be a command, and each error would quote one.
+        if let Err(refusal) = crate::security::refuse_private_key_read("sh", script) {
+            sink.eline(&refusal.to_string());
+            return POLICY_DENY_STATUS;
         }
         if let Some(refusal) = self.steering_refusal(env) {
             sink.eline(&refusal);
