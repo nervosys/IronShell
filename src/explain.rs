@@ -1068,6 +1068,7 @@ pub fn explain_posix(src: &str) -> Result<Value> {
     let mut effects: BTreeMap<u8, &'static str> = BTreeMap::new();
     let mut unresolved = Vec::new();
     let mut verdict = if in_subset { "allow" } else { "unknown" };
+    let mut notes: Vec<String> = Vec::new();
     for cmd in crate::posix::explain_commands(src) {
         // An output file is a write_local call of its own, as file.write is,
         // and so is each file `tee` writes when it runs in the subset. The
@@ -1079,6 +1080,22 @@ pub fn explain_posix(src: &str) -> Result<Value> {
         // that name, through the effect gate, as the run dispatches it; only the
         // shell's own builtins stay in-process.
         let as_program = cmd.env && !crate::posix::in_process_with_env(&head, &cmd.args);
+        // A utility the subset runs itself declines arguments it does not
+        // support (`find -delete`, `sed 'w f'`, `sort -o`, plain `date`), and
+        // the run then starts the program of that name through the effect
+        // gate: it is judged as that program.
+        let declined = !as_program
+            && crate::posix::in_process_reads(&head).is_some()
+            && crate::posix::in_process_declines(&head, &cmd.args);
+        let as_program = as_program || declined;
+        if declined {
+            let note = format!(
+                "{head}: the in-process {head} does not run these arguments, so the program runs through the effect gate"
+            );
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
         // Files the run opens for reading outside a utility's operands: a `<`
         // redirection's file, and the directory `cd` enters. The run refuses
         // each outside the workspace, so each is judged here as it is there.
@@ -1285,6 +1302,12 @@ pub fn explain_posix(src: &str) -> Result<Value> {
 
     let mut out = BTreeMap::new();
     out.insert("calls".to_string(), Value::Array(calls));
+    if !notes.is_empty() {
+        out.insert(
+            "notes".to_string(),
+            Value::Array(notes.into_iter().map(Value::Str).collect()),
+        );
+    }
     out.insert(
         "effects".to_string(),
         Value::Array(
@@ -1305,8 +1328,9 @@ pub fn explain_posix(src: &str) -> Result<Value> {
             "static, POSIX subset: a program named here runs through the effect gate as exec; \
              a utility the subset runs itself is judged by its read effect, and a file it reads \
              outside the read jail is deny; an output file is write_local and is judged by the \
-             write jail, as the run judges it; a utility that declines its flags runs as a \
-             program and is not predicted"
+             write jail, as the run judges it; a utility that declines its arguments runs as a \
+             program and is exec; the commands inside a command substitution are judged where \
+             it stands, also in a ${x:-...} operand the run may not expand"
                 .to_string(),
         ),
     );

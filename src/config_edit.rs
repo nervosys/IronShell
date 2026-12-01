@@ -1,0 +1,946 @@
+//! `config_edit(path, key, value)`: change one scalar value of a TOML, YAML or
+//! JSON file in place, keeping every other byte (comments, order, quoting,
+//! line ends) as it was.
+//!
+//! `from_toml(text) | to_toml` loses comments and key order, and
+//! `file.replace` replaces every occurrence of the old text (a `version =
+//! "1.0.0"` bump also hit a dependency pinned at 1.0.0). This finds the one
+//! value the key path names, replaces only its characters, and then parses
+//! the result: the edit stands only when the new document equals the old one
+//! with that one value changed. Anything it cannot edit that way (a block or
+//! multi-line value, an anchor or alias, a flow collection, an array, a key
+//! that is not written in the file) is refused, and nothing is written.
+
+use crate::value::Value;
+
+/// The formats `config_edit` edits, by file extension.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Format {
+    Toml,
+    Yaml,
+    Json,
+}
+
+impl Format {
+    pub fn of_path(path: &str) -> Option<Format> {
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".toml") {
+            Some(Format::Toml)
+        } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+            Some(Format::Yaml)
+        } else if lower.ends_with(".json") {
+            Some(Format::Json)
+        } else {
+            None
+        }
+    }
+}
+
+/// Why an edit was refused. `NotFound` when the key path is not written in
+/// the file; `Unsafe` when it is but cannot be edited in place.
+#[derive(Debug)]
+pub enum EditError {
+    NotFound(String),
+    Unsafe(String),
+    /// The file is not valid in its format.
+    Parse(String),
+}
+
+/// The edited text and the value it held before.
+pub struct Edited {
+    pub text: String,
+    pub old: Value,
+}
+
+/// Split `a.b.c` into its keys. A key holding a dot is written in quotes:
+/// `tool."my.key".x`.
+pub fn split_key(key: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut quoted_seg = false;
+    for c in key.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                quoted_seg = true;
+            }
+            None if c == '.' => {
+                if cur.is_empty() && !quoted_seg {
+                    return None;
+                }
+                out.push(std::mem::take(&mut cur));
+                quoted_seg = false;
+            }
+            None => cur.push(c),
+        }
+    }
+    if quote.is_some() || (cur.is_empty() && !quoted_seg) {
+        return None;
+    }
+    out.push(cur);
+    Some(out)
+}
+
+/// Edit `text` (in `format`) so the value at `keys` is `value`.
+pub fn edit(
+    text: &str,
+    format: Format,
+    keys: &[String],
+    value: &Value,
+) -> Result<Edited, EditError> {
+    match value {
+        Value::Str(_) | Value::Int(_) | Value::Bool(_) => {}
+        Value::Float(f) if f.is_finite() => {}
+        Value::Null if format != Format::Toml => {}
+        other => {
+            return Err(EditError::Unsafe(format!(
+                "the new value is {}; config_edit writes a String, Int, finite Float or Bool{}",
+                other.type_name(),
+                if format == Format::Toml {
+                    ""
+                } else {
+                    " (or null)"
+                }
+            )))
+        }
+    }
+    match format {
+        Format::Toml => toml_edit_value(text, keys, value),
+        Format::Yaml => yaml_edit_value(text, keys, value),
+        Format::Json => json_edit_value(text, keys, value),
+    }
+}
+
+/// `value` set at `keys` inside a parsed document, or `None` when the path
+/// is not there.
+fn set_in(doc: &mut Value, keys: &[String], value: Value) -> Option<()> {
+    let (last, parents) = keys.split_last()?;
+    let mut cur = doc;
+    for k in parents {
+        cur = match cur {
+            Value::Record(r) => r.get_mut(k)?,
+            Value::Array(a) => a.get_mut(k.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    match cur {
+        Value::Record(r) => {
+            let slot = r.get_mut(last)?;
+            *slot = value;
+        }
+        Value::Array(a) => {
+            let slot = a.get_mut(last.parse::<usize>().ok()?)?;
+            *slot = value;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn get_in<'a>(doc: &'a Value, keys: &[String]) -> Option<&'a Value> {
+    let mut cur = doc;
+    for k in keys {
+        cur = match cur {
+            Value::Record(r) => r.get(k)?,
+            Value::Array(a) => a.get(k.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+/// Parse a document of `format` as a Value.
+fn parse(text: &str, format: Format) -> Result<Value, String> {
+    match format {
+        Format::Toml => toml::from_str::<toml::Value>(text)
+            .map(crate::plugins::toml_to_value)
+            .map_err(|e| e.message().to_string()),
+        Format::Yaml => crate::yaml::parse(text).map_err(|e| e.to_string()),
+        Format::Json => serde_json::from_str::<serde_json::Value>(text)
+            .map(|j| json_value(&j))
+            .map_err(|e| e.to_string()),
+    }
+}
+
+fn json_value(j: &serde_json::Value) -> Value {
+    match j {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Number(n) => match n.as_i64() {
+            Some(i) => Value::Int(i),
+            None => Value::Float(n.as_f64().unwrap_or(f64::NAN)),
+        },
+        serde_json::Value::String(s) => Value::Str(s.clone()),
+        serde_json::Value::Array(a) => Value::Array(a.iter().map(json_value).collect()),
+        serde_json::Value::Object(o) => {
+            Value::Record(o.iter().map(|(k, v)| (k.clone(), json_value(v))).collect())
+        }
+    }
+}
+
+/// Replace `text[start..end]` with `with`, then check that the result parses
+/// to the old document with only `keys` changed to `value`.
+fn splice_checked(
+    text: &str,
+    format: Format,
+    keys: &[String],
+    value: &Value,
+    span: (usize, usize),
+    with: &str,
+) -> Result<Edited, EditError> {
+    let before = parse(text, format).map_err(EditError::Parse)?;
+    let old = get_in(&before, keys)
+        .cloned()
+        .ok_or_else(|| EditError::NotFound(keys.join(".")))?;
+    let mut new_text = String::with_capacity(text.len() + with.len());
+    new_text.push_str(&text[..span.0]);
+    new_text.push_str(with);
+    new_text.push_str(&text[span.1..]);
+    let after = parse(&new_text, format).map_err(|e| {
+        EditError::Unsafe(format!(
+            "the edited text does not parse ({e}); nothing was written"
+        ))
+    })?;
+    let mut expected = before;
+    set_in(&mut expected, keys, value.clone())
+        .ok_or_else(|| EditError::NotFound(keys.join(".")))?;
+    if after != expected {
+        return Err(EditError::Unsafe(
+            "the edit would change more than that one value (the value is shared through an \
+             anchor or merge, or is written in a form this edit does not keep); nothing was \
+             written"
+                .to_string(),
+        ));
+    }
+    Ok(Edited {
+        text: new_text,
+        old,
+    })
+}
+
+// ── TOML ────────────────────────────────────────────────────────────────
+
+/// The keys of a TOML key expression (`a."b.c".d`), with the byte length of
+/// the expression, or `None` when it is not one.
+fn toml_keys(s: &str) -> Option<(Vec<String>, usize)> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut keys = Vec::new();
+    loop {
+        while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+            i += 1;
+        }
+        let start = i;
+        match b.get(i)? {
+            b'"' => {
+                i += 1;
+                let mut key = String::new();
+                loop {
+                    match b.get(i)? {
+                        b'"' => break,
+                        b'\\' => {
+                            let esc = s.get(i..)?;
+                            let (ch, used) = toml_escape(esc)?;
+                            key.push(ch);
+                            i += used;
+                            continue;
+                        }
+                        _ => {
+                            let c = s[i..].chars().next()?;
+                            key.push(c);
+                            i += c.len_utf8();
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
+                keys.push(key);
+            }
+            b'\'' => {
+                i += 1;
+                let close = s[i..].find('\'')?;
+                keys.push(s[i..i + close].to_string());
+                i += close + 1;
+            }
+            _ => {
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'-')
+                {
+                    i += 1;
+                }
+                if i == start {
+                    return None;
+                }
+                keys.push(s[start..i].to_string());
+            }
+        }
+        let mut j = i;
+        while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+            j += 1;
+        }
+        if b.get(j) == Some(&b'.') {
+            i = j + 1;
+            continue;
+        }
+        return Some((keys, i));
+    }
+}
+
+/// One escape of a TOML basic string at the start of `s` (which starts with a
+/// backslash): the character and how many bytes it took.
+fn toml_escape(s: &str) -> Option<(char, usize)> {
+    let b = s.as_bytes();
+    let c = match b.get(1)? {
+        b'"' => '"',
+        b'\\' => '\\',
+        b'n' => '\n',
+        b't' => '\t',
+        b'r' => '\r',
+        b'b' => '\u{8}',
+        b'f' => '\u{c}',
+        b'e' => '\u{1b}',
+        b'u' => {
+            let hex = s.get(2..6)?;
+            return Some((char::from_u32(u32::from_str_radix(hex, 16).ok()?)?, 6));
+        }
+        b'U' => {
+            let hex = s.get(2..10)?;
+            return Some((char::from_u32(u32::from_str_radix(hex, 16).ok()?)?, 10));
+        }
+        _ => return None,
+    };
+    Some((c, 2))
+}
+
+/// The end of a TOML basic (`"`) or literal (`'`) one-line string starting at
+/// `s[0]`, as a byte offset past its closing quote.
+fn string_end(s: &str, quote: u8) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if quote == b'"' => i += 2,
+            c if c == quote => return Some(i + 1),
+            b'\n' => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Whether `line` (outside any string) opens more brackets than it closes,
+/// or opens a multi-line string it does not close: the value goes on to the
+/// next line.
+fn toml_continues(rest: &str, depth: &mut i32, in_ml: &mut Option<&'static str>) {
+    let b = rest.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if let Some(close) = *in_ml {
+            if rest[i..].starts_with(close) {
+                *in_ml = None;
+                i += 3;
+            } else {
+                i += if b[i] == b'\\' && close == "\"\"\"" {
+                    2
+                } else {
+                    1
+                };
+            }
+            continue;
+        }
+        if rest[i..].starts_with("\"\"\"") {
+            *in_ml = Some("\"\"\"");
+            i += 3;
+            continue;
+        }
+        if rest[i..].starts_with("'''") {
+            *in_ml = Some("'''");
+            i += 3;
+            continue;
+        }
+        match b[i] {
+            b'"' | b'\'' => match string_end(&rest[i..], b[i]) {
+                Some(n) => i += n,
+                None => return,
+            },
+            b'#' => return,
+            b'[' | b'{' => {
+                *depth += 1;
+                i += 1;
+            }
+            b']' | b'}' => {
+                *depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn toml_edit_value(text: &str, keys: &[String], value: &Value) -> Result<Edited, EditError> {
+    let mut table: Vec<String> = Vec::new();
+    // Inside `[[a]]`: the keys of an array element, which a key path cannot name.
+    let mut in_aot = false;
+    let mut depth = 0i32;
+    let mut in_ml: Option<&'static str> = None;
+    let mut found: Option<(usize, usize, String)> = None;
+    let mut offset = 0usize;
+    for raw in text.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw.len();
+        let line = raw.trim_end_matches(['\n', '\r']);
+        if depth > 0 || in_ml.is_some() {
+            toml_continues(line, &mut depth, &mut in_ml);
+            continue;
+        }
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(h) = trimmed.strip_prefix("[[") {
+            in_aot = true;
+            if let Some((k, _)) = toml_keys(h) {
+                table = k;
+            }
+            continue;
+        }
+        if let Some(h) = trimmed.strip_prefix('[') {
+            in_aot = false;
+            table = toml_keys(h).map(|(k, _)| k).unwrap_or_default();
+            continue;
+        }
+        let Some((key, used)) = toml_keys(trimmed) else {
+            continue;
+        };
+        let after_key = &trimmed[used..];
+        let Some(eq) = after_key.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let value_text = eq.trim_start();
+        // `value_text` is the end of `line`, so it starts where the rest is cut.
+        let value_at = line_start + (line.len() - value_text.len());
+        let mut full = table.clone();
+        full.extend(key);
+        if !in_aot && full == keys {
+            let vb = value_text.as_bytes();
+            let len = match vb.first() {
+                _ if value_text.starts_with("\"\"\"") || value_text.starts_with("'''") => {
+                    return Err(EditError::Unsafe(format!(
+                        "`{}` is a multi-line string, which config_edit does not rewrite",
+                        keys.join(".")
+                    )))
+                }
+                Some(b'[') | Some(b'{') => {
+                    return Err(EditError::Unsafe(format!(
+                        "`{}` is an array or inline table, not a single value",
+                        keys.join(".")
+                    )))
+                }
+                Some(q @ (b'"' | b'\'')) => string_end(value_text, *q).ok_or_else(|| {
+                    EditError::Unsafe(format!(
+                        "the string of `{}` is not closed on its line",
+                        keys.join(".")
+                    ))
+                })?,
+                Some(_) => value_text
+                    .find(['#', '\r'])
+                    .unwrap_or(value_text.len())
+                    .min(value_text.len()),
+                None => 0,
+            };
+            let token = value_text[..len].trim_end();
+            found = Some((value_at, value_at + token.len(), token.to_string()));
+        }
+        toml_continues(value_text, &mut depth, &mut in_ml);
+    }
+    let Some((start, end, token)) = found else {
+        return Err(EditError::NotFound(keys.join(".")));
+    };
+    let with = match value {
+        Value::Str(s) => {
+            if token.starts_with('\'')
+                && !s.contains('\'')
+                && !s.contains('\n')
+                && !s.contains('\r')
+            {
+                format!("'{s}'")
+            } else {
+                serde_json::to_string(s).unwrap_or_default()
+            }
+        }
+        Value::Int(n) => n.to_string(),
+        Value::Float(f) => format!("{f:?}"),
+        Value::Bool(b) => b.to_string(),
+        _ => unreachable!("checked in edit()"),
+    };
+    splice_checked(text, Format::Toml, keys, value, (start, end), &with)
+}
+
+// ── YAML ────────────────────────────────────────────────────────────────
+
+/// The key and the rest of a `key: value` line (after the indent), or `None`.
+fn yaml_key(s: &str) -> Option<(String, &str)> {
+    let (key, rest) = match s.as_bytes().first()? {
+        b'"' => {
+            let end = string_end(s, b'"')?;
+            let key: String = serde_json::from_str(&s[..end]).ok()?;
+            (key, &s[end..])
+        }
+        b'\'' => {
+            let mut i = 1;
+            let b = s.as_bytes();
+            loop {
+                match b.get(i)? {
+                    b'\'' if b.get(i + 1) == Some(&b'\'') => i += 2,
+                    b'\'' => break,
+                    _ => i += 1,
+                }
+            }
+            (s[1..i].replace("''", "'"), &s[i + 1..])
+        }
+        b'-' | b'#' | b'[' | b'{' | b'&' | b'*' | b'!' | b'|' | b'>' | b'%' | b'@' | b'`' => {
+            return None
+        }
+        _ => {
+            // A plain key ends at the first `: ` (or `:` at the end).
+            let mut idx = None;
+            for (i, _) in s.match_indices(':') {
+                let next = s[i + 1..].chars().next();
+                if next.is_none() || next == Some(' ') || next == Some('\t') {
+                    idx = Some(i);
+                    break;
+                }
+            }
+            let i = idx?;
+            (s[..i].trim_end().to_string(), &s[i..])
+        }
+    };
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let rest = rest.strip_prefix(':')?;
+    if !(rest.is_empty() || rest.starts_with([' ', '\t'])) {
+        return None;
+    }
+    Some((key, rest))
+}
+
+/// Plain text that YAML reads back as the String `s`.
+fn yaml_plain_ok(s: &str) -> bool {
+    match crate::yaml::parse(&format!("k: {s}\n")) {
+        Ok(Value::Record(r)) => r.get("k") == Some(&Value::Str(s.to_string())),
+        _ => false,
+    }
+}
+
+fn yaml_edit_value(text: &str, keys: &[String], value: &Value) -> Result<Edited, EditError> {
+    let mut stack: Vec<(usize, String)> = Vec::new();
+    let mut found: Option<(usize, usize, String, usize)> = None;
+    let mut offset = 0usize;
+    let mut seen_content = false;
+    // The indent of a block scalar being skipped, and of the key that opened it.
+    let mut block_of: Option<usize> = None;
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    for (n, raw) in lines.iter().enumerate() {
+        let line_start = offset;
+        offset += raw.len();
+        let line = raw.trim_end_matches(['\n', '\r']);
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        if let Some(owner) = block_of {
+            if trimmed.is_empty() || indent > owner {
+                continue;
+            }
+            block_of = None;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('\t') {
+            return Err(EditError::Unsafe("the file indents with a tab".to_string()));
+        }
+        if line == "---" || line.starts_with("--- ") || line == "..." {
+            if seen_content {
+                return Err(EditError::Unsafe(
+                    "the file holds several YAML documents".to_string(),
+                ));
+            }
+            continue;
+        }
+        seen_content = true;
+        while stack.last().is_some_and(|(i, _)| *i >= indent) {
+            stack.pop();
+        }
+        if trimmed.starts_with("- ") || trimmed == "-" {
+            // A sequence item: a key path does not reach inside it.
+            stack.push((indent, "\u{0}-".to_string()));
+            continue;
+        }
+        let Some((key, rest)) = yaml_key(trimmed) else {
+            continue;
+        };
+        stack.push((indent, key));
+        let value_text = rest.trim_start_matches([' ', '\t']);
+        if value_text.starts_with('|') || value_text.starts_with('>') {
+            block_of = Some(indent);
+        }
+        let path: Vec<&String> = stack.iter().map(|(_, k)| k).collect();
+        if path.len() != keys.len() || path.iter().zip(keys).any(|(a, b)| *a != b) {
+            continue;
+        }
+        let what = keys.join(".");
+        let refuse = |why: &str| Err(EditError::Unsafe(format!("`{what}` {why}")));
+        let first = value_text.as_bytes().first().copied();
+        let len = match first {
+            None | Some(b'#') => {
+                return refuse("has no value on its line (a mapping, a list or an empty value)")
+            }
+            Some(b'|') | Some(b'>') => {
+                return refuse("is a block scalar (| or >), which config_edit does not rewrite")
+            }
+            Some(b'&') => return refuse("carries an anchor (&), so other values may share it"),
+            Some(b'*') => return refuse("is an alias (*) of another value"),
+            Some(b'!') => return refuse("carries a tag (!)"),
+            Some(b'[') | Some(b'{') => {
+                return refuse("is a flow collection ([...] or {...}), not a single value")
+            }
+            Some(b'"') => match string_end(value_text, b'"') {
+                Some(e) => e,
+                None => return refuse("is a quoted string that goes on to the next line"),
+            },
+            Some(b'\'') => {
+                let b = value_text.as_bytes();
+                let mut i = 1;
+                loop {
+                    match b.get(i) {
+                        None => return refuse("is a quoted string that goes on to the next line"),
+                        Some(b'\'') if b.get(i + 1) == Some(&b'\'') => i += 2,
+                        Some(b'\'') => break i + 1,
+                        Some(_) => i += 1,
+                    }
+                }
+            }
+            Some(_) => value_text
+                .find(" #")
+                .or_else(|| value_text.find("\t#"))
+                .unwrap_or(value_text.len()),
+        };
+        // A plain scalar that goes on to more-indented lines is multi-line.
+        if !matches!(first, Some(b'"') | Some(b'\'')) {
+            let next = lines[n + 1..]
+                .iter()
+                .map(|l| l.trim_end_matches(['\n', '\r']))
+                .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
+            if let Some(next) = next {
+                let ni = next.len() - next.trim_start_matches(' ').len();
+                if ni > indent && yaml_key(next.trim_start()).is_none() {
+                    return refuse("is a plain scalar written over several lines");
+                }
+            }
+        }
+        let token = value_text[..len].trim_end();
+        let at = line_start + (line.len() - value_text.len());
+        found = Some((at, at + token.len(), token.to_string(), indent));
+    }
+    let Some((start, end, token, _)) = found else {
+        return Err(EditError::NotFound(keys.join(".")));
+    };
+    let with = match value {
+        Value::Str(s) => {
+            if token.starts_with('\'') && !s.contains(['\n', '\r']) {
+                format!("'{}'", s.replace('\'', "''"))
+            } else if token.starts_with('"') || !yaml_plain_ok(s) {
+                serde_json::to_string(s).unwrap_or_default()
+            } else {
+                s.clone()
+            }
+        }
+        Value::Int(n) => n.to_string(),
+        Value::Float(f) => format!("{f:?}"),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".to_string(),
+        _ => unreachable!("checked in edit()"),
+    };
+    splice_checked(text, Format::Yaml, keys, value, (start, end), &with)
+}
+
+// ── JSON ────────────────────────────────────────────────────────────────
+
+struct JsonScan<'a> {
+    b: &'a [u8],
+    keys: &'a [String],
+    found: Option<(usize, usize, u8)>,
+}
+
+impl JsonScan<'_> {
+    fn ws(&self, mut i: usize) -> usize {
+        while i < self.b.len() && matches!(self.b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        i
+    }
+
+    fn string(&self, i: usize) -> Option<usize> {
+        let mut j = i + 1;
+        while j < self.b.len() {
+            match self.b[j] {
+                b'\\' => j += 2,
+                b'"' => return Some(j + 1),
+                _ => j += 1,
+            }
+        }
+        None
+    }
+
+    /// Scan the value at `i`; `depth` keys of the path matched so far when
+    /// `on_path`. Returns the offset past it.
+    fn value(&mut self, i: usize, depth: usize, on_path: bool) -> Option<usize> {
+        let i = self.ws(i);
+        let first = *self.b.get(i)?;
+        let end = match first {
+            b'{' => {
+                let mut j = self.ws(i + 1);
+                if self.b.get(j) == Some(&b'}') {
+                    return Some(j + 1);
+                }
+                loop {
+                    let ks = self.ws(j);
+                    let ke = self.string(ks)?;
+                    let key: String = serde_json::from_slice(&self.b[ks..ke]).ok()?;
+                    j = self.ws(ke);
+                    if self.b.get(j) != Some(&b':') {
+                        return None;
+                    }
+                    let here = on_path && self.keys.get(depth) == Some(&key);
+                    j = self.value(j + 1, depth + 1, here)?;
+                    j = self.ws(j);
+                    match self.b.get(j)? {
+                        b',' => j += 1,
+                        b'}' => break j + 1,
+                        _ => return None,
+                    }
+                }
+            }
+            b'[' => {
+                let mut j = self.ws(i + 1);
+                if self.b.get(j) == Some(&b']') {
+                    return Some(j + 1);
+                }
+                let mut idx = 0usize;
+                loop {
+                    let here = on_path && self.keys.get(depth) == Some(&idx.to_string());
+                    j = self.value(j, depth + 1, here)?;
+                    j = self.ws(j);
+                    idx += 1;
+                    match self.b.get(j)? {
+                        b',' => j += 1,
+                        b']' => break j + 1,
+                        _ => return None,
+                    }
+                }
+            }
+            b'"' => self.string(i)?,
+            _ => {
+                let mut j = i;
+                while j < self.b.len()
+                    && !matches!(self.b[j], b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
+                {
+                    j += 1;
+                }
+                j
+            }
+        };
+        if on_path && depth == self.keys.len() {
+            self.found = Some((i, end, first));
+        }
+        Some(end)
+    }
+}
+
+fn json_edit_value(text: &str, keys: &[String], value: &Value) -> Result<Edited, EditError> {
+    let mut scan = JsonScan {
+        b: text.as_bytes(),
+        keys,
+        found: None,
+    };
+    // A byte-order mark is not part of the document.
+    let start = if text.starts_with('\u{feff}') { 3 } else { 0 };
+    if scan.value(start, 0, true).is_none() {
+        return Err(EditError::Parse("the text is not JSON".to_string()));
+    }
+    let Some((s, e, first)) = scan.found else {
+        return Err(EditError::NotFound(keys.join(".")));
+    };
+    if matches!(first, b'{' | b'[') {
+        return Err(EditError::Unsafe(format!(
+            "`{}` is an object or array, not a single value",
+            keys.join(".")
+        )));
+    }
+    let with = match value {
+        Value::Str(s) => serde_json::to_string(s).unwrap_or_default(),
+        Value::Int(n) => n.to_string(),
+        Value::Float(f) => format!("{f:?}"),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".to_string(),
+        _ => unreachable!("checked in edit()"),
+    };
+    let text_body = if start == 3 { &text[3..] } else { text };
+    let shifted = (s - start, e - start);
+    let edited = splice_checked(text_body, Format::Json, keys, value, shifted, &with)?;
+    Ok(Edited {
+        text: format!("{}{}", &text[..start], edited.text),
+        old: edited.old,
+    })
+}
+
+/// A unified-style diff of the lines that differ between `old` and `new`.
+pub fn diff(path: &str, old: &str, new: &str) -> String {
+    let a: Vec<&str> = old.split_inclusive('\n').collect();
+    let b: Vec<&str> = new.split_inclusive('\n').collect();
+    let mut head = 0;
+    while head < a.len() && head < b.len() && a[head] == b[head] {
+        head += 1;
+    }
+    if head == a.len() && head == b.len() {
+        return String::new();
+    }
+    let mut tail = 0;
+    while tail < a.len() - head
+        && tail < b.len() - head
+        && a[a.len() - 1 - tail] == b[b.len() - 1 - tail]
+    {
+        tail += 1;
+    }
+    let line = |l: &str| l.trim_end_matches(['\n', '\r']).to_string();
+    let mut out = format!("--- {path}\n+++ {path}\n@@ line {} @@\n", head + 1);
+    for l in &a[head..a.len() - tail] {
+        out.push_str(&format!("-{}\n", line(l)));
+    }
+    for l in &b[head..b.len() - tail] {
+        out.push_str(&format!("+{}\n", line(l)));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(k: &str) -> Vec<String> {
+        split_key(k).unwrap()
+    }
+
+    #[test]
+    fn toml_keeps_comments_and_other_pins() {
+        let t = "# top\n[package]\nname = \"x\" # n\nversion = \"1.0.0\" # bump me\n\n[dependencies]\nfoo = { version = \"1.0.0\" }\nbar = \"1.0.0\"\n";
+        let e = edit(
+            t,
+            Format::Toml,
+            &keys("package.version"),
+            &Value::Str("1.1.0".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            e.text,
+            t.replace(
+                "version = \"1.0.0\" # bump me",
+                "version = \"1.1.0\" # bump me"
+            )
+        );
+        assert_eq!(e.old, Value::Str("1.0.0".into()));
+    }
+
+    #[test]
+    fn toml_dotted_and_crlf() {
+        let t = "[tool.poetry]\r\nversion = '0.1.0'\r\n[project]\r\nversion=\"2\"\r\n";
+        let e = edit(
+            t,
+            Format::Toml,
+            &keys("tool.poetry.version"),
+            &Value::Str("0.2.0".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            e.text,
+            "[tool.poetry]\r\nversion = '0.2.0'\r\n[project]\r\nversion=\"2\"\r\n"
+        );
+        let e = edit(
+            t,
+            Format::Toml,
+            &keys("project.version"),
+            &Value::Str("3".into()),
+        )
+        .unwrap();
+        assert!(e.text.ends_with("version=\"3\"\r\n"), "{}", e.text);
+    }
+
+    #[test]
+    fn toml_refuses_what_it_cannot_edit() {
+        let t = "a = \"\"\"x\ny\"\"\"\nb = [1, 2]\n";
+        assert!(matches!(
+            edit(t, Format::Toml, &keys("a"), &Value::Int(1)),
+            Err(EditError::Unsafe(_))
+        ));
+        assert!(matches!(
+            edit(t, Format::Toml, &keys("b"), &Value::Int(1)),
+            Err(EditError::Unsafe(_))
+        ));
+        assert!(matches!(
+            edit(t, Format::Toml, &keys("c"), &Value::Int(1)),
+            Err(EditError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn yaml_keeps_quotes_and_refuses_anchors() {
+        let t = "apiVersion: v2\nversion: 1.10.0 # chart\nappVersion: \"1.10.0\"\nbase: &b\n  tag: x\nprod:\n  <<: *b\n  img: |\n    a\n";
+        let e = edit(
+            t,
+            Format::Yaml,
+            &keys("version"),
+            &Value::Str("1.11.0".into()),
+        )
+        .unwrap();
+        assert!(e.text.contains("version: 1.11.0 # chart\n"));
+        let e = edit(
+            t,
+            Format::Yaml,
+            &keys("appVersion"),
+            &Value::Str("1.11.0".into()),
+        )
+        .unwrap();
+        assert!(e.text.contains("appVersion: \"1.11.0\"\n"));
+        assert!(matches!(
+            edit(t, Format::Yaml, &keys("base"), &Value::Int(1)),
+            Err(EditError::Unsafe(_))
+        ));
+        assert!(matches!(
+            edit(t, Format::Yaml, &keys("prod.img"), &Value::Int(1)),
+            Err(EditError::Unsafe(_))
+        ));
+        // Shared through the anchor: prod.tag changes too.
+        assert!(matches!(
+            edit(t, Format::Yaml, &keys("base.tag"), &Value::Str("y".into())),
+            Err(EditError::Unsafe(_))
+        ));
+    }
+
+    #[test]
+    fn json_edits_one_value() {
+        let t =
+            "{\n  \"name\": \"x\",\n  \"version\": \"1.0.0\",\n  \"deps\": {\"a\": \"1.0.0\"}\n}\n";
+        let e = edit(
+            t,
+            Format::Json,
+            &keys("version"),
+            &Value::Str("1.1.0".into()),
+        )
+        .unwrap();
+        assert_eq!(e.text, t.replacen("\"1.0.0\"", "\"1.1.0\"", 1));
+        assert!(matches!(
+            edit(t, Format::Json, &keys("deps"), &Value::Int(1)),
+            Err(EditError::Unsafe(_))
+        ));
+    }
+}

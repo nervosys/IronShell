@@ -837,6 +837,8 @@ lazy_static::lazy_static! {
         map.insert("git_tag", 1230);
         // A hex digest as base64 (1231)
         map.insert("hex_to_base64", 1231);
+        // Change one value of a TOML, YAML or JSON file in place (1232)
+        map.insert("config_edit", 1232);
         // 500-519: Database
         map.insert("db_sqlite_open", 500);
         map.insert("db_sqlite_query", 1217);
@@ -3962,6 +3964,8 @@ static BUILTIN_DISPATCH: &[fn(Vec<Value>, Option<Value>, &mut Env) -> Result<Val
     |args, input, _| bi_git_tag(args, input), // 1230
     // A hex digest as base64
     |args, input, _| bi_hex_to_base64(args, input), // 1231
+    // Change one value of a TOML, YAML or JSON file in place
+    |args, input, _| bi_config_edit(args, input), // 1232
 ];
 
 /// The dispatch row that serves `name`, if the fast table has one.
@@ -29370,6 +29374,20 @@ fn bi_tx_commit(_args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 /// path to its pre-transaction state.
 fn bi_tx_rollback(_args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     git_refuse_input("tx_rollback", &input)?;
+    // With no transaction of its own, this process rolls back the ones a
+    // process that is gone left open (killed, or crashed before the end of its
+    // run), newest first.
+    if !crate::tx::is_active() && crate::tx::stale().iter().any(|s| s.operations.is_some()) {
+        let (ids, n) = crate::tx::recover_stale()?;
+        let mut r = BTreeMap::new();
+        r.insert("rolled_back".to_string(), Value::Bool(true));
+        r.insert("restored".to_string(), Value::Int(n as i64));
+        r.insert(
+            "recovered".to_string(),
+            Value::Array(ids.into_iter().map(Value::Str).collect()),
+        );
+        return Ok(Value::Record(r));
+    }
     let n = crate::tx::rollback()?;
     let mut r = BTreeMap::new();
     r.insert("rolled_back".to_string(), Value::Bool(true));
@@ -29391,6 +29409,32 @@ fn bi_tx_status(_args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             r.insert("active".to_string(), Value::Bool(false));
             r.insert("depth".to_string(), Value::Int(0));
         }
+    }
+    // Transactions a process that is gone left open: `tx_rollback()` with no
+    // transaction of its own rolls them back.
+    let stale = crate::tx::stale();
+    if !stale.is_empty() {
+        let rows = stale
+            .into_iter()
+            .map(|s| {
+                let mut row = BTreeMap::new();
+                row.insert("transaction".to_string(), Value::Str(s.id));
+                row.insert(
+                    "pid".to_string(),
+                    s.pid.map_or(Value::Null, |p| Value::Int(i64::from(p))),
+                );
+                row.insert(
+                    "operations".to_string(),
+                    s.operations.map_or(Value::Null, |n| Value::Int(n as i64)),
+                );
+                row.insert(
+                    "recoverable".to_string(),
+                    Value::Bool(s.operations.is_some()),
+                );
+                Value::Record(row)
+            })
+            .collect();
+        r.insert("stale".to_string(), Value::Array(rows));
     }
     Ok(Value::Record(r))
 }
@@ -42582,7 +42626,7 @@ fn link_leaves_tree(path: &std::path::Path, root: &std::path::Path) -> bool {
 /// Say, on stderr, which links an archive call left out and why.
 fn note_skipped_links(builtin: &str, skipped: &[String]) {
     for link in skipped {
-        eprintln!("{builtin}: skipped link '{link}': its target is outside the archived folder");
+        eprintln!("{builtin}: skipped link '{link}': its target is outside the archived folder or cannot be read");
     }
 }
 
@@ -44521,6 +44565,8 @@ fn tar_add_link<W: std::io::Write>(
         h.set_mtime(t);
     }
     h.set_entry_type(tar::EntryType::Symlink);
+    // As GNU tar stores a link: a link's own mode is not used.
+    h.set_mode(0o777);
     h.set_size(0);
     b.append_link(&mut h, name, target)
         .map_err(|e| tar_io_error(&shown, &e))
@@ -63030,25 +63076,258 @@ fn bi_project_name(_args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     ))
 }
 
-fn bi_project_version(_args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
+/// A string at `path` (keys) inside a parsed manifest.
+fn manifest_str(v: &Value, path: &[&str]) -> Option<String> {
+    let mut cur = v;
+    for k in path {
+        match cur {
+            Value::Record(r) => cur = r.get(*k)?,
+            _ => return None,
+        }
+    }
+    match cur {
+        Value::Str(s) => Some(s.clone()),
+        // A Chart.yaml `appVersion: 1.16` is read as a number; it is the text.
+        Value::Int(n) => Some(n.to_string()),
+        Value::Float(f) => Some(f.to_string()),
+        _ => None,
+    }
+}
+
+/// The manifests in the working directory that name a version, in the order
+/// `project_version()` reads them: `(file, key, version)` for Cargo.toml
+/// `package.version`, package.json `version`, pyproject.toml `project.version`
+/// and `tool.poetry.version`, and Chart.yaml `version` and `appVersion`. A
+/// manifest that is present but holds none of them is in `present`.
+fn project_version_rows(b: &str) -> Result<(Vec<(String, String, String)>, Vec<String>)> {
+    let mut rows = Vec::new();
+    let mut present = Vec::new();
+    if let Some(text) = project_manifest_optional(b, "Cargo.toml")? {
+        present.push("Cargo.toml".to_string());
+        if let Ok(v) = cargo_version_from_text(b, &text) {
+            rows.push(("Cargo.toml".into(), "package.version".into(), v));
+        }
+    }
+    if let Some(text) = project_manifest_optional(b, "package.json")? {
+        present.push("package.json".to_string());
+        if let Some(v) = package_json_field(&text, "version") {
+            rows.push(("package.json".into(), "version".into(), v));
+        }
+    }
+    if let Some(text) = project_manifest_optional(b, "pyproject.toml")? {
+        present.push("pyproject.toml".to_string());
+        if let Ok(parsed) = toml::from_str::<toml::Value>(&text) {
+            let parsed = crate::plugins::toml_to_value(parsed);
+            for (key, path) in [
+                ("project.version", &["project", "version"][..]),
+                ("tool.poetry.version", &["tool", "poetry", "version"][..]),
+            ] {
+                if let Some(v) = manifest_str(&parsed, path) {
+                    rows.push(("pyproject.toml".into(), key.into(), v));
+                }
+            }
+        }
+    }
+    if let Some(text) = project_manifest_optional(b, "Chart.yaml")? {
+        present.push("Chart.yaml".to_string());
+        if let Ok(parsed) = crate::yaml::parse(&text) {
+            for key in ["version", "appVersion"] {
+                if let Some(v) = manifest_str(&parsed, &[key]) {
+                    rows.push(("Chart.yaml".into(), key.into(), v));
+                }
+            }
+        }
+    }
+    Ok((rows, present))
+}
+
+fn bi_project_version(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
+    // Piped input is refused before the call: TAKES_NO_INPUT lists it.
     const B: &str = "project_version";
-    // A Node project has no Cargo.toml; read its package.json as
-    // project_name does, rather than answer "0.0.0" or refuse it.
-    if let Some(text) = project_manifest_optional(B, "Cargo.toml")? {
-        return Ok(Value::Str(cargo_version_from_text(B, &text)?));
+    let all = match args.as_slice() {
+        [] => false,
+        [Value::Record(o)] => {
+            if let Some(k) = o.keys().find(|k| k.as_str() != "all") {
+                return Err(crate::safety::bad_arg(B, "an option `all`", k));
+            }
+            match o.get("all") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(other) => {
+                    return Err(crate::safety::bad_arg(B, "all: Bool", other.type_name()))
+                }
+            }
+        }
+        [other] => {
+            return Err(crate::safety::bad_arg(
+                B,
+                "no argument, or {all: true}",
+                other.type_name(),
+            ))
+        }
+        more => return Err(arity_error(B, "no argument, or {all: true}", more.len())),
+    };
+    let (rows, present) = project_version_rows(B)?;
+    if all {
+        return Ok(Value::Array(
+            rows.into_iter()
+                .map(|(file, key, version)| {
+                    let mut r = BTreeMap::new();
+                    r.insert("file".to_string(), Value::Str(file));
+                    r.insert("key".to_string(), Value::Str(key));
+                    r.insert("version".to_string(), Value::Str(version));
+                    Value::Record(r)
+                })
+                .collect(),
+        ));
     }
-    match project_manifest_optional(B, "package.json")? {
-        Some(text) => package_json_field(&text, "version")
-            .map(Value::Str)
-            .ok_or_else(|| {
-                crate::safety::bad_state(B, "package.json has no \"version\"", "project_type")
-            }),
-        None => Err(crate::safety::not_found(
+    if let Some((_, _, v)) = rows.into_iter().next() {
+        return Ok(Value::Str(v));
+    }
+    // A Cargo.toml with no version line keeps its own refusal.
+    if present.first().map(String::as_str) == Some("Cargo.toml") {
+        if let Some(text) = project_manifest_optional(B, "Cargo.toml")? {
+            cargo_version_from_text(B, &text)?;
+        }
+    }
+    if present.is_empty() {
+        return Err(crate::safety::not_found(
             B,
-            "Cargo.toml or package.json",
+            "Cargo.toml, package.json, pyproject.toml or Chart.yaml",
             ".",
-        )),
+        ));
     }
+    Err(crate::safety::bad_state(
+        B,
+        &format!(
+            "{} has no version (pyproject.toml: [project].version or [tool.poetry].version; a version listed in `dynamic` is computed at build time)",
+            present.join(", ")
+        ),
+        "project_type",
+    ))
+}
+
+/// config_edit(path, key, value, options?) - change one value of a TOML, YAML
+/// or JSON file in place, keeping comments, order, quoting and line ends; see
+/// `crate::config_edit`. `{dry_run: true}` writes nothing and returns the diff.
+fn bi_config_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    const B: &str = "config_edit";
+    k8s_no_input(B, &input)?;
+    if !(3..=4).contains(&args.len()) {
+        return Err(arity_error(
+            B,
+            "a path, a key such as \"package.version\", a value and an optional {dry_run: Bool}",
+            args.len(),
+        ));
+    }
+    let path = expect_string(B, &args[0])?.to_string();
+    let key = expect_string(B, &args[1])?.to_string();
+    let value = args[2].clone();
+    let scalar = match &value {
+        Value::Str(_) | Value::Int(_) | Value::Bool(_) | Value::Null => true,
+        Value::Float(f) => f.is_finite(),
+        _ => false,
+    };
+    if !scalar {
+        return Err(crate::safety::bad_arg(
+            B,
+            "value: String, Int, finite Float, Bool or null",
+            value.type_name(),
+        ));
+    }
+    let dry_run = match args.get(3) {
+        None => false,
+        Some(Value::Record(o)) => {
+            if let Some(k) = o.keys().find(|k| k.as_str() != "dry_run") {
+                return Err(crate::safety::bad_arg(B, "an option `dry_run`", k));
+            }
+            match o.get("dry_run") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(other) => {
+                    return Err(crate::safety::bad_arg(
+                        B,
+                        "dry_run: Bool",
+                        other.type_name(),
+                    ))
+                }
+            }
+        }
+        Some(other) => {
+            return Err(crate::safety::bad_arg(
+                B,
+                "options: Record {dry_run: Bool}",
+                other.type_name(),
+            ))
+        }
+    };
+    let Some(format) = crate::config_edit::Format::of_path(&path) else {
+        return Err(crate::safety::bad_arg_with_hint(
+            B,
+            "a .toml, .yaml, .yml or .json file",
+            &path,
+            "config_edit edits TOML, YAML and JSON; use file.replace for other text",
+        ));
+    };
+    let Some(keys) = crate::config_edit::split_key(&key) else {
+        return Err(crate::safety::bad_arg_with_hint(
+            B,
+            "a key path such as package.version",
+            &key,
+            "join the keys with dots; quote a key that holds a dot: tool.\"my.key\"",
+        ));
+    };
+    let resolved = guard_local_write(B, &path)?;
+    require_edit_target(B, &resolved)?;
+    let text = std::fs::read_to_string(&resolved)
+        .map_err(|e| crate::safety::fs_error(B, &resolved, &e))?;
+    let edited = match crate::config_edit::edit(&text, format, &keys, &value) {
+        Ok(e) => e,
+        Err(crate::config_edit::EditError::NotFound(k)) => {
+            crate::journal::report_no_change();
+            return Err(crate::safety::edit_not_found(
+                B,
+                format!("{B}: the key {k} is not in {path}"),
+                "the key must be written in the file (a value that comes from an anchor, a merge or a default is not); read the file with open(path) to see its keys. Nothing was written.",
+            ));
+        }
+        Err(crate::config_edit::EditError::Unsafe(why)) => {
+            crate::journal::report_no_change();
+            return Err(crate::safety::bad_state_with_hint(
+                B,
+                &format!("{path}: {why}"),
+                "edit this value with file.replace, or rewrite it as one value on its line; nothing was written",
+            ));
+        }
+        Err(crate::config_edit::EditError::Parse(why)) => {
+            crate::journal::report_no_change();
+            return Err(crate::safety::value_not_representable(
+                B,
+                format!("{path} is not valid: {why}"),
+                "fix the file first; open(path) names the line it cannot read",
+            ));
+        }
+    };
+    let changed = edited.text != text;
+    let written = changed && !dry_run;
+    if written {
+        crate::tx::snapshot(&resolved);
+        write_file_atomically(B, &resolved, edited.text.as_bytes())?;
+    } else {
+        crate::journal::report_no_change();
+    }
+    let mut r = BTreeMap::new();
+    r.insert("path".to_string(), Value::Str(path.clone()));
+    r.insert("key".to_string(), Value::Str(key));
+    r.insert("old".to_string(), edited.old);
+    r.insert("new".to_string(), value);
+    r.insert("changed".to_string(), Value::Bool(changed));
+    r.insert("written".to_string(), Value::Bool(written));
+    r.insert(
+        "diff".to_string(),
+        Value::Str(crate::config_edit::diff(&path, &text, &edited.text)),
+    );
+    Ok(Value::Record(r))
 }
 
 fn bi_project_dependencies(_args: Vec<Value>, _input: Option<Value>) -> Result<Value> {

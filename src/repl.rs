@@ -264,6 +264,23 @@ pub fn run_one_as(env: &mut Env, code: &str, surface: crate::record::Surface) ->
         failed_in,
     } = eval_line_noting_print(env, code);
     crate::record::note(surface, code, &result, started.elapsed());
+    // A transaction still open at the end of the run (an uncaught error, or no
+    // tx_commit) was never committed: it is rolled back here, so a script that
+    // fails midway leaves the files as they were before tx_begin().
+    if let Some(outcome) = crate::tx::end_of_run() {
+        match outcome {
+            Ok((id, n)) => eprintln!(
+                "ish: transaction {id} was still open when the run ended, so it was rolled back \
+                 ({n} path(s) restored); call tx_commit() to keep the changes"
+            ),
+            Err(e) => {
+                print_eval_error(&e, colors_enabled_stderr(), None, None);
+                if result.is_ok() {
+                    return Ok(exit_status_for(&e));
+                }
+            }
+        }
+    }
     match result {
         Ok(_) if prints_itself => Ok(0),
         Ok(v) => {

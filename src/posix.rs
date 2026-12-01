@@ -6336,6 +6336,10 @@ impl Shell {
             sink.expansion_eline(&refusal);
             return POLICY_DENY_STATUS;
         }
+        // What the program writes is the product of this approved command: a
+        // later command that names it is bound by its path (see
+        // `safety::note_exec_products`).
+        let started = std::time::SystemTime::now();
         // Approved: the redirections' files are created or truncated now, as
         // the program starts.
         if let Some(Flow::Next(c)) = self.open_pending(sink, stdin) {
@@ -6384,7 +6388,11 @@ impl Shell {
                 }
             }
         }
-        self.run_piped(cmd, &argv[0], stdin, sink)
+        let status = self.run_piped(cmd, &argv[0], stdin, sink);
+        if crate::safety::current_mode() == crate::safety::Mode::Agent {
+            crate::safety::note_exec_products(argv, &redirs, started);
+        }
+        status
     }
 
     /// The refusal, if any, for a steering variable in this command's
@@ -11615,15 +11623,37 @@ fn mktemp_root(tmpdir: Option<String>) -> String {
     candidate.unwrap_or_else(|| posix_path(&std::env::temp_dir().to_string_lossy()))
 }
 
-/// `mktemp [-d] [-u] [-q] [-t] [-p DIR | --tmpdir[=DIR]] [--suffix=S] [TEMPLATE]`
-/// as GNU coreutils run it: a file (or with `-d` a directory) is created from
-/// TEMPLATE, whose last run of at least three `X`s becomes random letters and
-/// digits, and its name is printed. With no TEMPLATE it is `tmp.XXXXXXXXXX` in
-/// the temporary directory (see [`mktemp_root`]); with `-t`, `-p` or
-/// `--tmpdir` the template is a name inside that directory. Each name is judged
-/// by the jail as a `>` target is. Any other option is declined (it runs as a
-/// program).
-fn mktemp(args: &[String], tmpdir: Option<String>, sink: &mut Sink) -> Util {
+/// `mktemp`'s options as the in-process `mktemp` reads them.
+struct MktempOpts {
+    make_dir: bool,
+    dry: bool,
+    quiet: bool,
+    in_tmp: bool,
+    dir_arg: Option<String>,
+    suffix: Option<String>,
+    operands: Vec<String>,
+}
+
+/// Where `mktemp` creates its file, for `--explain`: the template with the
+/// directory `-p`/`--tmpdir` names before it, as the run joins them, or the
+/// template alone (a name relative to the working directory, or an absolute
+/// one). `Some("")` when no directory is named and the file goes to the
+/// temporary directory (under the workspace when the jail is on). `None` when
+/// the in-process `mktemp` declines its options and it runs as a program.
+pub fn mktemp_target(args: &[String]) -> Option<String> {
+    let o = mktemp_opts(args)?;
+    let template = o.operands.last().cloned();
+    let in_tmp = o.in_tmp || template.is_none();
+    let name = template.unwrap_or_else(|| "tmp.XXXXXXXXXX".to_string());
+    Some(match (in_tmp, o.dir_arg) {
+        (true, Some(d)) if d.ends_with(['/', '\\']) => format!("{d}{name}"),
+        (true, Some(d)) => format!("{d}/{name}"),
+        (true, None) => String::new(),
+        (false, _) => name,
+    })
+}
+
+fn mktemp_opts(args: &[String]) -> Option<MktempOpts> {
     let (mut make_dir, mut dry, mut quiet, mut in_tmp) = (false, false, false, false);
     let mut dir_arg: Option<String> = None;
     let mut suffix: Option<String> = None;
@@ -11656,14 +11686,13 @@ fn mktemp(args: &[String], tmpdir: Option<String>, sink: &mut Sink) -> Util {
                         dir_arg = value;
                     }
                 }
-                "suffix" => match value.or_else(|| {
-                    i += 1;
-                    args.get(i - 1).cloned()
-                }) {
-                    Some(v) => suffix = Some(v),
-                    None => return Util::Decline,
-                },
-                _ => return Util::Decline,
+                "suffix" => {
+                    suffix = Some(value.or_else(|| {
+                        i += 1;
+                        args.get(i - 1).cloned()
+                    })?)
+                }
+                _ => return None,
             }
             continue;
         }
@@ -11679,18 +11708,48 @@ fn mktemp(args: &[String], tmpdir: Option<String>, sink: &mut Sink) -> Util {
                     let rest: String = chars[k + 1..].iter().collect();
                     if !rest.is_empty() {
                         dir_arg = Some(rest);
-                    } else if let Some(next) = args.get(i) {
-                        dir_arg = Some(next.clone());
-                        i += 1;
                     } else {
-                        return Util::Decline;
+                        dir_arg = Some(args.get(i)?.clone());
+                        i += 1;
                     }
                     break;
                 }
-                _ => return Util::Decline,
+                _ => return None,
             }
         }
     }
+    Some(MktempOpts {
+        make_dir,
+        dry,
+        quiet,
+        in_tmp,
+        dir_arg,
+        suffix,
+        operands,
+    })
+}
+
+/// `mktemp [-d] [-u] [-q] [-t] [-p DIR | --tmpdir[=DIR]] [--suffix=S] [TEMPLATE]`
+/// as GNU coreutils run it: a file (or with `-d` a directory) is created from
+/// TEMPLATE, whose last run of at least three `X`s becomes random letters and
+/// digits, and its name is printed. With no TEMPLATE it is `tmp.XXXXXXXXXX` in
+/// the temporary directory (see [`mktemp_root`]); with `-t`, `-p` or
+/// `--tmpdir` the template is a name inside that directory. Each name is judged
+/// by the jail as a `>` target is. Any other option is declined (it runs as a
+/// program).
+fn mktemp(args: &[String], tmpdir: Option<String>, sink: &mut Sink) -> Util {
+    let Some(MktempOpts {
+        make_dir,
+        dry,
+        quiet,
+        mut in_tmp,
+        dir_arg,
+        suffix,
+        mut operands,
+    }) = mktemp_opts(args)
+    else {
+        return Util::Decline;
+    };
     let say = |sink: &mut Sink, msg: &str| {
         if !quiet {
             sink.eline(msg);
@@ -15245,7 +15304,62 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
     Ok(prog)
 }
 
-fn sed(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
+/// `sed`'s options as the in-process `sed` reads them.
+struct SedArgs {
+    quiet: bool,
+    ere: bool,
+    scripts: Vec<String>,
+    files: Vec<String>,
+    inplace: Option<String>,
+    separate: bool,
+}
+
+/// Whether the in-process `sed` declines these arguments, so the command runs
+/// as a program: an option it lacks, a script command it does not run (`w`,
+/// `r`, `e`, `W`, `R`, the `w` flag of `s`), or `-s` over several files. A
+/// script GNU sed rejects is not declined: the in-process `sed` reports it.
+/// `--explain` asks this to judge the command as the run will.
+fn sed_declines(args: &[String]) -> bool {
+    let Ok(a) = sed_args(args) else {
+        return true;
+    };
+    if sed_scripts_decline(&a.scripts).is_some() {
+        return true;
+    }
+    match sed_parse(&a.scripts.join("\n"), a.ere) {
+        Err(why) if !why.starts_with('\u{1}') => return true,
+        Ok(prog) if prog.is_empty() => return true,
+        _ => {}
+    }
+    a.inplace.is_none() && a.separate && a.files.len() > 1
+}
+
+/// The reason the in-process `sed` declines a script that ends in a backslash
+/// before the last `-e`, or `None`.
+fn sed_scripts_decline(scripts: &[String]) -> Option<String> {
+    // Only the text of `a`, `i` and `c` goes on in the next -e: a script
+    // that ends in a backslash anywhere else is an error GNU sed reports.
+    // The line has an `a`, `i` or `c` at the start of a command, after its
+    // address: its text is what the backslash continues.
+    let text_cmd_re = regex::Regex::new(
+        r"(?:^|[;{}])\s*(?:(?:\d+|\$|/(?:[^/\\]|\\.)*/)(?:\s*,\s*(?:\d+|\$|/(?:[^/\\]|\\.)*/))?\s*!?\s*)?[aic](?:\s|\\|$)",
+    )
+    .ok();
+    for sc in scripts.iter().take(scripts.len().saturating_sub(1)) {
+        let slashes = sc.chars().rev().take_while(|&c| c == '\\').count();
+        let last_line = sc.rsplit('\n').next().unwrap_or("");
+        let text_cmd = text_cmd_re
+            .as_ref()
+            .is_some_and(|re| re.is_match(last_line));
+        if slashes % 2 == 1 && !text_cmd {
+            return Some("an -e script ending in a backslash".into());
+        }
+    }
+    None
+}
+
+/// `sed`'s options, scripts and files; `Err` names an option it declines.
+fn sed_args(args: &[String]) -> Result<SedArgs, String> {
     let mut quiet = false;
     let mut ere = false;
     let mut scripts = Vec::new();
@@ -15265,7 +15379,7 @@ fn sed(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 i += 1;
                 match args.get(i) {
                     Some(s) => scripts.push(s.clone()),
-                    None => return Util::DeclineFor("option `-e` with no script".into()),
+                    None => return Err("option `-e` with no script".into()),
                 }
             }
             "-ne" | "-nE" | "-En" => {
@@ -15275,12 +15389,12 @@ fn sed(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                     i += 1;
                     match args.get(i) {
                         Some(s) => scripts.push(s.clone()),
-                        None => return Util::DeclineFor("option `-e` with no script".into()),
+                        None => return Err("option `-e` with no script".into()),
                     }
                 }
             }
             s if s.starts_with('-') && s != "-" => {
-                return Util::DeclineFor(format!("option `{s}`"));
+                return Err(format!("option `{s}`"));
             }
             _ => positional.push(a.clone()),
         }
@@ -15291,23 +15405,30 @@ fn sed(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         scripts.push(positional.remove(0));
     }
     files.extend(positional);
-    // Only the text of `a`, `i` and `c` goes on in the next -e: a script
-    // that ends in a backslash anywhere else is an error GNU sed reports.
-    // The line has an `a`, `i` or `c` at the start of a command, after its
-    // address: its text is what the backslash continues.
-    let text_cmd_re = regex::Regex::new(
-        r"(?:^|[;{}])\s*(?:(?:\d+|\$|/(?:[^/\\]|\\.)*/)(?:\s*,\s*(?:\d+|\$|/(?:[^/\\]|\\.)*/))?\s*!?\s*)?[aic](?:\s|\\|$)",
-    )
-    .ok();
-    for sc in scripts.iter().take(scripts.len().saturating_sub(1)) {
-        let slashes = sc.chars().rev().take_while(|&c| c == '\\').count();
-        let last_line = sc.rsplit('\n').next().unwrap_or("");
-        let text_cmd = text_cmd_re
-            .as_ref()
-            .is_some_and(|re| re.is_match(last_line));
-        if slashes % 2 == 1 && !text_cmd {
-            return Util::DeclineFor("an -e script ending in a backslash".into());
-        }
+    Ok(SedArgs {
+        quiet,
+        ere,
+        scripts,
+        files,
+        inplace,
+        separate,
+    })
+}
+
+fn sed(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
+    let SedArgs {
+        quiet,
+        ere,
+        scripts,
+        files,
+        inplace,
+        separate,
+    } = match sed_args(args) {
+        Ok(a) => a,
+        Err(why) => return Util::DeclineFor(why),
+    };
+    if let Some(why) = sed_scripts_decline(&scripts) {
+        return Util::DeclineFor(why);
     }
     let mut prog = match sed_parse(&scripts.join("\n"), ere) {
         Ok(prog) => prog,
@@ -15967,12 +16088,27 @@ fn group_name(gid: u32) -> String {
 
 /// `find` with `-name`, `-iname`, `-path`, `-type`, `-maxdepth`, `-mindepth`,
 /// `!`/`-not` and `-print`, visiting in directory order as GNU find does.
-fn find(args: &[String], sink: &mut Sink) -> Util {
-    enum Test {
-        Name(String, bool),
-        Path(String),
-        Type(char),
-    }
+/// One test of an in-process `find`.
+enum FindTest {
+    Name(String, bool),
+    Path(String),
+    Type(char),
+}
+
+/// What `find`'s arguments ask for.
+struct FindSpec {
+    starts: Vec<String>,
+    /// Each test, with whether it is negated.
+    tests: Vec<(bool, FindTest)>,
+    maxdepth: usize,
+    mindepth: usize,
+}
+
+/// `find`'s arguments as the in-process `find` reads them. `Err` names the
+/// part it does not run (`-delete`, `-exec`, `-o`, `(`), so the command runs as
+/// a program instead; `--explain` asks the same question.
+fn find_spec(args: &[String]) -> Result<FindSpec, String> {
+    use FindTest as Test;
     let mut starts = Vec::new();
     let mut i = 0;
     while i < args.len() && !args[i].starts_with('-') && args[i] != "!" {
@@ -15998,7 +16134,7 @@ fn find(args: &[String], sink: &mut Sink) -> Util {
             "-print" => {}
             "-name" | "-iname" | "-path" | "-wholename" | "-type" | "-maxdepth" | "-mindepth" => {
                 let Some(v) = val else {
-                    return Util::DeclineFor(a.to_string());
+                    return Err(a.to_string());
                 };
                 match a {
                     "-name" => tests.push((negate, Test::Name(v, false))),
@@ -16008,26 +16144,45 @@ fn find(args: &[String], sink: &mut Sink) -> Util {
                         "f" | "d" | "l" => {
                             tests.push((negate, Test::Type(v.chars().next().unwrap_or('f'))))
                         }
-                        _ => return Util::DeclineFor(format!("-type {v}")),
+                        _ => return Err(format!("-type {v}")),
                     },
                     "-maxdepth" => match v.parse() {
                         Ok(n) => maxdepth = n,
-                        Err(_) => return Util::DeclineFor(format!("-maxdepth {v}")),
+                        Err(_) => return Err(format!("-maxdepth {v}")),
                     },
                     _ => match v.parse() {
                         Ok(n) => mindepth = n,
-                        Err(_) => return Util::DeclineFor(format!("-mindepth {v}")),
+                        Err(_) => return Err(format!("-mindepth {v}")),
                     },
                 }
                 i += 1;
             }
             // The operand the subset does not run (`-o`, `-exec`, `(`), not the
             // first option in the command, which it may well support.
-            _ => return Util::DeclineFor(a.to_string()),
+            _ => return Err(a.to_string()),
         }
         negate = false;
         i += 1;
     }
+    Ok(FindSpec {
+        starts,
+        tests,
+        maxdepth,
+        mindepth,
+    })
+}
+
+fn find(args: &[String], sink: &mut Sink) -> Util {
+    use FindTest as Test;
+    let FindSpec {
+        starts,
+        tests,
+        maxdepth,
+        mindepth,
+    } = match find_spec(args) {
+        Ok(spec) => spec,
+        Err(part) => return Util::DeclineFor(part),
+    };
     let matches = |path: &str, ft: &std::fs::FileType| {
         tests.iter().all(|(neg, t)| {
             let base = path
@@ -16308,6 +16463,50 @@ pub fn in_process_reads(name: &str) -> Option<bool> {
     }
 }
 
+/// Whether the in-process utility `name` declines these arguments, so the
+/// command runs as the program of that name through the effect gate, as the
+/// run dispatches it: `find -delete` or `-exec`, a `sed` script with a `w` or
+/// `r` command, `sort -o`, an option `mktemp` lacks, `date` without a `+FORMAT`.
+/// For `--explain`. A utility that reads files declines when its operand list
+/// is not one [`read_operands`] models; the side-effect-free ones (`echo`,
+/// `printf`, `tr`, `date`, `basename`, `dirname`) are asked directly, with no
+/// input. `false` for a name the subset does not run itself.
+pub fn in_process_declines(name: &str, args: &[String]) -> bool {
+    match name {
+        "find" => find_spec(args).is_err(),
+        "sed" => sed_declines(args) || read_operands(name, args).is_none(),
+        "mktemp" => mktemp_opts(args).is_none(),
+        "cat" | "wc" | "ls" | "grep" | "head" | "tail" | "sort" | "uniq" | "cut" => {
+            read_operands(name, args).is_none()
+        }
+        "seq" => {
+            let nums: Option<Vec<i64>> = args.iter().map(|a| a.parse().ok()).collect();
+            !matches!(nums.as_deref(), Some([_]) | Some([_, _]) | Some([_, _, _]))
+                || matches!(nums.as_deref(), Some([_, 0, _]))
+        }
+        "yes" => args
+            .first()
+            .is_some_and(|a| a.len() > 1 && a.starts_with('-')),
+        "echo" | "printf" | "tr" | "date" | "basename" | "dirname" => {
+            // `printf` with an option first runs in the shell itself.
+            if name == "printf"
+                && args
+                    .first()
+                    .is_some_and(|a| a.len() > 1 && a.starts_with('-'))
+            {
+                return false;
+            }
+            let mut input = Input::buf(Vec::new());
+            let mut sink = Sink::new(ErrMode::Null);
+            matches!(
+                utility(name, args, &mut input, &mut sink),
+                Util::Decline | Util::DeclineFor(_)
+            )
+        }
+        _ => false,
+    }
+}
+
 /// Whether `name` still runs in-process when the command has prefix
 /// assignments (`X=1 cmd`): the shell's own builtins do, while a utility
 /// (`ls`, `cat`, `echo`...), `test`, `command -v` and `mktemp` run as the
@@ -16502,9 +16701,15 @@ pub fn write_operands(head: &str, args: &[String]) -> Option<Vec<String>> {
         "tee" => tee_operands(args),
         "mkdir" => short_flags(args, "p").map(|(_, ops)| ops),
         "touch" => short_flags(args, "").map(|(_, ops)| ops),
+        // The file `mktemp` creates; none named when it goes to the temporary
+        // directory, which the jail keeps under the workspace.
+        "mktemp" => mktemp_target(args).map(|t| if t.is_empty() { Vec::new() } else { vec![t] }),
         "sed" => {
             // `sed -i` writes each FILE, and a backup FILE+SUFFIX when it has one.
             let suffix = args.iter().find_map(|a| sed_inplace_suffix(a))?;
+            if sed_declines(args) {
+                return None;
+            }
             let mut out = Vec::new();
             for f in sed_operands(args)?.into_iter().filter(|f| f != "-") {
                 if !suffix.is_empty() {
@@ -16749,6 +16954,78 @@ fn sed_operands(args: &[String]) -> Option<Vec<String>> {
     Some(files)
 }
 
+/// The bodies of the command substitutions in `w`, in order: `$(...)` and
+/// backquotes, also those inside a `${x:-...}` operand and a `$((...))`.
+fn subst_bodies(w: &[Part], out: &mut Vec<String>) {
+    for p in w {
+        match p {
+            Part::Cmd(body, _) => out.push(body.clone()),
+            Part::Var(_, Some((_, word)), _) | Part::Arith(word, _) => subst_bodies(word, out),
+            _ => {}
+        }
+    }
+}
+
+/// The words of a redirection that are expanded when it applies.
+fn redir_word(r: &Redir) -> Option<&Word> {
+    match r {
+        Redir::Out { target, .. }
+        | Redir::In(target)
+        | Redir::Str(target)
+        | Redir::Both(target) => Some(target),
+        Redir::Dup { .. } => None,
+    }
+}
+
+/// The commands the command substitutions of `cmd` run (in its assignments,
+/// words, redirections and `for` list), walked as the run expands them: each
+/// before the command itself. A body the subset cannot parse is listed as a
+/// command with no name, which `--explain` reports as unresolved. A
+/// substitution inside a `${x:-...}` operand is listed even though the run
+/// expands it only when the operand is used.
+fn walk_substitutions(cmd: &Cmd, out: &mut Vec<ExplainCommand>) {
+    let mut bodies = Vec::new();
+    let redirs: &[Redir] = match cmd {
+        Cmd::Simple {
+            assigns,
+            words,
+            redirs,
+        } => {
+            for (_, w) in assigns {
+                subst_bodies(w, &mut bodies);
+            }
+            for w in words {
+                subst_bodies(w, &mut bodies);
+            }
+            redirs
+        }
+        Cmd::For { items, redirs, .. } => {
+            for w in items {
+                subst_bodies(w, &mut bodies);
+            }
+            redirs
+        }
+        Cmd::If { redirs, .. } | Cmd::While { redirs, .. } | Cmd::Group { redirs, .. } => redirs,
+    };
+    for r in redirs {
+        if let Some(w) = redir_word(r) {
+            subst_bodies(w, &mut bodies);
+        }
+    }
+    for body in bodies {
+        match parse(&body) {
+            Ok(list) => walk_list(&list, out),
+            Err(_) => out.push(ExplainCommand {
+                head: Some(String::new()),
+                args: Vec::new(),
+                writes: Vec::new(),
+                reads: Vec::new(),
+                env: false,
+            }),
+        }
+    }
+}
+
 fn walk_list(list: &List, out: &mut Vec<ExplainCommand>) {
     for ao in list {
         walk_pipeline(&ao.first, out);
@@ -16785,6 +17062,7 @@ fn timeout_inner(args: &[String]) -> Option<&[String]> {
 fn walk_pipeline(p: &Pipeline, out: &mut Vec<ExplainCommand>) {
     let no_words: &[Word] = &[];
     for cmd in &p.cmds {
+        walk_substitutions(cmd, out);
         let (redirs, words, env): (&[Redir], &[Word], bool) = match cmd {
             Cmd::Simple {
                 redirs,
