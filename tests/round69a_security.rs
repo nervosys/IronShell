@@ -444,10 +444,12 @@ fn a_yaml_parse_error_does_not_quote_a_secret() {
             assert!(!both(&o).contains(secret), "{code}: {}", both(&o));
         }
     }
-    // A line with no secret keeps its text in the message.
+    // Since round 69b an unclosed quoted scalar is named by its key and its
+    // text is not quoted at all, secret or not.
     d.write("plain.yaml", "title: \"unclosed text\n");
     let o = d.run("open(\"plain.yaml\")");
-    assert!(err(&o).contains("unclosed text"), "{}", both(&o));
+    assert!(err(&o).contains("`title`"), "{}", both(&o));
+    assert!(!both(&o).contains("unclosed text"), "{}", both(&o));
 }
 
 // ---- M3: anchors and lists under a secret name ----
@@ -557,30 +559,27 @@ fn a_refused_unset_sets_status_77() {
 fn approval_tokens_differ_by_redirection_descriptor_and_mode() {
     let d = Dirs::new("redirtok");
     d.write("f1.txt", "hello\n");
-    // The refusal of a command whose stderr goes to a file is written there
-    // only when the file already exists (the gate refuses before a new one
-    // is created), so it is made first.
+    // The refusal is the shell's, made before the command's redirections are
+    // opened, so it reaches the agent's standard error for `2>` and `&>` too
+    // (round 69 merge) and the file is left alone.
     d.write("o1", "");
-    let token = |o: &Output, file: Option<&str>| -> Option<String> {
-        let text = match file {
-            Some(f) => std::fs::read_to_string(d.ws().join(f)).unwrap_or_default(),
-            None => err(o),
-        };
+    let token = |o: &Output| -> Option<String> {
+        let text = err(o);
         let at = text.find("apv_")?;
         Some(text[at..at + 20].to_string())
     };
     let o = d.run_b("env cat f1.txt > o1");
-    let Some(plain) = token(&o, None) else {
+    let Some(plain) = token(&o) else {
         // No `env` program to ask approval for on this machine.
         return;
     };
     let o = d.run_b("env cat f1.txt >> o1");
-    let append = token(&o, None);
-    // With `2>` and `&>` the error goes to the file, the same one each time.
+    let append = token(&o);
     let o = d.run_b("env cat f1.txt 2> o1");
-    let stderr = token(&o, Some("o1"));
+    let stderr = token(&o);
     let o = d.run_b("env cat f1.txt &> o1");
-    let all = token(&o, Some("o1"));
+    let all = token(&o);
+    assert_eq!(std::fs::read_to_string(d.ws().join("o1")).unwrap(), "");
     let tokens = [Some(plain.clone()), append, stderr, all];
     for (i, a) in tokens.iter().enumerate() {
         assert!(a.is_some(), "token {i} missing");
