@@ -12042,12 +12042,20 @@ fn bi_join_rows(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                 }
                 None => {
                     let names: Vec<&str> = m.keys().map(String::as_str).collect();
-                    return Err(sort_by_missing_field(
-                        i,
-                        f,
-                        nearest_names(f, names.iter().copied()),
-                        crate::safety::record_keys_hint(names.iter().copied()),
-                    ));
+                    return Err(anyhow::Error::new(crate::safety::SafetyError {
+                        code: crate::safety::ErrorCode::UnknownField,
+                        message: format!("join_rows: {side} row {i} has no field '{f}'"),
+                        builtin: B.to_string(),
+                        hint: format!(
+                            "both tables need the join field; {}",
+                            crate::safety::record_keys_hint(names.iter().copied())
+                        ),
+                        approval: None,
+                        did_you_mean: nearest_names(f, names.iter().copied()),
+                        expected: String::new(),
+                        got: String::new(),
+                        extra: serde_json::Map::new(),
+                    }));
                 }
             }
         }
@@ -12068,12 +12076,28 @@ fn bi_join_rows(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                         continue;
                     };
                     let mut merged = lm.clone();
+                    // Right fields that do not collide keep their names first;
+                    // a colliding one then takes `<name>_right`, or the next
+                    // free `<name>_right_2`, `_3`, ... so no field is lost.
+                    let mut taken: std::collections::HashSet<String> = lm.keys().cloned().collect();
+                    for k in rm.keys() {
+                        if !on.contains(k) && !lm.contains_key(k) {
+                            taken.insert(k.clone());
+                        }
+                    }
                     for (k, v) in rm {
                         if on.contains(k) {
                             continue;
                         }
                         if lm.contains_key(k) {
-                            merged.insert(format!("{k}_right"), v.clone());
+                            let mut name = format!("{k}_right");
+                            let mut n = 2;
+                            while taken.contains(&name) {
+                                name = format!("{k}_right_{n}");
+                                n += 1;
+                            }
+                            taken.insert(name.clone());
+                            merged.insert(name, v.clone());
                         } else {
                             merged.insert(k.clone(), v.clone());
                         }
@@ -27999,7 +28023,8 @@ pub fn budget_value(value: &Value, max: usize, cursor: usize) -> Value {
     );
     r.insert(
         "truncated".to_string(),
-        Value::Bool(end < total || start > 0),
+        // True only while rows remain after this page.
+        Value::Bool(end < total),
     );
     Value::Record(r)
 }
@@ -28075,7 +28100,9 @@ pub fn render_agent(v: &Value, budget: Option<usize>) -> Option<String> {
         }
         _ => {
             let full = match budget {
-                Some(max) if max > 0 => render_budget_envelope(&budget_value(v.as_ref(), max, 0)),
+                Some(max) if max > 0 => {
+                    render_budget_envelope(&budget_value(v.as_ref(), max, 0), max)
+                }
                 _ => aecon_render(v.as_ref()),
             };
             // A result too large to be worth sending whole is kept server-side
@@ -29040,7 +29067,7 @@ pub fn render_canonical(v: &Value) -> Option<String> {
 /// Format a `budget_value`/`budget_string_record` envelope as AECON page text plus
 /// a single `@page k=v…` metadata line (the page field is already AECON text, so
 /// it is emitted raw rather than re-quoted).
-fn render_budget_envelope(env: &Value) -> String {
+fn render_budget_envelope(env: &Value, max: usize) -> String {
     if let Value::Record(m) = env {
         let page = match m.get("page") {
             Some(Value::Str(s)) => s.clone(),
@@ -29054,7 +29081,14 @@ fn render_budget_envelope(env: &Value) -> String {
         if meta.is_empty() {
             page
         } else {
-            format!("{}\n@page {}", page, meta.join("\t"))
+            // Say how to read the next page: the cursor alone is not a hint.
+            let hint = match m.get("next_cursor") {
+                Some(Value::Int(c)) => {
+                    format!("\n@hint next page: end the same expression with | budget({max}, {c})")
+                }
+                _ => String::new(),
+            };
+            format!("{}\n@page {}{}", page, meta.join("\t"), hint)
         }
     } else {
         aecon_render(env)
@@ -63717,6 +63751,30 @@ fn bi_config_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         Ok(e) => e,
         Err(crate::config_edit::EditError::NotFound(k)) => {
             crate::journal::report_no_change();
+            match crate::config_edit::explain_missing(&text, format, &keys) {
+                crate::config_edit::Missing::List(list) => {
+                    return Err(crate::safety::bad_state_with_hint(
+                        B,
+                        &format!(
+                            "{path}: the key {k} runs through a list ({}); config_edit does not edit list items, so a list index is refused",
+                            if list.is_empty() { "the top level" } else { &list }
+                        ),
+                        "edit the item with file.replace(path, old, new) or file_patch, or change the whole list in an editor; nothing was written",
+                    ));
+                }
+                crate::config_edit::Missing::Typo(near) => {
+                    let mut e = crate::safety::edit_not_found(
+                        B,
+                        format!("{B}: the key {k} is not in {path}"),
+                        &format!("did you mean {}? Nothing was written.", near.join(", ")),
+                    );
+                    if let Some(se) = e.downcast_mut::<crate::safety::SafetyError>() {
+                        se.did_you_mean = near;
+                    }
+                    return Err(e);
+                }
+                crate::config_edit::Missing::Plain => {}
+            }
             return Err(crate::safety::edit_not_found(
                 B,
                 format!("{B}: the key {k} is not in {path}"),
@@ -64608,6 +64666,12 @@ fn test_selector(
     }
     crate::safety::reject_option_like(builtin, std::slice::from_ref(&s))?;
     Ok(s)
+}
+
+/// Check the project directory of a cargo test builtin; used by the approval
+/// gate, so a directory that is no Cargo project fails before a token is asked.
+pub fn test_project_preflight(builtin: &str, args: &[Value]) -> Result<()> {
+    cargo_project::preflight(builtin, args.first())
 }
 
 // Test module implementations
@@ -87069,12 +87133,53 @@ fn pkg_named(
     args: &[Value],
     input: &Option<Value>,
 ) -> Result<Value> {
-    pkg_shape(builtin, args, input, 1)?;
+    pkg_shape(builtin, args, input, 2)?;
     let script = k8s_need(builtin, "a script name", args, 0, pkg_name)?;
-    let run = pkg_run(
+    // The program runs in the shell's current directory unless `{cwd: "dir"}`
+    // names a directory inside the workspace (where package.json is).
+    let cwd = match args.get(1) {
+        None => None,
+        Some(Value::Record(o)) => {
+            if let Some(k) = o.keys().find(|k| k.as_str() != "cwd") {
+                return Err(crate::safety::bad_arg(builtin, "an option `cwd`", k));
+            }
+            match o.get("cwd") {
+                None => None,
+                Some(Value::Str(d)) if !d.trim().is_empty() && !d.contains('\0') => {
+                    let base = std::env::current_dir().unwrap_or_else(|_| workspace_root_abs());
+                    let path = workspace_path(builtin, d, &base)?;
+                    if !path.is_dir() {
+                        return Err(crate::safety::not_found_with(
+                            builtin,
+                            format!("{builtin}: cwd '{d}' is not a directory"),
+                            "name the directory that holds package.json, inside the workspace",
+                        ));
+                    }
+                    Some(path)
+                }
+                Some(other) => {
+                    return Err(crate::safety::bad_arg(
+                        builtin,
+                        "cwd: a nonempty String, a directory inside the workspace",
+                        other.type_name(),
+                    ))
+                }
+            }
+        }
+        Some(other) => {
+            return Err(crate::safety::bad_arg(
+                builtin,
+                "options: Record {cwd: String}",
+                other.type_name(),
+            ))
+        }
+    };
+    let run = tool_run(
         builtin,
         program,
+        cwd.as_deref(),
         &[verb, script.as_str()],
+        Keep::Tail(TOOL_KEEP_TAIL),
         PKG_RUN_DEADLINE_SECS,
     )?;
     pkg_done(builtin, run, vec![("script", Value::Str(script))])

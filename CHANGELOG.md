@@ -19,6 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed:** `--password-length Zk3p9Qw2Lm` and `--token-ttl-secret Zk3p9Qw2Lm` printed the value while the `=` forms hid it. The space form now uses the same rule; only `stdin`, `prompt`, `env` and `from` in a flag name still mark a flag whose next word is not a value.
 - `tests/round75a_security.rs` covers each item with the tester's reproducers, and a table of 26 edit and transform calls over five key shapes (PEM, OpenSSH, JWK, base64 in a Kubernetes Secret, UTF-16LE PEM) checks that each is refused, prints nothing of the key and leaves the file byte for byte.
 
+### Fixed (round 75b)
+
+- `join_rows` no longer drops a right-hand field whose `<name>_right` name is already in use: it writes `<name>_right_2`, `_3`, and so on. A join field missing from a row is E_UNKNOWN_FIELD naming `join_rows`, the side and the row (it named `sort_by` before).
+- `config_edit` of a list item (`a.0.v`, `deps[0]`) is E_BAD_STATE with a hint, and a mistyped key is E_NOT_FOUND with the nearest key paths as did-you-mean.
+- `--budget` pages end with a `@hint` line naming `| budget(N, cursor)`; the last page reports `truncated=false`.
+- `test_run`, `test_run_file`, `test_run_function`, `test_list` and `test_bench` refuse a directory with no Cargo.toml before the approval gate, naming the project type and the runner to use; the hint no longer garbles the plural.
+- `npm.run`, `pnpm.run`, `yarn.run` and `bun.run` take `{cwd: "dir"}`. The E_TOOL_FAILED hint no longer calls an exit with an error on stderr a crash, and names a missing package.json.
+- llms.txt covers agent mode, approval, syntax, config_edit, undo and paging.
+
 ### Security (round 73a)
 
 - **Fixed:** a private JSON Web Key in a file over 4 MiB was read when the object straddled a 64 KiB scan window (2 KiB of overlap), and an agent could move a protected key file's object across a boundary with `file.replace` and `file.append`, then `grep` its private exponent. A file of up to 4 MiB is now judged whole, with no windows. In a larger file each JWK marker (`kty`, `crv`, a `d` member, an escaped letter, their UTF-16 forms) has the JSON object around it, and the YAML or TOML block around it, read from the file and judged on its own, so an object or block of up to 256 KiB is found at any offset; the reading is bounded by 32 times the file's size and fails closed past it. The object around each marker is read on its own in smaller files too, so padding that wore out the whole-buffer object reader before the key hid nothing. The PEM, base64 and escaped-marker rules now scan 256 KiB windows with 32 KiB of overlap, and their reach is bounded (base64 pieces at most 192 separator bytes apart, string literals at most 96 bytes of white space apart are joined), so they too find a key across any boundary. `tests/round73a_security.rs` sweeps the start of a key from 0 to 4,000 bytes before three boundaries, keys of 2 to 16 KiB in JSON, pretty JSON, JSON lines, YAML and TOML with quiet and marker-dense padding, the PEM, escaped, wrapped and split base64 and joined-literal forms, and the agent padding exploit.

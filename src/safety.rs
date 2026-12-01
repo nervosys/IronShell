@@ -2159,7 +2159,7 @@ pub fn tool_failed_code(builtin: &str, command: &str, code: u32, stderr: &str) -
 /// running" is only true of a client for a daemon; a program that crashed (a
 /// signal, or a status such as -1073741819) or that rejected its arguments gets
 /// a hint that says what happened.
-fn tool_failed_default_hint(command: &str, status_text: &str) -> String {
+fn tool_failed_default_hint(command: &str, status_text: &str, stderr: &str) -> String {
     const SERVICE_CLIENTS: &[&str] = &[
         "docker",
         "podman",
@@ -2189,9 +2189,24 @@ fn tool_failed_default_hint(command: &str, status_text: &str) -> String {
     let code = status_text
         .strip_prefix("exited ")
         .and_then(|c| c.parse::<i64>().ok());
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("enoent") && lower.contains("package.json") {
+        return format!(
+            "`{command}` could not find a package.json in the directory it ran in (the shell's current directory); pass {{cwd: \"dir\"}} as the second argument, or start the shell in the project"
+        );
+    }
     if let Some(c) = code {
         if !(0..=255).contains(&c) {
-            return format!("the program crashed (status {c}); run `{command}` by hand to see why");
+            // A status outside 0..=255 is a crash only when the program said
+            // nothing; with text on stderr it ran and reported a failure.
+            if stderr.trim().is_empty() {
+                return format!(
+                    "the program crashed (status {c}); run `{command}` by hand to see why"
+                );
+            }
+            return format!(
+                "`{command}` ended with status {c} and reported an error on stderr (quoted in the message); fix what it names and run it again"
+            );
         }
     }
     if SERVICE_CLIENTS.contains(&program.as_str()) {
@@ -2226,7 +2241,7 @@ fn tool_failed_text(
         builtin: builtin.to_string(),
         hint: match hint {
             Some(hint) => hint.to_string(),
-            None => tool_failed_default_hint(command, &status_text),
+            None => tool_failed_default_hint(command, &status_text, stderr),
         },
         approval: None,
         did_you_mean: Vec::new(),
@@ -10261,6 +10276,19 @@ pub fn guard_dispatch(builtin: &str, args: &[crate::value::Value]) -> Result<(),
         .collect();
     if SELF_GUARDED.contains(&builtin) {
         return Ok(());
+    }
+    // The cargo test builtins refuse a directory that is no Cargo project
+    // before a token is asked for, so no approval is spent on a call that
+    // could never run.
+    if matches!(
+        builtin,
+        "test_run" | "test_run_file" | "test_run_function" | "test_list" | "test_bench"
+    ) {
+        if let Err(e) = crate::builtins::test_project_preflight(builtin, args) {
+            if let Ok(se) = e.downcast::<SafetyError>() {
+                return Err(se);
+            }
+        }
     }
     // These four web builtins are gated here, by name, and do not call
     // `guard_network` (which would charge them twice), so the literal internal
