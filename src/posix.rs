@@ -27,6 +27,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 
+mod wcwidth;
+
 // ════════════════════════════════════════════════════════════════════════
 // Syntax
 // ════════════════════════════════════════════════════════════════════════
@@ -630,7 +632,10 @@ impl<'a> Lexer<'a> {
             };
             self.i += 1;
             match c {
-                '\'' => return Ok(q),
+                // The bytes `\xHH` and `\NNN` give are joined into the
+                // characters they form (`$'\xc3\xa9'` is `é`); a byte that is
+                // no part of one is held as that byte (see `shell_text`).
+                '\'' => return Ok(rejoin_held(q)),
                 '\\' => {
                     let Some(e) = self.peek() else {
                         return unterminated("unterminated quote", open, "a `'`");
@@ -657,7 +662,7 @@ impl<'a> Lexer<'a> {
                                     None => break,
                                 }
                             }
-                            q.push(char::from_u32(v & 0xff).unwrap_or('\0'));
+                            q.push(byte_char((v & 0xff) as u8));
                         }
                         'x' => {
                             let mut v = 0u32;
@@ -675,7 +680,7 @@ impl<'a> Lexer<'a> {
                             if n == 0 {
                                 q.push_str("\\x");
                             } else {
-                                q.push(char::from_u32(v).unwrap_or('\0'));
+                                q.push(byte_char(v as u8));
                             }
                         }
                         // \uHHHH and \UHHHHHHHH: a Unicode code point of up to
@@ -699,7 +704,7 @@ impl<'a> Lexer<'a> {
                                     q.push('\\');
                                     q.push(e);
                                 }
-                                (_, Some(ch)) => q.push(ch),
+                                (_, Some(ch)) => push_text(&mut q, ch.encode_utf8(&mut [0u8; 4])),
                             }
                         }
                         // \cX: the control character, X with its high bits cleared
@@ -2003,6 +2008,7 @@ fn line_col(src: &str, at: usize) -> (usize, usize) {
 }
 
 fn parse(src: &str) -> PResult<List> {
+    let src = outside_text(src);
     let chars: Vec<char> = src.chars().collect();
     let (toks, at, lexical) = Lexer { s: &chars, i: 0 }.tokens();
     let newlines: Vec<usize> = chars
@@ -3027,7 +3033,9 @@ impl Sink {
         }
     }
     fn eline(&mut self, s: &str) {
-        self.ewrite(format!("{s}\n").as_bytes());
+        // A message names words and files as the shell holds them: each held
+        // byte is written as itself.
+        self.ewrite(&name_bytes(&format!("{s}\n")));
     }
 
     /// A refusal of the shell's own, by the approval gate or the steering
@@ -3336,6 +3344,7 @@ impl Shell {
     }
 
     fn set_var(&mut self, name: &str, value: String) {
+        let value = rejoin_held(value);
         if let Some(e) = string_cap_refusal(&format!("variable {name}"), value.len()) {
             stop_run(&e);
             return;
@@ -3457,7 +3466,7 @@ impl Shell {
                     if value.is_none() {
                         self.note_unbound(name);
                     }
-                    let n = value.unwrap_or_default().chars().count();
+                    let n = shell_len(&value.unwrap_or_default());
                     for c in n.to_string().chars() {
                         cur.push(c);
                         mask.push(false);
@@ -3513,6 +3522,11 @@ impl Shell {
         }
         if have {
             fields.push((cur, mask));
+        }
+        for f in fields.iter_mut() {
+            if f.0.chars().any(is_held) {
+                *f = rejoin_masked(&f.0, &f.1);
+            }
         }
         let total: usize = fields.iter().map(|f| f.0.len()).sum();
         if let Some(e) = string_cap_refusal("an expanded word", total) {
@@ -4128,7 +4142,7 @@ impl Shell {
                     if value.is_none() {
                         self.note_unbound(name);
                     }
-                    out.push_str(&value.unwrap_or_default().chars().count().to_string());
+                    out.push_str(&shell_len(&value.unwrap_or_default()).to_string());
                 }
                 Part::Var(name, None, _) if name == "@" || name == "*" => {
                     let sep = if name == "*" {
@@ -4152,7 +4166,7 @@ impl Shell {
                 }
             }
         }
-        out
+        rejoin_held(out)
     }
 
     /// `$((expr))`: the expression's `$` expansions are made first, then the
@@ -5095,7 +5109,8 @@ impl Shell {
             self.last = 1;
             return Err(Flow::Next(1));
         }
-        Ok(fields.remove(0))
+        // A held byte in the name is kept as the file system can keep it.
+        Ok(fsn(&fields.remove(0)).into_owned())
     }
 
     /// Judge a redirection's output file before its command runs. Bash opens the
@@ -6115,7 +6130,9 @@ impl Shell {
                         };
                         match c {
                             'p' => prompt = Some(value),
-                            'd' => delim = value.bytes().next().unwrap_or(0),
+                            'd' => {
+                                delim = shell_bytes(value.as_bytes()).first().copied().unwrap_or(0)
+                            }
                             'n' => match value.parse::<usize>() {
                                 Ok(n) => nchars = Some(n),
                                 Err(_) => {
@@ -9241,13 +9258,13 @@ pub fn has_glob_meta(s: &str) -> bool {
 /// and skipping hidden names, as bash's `globstar` does. Stops once `out` is
 /// over the cap.
 fn descendant_dirs(dir: &str, out: &mut Gather) {
-    let Ok(rd) = std::fs::read_dir(if dir.is_empty() { "." } else { dir }) else {
+    let Ok(rd) = std::fs::read_dir(&*fsn(if dir.is_empty() { "." } else { dir })) else {
         return;
     };
     let mut names: Vec<String> = rd
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .map(|e| os_name(&e.file_name()))
         .filter(|n| !n.starts_with('.') || GLOB_HIDDEN_DIRS.with(|h| h.get()))
         .collect();
     names.sort();
@@ -9312,9 +9329,9 @@ fn expand_pattern(
                     } else {
                         d.clone()
                     };
-                    if let Ok(rd) = std::fs::read_dir(&dir) {
+                    if let Ok(rd) = std::fs::read_dir(&*fsn(&dir)) {
                         for e in rd.filter_map(|e| e.ok()) {
-                            let n = e.file_name().to_string_lossy().into_owned();
+                            let n = os_name(&e.file_name());
                             let kind = e.file_type();
                             if !n.starts_with('.')
                                 && kind.as_ref().map(|t| !t.is_dir()).unwrap_or(false)
@@ -9380,7 +9397,7 @@ fn expand_pattern(
             if i == 0 && crate::security::outside_read_jail(dir) {
                 continue;
             }
-            let Ok(rd) = std::fs::read_dir(dir) else {
+            let Ok(rd) = std::fs::read_dir(&*fsn(dir)) else {
                 continue;
             };
             // Each name with its kind, as the listing gave it (no further call):
@@ -9390,7 +9407,7 @@ fn expand_pattern(
                 .map(|e| {
                     let kind = e.file_type();
                     (
-                        e.file_name().to_string_lossy().into_owned(),
+                        os_name(&e.file_name()),
                         kind.as_ref().map(|t| t.is_symlink()).unwrap_or(true),
                         kind.as_ref()
                             .map(|t| t.is_dir() && !t.is_symlink())
@@ -9472,6 +9489,13 @@ fn read_file(path: &str) -> std::io::Result<Vec<u8>> {
     if let Some(random) = endless_device(path) {
         return Ok(endless_bytes(random));
     }
+    let path = &*fsn(path);
+    if cfg!(windows) && Path::new(path).is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            "Is a directory",
+        ));
+    }
     std::fs::read(path)
 }
 
@@ -9540,12 +9564,22 @@ fn read_inputs(
         match read_file(f) {
             Ok(d) => out.push((f.clone(), d)),
             Err(e) => {
-                // `head` and `tail` word it as `cannot open 'f' for reading`.
-                if matches!(tool, "head" | "tail") {
+                // `head` and `tail` word it as `cannot open 'f' for reading`,
+                // and a directory as `error reading 'd'` (so does `uniq`);
+                // `sed` as `can't read f` and `read error on d`.
+                let dir =
+                    e.kind() == std::io::ErrorKind::IsADirectory || e.raw_os_error() == Some(21);
+                if dir && matches!(tool, "head" | "tail" | "uniq") {
+                    sink.eline(&format!("{tool}: error reading '{f}': {}", io_reason(&e)));
+                } else if matches!(tool, "head" | "tail") {
                     sink.eline(&format!(
                         "{tool}: cannot open '{f}' for reading: {}",
                         io_reason(&e)
                     ));
+                } else if tool == "sed" && dir {
+                    sink.eline(&format!("sed: read error on {f}: {}", io_reason(&e)));
+                } else if tool == "sed" {
+                    sink.eline(&format!("sed: can't read {f}: {}", io_reason(&e)));
                 } else {
                     sink.eline(&format!("{tool}: {}: {}", gnu_quote(f), io_reason(&e)));
                 }
@@ -9591,6 +9625,129 @@ fn wc_words(d: &[u8]) -> usize {
     words
 }
 
+/// A file name as the file system is given it: each held byte (see
+/// [`shell_text`]) as the private-use character U+F000 + byte, the form Cygwin
+/// gives such a byte in a Windows file name, since a name there is UTF-16 and
+/// cannot hold the byte itself. [`os_name`] reads it back as the byte, so
+/// `touch $'a\xffb'; ls` lists `a`, the byte, `b`. On Unix the name on disk
+/// is that character too, which another program sees as three bytes.
+fn fsn(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.chars().any(is_held) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(
+        s.chars()
+            .map(|c| match held_byte(c) {
+                Some(b) => char::from_u32(0xF000 + u32::from(b)).unwrap_or(c),
+                None => c,
+            })
+            .collect(),
+    )
+}
+
+/// [`fsn`] undone: each private-use character U+F080 to U+F0FF is the byte it
+/// stands for, held in shell text.
+fn unfsn(s: &str) -> std::borrow::Cow<'_, str> {
+    let named = |c: char| ('\u{F080}'..='\u{F0FF}').contains(&c);
+    if !s.chars().any(named) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(
+        s.chars()
+            .map(|c| {
+                if named(c) {
+                    held_char((u32::from(c) - 0xF000) as u8)
+                } else {
+                    c
+                }
+            })
+            .collect(),
+    )
+}
+
+/// A name from the file system as shell text: on Unix its bytes (a byte that
+/// is not UTF-8 is held), and a name [`fsn`] wrote has its bytes back.
+fn os_name(name: &std::ffi::OsStr) -> String {
+    #[cfg(unix)]
+    let text = {
+        use std::os::unix::ffi::OsStrExt;
+        shell_text(name.as_bytes().to_vec())
+    };
+    #[cfg(not(unix))]
+    let text = name.to_string_lossy().into_owned();
+    unfsn(&text).into_owned()
+}
+
+/// Text that names files, as the bytes to write: [`unfsn`], then each held
+/// byte as itself.
+fn name_bytes(s: &str) -> Vec<u8> {
+    shell_bytes(unfsn(s).as_bytes()).into_owned()
+}
+
+/// The byte `b` as shell text: ASCII is that character, a byte of 0x80 or
+/// more is held (see [`shell_text`]).
+fn byte_char(b: u8) -> char {
+    if b < 0x80 {
+        char::from(b)
+    } else {
+        held_char(b)
+    }
+}
+
+/// Whether `c` is a character [`shell_text`] made of one byte (U+10FF80 to
+/// U+10FFFF).
+fn is_held(c: char) -> bool {
+    ('\u{10FF80}'..='\u{10FFFF}').contains(&c)
+}
+
+/// The byte a held character stands for (see [`shell_text`]).
+fn held_byte(c: char) -> Option<u8> {
+    is_held(c).then(|| (u32::from(c) - 0x10FF00) as u8)
+}
+
+/// The character that holds the byte `b` (0x80 or more) in shell text.
+fn held_char(b: u8) -> char {
+    char::from_u32(0x10FF00 + u32::from(b)).unwrap_or('\u{FFFD}')
+}
+
+/// The bytes a character of shell text stands for: a held character is its
+/// one byte, any other character its UTF-8.
+fn char_bytes(c: char) -> Vec<u8> {
+    match held_byte(c) {
+        Some(b) => vec![b],
+        None => {
+            let mut buf = [0u8; 4];
+            c.encode_utf8(&mut buf).as_bytes().to_vec()
+        }
+    }
+}
+
+/// Valid UTF-8 text as shell text: a character in the held range (it can
+/// only come from outside, as four valid bytes) becomes those four bytes, each
+/// held on its own, so every held character in shell text stands for exactly
+/// one byte and [`shell_bytes`] writes the input back unchanged.
+fn push_text(s: &mut String, valid: &str) {
+    if !valid.chars().any(is_held) {
+        s.push_str(valid);
+        return;
+    }
+    for c in valid.chars() {
+        if is_held(c) {
+            for b in char_bytes_utf8(c) {
+                s.push(held_char(b));
+            }
+        } else {
+            s.push(c);
+        }
+    }
+}
+
+/// The UTF-8 bytes of `c` (a held character too: its own four bytes).
+fn char_bytes_utf8(c: char) -> Vec<u8> {
+    let mut buf = [0u8; 4];
+    c.encode_utf8(&mut buf).as_bytes().to_vec()
+}
+
 /// Bytes as the text of a shell variable. A shell variable holds bytes, but
 /// here it is a Rust string, so each byte that is not part of valid UTF-8 is
 /// kept as one character of its own (U+10FF80 to U+10FFFF, private use: byte
@@ -9598,22 +9755,144 @@ fn wc_words(d: &[u8]) -> usize {
 /// when the text is written (`echo`, `printf`, a here-string). `x=$(cat f)`
 /// and `read l` then pass any bytes through, as bash does, and the length of
 /// such a value counts an invalid byte as one character, as bash does in a
-/// UTF-8 locale.
+/// UTF-8 locale. A character of that range in valid input (F4 8F BE 80 to
+/// F4 8F BF BF) is held as its four bytes, so the encoding has no collision:
+/// it is written back as the same four bytes, and `${#x}` counts it as one
+/// character (see [`shell_len`]); `${x:o:l}` and the `#`/`%` trims see four.
 fn shell_text(bytes: Vec<u8>) -> String {
     match String::from_utf8(bytes) {
-        Ok(s) => s,
+        Ok(s) if !s.chars().any(is_held) => s,
+        Ok(s) => {
+            let mut out = String::with_capacity(s.len() + 8);
+            push_text(&mut out, &s);
+            out
+        }
         Err(e) => {
             let bytes = e.into_bytes();
             let mut s = String::with_capacity(bytes.len() + 8);
             for chunk in bytes.utf8_chunks() {
-                s.push_str(chunk.valid());
+                push_text(&mut s, chunk.valid());
                 for &b in chunk.invalid() {
-                    s.push(char::from_u32(0x10FF00 + u32::from(b)).unwrap_or('\u{FFFD}'));
+                    s.push(held_char(b));
                 }
             }
             s
         }
     }
+}
+
+/// Text from outside the shell (the script, an argument, the environment) as
+/// shell text: a character of the held range is held as its four bytes (see
+/// [`shell_text`]); other text is unchanged.
+fn outside_text(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.chars().any(is_held) {
+        std::borrow::Cow::Owned(shell_text(s.as_bytes().to_vec()))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+/// Shell text with each run of held bytes that forms valid UTF-8 read as
+/// those characters: `$'\xc3'$'\xa9'`, or `"$a$b"` of the two bytes, is `é`,
+/// one character, as bash reads the bytes in a UTF-8 locale.
+fn rejoin_held(s: String) -> String {
+    if !s.chars().any(is_held) {
+        return s;
+    }
+    shell_text(shell_bytes(s.as_bytes()).into_owned())
+}
+
+/// `${#x}`: the characters of the bytes the text stands for, a byte that is
+/// not part of one counting as one, as bash counts in a UTF-8 locale.
+fn shell_len(s: &str) -> usize {
+    if !s.chars().any(is_held) {
+        return s.chars().count();
+    }
+    shell_bytes(s.as_bytes())
+        .utf8_chunks()
+        .map(|c| c.valid().chars().count() + c.invalid().len())
+        .sum()
+}
+
+/// [`rejoin_held`] of a field with its glob mask (one flag per character): a
+/// run of held bytes that becomes fewer characters takes the flag of its
+/// first byte.
+fn rejoin_masked(text: &str, mask: &[bool]) -> (String, Vec<bool>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut m = Vec::with_capacity(mask.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if !is_held(chars[i]) {
+            out.push(chars[i]);
+            m.push(mask.get(i).copied().unwrap_or(false));
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut bytes = Vec::new();
+        while i < chars.len() && is_held(chars[i]) {
+            bytes.push(held_byte(chars[i]).unwrap_or(0));
+            i += 1;
+        }
+        let flag = mask.get(start).copied().unwrap_or(false);
+        let joined = shell_text(bytes);
+        m.extend(std::iter::repeat_n(flag, joined.chars().count()));
+        out.push_str(&joined);
+    }
+    (out, m)
+}
+
+/// A regex built from shell text with each held character outside a bracket
+/// expression written as the byte it stands for (`(?-u:\xFF)`), so a pattern
+/// that holds a byte that is not UTF-8 finds that byte in the data. A held
+/// character inside a bracket expression is left as it is.
+fn held_regex(src: &str) -> std::borrow::Cow<'_, str> {
+    if !src.chars().any(is_held) {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len() + 16);
+    let mut depth = 0usize;
+    let mut chars = src.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                match chars.next() {
+                    // An escaped held byte is the byte.
+                    Some(n) if is_held(n) && depth == 0 => {
+                        out.push_str(&format!("(?-u:\\x{:02X})", held_byte(n).unwrap_or(0)));
+                    }
+                    Some(n) => {
+                        out.push('\\');
+                        out.push(n);
+                    }
+                    None => out.push('\\'),
+                }
+            }
+            '[' => {
+                depth += 1;
+                out.push(c);
+                // A `]` first in a class (after an optional `^`) is a member.
+                if chars.peek() == Some(&'^') {
+                    out.push('^');
+                    chars.next();
+                }
+                if chars.peek() == Some(&']') {
+                    out.push(']');
+                    chars.next();
+                }
+            }
+            ']' if depth > 0 => {
+                depth -= 1;
+                out.push(c);
+            }
+            c if depth == 0 && is_held(c) => {
+                out.push_str(&format!("(?-u:\\x{:02X})", held_byte(c).unwrap_or(0)));
+            }
+            c => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// The bytes text written by the shell stands for: each character
@@ -9838,7 +10117,7 @@ fn name_tool(is_base: bool, args: &[String], sink: &mut Sink) -> Util {
         }
     };
     let mut emit = |text: String| {
-        sink.out.extend_from_slice(text.as_bytes());
+        sink.out.extend_from_slice(&shell_bytes(text.as_bytes()));
         sink.out.push(end);
     };
     if is_base {
@@ -9864,6 +10143,19 @@ thread_local! {
 }
 
 fn utility(name: &str, args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
+    // The operands of the tools that create, remove or list files name files:
+    // a held byte in one is kept as the file system can keep it (see `fsn`).
+    let named: Vec<String>;
+    let args = if matches!(
+        name,
+        "cat" | "tee" | "mkdir" | "touch" | "rm" | "rmdir" | "head" | "tail" | "wc" | "uniq" | "ls"
+    ) && args.iter().any(|a| a.chars().any(is_held))
+    {
+        named = args.iter().map(|a| fsn(a).into_owned()).collect();
+        &named[..]
+    } else {
+        args
+    };
     match name {
         "echo" => echo(args, sink),
         "printf" => printf(args, sink),
@@ -9913,8 +10205,9 @@ fn utility(name: &str, args: &[String], stdin: &mut Input, sink: &mut Sink) -> U
             };
             line.push('\n');
             let want = ENDLESS_BYTES.with(|b| b.get());
+            let line = shell_bytes(line.as_bytes()).into_owned();
             sink.out
-                .extend_from_slice(line.repeat((want / line.len()).max(1)).as_bytes());
+                .extend_from_slice(&line.repeat((want / line.len()).max(1)));
             ENDLESS_USED.with(|f| f.set(true));
             Util::Done(0)
         }
@@ -9985,6 +10278,12 @@ fn unescape_echo(s: &str) -> (Vec<u8>, bool) {
 /// as written.
 fn unescape(s: &str, percent_b: bool) -> (Vec<u8>, bool) {
     let mut out: Vec<u8> = Vec::new();
+    // A byte an escape gives is written as shell text (a byte of 0x80 or more
+    // held, see `shell_text`), as the rest of the text is, so the caller's
+    // `shell_bytes` turns every one back into its byte and no run of escaped
+    // bytes is read as a held character.
+    let push_byte =
+        |out: &mut Vec<u8>, b: u8| out.extend_from_slice(&char_bytes_utf8(byte_char(b)));
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
         if c != '\\' {
@@ -10019,7 +10318,7 @@ fn unescape(s: &str, percent_b: bool) -> (Vec<u8>, bool) {
                 if digits == 0 {
                     out.extend_from_slice(b"\\x");
                 } else {
-                    out.push(v as u8);
+                    push_byte(&mut out, v as u8);
                 }
             }
             Some(d @ ('u' | 'U')) => {
@@ -10037,13 +10336,21 @@ fn unescape(s: &str, percent_b: bool) -> (Vec<u8>, bool) {
                     }
                 }
                 match (digits, char::from_u32(v)) {
+                    // A surrogate is written in the three bytes UTF-8 would
+                    // give it, as bash writes it (`\uD800` is ED A0 80).
+                    (1.., None) if (0xD800..0xE000).contains(&v) => {
+                        push_byte(&mut out, 0xE0 | (v >> 12) as u8);
+                        push_byte(&mut out, 0x80 | ((v >> 6) & 0x3F) as u8);
+                        push_byte(&mut out, 0x80 | (v & 0x3F) as u8);
+                    }
                     (0, _) | (_, None) => {
                         out.push(b'\\');
                         out.push(d as u8);
                     }
                     (_, Some(ch)) => {
-                        let mut utf8 = [0u8; 4];
-                        out.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+                        let mut held = String::new();
+                        push_text(&mut held, ch.encode_utf8(&mut [0u8; 4]));
+                        out.extend_from_slice(held.as_bytes());
                     }
                 }
             }
@@ -10059,7 +10366,7 @@ fn unescape(s: &str, percent_b: bool) -> (Vec<u8>, bool) {
                         _ => break,
                     }
                 }
-                out.push(v as u8);
+                push_byte(&mut out, v as u8);
             }
             Some('0') => {
                 let mut v = 0u32;
@@ -10072,7 +10379,7 @@ fn unescape(s: &str, percent_b: bool) -> (Vec<u8>, bool) {
                         _ => break,
                     }
                 }
-                out.push(v as u8);
+                push_byte(&mut out, v as u8);
             }
             Some(o) => {
                 out.push(b'\\');
@@ -10100,7 +10407,7 @@ fn ifs_split(value: &str, ifs: &str) -> (Vec<String>, bool, bool) {
         return (v, false, false);
     }
     let is_ws = |c: char| matches!(c, ' ' | '\t' | '\n') && ifs.contains(c);
-    let is_sep = |c: char| ifs.contains(c);
+    let is_sep = |c: char| ifs_has(ifs, c);
     let mut out = Vec::new();
     let mut rest = value.trim_start_matches(|c: char| is_ws(c));
     let mut starts = rest.len() != value.len();
@@ -10128,6 +10435,23 @@ fn ifs_split(value: &str, ifs: &str) -> (Vec<String>, bool, bool) {
     (out, starts, trailing)
 }
 
+/// Whether `c` separates fields under `ifs`, as bash 5.2 reads it in a UTF-8
+/// locale: a character of one byte (ASCII, or a byte that is not UTF-8) when
+/// any byte of IFS is that byte, so `IFS=é` also splits at a lone `\303`; a
+/// character of several bytes only when IFS holds that character.
+fn ifs_has(ifs: &str, c: char) -> bool {
+    if c.is_ascii() || is_held(c) {
+        let b = held_byte(c).unwrap_or(c as u8);
+        if b < 0x80 {
+            return ifs.contains(c);
+        }
+        ifs.chars()
+            .any(|i| held_byte(i) == Some(b) || (!is_held(i) && char_bytes_utf8(i).contains(&b)))
+    } else {
+        ifs.contains(c)
+    }
+}
+
 /// `read`'s field splitting, as POSIX gives it: the line as `count` values.
 /// Leading and trailing IFS white space is dropped; each run of IFS white space
 /// delimits, and each non-white IFS character delimits on its own, so two in a
@@ -10137,7 +10461,7 @@ fn read_fields(line: &[(char, bool)], ifs: &str, count: usize) -> Vec<String> {
     // A character that a backslash quoted is never a separator.
     let is_ws =
         |&(c, quoted): &(char, bool)| !quoted && matches!(c, ' ' | '\t' | '\n') && ifs.contains(c);
-    let is_sep = |&(c, quoted): &(char, bool)| !quoted && ifs.contains(c);
+    let is_sep = |&(c, quoted): &(char, bool)| !quoted && ifs_has(ifs, c);
     let text = |part: &[(char, bool)]| part.iter().map(|&(c, _)| c).collect::<String>();
     let n = line.len();
     let mut out = Vec::with_capacity(count);
@@ -10252,7 +10576,9 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                     v = v * 8 + (fmt[end] as u32 - '0' as u32);
                     end += 1;
                 }
-                out.push(v as u8);
+                // Held as shell text, as `unescape` holds a byte, so the
+                // final `shell_bytes` writes each escaped byte as itself.
+                out.extend_from_slice(&char_bytes_utf8(byte_char(v as u8)));
                 i = end;
                 continue;
             }
@@ -10275,6 +10601,11 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                 };
                 while end < fmt.len() && end < i + 2 + digits && fmt[end].is_ascii_hexdigit() {
                     end += 1;
+                }
+                // `\x` with no hex digit is written as it is, with bash's
+                // complaint (the status stays 0).
+                if fmt.get(i + 1) == Some(&'x') && end == i + 2 {
+                    complaints.push(("printf: missing hex digit for \\x".to_string(), false));
                 }
                 let (e, stop) = unescape_echo(&fmt[i..end].iter().collect::<String>());
                 // Only a `%b` argument takes `\c` as the end of the output; in
@@ -10416,10 +10747,12 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                     // precision may cut a multibyte character.
                     match precision {
                         Some(p) if conv == 's' => {
-                            let b = text.as_bytes();
-                            let cut = &b[..p.min(b.len())];
-                            raw = Some(cut.to_vec());
-                            String::from_utf8_lossy(cut).into_owned()
+                            // The bytes the text stands for are cut, and kept
+                            // as shell text until the output is written.
+                            let b = shell_bytes(text.as_bytes());
+                            let cut = shell_text(b[..p.min(b.len())].to_vec());
+                            raw = Some(cut.clone().into_bytes());
+                            cut
                         }
                         Some(p) => text.chars().take(p).collect(),
                         None => text,
@@ -10542,17 +10875,15 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                 }
                 // An empty argument is a NUL byte, as bash writes it.
                 // (`%c` writes the first byte of a multibyte character only.)
-                'c' => match arg.bytes().next() {
+                'c' => match shell_bytes(arg.as_bytes()).first().copied() {
                     None => "\0".to_string(),
-                    Some(b) => {
-                        raw = Some(vec![b]);
-                        String::from_utf8_lossy(&[b]).into_owned()
-                    }
+                    Some(b) => byte_char(b).to_string(),
                 },
                 'q' => shell_quote_q(&arg),
                 _ => return Util::Decline,
             };
-            let shown_len = raw.as_deref().map_or(body.len(), <[u8]>::len);
+            // Padding counts the bytes written, a held byte as one.
+            let shown_len = shell_bytes(raw.as_deref().unwrap_or(body.as_bytes())).len();
             let pad = width.saturating_sub(sign.len() + prefix.len() + shown_len);
             // With a precision, the `0` flag is ignored for an integer, as in C.
             let zero_pad = zero
@@ -10606,10 +10937,15 @@ fn shell_quote_q(s: &str) -> String {
     if s.is_empty() {
         return "''".to_string();
     }
-    if s.chars().any(|c| c.is_ascii_control()) {
+    // A control character or a byte that is not UTF-8 is quoted as `$'...'`,
+    // the byte as `\NNN`, as bash's `%q` quotes it.
+    if s.chars().any(|c| c.is_ascii_control() || is_held(c)) {
         let mut out = String::from("$'");
         for c in s.chars() {
             match c {
+                c if is_held(c) => {
+                    out.push_str(&format!("\\{:03o}", held_byte(c).unwrap_or(0)));
+                }
                 '\x07' => out.push_str("\\a"),
                 '\x08' => out.push_str("\\b"),
                 '\t' => out.push_str("\\t"),
@@ -11364,6 +11700,7 @@ fn test_binary_op(op: &str) -> bool {
 /// error on the right still shows when the left already decides.
 fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>) -> i32 {
     fn unary(op: &str, a: &str, shell: Option<&Shell>) -> Option<bool> {
+        let a = &*fsn(a);
         let md = std::fs::metadata(a);
         // The devices bash always has, which Windows lacks: they exist, can
         // be read and written, and `/dev/null` and the others are character
@@ -12745,14 +13082,16 @@ fn tr_byte(s: &[u8], i: usize) -> Option<(u8, usize)> {
 /// A set as its items: a character class (with its name) or a run of plain
 /// bytes, each with the bytes it stands for.
 fn tr_items(spec: &str) -> Option<Vec<(Option<String>, Vec<u8>)>> {
-    let s = spec.as_bytes();
+    // A held character in the set is the byte it stands for.
+    let bytes = shell_bytes(spec.as_bytes());
+    let s: &[u8] = &bytes;
     let mut out: Vec<(Option<String>, Vec<u8>)> = Vec::new();
     let mut i = 0;
     while i < s.len() {
         if s[i] == b'[' && s.get(i + 1) == Some(&b':') {
-            let rest = &spec[i..];
-            let end = rest.find(":]")?;
-            let class = &rest[2..end];
+            let rest = &s[i..];
+            let end = rest.windows(2).position(|w| w == b":]")?;
+            let class = std::str::from_utf8(&rest[2..end]).ok()?;
             // Each class in byte order, as GNU tr walks it in the C locale, so
             // a class in SET1 pairs with SET2 the way GNU tr pairs it.
             let test: fn(&u8) -> bool = match class {
@@ -12866,6 +13205,19 @@ fn tr(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     }
     if sets.is_empty() {
         sink.eline("tr: missing operand\nTry 'tr --help' for more information.");
+        return Util::Done(1);
+    }
+    // GNU tr takes one set when it deletes without squeezing, two otherwise;
+    // an operand past them (`tr a b file`) is its error, quoted as GNU quotes
+    // it in a UTF-8 locale.
+    let max = if delete && !squeeze { 1 } else { 2 };
+    if sets.len() > max {
+        let mut msg = format!("tr: extra operand \u{2018}{}\u{2019}", sets[max]);
+        if max == 1 && sets.len() == 2 {
+            msg.push_str("\nOnly one string may be given when deleting without squeezing repeats.");
+        }
+        msg.push_str("\nTry 'tr --help' for more information.");
+        sink.eline(&msg);
         return Util::Done(1);
     }
     let parsed: Option<Vec<Vec<u8>>> = sets.iter().map(|s| tr_set(s)).collect();
@@ -13009,110 +13361,135 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
         i += 1;
     }
     let mut status = 0;
-    let inputs = read_inputs_dirs(tool, &files, stdin, sink, &mut status);
     // Headers go before each file when more than one was named, even when one
     // of them could not be read; a blank line separates a header from the
-    // output of an earlier one.
+    // output of an earlier one. Each operand is read in its turn, so an error
+    // is written between the output of the files around it, as GNU writes it.
     let many = files.len() > 1 && !quiet;
     let mut headed = false;
     let stdin_only = files.is_empty() || files == ["-"];
-    for (name, data) in inputs.iter() {
-        if many {
-            if headed {
-                sink.out.push(b'\n');
-            }
-            headed = true;
-            let shown = if name == "(standard input)" {
-                "standard input"
-            } else {
-                name.as_str()
-            };
-            sink.out
-                .extend_from_slice(format!("==> {shown} <==\n").as_bytes());
-        }
-        if head && count >= 0 {
-            // `head` has what it wanted: a producer that never ends is done.
-            let have = if bytes {
-                data.len()
-            } else {
-                lines_of(data).len()
-            };
-            if have >= count as usize {
-                note_limit();
+    let groups: Vec<Vec<String>> = if files.is_empty() {
+        vec![Vec::new()]
+    } else {
+        files.iter().map(|f| vec![f.clone()]).collect()
+    };
+    for one in &groups {
+        // A directory has its header, then `error reading 'd'`.
+        if let [f] = one.as_slice() {
+            if f != "-" && jail_refusal(tool, f).is_none() && Path::new(f).is_dir() {
+                if many {
+                    if headed {
+                        sink.out.push(b'\n');
+                    }
+                    headed = true;
+                    sink.out
+                        .extend_from_slice(format!("==> {f} <==\n").as_bytes());
+                }
+                sink.eline(&format!("{tool}: error reading '{f}': Is a directory"));
+                status = 1;
+                continue;
             }
         }
-        if bytes {
-            let n = data.len();
-            let slice = if head {
-                if count >= 0 {
-                    &data[..(count as usize).min(n)]
+        let inputs = read_inputs(tool, one, stdin, sink, &mut status);
+        for (name, data) in inputs.iter() {
+            if many {
+                if headed {
+                    sink.out.push(b'\n');
+                }
+                headed = true;
+                let shown = if name == "(standard input)" {
+                    "standard input"
                 } else {
-                    &data[..n.saturating_sub((-count) as usize)]
+                    name.as_str()
+                };
+                sink.out
+                    .extend_from_slice(&name_bytes(&format!("==> {shown} <==\n")));
+            }
+            if head && count >= 0 {
+                // `head` has what it wanted: a producer that never ends is done.
+                let have = if bytes {
+                    data.len()
+                } else {
+                    lines_of(data).len()
+                };
+                if have >= count as usize {
+                    note_limit();
+                }
+            }
+            if bytes {
+                let n = data.len();
+                let slice = if head {
+                    if count >= 0 {
+                        &data[..(count as usize).min(n)]
+                    } else {
+                        &data[..n.saturating_sub((-count) as usize)]
+                    }
+                } else if from_start {
+                    &data[(count.max(1) as usize - 1).min(n)..]
+                } else {
+                    &data[n.saturating_sub(count.unsigned_abs() as usize)..]
+                };
+                sink.out.extend_from_slice(slice);
+                if head && stdin_only {
+                    // GNU `head -c N` reads exactly N bytes, from a pipe too, and
+                    // leaves the rest for the next reader.
+                    if count >= 0 {
+                        stdin.unread_any(n - slice.len());
+                    } else {
+                        stdin.unread(n - slice.len());
+                    }
+                }
+                continue;
+            }
+            // Lines, keeping the file's own terminators.
+            let mut starts = vec![0usize];
+            for (j, &b) in data.iter().enumerate() {
+                if b == b'\n' && j + 1 < data.len() {
+                    starts.push(j + 1);
+                }
+            }
+            let nlines = if data.is_empty() { 0 } else { starts.len() };
+            let (from, to) = if head {
+                if count >= 0 {
+                    (0, (count as usize).min(nlines))
+                } else {
+                    (0, nlines.saturating_sub((-count) as usize))
                 }
             } else if from_start {
-                &data[(count.max(1) as usize - 1).min(n)..]
+                ((count.max(1) as usize - 1).min(nlines), nlines)
             } else {
-                &data[n.saturating_sub(count.unsigned_abs() as usize)..]
+                (nlines.saturating_sub(count.unsigned_abs() as usize), nlines)
             };
-            sink.out.extend_from_slice(slice);
+            if from < to {
+                let a = starts[from];
+                let b = if to < nlines { starts[to] } else { data.len() };
+                sink.out.extend_from_slice(&data[a..b]);
+            }
             if head && stdin_only {
-                // GNU `head -c N` reads exactly N bytes, from a pipe too, and
-                // leaves the rest for the next reader.
-                if count >= 0 {
-                    stdin.unread_any(n - slice.len());
-                } else {
-                    stdin.unread(n - slice.len());
-                }
+                let used = match to {
+                    0 => 0,
+                    t if t < nlines => starts[t],
+                    _ => data.len(),
+                };
+                stdin.unread(data.len() - used);
             }
-            continue;
-        }
-        // Lines, keeping the file's own terminators.
-        let mut starts = vec![0usize];
-        for (j, &b) in data.iter().enumerate() {
-            if b == b'\n' && j + 1 < data.len() {
-                starts.push(j + 1);
-            }
-        }
-        let nlines = if data.is_empty() { 0 } else { starts.len() };
-        let (from, to) = if head {
-            if count >= 0 {
-                (0, (count as usize).min(nlines))
-            } else {
-                (0, nlines.saturating_sub((-count) as usize))
-            }
-        } else if from_start {
-            ((count.max(1) as usize - 1).min(nlines), nlines)
-        } else {
-            (nlines.saturating_sub(count.unsigned_abs() as usize), nlines)
-        };
-        if from < to {
-            let a = starts[from];
-            let b = if to < nlines { starts[to] } else { data.len() };
-            sink.out.extend_from_slice(&data[a..b]);
-        }
-        if head && stdin_only {
-            let used = match to {
-                0 => 0,
-                t if t < nlines => starts[t],
-                _ => data.len(),
-            };
-            stdin.unread(data.len() - used);
         }
     }
     Util::Done(status)
 }
 
 fn wc(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
-    let Some((flags, files)) = short_flags(args, "lwcm") else {
+    let Some((flags, files)) = short_flags(args, "lwcmL") else {
         return Util::Decline;
     };
-    let (mut l, mut w, mut c, m) = (
+    let (mut l, mut w, mut c, m, big_l) = (
         flags.contains(&'l'),
         flags.contains(&'w'),
         flags.contains(&'c'),
         flags.contains(&'m'),
+        flags.contains(&'L'),
     );
-    if !(l || w || c || m) {
+    if !(l || w || c || m || big_l) {
         l = true;
         w = true;
         c = true;
@@ -13123,18 +13500,19 @@ fn wc(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     let stdin_file = stdin.file && (from_stdin || files == ["-"]);
     // `-m` counts characters; a byte that is not UTF-8 is none, as GNU wc
     // counts in a UTF-8 locale.
-    let count = |d: &[u8]| -> [usize; 4] {
+    let count = |d: &[u8]| -> [usize; 5] {
         [
             d.iter().filter(|&&b| b == b'\n').count(),
             wc_words(d),
             d.utf8_chunks().map(|c| c.valid().chars().count()).sum(),
             d.len(),
+            if big_l { wc_max_width(d) } else { 0 },
         ]
     };
     // What is printed, in operand order: a row of counts, or a message. A
     // directory has a row of zeros and then the message, as GNU prints them.
     enum Item {
-        Row(Option<String>, [usize; 4]),
+        Row(Option<String>, [usize; 5]),
         Msg(String),
     }
     let mut items: Vec<Item> = Vec::new();
@@ -13147,7 +13525,7 @@ fn wc(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 continue;
             }
             if jail_refusal("wc", f).is_none() && Path::new(f).is_dir() {
-                items.push(Item::Row(Some(f.clone()), [0; 4]));
+                items.push(Item::Row(Some(f.clone()), [0; 5]));
                 items.push(Item::Msg(format!("wc: {f}: Is a directory")));
                 status = 1;
                 continue;
@@ -13163,20 +13541,22 @@ fn wc(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             }
         }
     }
-    let rows: Vec<[usize; 4]> = items
+    let rows: Vec<[usize; 5]> = items
         .iter()
         .filter_map(|i| match i {
             Item::Row(_, r) => Some(*r),
             Item::Msg(_) => None,
         })
         .collect();
-    let mut total = [0usize; 4];
+    // The total of `-L` is the longest line of all.
+    let mut total = [0usize; 5];
     for r in &rows {
-        for (t, v) in total.iter_mut().zip(r) {
+        for (t, v) in total.iter_mut().zip(r).take(4) {
             *t += v;
         }
+        total[4] = total[4].max(r[4]);
     }
-    let selected = |r: &[usize; 4]| {
+    let selected = |r: &[usize; 5]| {
         let mut v = Vec::new();
         if l {
             v.push(r[0]);
@@ -13190,9 +13570,13 @@ fn wc(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         if c {
             v.push(r[3]);
         }
+        if big_l {
+            v.push(r[4]);
+        }
         v
     };
-    let ncols = usize::from(l) + usize::from(w) + usize::from(c) + usize::from(m);
+    let ncols =
+        usize::from(l) + usize::from(w) + usize::from(c) + usize::from(m) + usize::from(big_l);
     // GNU pads to the width of the total byte count when every input is a
     // regular file, to 7 when one is not (a pipe, /dev/null, a directory),
     // and not at all for a single number.
@@ -13223,7 +13607,7 @@ fn wc(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             line.push_str(n);
         }
         line.push('\n');
-        line.into_bytes()
+        name_bytes(&line)
     };
     for item in &items {
         match item {
@@ -13240,6 +13624,28 @@ fn wc(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         sink.out.extend_from_slice(&text);
     }
     Util::Done(status)
+}
+
+/// `wc -L`: the widest line, in columns, as GNU wc measures it in a UTF-8
+/// locale: each printable character takes its `wcwidth` (a combining mark 0,
+/// an East Asian wide or fullwidth character or an emoji 2), a tab moves to the
+/// next multiple of 8, a newline, carriage return or form feed ends a line,
+/// and a control character or a byte that is not UTF-8 takes none.
+fn wc_max_width(d: &[u8]) -> usize {
+    let (mut max, mut pos) = (0usize, 0usize);
+    for chunk in d.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            match ch {
+                '\n' | '\r' | '\x0c' => {
+                    max = max.max(pos);
+                    pos = 0;
+                }
+                '\t' => pos += 8 - pos % 8,
+                c => pos += wcwidth::width(c),
+            }
+        }
+    }
+    max.max(pos)
 }
 
 /// A POSIX basic regular expression as a Rust regex: in BRE, `+ ? | ( ) { }`
@@ -13868,7 +14274,7 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         alts.push(format!("(?:{r})"));
     }
     let src = format!("{}{}", if f('i') { "(?i)" } else { "" }, alts.join("|"));
-    let Ok(re) = regex::bytes::Regex::new(&src) else {
+    let Ok(re) = regex::bytes::Regex::new(&held_regex(&src)) else {
         return Util::Decline;
     };
 
@@ -14242,7 +14648,7 @@ fn walk_files(
     strip_dot: bool,
     filter: &GrepFilter,
 ) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
+    let Ok(rd) = std::fs::read_dir(&*fsn(dir)) else {
         return;
     };
     for e in rd.filter_map(|e| e.ok()) {
@@ -14250,7 +14656,7 @@ fn walk_files(
         if out.len() > crate::builtins::WALK_MAX_ENTRIES {
             return;
         }
-        let name = e.file_name().to_string_lossy().into_owned();
+        let name = os_name(&e.file_name());
         let path = if dir.ends_with('/') {
             format!("{dir}{name}")
         } else {
@@ -14850,10 +15256,10 @@ impl SortSpec {
                             } else {
                                 // GNU sort takes one byte; anything else is
                                 // its error to give.
-                                let [sep] = value.as_bytes() else {
+                                let [sep] = *shell_bytes(value.as_bytes()) else {
                                     return None;
                                 };
-                                spec.sep = Some(*sep);
+                                spec.sep = Some(sep);
                             }
                             break;
                         }
@@ -14974,11 +15380,20 @@ fn sort(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             status = 2;
             continue;
         }
+        // GNU sort stops at the first input it cannot read and writes none of
+        // the lines it has: an input that is missing or a directory fails the
+        // whole sort (status 2).
         match read_file(f) {
             Ok(d) => inputs.push(d),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::IsADirectory || e.raw_os_error() == Some(21) =>
+            {
+                sink.eline(&format!("sort: read failed: {f}: {}", io_reason(&e)));
+                return Util::Done(2);
+            }
             Err(e) => {
                 sink.eline(&format!("sort: cannot read: {f}: {}", io_reason(&e)));
-                status = 2;
+                return Util::Done(2);
             }
         }
     }
@@ -15164,13 +15579,13 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             }
         };
         if a.starts_with("-d") {
-            let d = take(&mut i, "-d");
+            let d = take(&mut i, "-d").map(|d| shell_bytes(d.as_bytes()).into_owned());
             // GNU cut takes one byte, so a multi-byte character is an error.
             if d.as_ref().is_some_and(|d| d.len() > 1) {
                 sink.eline("cut: the delimiter must be a single character\nTry 'cut --help' for more information.");
                 return Util::Done(1);
             }
-            match d.and_then(|d| d.bytes().next()) {
+            match d.and_then(|d| d.first().copied()) {
                 Some(c) => delim = c,
                 None => return Util::Decline,
             }
@@ -15231,36 +15646,45 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     let within =
         |ranges: &[(usize, usize)], n: usize| ranges.iter().any(|&(a, b)| a <= n && n <= b);
     let mut status = 0;
-    for (_, data) in read_inputs("cut", &files, stdin, sink, &mut status) {
-        // Fields are split on the delimiter byte, and the bytes between pass
-        // through as they are, as GNU cut passes them.
-        for line in lines_of(&data) {
-            if let Some(r) = &chars {
-                // GNU cut counts bytes for `-c` as for `-b`, even in a UTF-8
-                // locale, and passes the chosen bytes through as they are.
-                sink.out.extend(
-                    line.iter()
+    // Each operand is read in its turn, so an error is written between the
+    // output of the files around it, as GNU cut writes it.
+    let groups: Vec<Vec<String>> = if files.is_empty() {
+        vec![Vec::new()]
+    } else {
+        files.iter().map(|f| vec![f.clone()]).collect()
+    };
+    for one in &groups {
+        for (_, data) in read_inputs("cut", one, stdin, sink, &mut status) {
+            // Fields are split on the delimiter byte, and the bytes between pass
+            // through as they are, as GNU cut passes them.
+            for line in lines_of(&data) {
+                if let Some(r) = &chars {
+                    // GNU cut counts bytes for `-c` as for `-b`, even in a UTF-8
+                    // locale, and passes the chosen bytes through as they are.
+                    sink.out.extend(
+                        line.iter()
+                            .enumerate()
+                            .filter(|(k, _)| within(r, k + 1))
+                            .map(|(_, b)| *b),
+                    );
+                    sink.out.push(b'\n');
+                } else if let Some(r) = &fields {
+                    if !line.contains(&delim) {
+                        if !only_delimited {
+                            sink.out.extend_from_slice(line);
+                            sink.out.push(b'\n');
+                        }
+                        continue;
+                    }
+                    let picked: Vec<&[u8]> = line
+                        .split(|&b| b == delim)
                         .enumerate()
                         .filter(|(k, _)| within(r, k + 1))
-                        .map(|(_, b)| *b),
-                );
-                sink.out.push(b'\n');
-            } else if let Some(r) = &fields {
-                if !line.contains(&delim) {
-                    if !only_delimited {
-                        sink.out.extend_from_slice(line);
-                        sink.out.push(b'\n');
-                    }
-                    continue;
+                        .map(|(_, f)| f)
+                        .collect();
+                    sink.out.extend_from_slice(&picked.join(&delim));
+                    sink.out.push(b'\n');
                 }
-                let picked: Vec<&[u8]> = line
-                    .split(|&b| b == delim)
-                    .enumerate()
-                    .filter(|(k, _)| within(r, k + 1))
-                    .map(|(_, f)| f)
-                    .collect();
-                sink.out.extend_from_slice(&picked.join(&delim));
-                sink.out.push(b'\n');
             }
         }
     }
@@ -15653,6 +16077,7 @@ fn sed_pattern_escapes(p: &str) -> Option<String> {
             'v' => out.push('\x0b'),
             'c' | 'd' | 'o' | 'x' => match sed_num_escape(&c, &mut i, n) {
                 Some(b) if b < 0x80 && b != b'\\' => out.push(b as char),
+                Some(b) if b >= 0x80 => out.push(held_char(b)),
                 Some(_) => return None,
                 // With no digits the escape is the letter itself.
                 None => out.push(n),
@@ -15676,8 +16101,7 @@ fn sed_text_bytes(c: &[char]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0;
     let push = |out: &mut Vec<u8>, ch: char| {
-        let mut b = [0; 4];
-        out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
+        out.extend_from_slice(&char_bytes(ch));
     };
     while i < c.len() {
         let ch = c[i];
@@ -15809,7 +16233,7 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
         // matches a newline there.
         // With `M`, `^` and `$` also match at the line breaks inside it.
         let flags = if multiline { "(?sm)" } else { "(?s)" };
-        regex::bytes::Regex::new(&format!("{flags}{r}")).ok()
+        regex::bytes::Regex::new(&held_regex(&format!("{flags}{r}"))).ok()
     };
     let to_re = |p: &str| build(p, false);
     let c: Vec<char> = script.chars().collect();
@@ -16103,7 +16527,6 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                 while r < rc.len() {
                     let ch = rc[r];
                     r += 1;
-                    let mut b = [0; 4];
                     let bytes: Vec<u8> = match ch {
                         '&' => {
                             items.push(RepItem::Group(0));
@@ -16145,11 +16568,11 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                                         None if n == 'c' => b"\\".to_vec(),
                                         None => vec![n as u8],
                                     },
-                                    o => o.encode_utf8(&mut b).as_bytes().to_vec(),
+                                    o => char_bytes(o),
                                 }
                             }
                         },
-                        o => o.encode_utf8(&mut b).as_bytes().to_vec(),
+                        o => char_bytes(o),
                     };
                     match items.last_mut() {
                         Some(RepItem::Text(t)) => t.extend_from_slice(&bytes),
@@ -16331,17 +16754,60 @@ fn sed(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     }
     let mut status = 0;
     let mut data = Vec::new();
-    for (_, d) in read_inputs("sed", &files, stdin, sink, &mut status) {
-        // A file without a final newline still ends its last line: GNU sed
-        // does not join it to the next file's first line.
-        if !data.is_empty() && !data.ends_with(b"\n") {
-            data.push(b'\n');
+    // GNU sed opens each file when it needs its first line: the error for one
+    // it cannot read is written only when the script gets that far (not after
+    // a `q` before it), and a directory ends the run (`read error on d`,
+    // status 4) with what came before it written. Each error is kept with the
+    // number of lines before it.
+    let mut notes: Vec<(usize, String)> = Vec::new();
+    let mut read_error = false;
+    let groups: Vec<Vec<String>> = if files.is_empty() {
+        vec![Vec::new()]
+    } else {
+        files.iter().map(|f| vec![f.clone()]).collect()
+    };
+    for one in &groups {
+        let before = data.split_inclusive(|&b| b == b'\n').count();
+        if let [f] = one.as_slice() {
+            if f != "-" && jail_refusal("sed", f).is_none() && Path::new(f).is_dir() {
+                notes.push((before, format!("sed: read error on {f}: Is a directory")));
+                read_error = true;
+                break;
+            }
         }
-        data.extend_from_slice(&d);
+        let mut tmp = Sink::new(ErrMode::Capture);
+        for (_, d) in read_inputs("sed", one, stdin, &mut tmp, &mut status) {
+            // A file without a final newline still ends its last line: GNU sed
+            // does not join it to the next file's first line.
+            if !data.is_empty() && !data.ends_with(b"\n") {
+                data.push(b'\n');
+            }
+            data.extend_from_slice(&d);
+        }
+        if !tmp.err.is_empty() {
+            let text = String::from_utf8_lossy(&tmp.err).into_owned();
+            notes.push((before, text.trim_end_matches('\n').to_string()));
+        }
     }
     let mut out = Vec::new();
     // As GNU sed, a last line with no final newline is printed without one.
     let end = sed_run(&mut prog, quiet, &data, true, &mut out);
+    // GNU sed's output is buffered and its errors are not, so an error comes
+    // first unless the script quit before the file was opened.
+    let mut shown = 0;
+    for (before, msg) in &notes {
+        if !end.quit || end.read > *before {
+            sink.eline(msg);
+            shown += 1;
+        }
+    }
+    if shown == 0 {
+        status = 0;
+    }
+    if read_error && shown == notes.len() {
+        sink.out.extend_from_slice(&out);
+        return Util::Done(4);
+    }
     sink.out.extend_from_slice(&out);
     // After `q`, a regular file used as standard input is left just after the
     // last line sed read, as GNU sed leaves it.
@@ -16605,16 +17071,23 @@ fn sed_run(
                     std::mem::swap(&mut chomped, &mut hold_chomped);
                 }
                 SedCmd::Trans(map) => {
-                    // A byte that is not UTF-8 is no character `y` names, and
-                    // passes through as it is.
+                    // A byte that is not UTF-8 is the held character a
+                    // variable in the script holds it as (see `shell_text`).
                     let mut mapped: Vec<u8> = Vec::with_capacity(pattern.len());
+                    let pick = |ch: char| map.iter().find(|(f, _)| *f == ch).map(|(_, t)| *t);
                     for chunk in pattern.utf8_chunks() {
                         for ch in chunk.valid().chars() {
-                            let to = map.iter().find(|(f, _)| *f == ch).map_or(ch, |(_, t)| *t);
-                            let mut buf = [0u8; 4];
-                            mapped.extend_from_slice(to.encode_utf8(&mut buf).as_bytes());
+                            match pick(ch) {
+                                Some(to) => mapped.extend_from_slice(&char_bytes(to)),
+                                None => mapped.extend_from_slice(&char_bytes_utf8(ch)),
+                            }
                         }
-                        mapped.extend_from_slice(chunk.invalid());
+                        for &b in chunk.invalid() {
+                            match pick(held_char(b)) {
+                                Some(to) => mapped.extend_from_slice(&char_bytes(to)),
+                                None => mapped.push(b),
+                            }
+                        }
                     }
                     if mapped != pattern {
                         pattern = mapped;
@@ -16756,9 +17229,9 @@ fn ls(args: &[String], sink: &mut Sink) -> Util {
             continue;
         }
         let md = if long {
-            std::fs::symlink_metadata(op)
+            std::fs::symlink_metadata(&*fsn(op))
         } else {
-            std::fs::metadata(op)
+            std::fs::metadata(&*fsn(op))
         };
         match md {
             Ok(m) if m.is_dir() && !dirs_as_files => dirs.push(op.clone()),
@@ -16793,9 +17266,9 @@ fn ls(args: &[String], sink: &mut Sink) -> Util {
         }
         first = false;
         if headers {
-            sink.out.extend_from_slice(format!("{d}:\n").as_bytes());
+            sink.out.extend_from_slice(&name_bytes(&format!("{d}:\n")));
         }
-        let Ok(rd) = std::fs::read_dir(d) else {
+        let Ok(rd) = std::fs::read_dir(&*fsn(d)) else {
             sink.eline(&format!(
                 "ls: cannot open directory '{d}': Permission denied"
             ));
@@ -16804,7 +17277,7 @@ fn ls(args: &[String], sink: &mut Sink) -> Util {
         };
         let mut names: Vec<String> = rd
             .filter_map(|e| e.ok())
-            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .map(|e| os_name(&e.file_name()))
             .filter(|n| all || almost || !n.starts_with('.'))
             .collect();
         if all {
@@ -16832,7 +17305,7 @@ fn ls(args: &[String], sink: &mut Sink) -> Util {
 fn emit_ls(entries: &[(String, String)], long: bool, total: bool, sink: &mut Sink) {
     if !long {
         for (n, _) in entries {
-            sink.out.extend_from_slice(n.as_bytes());
+            sink.out.extend_from_slice(&name_bytes(n));
             sink.out.push(b'\n');
         }
         return;
@@ -16844,7 +17317,7 @@ fn emit_ls(entries: &[(String, String)], long: bool, total: bool, sink: &mut Sin
         let mut rows = Vec::new();
         let mut blocks: u64 = 0;
         for (name, path) in entries {
-            let Ok(m) = std::fs::symlink_metadata(path) else {
+            let Ok(m) = std::fs::symlink_metadata(&*fsn(path)) else {
                 continue;
             };
             blocks += m.blocks();
@@ -16900,7 +17373,7 @@ fn emit_ls(entries: &[(String, String)], long: bool, total: bool, sink: &mut Sin
             };
             let mut shown = name.clone();
             if ft.is_symlink() {
-                if let Ok(t) = std::fs::read_link(path) {
+                if let Ok(t) = std::fs::read_link(&*fsn(path)) {
                     shown = format!("{name} -> {}", t.to_string_lossy());
                 }
             }
@@ -16927,7 +17400,7 @@ fn emit_ls(entries: &[(String, String)], long: bool, total: bool, sink: &mut Sin
                 "{} {:>wl$} {:<wu$} {:<wg$} {:>ws$} {} {}\n",
                 r.0, r.1, r.2, r.3, r.4, r.5, r.6
             );
-            sink.out.extend_from_slice(line.as_bytes());
+            sink.out.extend_from_slice(&name_bytes(&line));
         }
     }
     #[cfg(not(unix))]
@@ -17099,7 +17572,7 @@ fn find(args: &[String], sink: &mut Sink) -> Util {
         if *count > crate::builtins::WALK_MAX_ENTRIES {
             return;
         }
-        let md = match std::fs::symlink_metadata(path) {
+        let md = match std::fs::symlink_metadata(&*fsn(path)) {
             Ok(m) => m,
             Err(e) => {
                 sink.eline(&format!("find: '{path}': {}", io_reason(&e)));
@@ -17119,11 +17592,11 @@ fn find(args: &[String], sink: &mut Sink) -> Util {
                 return;
             }
             *count += 1;
-            sink.out.extend_from_slice(path.as_bytes());
+            sink.out.extend_from_slice(&name_bytes(path));
             sink.out.push(b'\n');
         }
         if ft.is_dir() && depth < maxdepth {
-            let rd = match std::fs::read_dir(path) {
+            let rd = match std::fs::read_dir(&*fsn(path)) {
                 Ok(r) => r,
                 Err(e) => {
                     sink.eline(&format!("find: '{path}': {}", io_reason(&e)));
@@ -17132,7 +17605,7 @@ fn find(args: &[String], sink: &mut Sink) -> Util {
                 }
             };
             for e in rd.filter_map(|e| e.ok()) {
-                let name = e.file_name().to_string_lossy().into_owned();
+                let name = os_name(&e.file_name());
                 let child = if path.ends_with('/') {
                     format!("{path}{name}")
                 } else {
