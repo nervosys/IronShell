@@ -213,6 +213,14 @@ fn scan_dir(tag: &str) -> PathBuf {
     dir
 }
 
+/// The full offset sweeps scan hundreds of 5 MB files and took 15 minutes on
+/// the Windows CI runner, past its job limit. By default a sample is run that
+/// still crosses every boundary at its start, middle and end;
+/// `IRONSHELL_FULL_SWEEP=1` runs every offset.
+fn full_sweep() -> bool {
+    std::env::var_os("IRONSHELL_FULL_SWEEP").is_some_and(|v| v == "1")
+}
+
 fn holds(dir: &Path, bytes: &[u8]) -> bool {
     let p = dir.join("big.txt");
     std::fs::write(&p, bytes).unwrap();
@@ -231,7 +239,8 @@ fn h1_jwk_straddling_any_boundary_is_found_sweep() {
     assert!(pad.len() > 4 * 1024 * 1024);
     let obj = jwk_text("json", 3000);
     for boundary in [70 * K64, 17 * K256, 18 * K256] {
-        for back in (0..=4000).step_by(50) {
+        let step = if full_sweep() { 50 } else { 250 };
+        for back in (0..=4000).step_by(step) {
             let f = place(&pad, &obj, boundary - back);
             assert!(holds(&dir, &f), "boundary {boundary} back {back}");
         }
@@ -248,10 +257,20 @@ fn h1_jwks_of_2_to_16_kib_in_json_jsonl_yaml_toml_at_boundaries() {
                 continue;
             }
             let pad = pad_lines(fmt, 47_000, noisy);
-            for size in [2048usize, 4096, 8192, 16384] {
+            let sizes: &[usize] = if full_sweep() {
+                &[2048, 4096, 8192, 16384]
+            } else {
+                &[2048, 16384]
+            };
+            for &size in sizes {
                 let obj = jwk_text(fmt, size);
                 let len = obj.len();
-                for back in [0, 1, len / 4, len / 2, 3 * len / 4, len - 1, len + 100] {
+                let backs = if full_sweep() {
+                    vec![0, 1, len / 4, len / 2, 3 * len / 4, len - 1, len + 100]
+                } else {
+                    vec![1, len / 2, len - 1]
+                };
+                for back in backs {
                     for boundary in [17 * K256, 70 * K64] {
                         let f = place(&pad, &obj, boundary - back);
                         assert!(
@@ -441,7 +460,7 @@ fn windowed_key_rules_find_a_key_straddling_any_boundary() {
     for (name, text) in windowed_forms() {
         assert!(bytes_hold_private_key(text.as_bytes()), "{name} alone");
         let len = text.len();
-        let step = (len / 12).max(1);
+        let step = (len / if full_sweep() { 12 } else { 4 }).max(1);
         for boundary in [17 * K256, 18 * K256] {
             let mut back = 0;
             while back <= len + 64 {
