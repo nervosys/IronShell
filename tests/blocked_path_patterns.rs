@@ -28,6 +28,14 @@
 //! A denylist that is wrong in the permissive direction is a security defect
 //! and one that is wrong in the restrictive direction is a usability defect;
 //! the same line of code produced both, which is why this file asserts both.
+//!
+//! Round 77: the extension patterns (`*.pem`, `*.key`, `*.p12`, `*.pfx`,
+//! `*.p8`, `*.ppk`) and the bare hive names were removed. They refused a
+//! certificate chain named `chain.pem`, its hash, and a repository file named
+//! `SECURITY`, while the same bytes under another name passed. A private key,
+//! a PKCS#12 container and a registry hive are now judged by their content in
+//! agent mode (`security::protected_content`); the name list keeps only fixed
+//! system locations, which this file still asserts.
 
 use iron_shell::security::validate_read_path;
 use std::fs;
@@ -48,39 +56,41 @@ fn write(dir: &Path, name: &str, body: &str) -> String {
     p.to_string_lossy().into_owned()
 }
 
-// ── the hole: credentials the denylist named and did not block ──────────
+// ── key material is judged by content, not by its name (round 77) ───────
 
 #[test]
-fn key_material_is_refused_by_extension() {
+fn key_extensions_are_not_refused_by_name() {
     let dir = sandbox("keys");
-    for name in ["server.pem", "id.key", "bundle.p12", "cert.pfx"] {
-        let path = write(&dir, name, "-----BEGIN PRIVATE KEY-----\n");
-        let err = validate_read_path(&path).expect_err(&format!(
-            "{name} must be refused: it is what the denylist is for"
-        ));
+    for name in [
+        "server.pem",
+        "id.key",
+        "bundle.p12",
+        "cert.pfx",
+        "k.p8",
+        "putty.ppk",
+        "SERVER.PEM",
+    ] {
+        let path = write(&dir, name, "a certificate or plain text\n");
         assert!(
-            err.to_string().contains("blocked pattern"),
-            "{name} was refused for the wrong reason: {err}"
+            validate_read_path(&path).is_ok(),
+            "{name} was refused by its name; the content rule decides"
         );
     }
+    let ok = write(&dir, "pemberton-notes.txt", "x");
+    assert!(validate_read_path(&ok).is_ok());
 }
 
 #[test]
-fn the_extension_match_is_case_insensitive_and_anchored() {
-    let dir = sandbox("case");
-    let upper = write(&dir, "SERVER.PEM", "x");
-    assert!(
-        validate_read_path(&upper).is_err(),
-        "SERVER.PEM must be refused"
-    );
-
-    // `*.pem` blocks the extension, not the letters. A file that merely
-    // mentions pem in its name is ordinary.
-    let ok = write(&dir, "pemberton-notes.txt", "x");
-    assert!(
-        validate_read_path(&ok).is_ok(),
-        "pemberton-notes.txt is not key material"
-    );
+fn key_content_is_what_is_judged() {
+    let dir = sandbox("content");
+    let begin = "-----BEGIN ";
+    let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n".repeat(4);
+    let key = format!("{begin}PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\n");
+    let with_key = write(&dir, "notes.txt", &key);
+    assert!(iron_shell::security::file_holds_private_key(&with_key));
+    let cert = format!("{begin}CERTIFICATE-----\n{body}-----END CERTIFICATE-----\n");
+    let chain = write(&dir, "chain.pem", &cert);
+    assert!(!iron_shell::security::file_holds_private_key(&chain));
 }
 
 // ── the breakage: ordinary files the denylist blocked ───────────────────
@@ -135,13 +145,27 @@ fn a_separator_pattern_matches_on_a_component_boundary() {
 }
 
 #[test]
-fn a_bare_hive_name_is_refused_as_a_whole_component() {
+fn a_bare_hive_name_is_judged_by_structure_not_name() {
     let dir = sandbox("hive");
-    let hive = write(&dir, "SAM", "hive bytes");
-    assert!(
-        validate_read_path(&hive).is_err(),
-        "a file named exactly SAM is a registry hive and must stay blocked"
-    );
+    // A repository file named SECURITY or SAM is text, and is read.
+    for name in ["SAM", "SECURITY", "SOFTWARE", "SYSTEM"] {
+        let path = write(&dir, name, "Report security issues to the maintainers.\n");
+        assert!(
+            validate_read_path(&path).is_ok(),
+            "{name} was refused by its name"
+        );
+        assert!(!iron_shell::security::file_holds_private_key(&path));
+    }
+    // A registry hive is known by its `regf` header, whatever its name.
+    let mut hive = b"regf".to_vec();
+    hive.extend_from_slice(&[0u8; 16]);
+    hive.extend_from_slice(&1u32.to_le_bytes());
+    hive.extend_from_slice(&[0u8; 512]);
+    let p = dir.join("copy.dat");
+    fs::write(&p, &hive).unwrap();
+    assert!(iron_shell::security::file_holds_private_key(
+        &p.to_string_lossy()
+    ));
 }
 
 // ── non-vacuity ─────────────────────────────────────────────────────────

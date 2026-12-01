@@ -189,40 +189,35 @@ impl Default for PathSecurityConfig {
             allowed_base_dirs: vec![],
             allow_symlinks: false,
             max_depth: 50,
+            // Only fixed locations of the system's and the user's credential
+            // stores are blocked by name, in every mode and for every builtin
+            // (metadata included). Round 77 removed the name patterns that
+            // stood for content (`*.key`, `*.pem`, `*.p12`, `*.pfx`, `*.p8`,
+            // `*.ppk`, a bare `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`,
+            // and the bare hive names `SAM`, `SYSTEM`, `SECURITY`,
+            // `SOFTWARE`): they refused a public certificate chain named
+            // `.pem`, a hash of a key file, and a repository file named
+            // `SECURITY`, and protected nothing the content rules do not. In
+            // agent mode a file is judged by what it holds
+            // (`refuse_private_key_read`, `protected_content`): a private key
+            // in any text or DER form, a PKCS#12 container and a registry hive
+            // are refused whatever their names. These are matched as whole
+            // path components, not as substrings -- see
+            // `path_matches_blocked_pattern` for what substring matching did
+            // to `src/security.rs`.
             blocked_patterns: vec![
-                // Windows registry hives. Named both by their real location
-                // and as bare component names, because a hive can be copied
-                // elsewhere. These are matched as whole path components, not
-                // as substrings -- see `path_matches_blocked_pattern` for what
-                // substring matching did to `src/security.rs`.
+                // Windows registry hives where Windows keeps them.
                 "Windows/System32/config/SAM".to_string(),
                 "Windows/System32/config/SYSTEM".to_string(),
                 "Windows/System32/config/SECURITY".to_string(),
                 "Windows/System32/config/SOFTWARE".to_string(),
-                "SAM".to_string(),
-                "SYSTEM".to_string(),
-                "SECURITY".to_string(),
-                "SOFTWARE".to_string(),
-                // Unix sensitive files
+                // Unix account and privilege databases.
                 "/etc/passwd".to_string(),
                 "/etc/shadow".to_string(),
                 "/etc/sudoers".to_string(),
+                // The default private keys of the user's SSH folder.
                 ".ssh/id_rsa".to_string(),
                 ".ssh/id_ed25519".to_string(),
-                // Generic sensitive patterns
-                "*.key".to_string(),
-                "*.pem".to_string(),
-                "*.p12".to_string(),
-                "*.pfx".to_string(),
-                "*.p8".to_string(),
-                "*.ppk".to_string(),
-                // Private keys named as ssh-keygen names them, with no extension.
-                // A key under any other name is caught by its content
-                // (`refuse_private_key_read`).
-                "id_rsa".to_string(),
-                "id_dsa".to_string(),
-                "id_ecdsa".to_string(),
-                "id_ed25519".to_string(),
             ],
         }
     }
@@ -1030,6 +1025,15 @@ pub fn check_read_jail(builtin: &str, path: &str) -> Result<()> {
     if !reads_no_content(builtin) && reads_text(builtin) {
         refuse_private_key_read(builtin, path)?;
     }
+    // A writing builtin that reads `path` to derive what it writes (the source
+    // of `file_copy`) is judged as an edit of it (round 77).
+    if matches!(
+        crate::safety::effect_of(builtin),
+        crate::safety::Effect::WriteLocal | crate::safety::Effect::Destructive
+    ) && !key_edit_exempt(builtin)
+    {
+        refuse_key_source(builtin, path)?;
+    }
     Ok(())
 }
 
@@ -1160,7 +1164,7 @@ fn key_marker_at(
         return Some(false);
     }
     if line_start && !strict {
-        return Some(true);
+        return pem_body_follows(&after_words[5..], at_end);
     }
     // Mid-line (a JSON string, a quoted blob): a key only when the marker is
     // followed by a line break, real or written as a backslash and `n` or `r`,
@@ -1248,6 +1252,85 @@ fn key_marker_at(
                 || matches!(b[run], b'"' | b'\'' | b'\\' | b'\r' | b'\n' | b',' | b'\t')
                 || (strict && b[run] == b'-')),
     )
+}
+
+/// The most bytes after a line-start marker that [`pem_body_follows`] reads
+/// for the body; the scan's windows overlap by more, so a marker near the end
+/// of one window is judged whole in the next.
+const PEM_BODY_REACH: usize = 4096;
+
+/// Whether the text after a PEM marker that starts a line (`rest`, from just
+/// after its closing dashes) carries a key body (round 77). A runbook or a
+/// tutorial that shows the marker line with no body, or with a placeholder
+/// (`...`, `<your key here>`, `YOUR_KEY_DATA_HERE`), holds no key, and was
+/// refused as one. The body is a line of 16 or more base64 characters, or 8
+/// or more of which one is a digit, `+` or `/` (a short last line), with
+/// nothing after them but white space, a closing quote, a comma or a
+/// backslash; it may sit on the marker's own line or on the first line after
+/// it that is not blank and not an RFC 1421 header (`Proc-Type: ...`,
+/// `DEK-Info: ...`, `Version: ...`), at most 8 lines down, after indentation
+/// and one comment or quote prefix (`#`, `//`, `*`, `>`, `;`, `"`, `'`).
+/// `None` when the buffer ends before that can be told.
+pub(crate) fn pem_body_follows(rest: &[u8], at_end: bool) -> Option<bool> {
+    fn body_line(line: &[u8]) -> bool {
+        let mut l = line;
+        while let Some((&c, tail)) = l.split_first() {
+            if c == b' ' || c == b'\t' {
+                l = tail;
+            } else {
+                break;
+            }
+        }
+        for prefix in [&b"//"[..], b"#", b"*", b">", b";", b"\"", b"'"] {
+            if let Some(tail) = l.strip_prefix(prefix) {
+                l = tail;
+                while let Some((&b' ' | &b'\t', tail)) = l.split_first() {
+                    l = tail;
+                }
+                break;
+            }
+        }
+        let run = l
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(**c, b'+' | b'/' | b'='))
+            .count();
+        let digits = l[..run]
+            .iter()
+            .any(|c| c.is_ascii_digit() || matches!(*c, b'+' | b'/'));
+        (run >= 16 || (run >= 8 && digits))
+            && l[run..]
+                .iter()
+                .all(|c| matches!(*c, b' ' | b'\t' | b'\r' | b'"' | b'\'' | b',' | b'\\'))
+    }
+    let rest = &rest[..rest.len().min(PEM_BODY_REACH)];
+    let complete = at_end || rest.len() == PEM_BODY_REACH;
+    let mut start = 0usize;
+    for n in 0..=8 {
+        let (line, next) = match memchr::memchr(b'\n', &rest[start..]) {
+            Some(i) => (&rest[start..start + i], Some(start + i + 1)),
+            None if complete => (&rest[start..], None),
+            None => return None,
+        };
+        if body_line(line) {
+            return Some(true);
+        }
+        let trimmed: Vec<u8> = line
+            .iter()
+            .copied()
+            .filter(|c| !matches!(*c, b' ' | b'\t' | b'\r'))
+            .collect();
+        // The marker's own line may end in white space; a later line may be
+        // blank or a header.
+        let skip = trimmed.is_empty() || (n > 0 && trimmed.contains(&b':'));
+        if !skip {
+            return Some(false);
+        }
+        match next {
+            Some(nx) => start = nx,
+            None => return Some(false),
+        }
+    }
+    Some(false)
 }
 
 /// Decode the escapes of JSON, YAML and C-like string literals in `buf`:
@@ -3652,14 +3735,157 @@ fn buffer_holds_key(buf: &[u8], file_start: bool, at_end: bool) -> bool {
 /// key named `key.txt`, `deploy` or `id_rsa.bak` is found. Source code that
 /// mentions the marker in a string or a pattern is not a key. `false` for a path
 /// that is not a readable regular file.
+///
+/// Round 77: a binary file is judged by its structure too (see
+/// [`protected_content`]): a DER private key, a PKCS#12 container and a
+/// Windows registry hive count, whatever their names.
 pub fn file_holds_private_key(path: &str) -> bool {
-    use std::io::Read;
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
+    protected_content(path).is_some()
+}
+
+/// What a protected file holds, judged by its content or its structure, never
+/// by its name (round 77: the `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.p8`,
+/// `*.ppk`, `id_*` and bare hive-name blocks were replaced by these rules).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProtectedContent {
+    /// A private key: PEM, OpenSSH, PGP or PuTTY text, a JSON Web Key with a
+    /// private member, base64 of a PEM, or a DER private key (PKCS#1, SEC1,
+    /// PKCS#8, encrypted PKCS#8).
+    PrivateKey,
+    /// A PKCS#12 container (`.p12`, `.pfx`): its bags are usually encrypted, so
+    /// whether it holds a private key cannot be judged without its password.
+    Pkcs12,
+    /// A Windows registry hive (`SAM`, `SYSTEM`, `SECURITY`, ...): it holds
+    /// password hashes and the machine's secrets.
+    RegistryHive,
+}
+
+impl ProtectedContent {
+    /// How a refusal says what the file is.
+    pub fn phrase(self) -> &'static str {
+        match self {
+            ProtectedContent::PrivateKey => {
+                "holds a private key (judged by its content, not its name)"
+            }
+            ProtectedContent::Pkcs12 => {
+                "is a PKCS#12 container (judged by its structure, not its name), which can hold a private key that cannot be judged without its password"
+            }
+            ProtectedContent::RegistryHive => {
+                "is a Windows registry hive (judged by its structure, not its name), which holds password hashes"
+            }
+        }
     }
+}
+
+/// The DER header at the start of `b`: its tag, the header's length, and the
+/// length of its content (`None` for BER's indefinite form).
+fn der_header(b: &[u8]) -> Option<(u8, usize, Option<usize>)> {
+    let tag = *b.first()?;
+    let l0 = *b.get(1)?;
+    if l0 < 0x80 {
+        return Some((tag, 2, Some(usize::from(l0))));
+    }
+    if l0 == 0x80 {
+        return Some((tag, 2, None));
+    }
+    let n = usize::from(l0 & 0x7f);
+    if n > 4 {
+        return None;
+    }
+    let mut len = 0usize;
+    for &x in b.get(2..2 + n)? {
+        len = (len << 8) | usize::from(x);
+    }
+    Some((tag, 2 + n, Some(len)))
+}
+
+/// What a binary file is by its first bytes (`head`, at least the first 1 KiB
+/// when the file has that many) and its length: a registry hive (`regf` with
+/// major version 1), a PKCS#12 PFX (`SEQUENCE { INTEGER 3, SEQUENCE ... }`), or
+/// a DER private key whose outer SEQUENCE spans the whole file:
+/// `{ INTEGER 0, INTEGER ... }` (PKCS#1 RSA, DSA), `{ INTEGER 0|1, SEQUENCE,
+/// OCTET STRING ... }` (PKCS#8), `{ INTEGER 1, OCTET STRING ... }` (SEC1 EC) or
+/// `{ SEQUENCE { OID ... }, OCTET STRING }` (encrypted PKCS#8). A certificate
+/// (`{ SEQUENCE { [0] ... } ... }`), a public key (`{ SEQUENCE { OID }, BIT
+/// STRING }`) and a CSR do not match.
+fn binary_protected_kind(head: &[u8], file_len: u64) -> Option<ProtectedContent> {
+    if head.len() >= 24 && head.starts_with(b"regf") && head[20..24] == [1, 0, 0, 0] {
+        return Some(ProtectedContent::RegistryHive);
+    }
+    let (tag, hdr, len) = der_header(head)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let body = head.get(hdr..)?;
+    let (t1, h1, l1) = der_header(body)?;
+    // PKCS#12: version 3, then the authSafe ContentInfo. BER (indefinite
+    // lengths) is common in PFX files, so the outer length is not required.
+    if t1 == 0x02 && body.get(..3) == Some(&[0x02, 0x01, 0x03]) && body.get(3) == Some(&0x30) {
+        return Some(ProtectedContent::Pkcs12);
+    }
+    // A DER private key is exactly one SEQUENCE: its length is the file's
+    // (a trailing line break of up to two bytes is allowed).
+    let whole = (hdr + len?) as u64;
+    if whole > file_len || file_len - whole > 2 {
+        return None;
+    }
+    let after = |h: usize, l: Option<usize>| -> Option<u8> { body.get(h + l?).copied() };
+    match (t1, body.get(..3)) {
+        (0x02, Some([0x02, 0x01, 0x00])) => {
+            // RSA/DSA (PKCS#1): more INTEGERs; PKCS#8: the algorithm SEQUENCE.
+            match body.get(3) {
+                Some(0x02) | Some(0x30) => Some(ProtectedContent::PrivateKey),
+                _ => None,
+            }
+        }
+        (0x02, Some([0x02, 0x01, 0x01])) => {
+            // SEC1 EC: the private key OCTET STRING; PKCS#8 v2: the algorithm.
+            match body.get(3) {
+                Some(0x04) | Some(0x30) => Some(ProtectedContent::PrivateKey),
+                _ => None,
+            }
+        }
+        (0x30, _) => {
+            // EncryptedPrivateKeyInfo: { SEQUENCE { OID, params }, OCTET STRING }
+            // and nothing after it.
+            let inner = body.get(h1..)?;
+            if inner.first() != Some(&0x06) || after(h1, l1) != Some(0x04) {
+                return None;
+            }
+            let rest = body.get(h1 + l1?..)?;
+            let (_, h2, l2) = der_header(rest)?;
+            let end = hdr + h1 + l1? + h2 + l2?;
+            (end as u64 == whole).then_some(ProtectedContent::PrivateKey)
+        }
+        _ => None,
+    }
+}
+
+/// What the file at `path` holds that is protected: a private key by its text
+/// (see [`file_holds_private_key`] for the text rules), or a DER private key, a
+/// PKCS#12 container or a registry hive by its structure. `None` for a path
+/// that is not a readable regular file, or one that holds none of these.
+pub fn protected_content(path: &str) -> Option<ProtectedContent> {
+    use std::io::Read;
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut head = Vec::with_capacity(1024);
+    fs::File::open(path)
+        .ok()?
+        .take(1024)
+        .read_to_end(&mut head)
+        .ok()?;
+    if let Some(kind) = binary_protected_kind(&head, meta.len()) {
+        return Some(kind);
+    }
+    text_holds_private_key(path, &meta).then_some(ProtectedContent::PrivateKey)
+}
+
+/// The text rules of [`file_holds_private_key`].
+fn text_holds_private_key(path: &str, meta: &fs::Metadata) -> bool {
+    use std::io::Read;
     let Ok(file) = fs::File::open(path) else {
         return false;
     };
@@ -4289,27 +4515,57 @@ pub fn refuse_decoded_key(builtin: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The refusal of a read of a private key's text, in agent mode: `E_POLICY_DENY`,
-/// as the `*.pem` name block refuses. Redaction hides a key's BEGIN line, but a
-/// key split into lines (`| lines`, `sed -n 2,3p`, `grep`) shows its body, so the
-/// file is not read at all. `IRONSHELL_SECRETS=allow` or the permissive policy
-/// lifts it, as for the clipboard.
+/// The refusal of a read of a private key's text, in agent mode: `E_POLICY_DENY`.
+/// Redaction hides a key's BEGIN line, but a key split into lines (`| lines`,
+/// `sed -n 2,3p`, `grep`) shows its body, so the file is not read at all. A
+/// PKCS#12 container and a registry hive are refused the same way (round 77,
+/// judged by structure; they were refused by name before). The refusal names
+/// the file. `IRONSHELL_SECRETS=allow` or the permissive policy lifts it, as
+/// for the clipboard.
 pub fn refuse_private_key_read(builtin: &str, path: &str) -> Result<()> {
-    if crate::safety::current_mode() != crate::safety::Mode::Agent
-        || crate::safety::secrets_permitted()
-        || std::env::var("IRONSHELL_POLICY")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("permissive"))
-    {
+    if !key_rules_apply() {
         return Ok(());
     }
-    if file_holds_private_key(path) {
+    if let Some(kind) = protected_content(path) {
         return Err(crate::safety::policy_deny(
             builtin,
-            "access denied: the file holds a private key (judged by its content, not its name)",
+            format!("access denied: {} {}", shown_for_refusal(path), kind.phrase()),
             "this is a security policy, not a malformed call; no other spelling of the same path will pass",
         ));
     }
     Ok(())
+}
+
+/// Whether the private-key rules apply now: agent mode, and neither
+/// `IRONSHELL_SECRETS=allow` nor the permissive policy lifts them.
+fn key_rules_apply() -> bool {
+    crate::safety::current_mode() == crate::safety::Mode::Agent && !key_rules_lifted()
+}
+
+/// Whether the operator lifted the private-key rules (`IRONSHELL_SECRETS=allow`,
+/// the permissive policy). `--explain` judges as agent mode would, whatever the
+/// current mode, so it asks only this.
+fn key_rules_lifted() -> bool {
+    crate::safety::secrets_permitted()
+        || std::env::var("IRONSHELL_POLICY")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("permissive"))
+}
+
+/// How a refusal names a file (round 77: it used to name none, so a refusal of
+/// `config_edit(f, k, "certs/good.key")` read as a refusal of `f`): its path
+/// relative to the workspace when it lies inside it, else its last component
+/// as [`sanitize_path_in_error`] shows it. Quoted.
+pub fn shown_for_refusal(path: &str) -> String {
+    let inside = (|| {
+        let root = fs::canonicalize(crate::safety::workspace_root()).ok()?;
+        let canon = fs::canonicalize(path).ok()?;
+        let rel = canon.strip_prefix(&root).ok()?;
+        (!rel.as_os_str().is_empty()).then(|| rel.to_string_lossy().replace('\\', "/"))
+    })();
+    format!(
+        "'{}'",
+        inside.unwrap_or_else(|| sanitize_path_in_error(path))
+    )
 }
 
 /// Builtins that change a file without reading what it holds, and so may act
@@ -4365,32 +4621,174 @@ fn edits_without_content(builtin: &str) -> bool {
 /// search inside it, so the answer of a find and replace (found or not found)
 /// tells nothing about the key. `E_POLICY_DENY`, and nothing is written. Lifted
 /// as the read refusal is (`IRONSHELL_SECRETS=allow`, the permissive policy).
+/// The refusal names the file (round 77).
 pub fn refuse_key_edit(builtin: &str, path: &str) -> Result<()> {
-    if crate::safety::current_mode() != crate::safety::Mode::Agent
-        || crate::safety::secrets_permitted()
-        || std::env::var("IRONSHELL_POLICY")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("permissive"))
+    if !key_rules_apply() {
+        return Ok(());
+    }
+    match key_edit_refusal(builtin, path) {
+        Some(e) => Err(anyhow::Error::new(e)),
+        None => Ok(()),
+    }
+}
+
+/// The structured refusal [`refuse_key_edit`] returns, whatever the mode:
+/// `None` when the file holds nothing protected.
+fn key_edit_refusal(builtin: &str, path: &str) -> Option<crate::safety::SafetyError> {
+    let kind = protected_content(path)?;
+    Some(crate::safety::SafetyError {
+        code: crate::safety::ErrorCode::PolicyDeny,
+        message: format!(
+            "access denied: {} {}; it is not edited, appended to, copied or transformed",
+            shown_for_refusal(path),
+            kind.phrase()
+        ),
+        builtin: builtin.to_string(),
+        hint: "this is a security policy, not a malformed call; remove or replace the file whole if it must change, leave it out of what you copy or archive (tar_create and zip_create take {exclude: [...]}), and no other spelling of the same path will pass".to_string(),
+        approval: None,
+        did_you_mean: Vec::new(),
+        expected: String::new(),
+        got: String::new(),
+        extra: serde_json::Map::new(),
+    })
+}
+
+/// Whether a builtin, judged under `name` by the write guard, writes a file it
+/// does not read (see [`edits_without_content`]), or is the `ish -b` engine,
+/// which judges its own writes: a `>` replaces a file whole, while `>>`,
+/// `tee -a` and `sed -i` are refused by [`key_edit_refusal_for_tool`].
+fn key_edit_exempt(name: &str) -> bool {
+    edits_without_content(name) || name == "posix"
+}
+
+/// The key-edit refusal of the write guard (round 77), for one target the
+/// guard was given: the canonical path a builtin will write, edit in place,
+/// copy from or compress, as the builtin resolved it. The decision used to be
+/// made only on the call's String arguments, at the dispatcher, which skipped
+/// one longer than 4096 bytes: `"./" * 2050 + "keys/k.pem"` resolved to the key
+/// and `file_replace` renamed its marker. Judged here, on the path the write
+/// goes to, no spelling of the argument (its length, `./` runs, case, an 8.3
+/// name, a link, a record field, a path built at run time) changes the answer.
+/// `None` outside agent mode, for a builtin that does not read what it
+/// changes, and for a target that is not a regular file holding a key.
+pub fn key_edit_refusal_at(builtin: &str, target: &str) -> Option<crate::safety::SafetyError> {
+    if !key_rules_apply()
+        || key_edit_exempt(builtin)
+        || target.is_empty()
+        || target.contains(['\n', '\0'])
+        || crate::safety::names_a_remote_share(target)
+    {
+        return None;
+    }
+    let resolved = crate::safety::resolve_path_str(target);
+    if !Path::new(&resolved).is_file() {
+        return None;
+    }
+    key_edit_refusal(builtin, &resolved)
+}
+
+/// [`refuse_key_edit`] for a file a writing builtin reads to derive what it
+/// writes (round 77): the source of a copy, a compression, an import. The
+/// write guard judges what a builtin writes; this judges what it reads from,
+/// on the path it resolved. Agent mode only, and only for an existing regular
+/// file.
+pub fn refuse_key_source(builtin: &str, resolved: &str) -> Result<()> {
+    if !key_rules_apply()
+        || resolved.is_empty()
+        || crate::safety::names_a_remote_share(resolved)
+        || !Path::new(resolved).is_file()
     {
         return Ok(());
     }
-    if file_holds_private_key(path) {
-        return Err(crate::safety::policy_deny(
-            builtin,
-            "access denied: the file holds a private key (judged by its content, not its name); it is not edited, appended to, copied or transformed",
-            "this is a security policy, not a malformed call; remove or replace the file whole if it must change, and no other spelling of the same path will pass",
-        ));
-    }
-    Ok(())
+    refuse_key_edit(builtin, resolved)
 }
 
-/// [`refuse_key_edit`] at the dispatcher, before a writing builtin's body runs
-/// (round 75). Every String among the call's arguments and its piped input
-/// (inside Arrays and Records too, three levels deep, 256 strings at most)
-/// that names an existing regular file is judged, whatever parameter it fills:
-/// a subject (`file_backup(path)`), a declared path, an option, or a builtin
-/// with no signature (`config_edit`, `file_append`). Only builtins that write
-/// or delete (`WriteLocal`, `Destructive`) are judged, and not those that act
-/// on a file without reading it ([`edits_without_content`]).
+/// What `--explain` says the run would answer for a file a call names (round
+/// 77): the refusal's reason when the file exists and holds a private key (or
+/// another protected content) and the call reads its text or changes it from
+/// what it holds, as agent mode judges it whatever the current mode. A
+/// directory is judged for a builtin that reads or copies every file under it
+/// (an archive, a copy): its first protected file, within 10,000 entries.
+/// `None` when the run would not refuse the call for that reason.
+pub fn explain_key_refusal(
+    builtin: &str,
+    effect: crate::safety::Effect,
+    path: &str,
+) -> Option<String> {
+    use crate::safety::Effect;
+    if key_rules_lifted()
+        || path.is_empty()
+        || path.contains(['\n', '\0'])
+        || crate::safety::names_a_remote_share(path)
+    {
+        return None;
+    }
+    let reads =
+        matches!(effect, Effect::ReadLocal) && !reads_no_content(builtin) && reads_text(builtin);
+    let edits =
+        matches!(effect, Effect::WriteLocal | Effect::Destructive) && !key_edit_exempt(builtin);
+    if !reads && !edits {
+        return None;
+    }
+    let resolved = crate::safety::resolve_path_str(path);
+    let p = Path::new(&resolved);
+    let walks = matches!(
+        builtin,
+        "tar_create" | "zip_create" | "zip_add" | "file_copy" | "copy_file" | "cp"
+    );
+    if p.is_dir() && edits && walks {
+        let mut seen = 0usize;
+        let mut stack = vec![p.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                seen += 1;
+                if seen > 10_000 {
+                    return None;
+                }
+                let Ok(ft) = e.file_type() else { continue };
+                let ep = e.path();
+                if ft.is_dir() {
+                    if e.file_name() != ".ironshell" {
+                        stack.push(ep);
+                    }
+                } else if ft.is_file() {
+                    let s = ep.to_string_lossy();
+                    if let Some(kind) = protected_content(&s) {
+                        return Some(format!(
+                            "{} {}, so the run refuses it with E_POLICY_DENY",
+                            shown_for_refusal(&s),
+                            kind.phrase()
+                        ));
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if !p.is_file() {
+        return None;
+    }
+    let kind = protected_content(&resolved)?;
+    Some(format!(
+        "{} {}, so the run refuses it with E_POLICY_DENY",
+        shown_for_refusal(&resolved),
+        kind.phrase()
+    ))
+}
+
+/// [`refuse_key_edit`] at the dispatcher, before a writing builtin's body runs:
+/// an early fast path, not the boundary. The boundary is the write guard
+/// ([`key_edit_refusal_at`]), which judges the path each write resolves to,
+/// and [`refuse_key_source`] for what a writer reads from (round 77).
+///
+/// Only an argument that is a target is judged here: one in a declared path
+/// parameter (`path`, `file`, `src`, `members`, ...), or, for a builtin with no
+/// signature, its first argument, which is its file. A value written into a
+/// file is never judged, so `config_edit(f, "tls.key_file", "certs/good.key")`
+/// edits `f` (round 77, ops M1: it was refused because the value named a key).
+/// Only builtins that write or delete (`WriteLocal`, `Destructive`) are judged,
+/// and not those that act on a file without reading it.
 pub fn refuse_key_edit_dispatch(
     builtin: &str,
     args: &[crate::value::Value],
@@ -4398,7 +4796,7 @@ pub fn refuse_key_edit_dispatch(
 ) -> Result<()> {
     use crate::safety::Effect;
     use crate::value::Value;
-    if crate::safety::current_mode() != crate::safety::Mode::Agent
+    if !key_rules_apply()
         || !matches!(
             crate::safety::effect_of(builtin),
             Effect::WriteLocal | Effect::Destructive
@@ -4407,32 +4805,43 @@ pub fn refuse_key_edit_dispatch(
     {
         return Ok(());
     }
-    fn strings<'a>(v: &'a Value, depth: u8, out: &mut Vec<&'a str>) {
-        if out.len() >= 256 {
-            return;
-        }
-        match v {
-            Value::Str(s) => out.push(s.as_str()),
-            Value::Array(items) if depth < 3 => {
-                for x in items.iter() {
-                    strings(x, depth + 1, out);
+    let mut targets: Vec<&str> = Vec::new();
+    match crate::signature::signature_of(builtin) {
+        Some(sig) => {
+            let offset = usize::from(sig.subject.is_some() && input.is_none());
+            for (i, arg) in args.iter().enumerate() {
+                let Some(slot) = i.checked_sub(offset) else {
+                    continue;
+                };
+                let param = sig
+                    .params
+                    .get(slot)
+                    .or_else(|| sig.params.last().filter(|p| p.variadic));
+                let Some(param) = param else { continue };
+                if !is_path_param(builtin, param.name) {
+                    continue;
+                }
+                match arg {
+                    Value::Str(s) => targets.push(s),
+                    Value::Array(items) => targets.extend(items.iter().filter_map(|x| match x {
+                        Value::Str(s) => Some(s.as_str()),
+                        _ => None,
+                    })),
+                    _ => {}
                 }
             }
-            Value::Record(m) if depth < 3 => {
-                for x in m.values() {
-                    strings(x, depth + 1, out);
-                }
+        }
+        None => {
+            if let Some(Value::Str(s)) = args.first() {
+                targets.push(s);
             }
-            _ => {}
         }
     }
-    let mut found = Vec::new();
-    for v in args.iter().chain(input) {
-        strings(v, 0, &mut found);
-    }
-    for s in found {
+    for s in targets {
+        // No operating system opens a longer path; the write guard judges the
+        // resolved path whatever its spelling.
         if s.is_empty()
-            || s.len() > 4096
+            || s.len() > 64 * 1024
             || s.contains(['\n', '\0'])
             || crate::safety::names_a_remote_share(s)
         {

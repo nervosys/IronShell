@@ -9757,6 +9757,27 @@ fn guard_inner(ctx: GuardCtx) -> Result<(), SafetyError> {
         }
     }
 
+    // 1a. A file that holds a private key is not edited in place, copied,
+    //     compressed or transformed in agent mode (round 75), judged here on
+    //     the path the write resolves to (round 77), so no spelling of the
+    //     argument escapes it. A builtin that replaces, moves or removes a file
+    //     without reading it is not judged. Before RBAC and the approval step:
+    //     no token is issued for a call that is refused.
+    if ctx.fs_paths && matches!(ctx.effect, Effect::WriteLocal | Effect::Destructive) {
+        for t in &ctx.targets {
+            if let Some(e) = crate::security::key_edit_refusal_at(ctx.builtin, t) {
+                let _ = audit(
+                    ctx.builtin,
+                    ctx.effect,
+                    "deny_private_key",
+                    &resource,
+                    json!({ "target": t }),
+                );
+                return Err(e);
+            }
+        }
+    }
+
     // 1b. Egress allowlist. Before RBAC for the same reason as the jail: an
     //     operator-configured boundary is not something a role escapes.
     //     A builtin in `EGRESS_JUDGED_BY_BODY` is exempt: its argument is not a
@@ -11081,6 +11102,10 @@ const NOT_A_SECRET_KEY: &[&str] = &[
     "MAP",
     "DICT",
     "HOT",
+    // A public key is published, not kept secret (round 77: `crypto_cert_info`
+    // showed `public_key.algorithm` as the marker). `public_key_pem` and
+    // `ssh_public_key` follow; `private_key` and `api_key` do not.
+    "PUBLIC",
 ];
 
 /// Whether the last word of `name` (or a `min` or `max` before another word)
@@ -11848,6 +11873,38 @@ pub fn note_redactions_on_stderr() {
     }
 }
 
+/// Whether a `-----BEGIN ... PRIVATE KEY-----` match is only the marker, with
+/// no key body after it (round 77): a runbook or template that shows the line,
+/// with nothing, a placeholder (`<your key here>`, `...`) or prose under it.
+/// The file rule ([`crate::security::pem_body_follows`]) decides, and a run of
+/// 16 or more base64 characters anywhere in the match (a body written with
+/// `\n` escapes, or after a `|`, on one line) still counts as a body, which
+/// errs toward redacting.
+fn pem_marker_without_body(m: &str) -> bool {
+    if !m.starts_with("-----BEGIN ") {
+        return false;
+    }
+    let Some(head_end) = m[11..].find("-----").map(|i| 11 + i + 5) else {
+        return false;
+    };
+    let rest = &m.as_bytes()[head_end..];
+    if crate::security::pem_body_follows(rest, true) != Some(false) {
+        return false;
+    }
+    let mut run = 0usize;
+    for c in rest {
+        if c.is_ascii_alphanumeric() || matches!(*c, b'+' | b'/' | b'=') {
+            run += 1;
+            if run >= 16 {
+                return false;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    true
+}
+
 /// Whether the value after `sshpass -p` is a literal password: not already
 /// redacted and not a variable reference (`"$PASS"`).
 fn sshpass_value_is_secret(value: &str) -> bool {
@@ -12466,10 +12523,17 @@ fn redact_str_counted(s: &str) -> (String, usize) {
         cur = text;
         count += n;
     }
-    let hits = SECRET_TOKEN_RE.find_iter(&cur).count();
-    if hits > 0 {
+    if SECRET_TOKEN_RE.is_match(&cur) {
+        let mut hits = 0usize;
         cur = SECRET_TOKEN_RE
-            .replace_all(&cur, REDACTION_MARKER)
+            .replace_all(&cur, |caps: &regex::Captures| {
+                let m = &caps[0];
+                if pem_marker_without_body(m) {
+                    return m.to_string();
+                }
+                hits += 1;
+                REDACTION_MARKER.to_string()
+            })
             .into_owned();
         count += hits;
     }

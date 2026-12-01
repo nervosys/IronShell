@@ -255,8 +255,12 @@ fn ish_b_tools_refuse_a_key_but_wc_counts_it() {
     assert!(out(&o).contains('4'), "{}{}", out(&o), err(&o));
 }
 
+/// Round 77: a key file is judged by its content, not its name. These names
+/// were refused even when the file held plain text (a certificate chain named
+/// `chain.pem` could not be hashed); the content rule refuses a real key under
+/// any name, and a PKCS#12 container by its structure.
 #[test]
-fn key_file_names_are_blocked_by_name_too() {
+fn key_file_names_are_judged_by_content_not_name() {
     let d = Dirs::new("names");
     for name in [
         "id_rsa",
@@ -270,7 +274,7 @@ fn key_file_names_are_blocked_by_name_too() {
     ] {
         d.write(name, "not a key at all\n");
         let o = d.run(&format!(r#"cat("{name}")"#));
-        assert_eq!(code_of(&o), "E_POLICY_DENY", "{name}: {}", err(&o));
+        assert!(out(&o).contains("not a key at all"), "{name}: {}", err(&o));
     }
 }
 

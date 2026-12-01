@@ -9055,7 +9055,7 @@ fn posix_class(name: &str, c: char) -> Option<bool> {
 
 /// `fnmatch` for `*`, `?` and `[…]` (with `!`/`^` negation, ranges and
 /// `[:class:]` names).
-fn glob_match(pat: &str, s: &str) -> bool {
+pub(crate) fn glob_match(pat: &str, s: &str) -> bool {
     fn go(p: &[char], s: &[char]) -> bool {
         match p.first() {
             None => s.is_empty(),
