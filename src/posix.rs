@@ -2572,6 +2572,9 @@ fn steering_refusal_text(name: &str) -> String {
 enum NeedKind {
     Lines(usize),
     Bytes(usize),
+    /// The reader takes all of it (or is not known): the stage's writes are
+    /// only timed, for the status of the stage before (see `pipe_sigpipe`).
+    Never,
 }
 
 /// A filter's name and words, run on the output of the stage before it to
@@ -2615,6 +2618,16 @@ struct Need {
     /// The reader has what it takes, as far as the stage has written: it
     /// stays so.
     gone: bool,
+    /// When the reader is ready, on the clock of `bash_time`, and how long
+    /// it takes to exit once it has what it takes.
+    ready: f64,
+    exit_after: f64,
+    /// When the stage wrote what the reader takes.
+    satisfied_at: Option<f64>,
+    /// The stage's writes: the bytes it had written by then, and when.
+    points: Vec<(usize, f64)>,
+    /// When the stage was stopped for writing after its reader had gone.
+    died_at: Option<f64>,
 }
 
 impl Need {
@@ -2632,7 +2645,25 @@ impl Need {
             offset: 0,
             gate_at: if slow { 0 } else { PIPE_CAPACITY },
             gone: false,
+            ready: 0.0,
+            exit_after: 0.0,
+            satisfied_at: None,
+            points: Vec::new(),
+            died_at: None,
         }
+    }
+
+    /// Note that the stage had written `bytes` by the time `t`.
+    fn record(&mut self, bytes: usize, t: f64) {
+        if self.points.last().is_none_or(|p| bytes > p.0) {
+            self.points.push((bytes, t));
+        }
+    }
+
+    /// When the reader exits, once the stage has written what it takes.
+    fn exit_time(&self) -> Option<f64> {
+        self.satisfied_at
+            .map(|t| t.max(self.ready) + self.exit_after)
     }
 
     /// Count what `out` (the stage's output so far) gives the reader.
@@ -2773,7 +2804,8 @@ impl Sink {
     }
     /// Whether the reader of the stage that writes here has what it will take:
     /// the stage's next write gets SIGPIPE in bash. A producer that runs
-    /// programs or writes files is stopped at once; any other only after it
+    /// programs or writes files is stopped at its first write after the reader
+    /// has exited (`run_list` asks `Need::exit_time`); any other only after it
     /// wrote more than a pipe holds, as a shorter one ends before the reader.
     fn reader_gone(&mut self) -> bool {
         let Some(mut need) = self.need.take() else {
@@ -2793,11 +2825,18 @@ impl Sink {
                 need.gate_at = total + total / 4 + 4096;
             }
         }
+        if matches!(need.kind, NeedKind::Never) {
+            self.need = Some(need);
+            return false;
+        }
         need.advance(&self.out);
         let done = match need.kind {
             NeedKind::Lines(n) | NeedKind::Bytes(n) => need.seen >= n,
+            NeedKind::Never => false,
         };
-
+        if done && need.satisfied_at.is_none() {
+            need.satisfied_at = Some(need.points.last().map_or_else(bash_time::now, |p| p.1));
+        }
         let gone = done
             && if need.slow {
                 !need.through || need.chain_bytes >= FILTER_BLOCKS
@@ -3749,6 +3788,19 @@ impl Shell {
 
     /// `$(…)`: run the body and take its stdout, less trailing newlines.
     fn substitute(&mut self, body: &str, stdin: &mut Input) -> String {
+        // Bash forks for a command substitution while the later stages of
+        // the pipeline start: they have opened their files when it runs, but
+        // a glob expanded before it in the first stage did not see them.
+        self.fire_deferred();
+        // On the clock of `bash_time` a substitution costs its fork and wait,
+        // whatever it runs.
+        let clock = bash_time::now();
+        let value = self.substitute_inner(body, stdin);
+        bash_time::set(clock + bash_time::SUBST);
+        value
+    }
+
+    fn substitute_inner(&mut self, body: &str, stdin: &mut Input) -> String {
         let list = match parse(body) {
             Ok(l) => l,
             Err(Unsupported { what, .. }) => {
@@ -3967,12 +4019,33 @@ impl Shell {
         for ao in list.iter() {
             // The reader of this stage has what it will take: a command that
             // writes now gets SIGPIPE in bash, after it did its other work.
+            // A stage that runs programs is timed: its write gets SIGPIPE
+            // when it comes after the reader has exited.
             let gone = sink.need.is_some() && sink.reader_gone();
             let before = sink.out.len();
+            let mark = sink.need.as_ref().map_or(0, |nd| nd.points.len());
             let flow = self.run_and_or(ao, stdin, sink);
-            if gone && sink.out.len() > before {
-                sink.out.truncate(before);
-                return Flow::Exit(141);
+            let total = sink.out.len();
+            if let Some(nd) = sink.need.as_mut() {
+                nd.record(nd.offset + total, bash_time::now());
+            }
+            if gone && total > before {
+                let wrote_at = sink
+                    .need
+                    .as_ref()
+                    .and_then(|nd| nd.points.get(mark))
+                    .map_or_else(bash_time::now, |pt| pt.1);
+                let late = sink
+                    .need
+                    .as_ref()
+                    .is_none_or(|nd| !nd.slow || nd.exit_time().is_none_or(|t| wrote_at > t));
+                if late {
+                    sink.out.truncate(before);
+                    if let Some(nd) = sink.need.as_mut() {
+                        nd.died_at = Some(wrote_at);
+                    }
+                    return Flow::Exit(141);
+                }
             }
             match flow {
                 Flow::Next(c) => status = c,
@@ -4207,6 +4280,13 @@ impl Shell {
             let mut out_lens: Vec<usize> = Vec::new();
             let mut out_lines: Vec<usize> = Vec::new();
             let mut lefts: Vec<usize> = Vec::new();
+            // Per stage: when it wrote (on the clock of `bash_time`, from the
+            // pipeline's start), and when it was stopped for writing after
+            // its reader had gone.
+            let mut steps: Vec<Vec<(usize, f64)>> = Vec::new();
+            let mut died_at: Vec<Option<f64>> = Vec::new();
+            let origin = bash_time::now();
+            let mut ends: Vec<f64> = Vec::new();
             let n = p.cmds.len();
             let mut k = 0;
             // Bash starts every stage at once, so the file a later stage
@@ -4219,17 +4299,12 @@ impl Shell {
             // before the later stages open their files, when it is a builtin or
             // a loop: bash's first child expands at once, while its siblings
             // are still being started. A program as first stage starts slower
-            // than they open (`ls | sort > o` lists `o`), and a word with a
-            // command substitution forks one: those open first.
+            // than they open (`ls | sort > o` lists `o`), and so does a
+            // command substitution, which forks: the files are opened at the
+            // first of those (`fire_deferred`), so a glob expanded before it
+            // does not see them (`{ echo *; echo $(pwd); } | cat > o`).
             let outer_deferred = DEFERRED_PRE.with(|d| d.borrow_mut().take());
-            let defer = !cmd_substitutes(&p.cmds[0]);
-            if defer {
-                DEFERRED_PRE.with(|d| *d.borrow_mut() = Some(p.cmds[1..].to_vec()));
-            } else {
-                for later in &p.cmds[1..] {
-                    self.preopen_stage(later);
-                }
-            }
+            DEFERRED_PRE.with(|d| *d.borrow_mut() = Some(p.cmds[1..].to_vec()));
             while k < n {
                 let cmd = &p.cmds[k];
                 let mut local_in = match data.take() {
@@ -4238,8 +4313,13 @@ impl Shell {
                 };
                 let input: &mut Input = if k == 0 { &mut *stdin } else { &mut local_in };
                 let mut stage = Sink::new(sink.err_mode);
+                // Each stage starts after its fork, on the clock that times its
+                // writes for the status of a stage that its reader stopped.
+                bash_time::set(origin + k as f64 * bash_time::FORK + bash_time::SUBSHELL);
                 if k + 1 < n {
-                    stage.need = consumer_need(&p.cmds, k);
+                    stage.need = Some(consumer_need(&p.cmds, k, origin).unwrap_or_else(|| {
+                        Need::new(NeedKind::Never, Vec::new(), false, false, false)
+                    }));
                 }
                 // Each stage of a pipeline is a subshell in bash: `exit` and
                 // `break` end the stage, not the script, and a variable it
@@ -4289,6 +4369,12 @@ impl Shell {
                 out_lens.push(stage.out.len());
                 out_lines.push(stage.out.iter().filter(|&&b| b == b'\n').count());
                 lefts.push(if k == 0 { 0 } else { local_in.unconsumed() });
+                ends.push(bash_time::now());
+                let need = stage.need.take();
+                steps.push(need.as_ref().map_or_else(Vec::new, |nd| {
+                    nd.points.iter().map(|&(b, t)| (b, t - origin)).collect()
+                }));
+                died_at.push(need.and_then(|nd| nd.died_at).map(|t| t - origin));
                 if stage.err_mode == ErrMode::Capture {
                     sink.err.extend_from_slice(&stage.err);
                 }
@@ -4300,6 +4386,9 @@ impl Shell {
                     out_lens.clear();
                     out_lines.clear();
                     lefts.clear();
+                    steps.clear();
+                    died_at.clear();
+                    ends.clear();
                     data = None;
                     k = 0;
                     continue;
@@ -4329,8 +4418,18 @@ impl Shell {
             // A writer a reader stopped on dies of SIGPIPE: 141 (see
             // `pipe_sigpipe`).
             if statuses.len() == n {
-                pipe_sigpipe(&p.cmds, &mut statuses, &out_lens, &out_lines, &lefts);
+                pipe_sigpipe(
+                    &p.cmds,
+                    &mut statuses,
+                    &out_lens,
+                    &out_lines,
+                    &lefts,
+                    &steps,
+                    &died_at,
+                );
             }
+            // The pipeline ends when its last stage does.
+            bash_time::set(ends.iter().copied().fold(origin, f64::max));
             // Under `pipefail` the status is the last failing stage's, or 0.
             let mut status = 0;
             for c in &statuses {
@@ -4495,6 +4594,13 @@ impl Shell {
         };
         if redirs.is_empty() {
             return self.run_cmd_inner(cmd, stdin, sink);
+        }
+        for r in redirs {
+            if let Redir::Out { target, .. } | Redir::Both(target) = r {
+                if !lit_text(target).is_some_and(|t| t.starts_with("/dev/")) {
+                    bash_time::tick(bash_time::FILE);
+                }
+            }
         }
         // Resolve redirections into a local input and sink, left to right as
         // the shell applies them: each descriptor points at a destination, and
@@ -4821,7 +4927,37 @@ impl Shell {
 
     fn run_cmd_inner(&mut self, cmd: &Cmd, stdin: &mut Input, sink: &mut Sink) -> Flow {
         match cmd {
-            Cmd::Simple { assigns, words, .. } => self.run_simple(assigns, words, stdin, sink),
+            Cmd::Simple { assigns, words, .. } => {
+                // Bash runs its own commands at once; any other is a program,
+                // which it forks and waits for (see `bash_time`).
+                let name = words.first().and_then(lit_text);
+                let program = !words.is_empty() && !name.as_deref().is_some_and(bash_builtin);
+                let light = words.is_empty()
+                    || matches!(name.as_deref(), Some("[" | "test" | "true" | "false" | ":"));
+                bash_time::tick(if program {
+                    bash_time::PROGRAM_START
+                } else if light {
+                    bash_time::LIGHT
+                } else {
+                    bash_time::BUILTIN
+                });
+                let before = sink.out.len();
+                let flow = self.run_simple(assigns, words, stdin, sink);
+                let total = sink.out.len();
+                if program {
+                    let args: Vec<String> = words.iter().skip(1).filter_map(lit_text).collect();
+                    if let Some(v) = name.as_deref().and_then(|nm| bash_time::rate(nm, &args)) {
+                        bash_time::tick(total.saturating_sub(before) as f64 / v);
+                    }
+                }
+                if let Some(nd) = sink.need.as_mut() {
+                    nd.record(nd.offset + total, bash_time::now());
+                }
+                if program {
+                    bash_time::tick(bash_time::PROGRAM_END);
+                }
+                flow
+            }
             Cmd::If {
                 branches,
                 otherwise,
@@ -4846,6 +4982,7 @@ impl Shell {
             Cmd::For {
                 var, items, body, ..
             } => {
+                bash_time::tick(bash_time::WORD * items.len() as f64);
                 let mut values = Vec::new();
                 for w in items {
                     values.extend(self.expand(w, stdin));
@@ -6352,29 +6489,59 @@ impl Shell {
                 })
             });
             let mut stdout = Vec::new();
-            let mut cut = false;
+            let mut killed = false;
             if let Some(mut pipe) = child.stdout.take() {
-                let mut chunk = [0u8; 8192];
-                let mut seen = 0usize;
-                while let Ok(n) = pipe.read(&mut chunk) {
-                    if n == 0 {
-                        break;
+                let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+                std::thread::spawn(move || {
+                    let mut chunk = [0u8; 8192];
+                    while let Ok(n) = pipe.read(&mut chunk) {
+                        if n == 0 || tx.send(chunk[..n].to_vec()).is_err() {
+                            break;
+                        }
                     }
-                    stdout.extend_from_slice(&chunk[..n]);
+                });
+                let mut seen = 0usize;
+                let mut cut_at = None;
+                while let Ok(chunk) = rx.recv() {
+                    stdout.extend_from_slice(&chunk);
                     seen += if lines {
-                        chunk[..n].iter().filter(|b| **b == b'\n').count()
+                        chunk.iter().filter(|b| **b == b'\n').count()
                     } else {
-                        n
+                        chunk.len()
                     };
                     if seen >= want {
-                        cut = true;
+                        cut_at = Some(stdout.len());
                         break;
                     }
                 }
-            }
-            let mut killed = false;
-            if cut && matches!(child.try_wait(), Ok(None)) {
-                killed = child.kill().is_ok();
+                // The reader has what it wants. In bash a program that has no
+                // more than a pipe holds left to write finishes (its status
+                // is then decided by `pipe_sigpipe`); one with more, or one
+                // still writing a moment later, dies of SIGPIPE.
+                if let Some(at) = cut_at {
+                    let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                    loop {
+                        let left = until.saturating_duration_since(std::time::Instant::now());
+                        match rx.recv_timeout(left.min(std::time::Duration::from_millis(100))) {
+                            Ok(chunk) => {
+                                stdout.extend_from_slice(&chunk);
+                                if stdout.len() - at > PIPE_CAPACITY + bash_time::BLOCK
+                                    || left.is_zero()
+                                {
+                                    killed = child.kill().is_ok();
+                                    break;
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                if matches!(child.try_wait(), Ok(None)) {
+                                    killed = child.kill().is_ok();
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             let status = match child.wait() {
                 Ok(s) => s,
@@ -6863,135 +7030,367 @@ fn endless_refusal(sink: &mut Sink) {
     ));
 }
 
-/// Whether a command, or anything inside it, substitutes a command (`$(...)`):
-/// bash forks for it while the later stages of the pipeline start.
-fn cmd_substitutes(cmd: &Cmd) -> bool {
-    let word = |w: &Word| w.iter().any(|p| matches!(p, Part::Cmd(..)));
-    match cmd {
-        Cmd::Simple {
-            assigns,
-            words,
-            redirs,
-        } => {
-            assigns.iter().any(|(_, w)| word(w))
-                || words.iter().any(word)
-                || redirs.iter().any(|r| match r {
-                    Redir::Out { target, .. } | Redir::Both(target) => word(target),
-                    Redir::In(w) | Redir::Str(w) => word(w),
-                    Redir::Dup { .. } => false,
-                })
+/// A model of the timing of bash's pipelines, which decides under `pipefail`
+/// whether a stage whose reader stopped early dies of SIGPIPE (status 141).
+/// Bash decides that by a race: the writer dies when it writes after its
+/// reader has exited, or when it has more left to write than the pipe holds
+/// beyond what the reader read. The constants were measured on Linux (bash
+/// 5.2, GNU coreutils 9.7) as the majority of 30 runs at each of about 4,000
+/// points: producers (in-process tools, `seq`, shell loops written several
+/// ways, groups, programs) x readers (`head -n`, `head -c`, `sed Nq`,
+/// `grep -m`, `grep -q`, `{ read; }`, `while read; break`) x output sizes
+/// from 1 KiB to 1 MiB. Times are in microseconds; the clock runs while the
+/// shell runs a stage, by the cost of each command bash would run.
+mod bash_time {
+    /// Stage k of a pipeline is forked k times this long after the first.
+    pub const FORK: f64 = 85.0;
+    /// A program starts its work this long after its fork.
+    pub const EXEC: f64 = 720.0;
+    /// `grep` starts later: it compiles its pattern and loads its locale.
+    pub const EXEC_GREP: f64 = 840.0;
+    /// A compound or builtin stage (a subshell) starts this long after its fork.
+    pub const SUBSHELL: f64 = 130.0;
+    /// One builtin command that writes or reads (`echo`, `printf`, `read`).
+    pub const BUILTIN: f64 = 1.7;
+    /// One test (`[`, `test`), `true`, `false`, `:` or plain assignment.
+    pub const LIGHT: f64 = 0.75;
+    /// One word of a `for` list, all expanded before the first pass.
+    pub const WORD: f64 = 2.0;
+    /// A command substitution: the fork, its command, and the wait for it.
+    pub const SUBST: f64 = 840.0;
+    /// A program a compound stage runs: from its fork until it writes,
+    pub const PROGRAM_START: f64 = 720.0;
+    /// and from its last write until the next command starts.
+    pub const PROGRAM_END: f64 = 150.0;
+    /// A redirection to a file: the open and the close.
+    pub const FILE: f64 = 15.0;
+    /// The block in which a tool that writes as it goes writes.
+    pub const BLOCK: usize = 4096;
+    /// How long `sort` takes per line it sorts before it writes.
+    pub const SORT_LINE: f64 = 0.025;
+
+    thread_local! {
+        static CLOCK: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    }
+
+    pub fn now() -> f64 {
+        CLOCK.with(|c| c.get())
+    }
+
+    pub fn set(t: f64) {
+        CLOCK.with(|c| c.set(t));
+    }
+
+    pub fn tick(us: f64) {
+        CLOCK.with(|c| c.set(c.get() + us));
+    }
+
+    /// How fast a tool writes, in bytes per microsecond, when it writes in
+    /// blocks as it goes; `None` for one that writes all its output at once
+    /// (`cat`, `cut`, `tr`, `head`, `tail`, `echo`, and any program that is
+    /// not one of the subset's tools, whose speed is not known).
+    pub fn rate(name: &str, args: &[String]) -> Option<f64> {
+        match name {
+            "seq" => Some(600.0),
+            "sort" | "uniq" => Some(255.0),
+            "sed" => Some(60.0),
+            "grep" => Some(130.0),
+            "printf" => Some(12.0),
+            // Programs outside the subset, as GNU's write on Linux.
+            "awk" | "gawk" | "mawk" => Some(60.0),
+            "nl" => Some(170.0),
+            "fold" => Some(255.0),
+            "base64" => Some(420.0),
+            "cat" if args.iter().any(|a| a.starts_with('-') && a.contains('n')) => Some(600.0),
+            _ => None,
         }
-        Cmd::If {
-            branches,
-            otherwise,
-            ..
-        } => {
-            branches
+    }
+
+    /// When a stopping reader is ready after its fork, how long it takes to
+    /// exit once it has what it takes, and how much it reads at once.
+    pub struct Reader {
+        pub ready: f64,
+        pub exit: f64,
+        pub takes: usize,
+    }
+
+    pub const HEAD: Reader = Reader {
+        ready: EXEC,
+        exit: 28.0,
+        takes: 0,
+    };
+    pub const SED: Reader = Reader {
+        ready: EXEC,
+        exit: 420.0,
+        takes: 4096,
+    };
+    pub const GREP: Reader = Reader {
+        ready: EXEC_GREP,
+        exit: 260.0,
+        takes: 65536,
+    };
+    /// `{ read a; }` and `while read l; do ...; break; done`.
+    pub const READ: Reader = Reader {
+        ready: SUBSHELL,
+        exit: 255.0,
+        takes: 0,
+    };
+}
+
+/// When each byte of a stage's output is written, on the clock of
+/// `bash_time` (from the start of the pipeline).
+#[derive(Clone)]
+struct Timeline {
+    /// When a tool starts to write, and how fast (`None`: all at once).
+    start: f64,
+    rate: Option<f64>,
+    total: usize,
+    /// The writes of a compound stage, as it ran: bytes written by then,
+    /// and when.
+    steps: Vec<(usize, f64)>,
+    /// The stage before, when this one passes on what it reads (scaled from
+    /// its own output to its input) or reads all of it first (`sort`).
+    input: Option<(Box<Timeline>, f64, bool)>,
+}
+
+impl Timeline {
+    /// When the first `x` bytes have been written.
+    fn at(&self, x: usize) -> f64 {
+        let own = if !self.steps.is_empty() {
+            self.steps
                 .iter()
-                .any(|(c, b)| list_substitutes(c) || list_substitutes(b))
-                || otherwise.as_ref().is_some_and(list_substitutes)
-        }
-        Cmd::For { items, body, .. } => items.iter().any(word) || list_substitutes(body),
-        Cmd::While { cond, body, .. } => list_substitutes(cond) || list_substitutes(body),
-        Cmd::Group { body, .. } => list_substitutes(body),
-    }
-}
-
-fn list_substitutes(list: &List) -> bool {
-    list.iter().any(|ao| {
-        std::iter::once(&ao.first)
-            .chain(ao.rest.iter().map(|(_, p)| p))
-            .any(|p| p.cmds.iter().any(cmd_substitutes))
-    })
-}
-
-/// How a stage writes, for the size at which a reader that stopped makes it
-/// die of SIGPIPE (see `pipe_sigpipe`).
-enum Writer {
-    /// One large write at a time (`cat`): it blocks on the pipe, so the
-    /// reader's first read (`chunk`) adds to what a pipe holds.
-    Block,
-    /// Output in blocks of 4096 or so, bytes: the stage still has blocks to
-    /// write when `head` has exited, from this size on.
-    Blocks(usize),
-    /// A command per line (a loop, a group): lines.
-    Lines(usize),
-}
-
-/// The kind of writer a stage is, or `None` for a program (the system gives
-/// its own status).
-fn writer_of(cmd: &Cmd) -> Option<Writer> {
-    match cmd {
-        Cmd::For { .. } => Some(Writer::Lines(20)),
-        Cmd::While { .. } | Cmd::If { .. } | Cmd::Group { .. } => Some(Writer::Lines(300)),
-        Cmd::Simple { .. } => {
-            let name = simple_words(cmd)?.first()?.clone()?;
-            match name.as_str() {
-                "cat" | "echo" | "printf" => Some(Writer::Block),
-                "seq" => Some(Writer::Blocks(48 * 1024)),
-                "sort" => Some(Writer::Blocks(10 * 1024)),
-                "yes" | "timeout" => None,
-                n if is_external_name(n) => None,
-                _ => Some(Writer::Blocks(36 * 1024)),
+                .find(|p| p.0 >= x)
+                .or(self.steps.last())
+                .map_or(self.start, |p| p.1)
+        } else {
+            match self.rate {
+                None => self.start,
+                Some(v) => {
+                    let n = x
+                        .div_ceil(bash_time::BLOCK)
+                        .saturating_mul(bash_time::BLOCK)
+                        .min(self.total);
+                    self.start + n as f64 / v
+                }
             }
+        };
+        // A tool that passes its input on writes a block once the input
+        // for all of it has come: a short output is one write at the end.
+        let block_end = x
+            .div_ceil(bash_time::BLOCK)
+            .saturating_mul(bash_time::BLOCK)
+            .min(self.total);
+        match &self.input {
+            None => own,
+            Some((before, _, true)) => own.max(before.last()),
+            Some((_, _, false)) if block_end >= self.total => own.max(self.input_last()),
+            Some((before, scale, false)) => own.max(before.at((block_end as f64 * scale) as usize)),
         }
     }
-}
 
-/// How much of its first read a stopping reader takes before it can exit:
-/// `read` and `head -c` take what they need byte by byte, `sed` and `head`
-/// read a block, `grep` a larger one.
-fn reader_chunk(cmd: &Cmd) -> usize {
-    match cmd {
-        Cmd::Group { .. } | Cmd::While { .. } => 0,
-        Cmd::Simple { .. } => match head_limit(cmd) {
-            Some((false, _)) => 0,
-            Some((true, _)) => 8192,
-            None => match simple_words(cmd).and_then(|w| w.first().cloned().flatten()) {
-                Some(n) if n == "sed" => 4096,
-                Some(n) if n == "grep" => 65536,
-                _ => 8192,
-            },
-        },
-        _ => 8192,
+    /// When the stage before has written all its output.
+    fn input_last(&self) -> f64 {
+        self.input
+            .as_ref()
+            .map_or(self.start, |(before, _, _)| before.last())
+    }
+
+    /// When the last byte has been written.
+    fn last(&self) -> f64 {
+        self.at(self.total)
+    }
+
+    /// When the stage writes next after `t`: there it gets SIGPIPE.
+    fn next_write_after(&self, t: f64) -> f64 {
+        if !self.steps.is_empty() {
+            return self.steps.iter().map(|p| p.1).find(|&w| w > t).unwrap_or(t);
+        }
+        let mut x = bash_time::BLOCK;
+        while x < self.total {
+            let w = self.at(x);
+            if w > t {
+                return w;
+            }
+            x += bash_time::BLOCK;
+        }
+        self.last().max(t)
     }
 }
 
-/// Under `pipefail` a stage that wrote after its
-/// reader had gone has status 141 (SIGPIPE). Bash decides it by a race
-/// (does the writer finish before the reader exits?); here it is decided by
-/// size, as the majority of 30 runs per case gave it: a writer whose reader
-/// left more than a limit unread dies. The limit is, in bytes unread, 64 KiB
-/// plus the reader's first read for `cat`, 48 KiB for `seq`, 10 KiB for
-/// `sort`, 36 KiB for any other in-process tool; in lines unread, 300 for a
-/// `while`, group or `if`, 20 for a `for`. A filter whose reader died
-/// (`tr` in `seq | tr | head -1`) had its whole output unread.
+/// The timeline of stage `k` of a pipeline: a compound stage's recorded
+/// writes, or a tool's start and speed, behind the stage before when it
+/// passes that one's output on.
+fn stage_timeline(
+    cmd: &Cmd,
+    k: usize,
+    total: usize,
+    lines: usize,
+    steps: &[(usize, f64)],
+    before: Option<(Timeline, usize)>,
+) -> Timeline {
+    let fork = k as f64 * bash_time::FORK;
+    let mut tl = Timeline {
+        start: fork + bash_time::SUBSHELL,
+        rate: None,
+        total,
+        steps: steps.to_vec(),
+        input: None,
+    };
+    let Cmd::Simple { .. } = cmd else {
+        return tl;
+    };
+    let words: Vec<String> = simple_words(cmd)
+        .unwrap_or_default()
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
+    let name = words.first().map(String::as_str).unwrap_or("");
+    tl.steps.clear();
+    tl.rate = bash_time::rate(name, &words[1.min(words.len())..]);
+    if name.is_empty() || bash_builtin(name) {
+        tl.start += bash_time::BUILTIN;
+        if name != "printf" {
+            tl.rate = None;
+        }
+        return tl;
+    }
+    tl.start = fork + bash_time::EXEC;
+    if name == "sort" {
+        tl.start += lines as f64 * bash_time::SORT_LINE;
+    }
+    if let Some((prev, prev_total)) = before {
+        let passes_on = is_plain_cat(cmd) || filter_stage(cmd).is_some() || is_streaming_stage(cmd);
+        if name == "sort" || passes_on {
+            let scale = prev_total as f64 / total.max(1) as f64;
+            tl.input = Some((Box::new(prev), scale, name == "sort"));
+        }
+    }
+    tl
+}
+
+/// When stage `k`, a stopping reader, is ready, how long it takes to exit,
+/// and how much it reads at once: `head`, `sed Nq`, `grep -m`/`-q`, a group
+/// of `read`s or a `while read ... break`. `None` for any other stage.
+fn reader_timing(cmd: &Cmd, k: usize) -> Option<bash_time::Reader> {
+    if head_limit(cmd).is_none() {
+        reader_kind(cmd)?;
+    }
+    Some(reader_timing_of(cmd, k))
+}
+
+/// The timing of stage `k` as a reader that stopped early, whatever its
+/// form (`sed -n '1p;1q'`, a `while read` loop that breaks): `sed` and
+/// `grep` as themselves, a compound stage as a `read` loop, any other as
+/// `head`.
+fn reader_timing_of(cmd: &Cmd, k: usize) -> bash_time::Reader {
+    let r = if head_limit(cmd).is_some() {
+        bash_time::HEAD
+    } else {
+        match cmd {
+            Cmd::Simple { .. } => {
+                let words = simple_words(cmd).unwrap_or_default();
+                match words.first().and_then(|w| w.as_deref()) {
+                    Some("sed") => bash_time::SED,
+                    Some("grep") => bash_time::GREP,
+                    _ => bash_time::HEAD,
+                }
+            }
+            _ => bash_time::READ,
+        }
+    };
+    bash_time::Reader {
+        ready: r.ready + k as f64 * bash_time::FORK,
+        ..r
+    }
+}
+
+/// Under `pipefail` a stage that wrote after its reader had gone has status
+/// 141 (SIGPIPE). Bash decides it by a race, which `bash_time` models: a
+/// stage dies when its reader stopped early (left some of its output unread)
+/// and either more than a pipe holds was left beyond what the reader read at
+/// once, or the stage wrote after the reader exited. A stage whose own
+/// reader died (`tr` in `seq | tr | head -1`) is that reader for the stage
+/// before it, from the time it died. A stage that is already 141 (stopped
+/// early, or killed) keeps it.
 fn pipe_sigpipe(
     cmds: &[Cmd],
     statuses: &mut [i32],
     out_lens: &[usize],
     out_lines: &[usize],
     lefts: &[usize],
+    steps: &[Vec<(usize, f64)>],
+    died_at: &[Option<f64>],
 ) {
-    for j in (0..cmds.len() - 1).rev() {
-        if statuses[j] != 0 || out_lens[j] == 0 {
-            continue;
-        }
-        let mut unread = lefts[j + 1];
-        if unread == 0 && statuses[j + 1] == 141 && is_streaming_stage(&cmds[j + 1]) {
-            unread = out_lens[j];
-        }
-        if unread == 0 {
-            continue;
-        }
-        let dies = match writer_of(&cmds[j]) {
-            None => false,
-            Some(Writer::Block) => unread > 64 * 1024 + reader_chunk(&cmds[j + 1]),
-            Some(Writer::Blocks(limit)) => unread > limit,
-            Some(Writer::Lines(limit)) => out_lines[j] * unread / out_lens[j] > limit,
+    let n = cmds.len();
+    let mut lines: Vec<Timeline> = Vec::with_capacity(n);
+    for k in 0..n {
+        let before = k
+            .checked_sub(1)
+            .and_then(|b| lines.get(b))
+            .map(|tl| (tl.clone(), out_lens[k - 1]));
+        lines.push(stage_timeline(
+            &cmds[k],
+            k,
+            out_lens[k],
+            out_lines[k],
+            &steps[k],
+            before,
+        ));
+    }
+    let mut death: Vec<Option<f64>> = died_at.to_vec();
+    for j in (0..n - 1).rev() {
+        let unread = lefts[j + 1];
+        let total = out_lens[j];
+        // Whether the stage dies, and when.
+        // A stage that left some of this one's output unread stopped
+        // early, whether or not its form is one the stop knows.
+        let reader = reader_timing(&cmds[j + 1], j + 1).or_else(|| {
+            (unread > 0 && statuses[j + 1] != 141).then(|| reader_timing_of(&cmds[j + 1], j + 1))
+        });
+        let verdict = if let Some(r) = reader {
+            if unread == 0 {
+                None
+            } else {
+                let taken = total.saturating_sub(unread);
+                let exit = r.ready.max(lines[j].at(taken)) + r.exit;
+                if unread.saturating_sub(r.takes) > PIPE_CAPACITY {
+                    Some(exit)
+                } else if lines[j].last() > exit {
+                    Some(lines[j].next_write_after(exit))
+                } else {
+                    None
+                }
+            }
+        } else if statuses[j + 1] == 141 {
+            // The stage that reads this one died. What it had read by then:
+            // what it left unread is known for a stage that reads as it
+            // goes; a filter ran on all of it here, but in bash it took about
+            // what its own reader took and a pipe and a block more.
+            let taken = if unread == 0 && j + 2 < n {
+                let through =
+                    out_lens[j + 1].saturating_sub(lefts[j + 2]) + PIPE_CAPACITY + bash_time::BLOCK;
+                let scale = total as f64 / out_lens[j + 1].max(1) as f64;
+                ((through as f64 * scale) as usize).min(total)
+            } else {
+                total.saturating_sub(unread)
+            };
+            if total.saturating_sub(taken) > PIPE_CAPACITY {
+                Some(death[j + 1].unwrap_or(0.0))
+            } else {
+                death[j + 1]
+                    .filter(|&d| lines[j].last() > d)
+                    .map(|d| lines[j].next_write_after(d))
+            }
+        } else {
+            None
         };
-        if dies {
-            statuses[j] = 141;
+        if statuses[j] == 0 && total > 0 {
+            if let Some(d) = verdict {
+                statuses[j] = 141;
+                death[j] = Some(d);
+            }
+        } else if statuses[j] == 141 && death[j].is_none() {
+            death[j] = verdict;
         }
     }
 }
@@ -7003,7 +7402,7 @@ fn pipe_sigpipe(
 /// filters `tr`, `cut`, `sed s///`, `grep` and `uniq` before it pass the
 /// output on, and are run on what the stage has written to see what the
 /// reader would get (`Need::advance`).
-fn consumer_need(cmds: &[Cmd], k: usize) -> Option<Need> {
+fn consumer_need(cmds: &[Cmd], k: usize, origin: f64) -> Option<Need> {
     let mut chain: Vec<Filter> = Vec::new();
     let mut stateful = false;
     let mut j = k + 1;
@@ -7021,13 +7420,12 @@ fn consumer_need(cmds: &[Cmd], k: usize) -> Option<Need> {
     let (kind, last) = reader_kind(&cmds[j])?;
     let through = !chain.is_empty();
     chain.extend(last);
-    Some(Need::new(
-        kind,
-        chain,
-        stateful,
-        cmd_forks(&cmds[k]),
-        through,
-    ))
+    let mut need = Need::new(kind, chain, stateful, cmd_forks(&cmds[k]), through);
+    if let Some(r) = reader_timing(&cmds[j], j) {
+        need.ready = origin + r.ready;
+        need.exit_after = r.exit;
+    }
+    Some(need)
 }
 
 /// A redirection that gives the command its own standard input.
