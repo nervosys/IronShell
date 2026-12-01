@@ -181,6 +181,19 @@ pub struct Signature {
 }
 
 impl Signature {
+    /// The parameter an argument at `index` binds to. A variadic parameter takes
+    /// every argument from its own position on, also when an options Record
+    /// follows it (`tar_create(archive, members..., options?)`): that Record is
+    /// not a String, so a path check never reads it as a member.
+    pub fn param_at(&self, index: usize) -> Option<&Param> {
+        if let Some(v) = self.params.iter().position(|p| p.variadic) {
+            if index >= v {
+                return self.params.get(v);
+            }
+        }
+        self.params.get(index)
+    }
+
     /// The signature as an agent reads it: `round(digits: Int) -> Number`.
     pub fn render(&self) -> String {
         let params = self

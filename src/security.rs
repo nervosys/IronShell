@@ -828,13 +828,9 @@ pub fn judged_path_literals(
                             let Some(i) = n.checked_sub(offset) else {
                                 return false;
                             };
-                            // A variadic last parameter covers every argument
-                            // after it, as the run's own check does.
-                            match sig
-                                .params
-                                .get(i)
-                                .or_else(|| sig.params.last().filter(|p| p.variadic))
-                            {
+                            // A variadic parameter covers every argument from
+                            // its position on, as the run's own check does.
+                            match sig.param_at(i) {
                                 Some(p) => p.name,
                                 None => return false,
                             }
@@ -4813,11 +4809,9 @@ pub fn refuse_key_edit_dispatch(
                 let Some(slot) = i.checked_sub(offset) else {
                     continue;
                 };
-                let param = sig
-                    .params
-                    .get(slot)
-                    .or_else(|| sig.params.last().filter(|p| p.variadic));
-                let Some(param) = param else { continue };
+                let Some(param) = sig.param_at(slot) else {
+                    continue;
+                };
                 if !is_path_param(builtin, param.name) {
                     continue;
                 }

@@ -817,11 +817,7 @@ fn name_refusal(
     }
     for (i, literal) in positional?.iter().enumerate() {
         let Some(s) = literal else { continue };
-        let param = sig
-            .params
-            .get(i)
-            .or_else(|| sig.params.last().filter(|p| p.variadic));
-        let Some(param) = param else { break };
+        let Some(param) = sig.param_at(i) else { break };
         if !crate::security::names_a_path_param(param.name)
             || s.is_empty()
             || s.len() > 4096

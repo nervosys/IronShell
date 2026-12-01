@@ -9932,9 +9932,21 @@ fn line_read(builtin: &str, path: &str) -> Result<String> {
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut raw)
         .map_err(|e| crate::safety::fs_error(builtin, &path, &e))?;
-    // Bytes that are not UTF-8 are named for what they are (gzip data, UTF-16),
-    // as `cat` names them, not as a stream error.
-    let content = decode_text(builtin, std::path::Path::new(&path), raw)?;
+    // gzip data and UTF-16 text are named for what they are, as `cat` names
+    // them (E_BAD_VALUE); any other bytes that are not UTF-8 stay the E_IO read
+    // error these builtins have always given.
+    let named = raw.starts_with(&[0x1f, 0x8b])
+        || raw.starts_with(&[0xff, 0xfe])
+        || raw.starts_with(&[0xfe, 0xff])
+        || utf16_without_bom(&raw).is_some();
+    let content = if named {
+        decode_text(builtin, std::path::Path::new(&path), raw)?
+    } else {
+        String::from_utf8(raw).map_err(|e| {
+            let e = std::io::Error::new(std::io::ErrorKind::InvalidData, e.utf8_error());
+            crate::safety::fs_error(builtin, &path, &e)
+        })?
+    };
     if content.len() as u64 > MAX_BYTES {
         return Err(crate::safety::budget_exceeded(
             builtin,
