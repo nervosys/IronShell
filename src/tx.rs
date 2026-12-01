@@ -366,6 +366,25 @@ fn process_start(pid: u32) -> Option<u64> {
     sys.process(spid).map(|p| p.start_time())
 }
 
+/// Open a file of a transaction's record for writing (appending when `append`),
+/// created 0600 on Unix: like the backups, the record names the files the
+/// transaction touched and their modes, and is private to the user.
+fn open_private(path: &Path, append: bool) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true);
+    if append {
+        o.append(true);
+    } else {
+        o.write(true).truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
+}
+
 fn write_owner(dir: &Path) {
     let pid = std::process::id();
     let owner = serde_json::json!({
@@ -376,7 +395,10 @@ fn write_owner(dir: &Path) {
             .map(|d| d.as_secs())
             .unwrap_or(0),
     });
-    let _ = std::fs::write(dir.join(OWNER_FILE), owner.to_string());
+    if let Ok(mut f) = open_private(&dir.join(OWNER_FILE), false) {
+        use std::io::Write as _;
+        let _ = f.write_all(owner.to_string().as_bytes());
+    }
 }
 
 fn system_time_nanos(t: Option<std::time::SystemTime>) -> serde_json::Value {
@@ -422,11 +444,7 @@ fn persist_undo(dir: &Path, u: &Undo) {
         }
         line["meta"] = meta;
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(UNDO_FILE))
-    {
+    if let Ok(mut f) = open_private(&dir.join(UNDO_FILE), true) {
         let _ = writeln!(f, "{line}");
     }
 }
