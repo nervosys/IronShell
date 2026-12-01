@@ -331,6 +331,7 @@ digest	Pure
 direnv	ReadLocal
 direnv_allow	Exec
 direnv_status	ReadLocal
+distinct	Pure
 docker_build	Exec
 docker_compose_down	Destructive
 docker_compose_ps	Exec
@@ -648,6 +649,7 @@ job_status	ReadLocal
 job_submit	Pure
 jobs	ReadLocal
 join	Pure
+join_rows	Pure
 journal	ReadLocal
 journal_clear	WriteLocal
 journalctl	ReadLocal
@@ -742,6 +744,7 @@ marketplace_search	Network
 marketplace_uninstall	Destructive
 marketplace_update	Network
 max	Pure
+max_by	Pure
 mcp-cache-clear	WriteLocal
 mcp-cache-status	ReadLocal
 mcp-detect	Network
@@ -769,11 +772,13 @@ measure-object	Pure
 median	Pure
 merge	Pure
 min	Pure
+min_by	Pure
 mise	ReadLocal
 mise_list	ReadLocal
 mise_use	Exec
 mkdir	WriteLocal
 mkdirp	WriteLocal
+mode	Pure
 monitor_alert_create	WriteLocal
 monitor_alert_history	ReadLocal
 monitor_alert_list	ReadLocal
