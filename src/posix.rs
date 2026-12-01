@@ -6178,8 +6178,13 @@ impl Shell {
         let child_env: Vec<(String, String)> = deduped.into_iter().collect();
         let removed = self.removed_env(&child_env);
         let redirs = EXEC_REDIRS.with(|r| r.borrow().clone());
+        // A refusal here comes before the program and before its redirections
+        // are opened, so it is the shell's message, not the program's: it goes
+        // to the standard error the command had before its redirections, as an
+        // expansion error does. Sent to a `2>` file that is not created until
+        // approval, an approval request and its token were lost.
         if let Some(refusal) = env_program_refusal(argv) {
-            sink.eline(&refusal);
+            sink.expansion_eline(&refusal);
             return POLICY_DENY_STATUS;
         }
         if let Err(e) = crate::safety::guard_exec_env(
@@ -6190,11 +6195,11 @@ impl Shell {
             &removed,
             &redirs,
         ) {
-            sink.eline(&e.to_string());
+            sink.expansion_eline(&e.to_string());
             return e.code.exit_code();
         }
         if let Some(refusal) = self.steering_refusal(env) {
-            sink.eline(&refusal);
+            sink.expansion_eline(&refusal);
             return POLICY_DENY_STATUS;
         }
         // Approved: the redirections' files are created or truncated now, as
