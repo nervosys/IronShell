@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed (round 77b, ops)
+
+- **Fixed:** `net_ports()` and `net_connections()` rows now carry typed fields beside the text `local` and `peer`: `address`, `port`, `peer_address`, `peer_port` (Int, or null for a wildcard `*`), `pid` (Int, or null when the table does not say; macOS does not) and `process` (the image name when the process is visible). `net_ports() | where(.port == 8851) | .pid` finds the owner of a listener.
+- **Fixed:** `net_ports()` listed no UDP socket on Windows, though its description says UDP in UNCONN. Windows now reads `Get-NetUDPEndpoint` as well, and macOS reads `netstat -an -p udp`; Linux already listed UDP (`ss -tuanp` now also gives the pid).
+- **Fixed:** `tail("x.gz", n)` was `E_IO` "stream did not contain valid UTF-8"; it now names gzip data and `gzip_read`, as `cat` does.
+- **Fixed:** a cut-off gzip stream and text that is not gzip both read "unexpected end of file"; they now say "the gzip data ends early" and "not gzip data (no gzip header)".
+
 ### Security (round 75a)
 
 - **Fixed:** an agent could edit or transform a file that holds a private key, and use the edit to defeat the read rule: `file.replace` of the PEM label made the file readable, `file.append` of 3,000 ASCII bytes to a UTF-16 key file diluted its NUL bytes under the 30% threshold so `cat` printed the key, and `config_edit(..., {dry_run: true})` returned the old value of a JWK member. In agent mode every builtin whose effect writes or deletes is now refused with E_POLICY_DENY, before its body runs, when any String among its arguments or its piped input names a file that holds a private key; only replacing the file whole, moving, removing, linking and mode changes are allowed, since they disclose nothing. `tar_create`, `zip_create` and `zip_add` judge each file a folder walk finds, `apply`'s append and copy operations judge their file, and under `ish -b` a `>>` or `tee -a` onto a key file, and `sed -i` of one, is refused. Audited write builtins: `file.replace`, `file_replace`, `text_replace`, `str_replace_in_file`, `file.patch`, `file.insert`, `file.append`, `file_append`, `file.edit`, `file.delete_lines`, `config_edit`, `json_set`, `file.copy`, `file.backup`, `db_*` imports and exports, `gzip`/`xz`/`zstd`/`bzip2_compress`, `compress`, `crypto_encrypt`, `age_encrypt`, `gpg_encrypt`, `dd_copy`, `sed_replace`, the formatters, `rsync`, `tar_create`, `zip_create`, `zip_add` (refused); `file.write`, `file.move`, `rm`, `rmdir`, `chmod`, `chown`, `touch`, `mkdir`, `fs_link`, `fs_symlink` (allowed); programs run through the approval gate as before.

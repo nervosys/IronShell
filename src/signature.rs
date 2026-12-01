@@ -5636,14 +5636,14 @@ pub static SIGNATURES: &[Signature] = &[
         name: "net_connections", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[],
         returns: "Array",
-        doc: "Return one Record per socket with protocol, state (upper case, such as LISTEN or ESTABLISHED), local and peer. Read from Get-NetTCPConnection, ss -tuan or netstat -an; the macOS table is TCP only. Machine-dependent. At most 4096 records. Reject arguments and pipeline input.",
+        doc: "Return one Record per socket with protocol, state (upper case, such as LISTEN or ESTABLISHED), local and peer as text, and typed address, port, peer_address, peer_port, pid and process (see net_ports). Read from Get-NetTCPConnection and Get-NetUDPEndpoint, ss -tuanp or netstat -an (macOS: TCP and UDP, without pid). Machine-dependent. At most 4096 records. Reject arguments and pipeline input.",
         examples: &[("net_connections()", "[{protocol: tcp, state: LISTEN, local: 0.0.0.0:22, peer: 0.0.0.0:0}]")],
     },
     Signature {
         name: "net_ports", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[],
         returns: "Array",
-        doc: "Return the listening sockets as net_connections Records: TCP in LISTEN and UDP in UNCONN. Machine-dependent. At most 4096 records. Reject arguments and pipeline input.",
+        doc: "Return the listening sockets as net_connections Records: TCP in LISTEN and UDP in UNCONN (UDP is listed on Windows, Linux and macOS). Each Record has protocol, state, local and peer as text, plus the typed fields address, port, peer_address and peer_port (Int, or null for a wildcard), pid (Int, null when the table does not say; macOS does not) and process (the image name, null when unknown), so where(.port == 8851) | .pid finds a listener's owner. Machine-dependent. At most 4096 records. Reject arguments and pipeline input.",
         examples: &[("net_ports()", "[{protocol: tcp, state: LISTEN, local: 0.0.0.0:22, peer: 0.0.0.0:0}]")],
     },
     Signature {
