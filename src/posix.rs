@@ -27,6 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 
+mod bracket;
 mod ctype;
 mod wcwidth;
 
@@ -718,6 +719,11 @@ impl<'a> Lexer<'a> {
                                 (0, _) | (_, None) => {
                                     q.push('\\');
                                     q.push(e);
+                                }
+                                // A NUL ends the word, as `\x00` does.
+                                (_, Some('\0')) => {
+                                    cut.get_or_insert(q.len());
+                                    q.push('\0');
                                 }
                                 (_, Some(ch)) => push_text(&mut q, ch.encode_utf8(&mut [0u8; 4])),
                             }
@@ -9041,20 +9047,8 @@ fn collate_in(natural: bool, a: &str, b: &str) -> std::cmp::Ordering {
     a.as_bytes().cmp(b.as_bytes())
 }
 
-/// Whether `c` is in the POSIX character class `name`, or `None` for a name
-/// that is no class.
-fn posix_class(name: &str, c: char) -> Option<bool> {
-    Some(match name {
-        "digit" => c.is_ascii_digit(),
-        "xdigit" => c.is_ascii_hexdigit(),
-        // A held byte (an invalid byte of the input) is in no class.
-        _ if is_held(c) => ctype::table(name).map(|_| false)?,
-        _ => ctype::is_class(name, c)?,
-    })
-}
-
-/// `fnmatch` for `*`, `?` and `[…]` (with `!`/`^` negation, ranges and
-/// `[:class:]` names).
+/// `fnmatch` for `*`, `?` and `[…]`, a bracket as bash's matcher reads it
+/// ([`bracket::glob_bracket`]).
 pub(crate) fn glob_match(pat: &str, s: &str) -> bool {
     fn go(p: &[char], s: &[char]) -> bool {
         match p.first() {
@@ -9063,45 +9057,12 @@ pub(crate) fn glob_match(pat: &str, s: &str) -> bool {
             Some('?') => !s.is_empty() && go(&p[1..], &s[1..]),
             Some('[') => {
                 let Some(&c) = s.first() else { return false };
-                let mut k = 1;
-                let negate = matches!(p.get(1), Some('!') | Some('^'));
-                if negate {
-                    k += 1;
-                }
-                let mut matched = false;
-                let mut first = true;
-                while k < p.len() && (p[k] != ']' || first) {
-                    first = false;
-                    // `[:alpha:]` and the other POSIX classes.
-                    if p[k] == '[' && p.get(k + 1) == Some(&':') {
-                        let close = (k + 2..p.len().saturating_sub(1))
-                            .find(|&j| p[j] == ':' && p[j + 1] == ']');
-                        if let Some(end) = close {
-                            let name: String = p[k + 2..end].iter().collect();
-                            if let Some(m) = posix_class(&name, c) {
-                                matched |= m;
-                                k = end + 2;
-                                continue;
-                            }
-                        }
-                    }
-                    if k + 2 < p.len() && p[k + 1] == '-' && p[k + 2] != ']' {
-                        if p[k] <= c && c <= p[k + 2] {
-                            matched = true;
-                        }
-                        k += 3;
-                    } else {
-                        if p[k] == c {
-                            matched = true;
-                        }
-                        k += 1;
-                    }
-                }
-                if k >= p.len() {
+                match bracket::glob_bracket(&p[1..], c) {
+                    bracket::GlobBracket::Match(end) => go(&p[1 + end..], &s[1..]),
+                    bracket::GlobBracket::NoMatch => false,
                     // No closing bracket: a literal '['.
-                    return c == '[' && go(&p[1..], &s[1..]);
+                    bracket::GlobBracket::Literal => c == '[' && go(&p[1..], &s[1..]),
                 }
-                matched != negate && go(&p[k + 1..], &s[1..])
             }
             Some('\\') if p.len() > 1 => s.first() == Some(&p[1]) && go(&p[2..], &s[1..]),
             Some(&c) => s.first() == Some(&c) && go(&p[1..], &s[1..]),
@@ -10951,18 +10912,47 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
     })
 }
 
+/// Whether every directory a `..` of `path` steps out of exists. Windows takes
+/// `x/../a` apart as text, so a missing `x` would not fail there as it does on
+/// Linux (`x/../a` is `No such file or directory`).
+fn dotdot_resolves(path: &str) -> bool {
+    use std::path::Component;
+    let mut built = std::path::PathBuf::new();
+    for comp in Path::new(path).components() {
+        if matches!(comp, Component::ParentDir) && !built.as_os_str().is_empty() {
+            if !built.is_dir() {
+                return false;
+            }
+            if !built.ends_with("..") {
+                built.pop();
+                continue;
+            }
+        }
+        built.push(comp.as_os_str());
+    }
+    true
+}
+
 /// `printf %q`: the argument quoted so the shell reads it back as one word,
 /// as bash writes it. Text with a control character is `$'...'` with C escapes
 /// (`\n`, `\t`, `\E`, `\001`); anything else has a backslash before each
 /// character the shell treats specially (a `#` only at the start, a `~` at the
 /// start or after `:` or `=`), and nothing is `''`.
 fn shell_quote_q(s: &str) -> String {
+    /// A character glibc does not call printable: the C1 controls, the
+    /// noncharacters and the unassigned tail of the Hangul Jamo block.
+    fn is_nonprint(c: char) -> bool {
+        matches!(c, '\u{80}'..='\u{9f}' | '\u{d7fc}'..='\u{d7ff}' | '\u{fdd0}'..='\u{fdef}')
+            || (c as u32 & 0xfffe) == 0xfffe
+    }
     if s.is_empty() {
         return "''".to_string();
     }
     // A control character or a byte that is not UTF-8 is quoted as `$'...'`,
     // the byte as `\NNN`, as bash's `%q` quotes it.
-    if s.chars().any(|c| c.is_ascii_control() || is_held(c)) {
+    if s.chars()
+        .any(|c| c.is_ascii_control() || is_held(c) || is_nonprint(c))
+    {
         let mut out = String::from("$'");
         for c in s.chars() {
             match c {
@@ -10980,6 +10970,11 @@ fn shell_quote_q(s: &str) -> String {
                 '\\' => out.push_str("\\\\"),
                 '\'' => out.push_str("\\'"),
                 c if c.is_ascii_control() => out.push_str(&format!("\\{:03o}", c as u32)),
+                c if is_nonprint(c) => {
+                    for b in char_bytes_utf8(c) {
+                        out.push_str(&format!("\\{b:03o}"));
+                    }
+                }
                 c => out.push(c),
             }
         }
@@ -11030,8 +11025,24 @@ fn printf_int_parts(arg: &str) -> (bool, u128, Option<&'static str>) {
     if let Some(rest) = arg.strip_prefix(['\'', '"']) {
         return (
             false,
-            // An invalid first byte (a held character) is that byte's value.
+            // An invalid first byte (a held character) is that byte's value, but
+            // four held bytes that spell a character of the last 64 of plane 16
+            // (or one past it) are that character's code point, as bash reads it.
             rest.chars().next().map_or(0, |c| match held_byte(c) {
+                Some(0xF4) => {
+                    let b: Vec<u8> = rest.chars().take(4).filter_map(held_byte).collect();
+                    match b.as_slice() {
+                        [0xF4, b1, b2, b3]
+                            if [b1, b2, b3].iter().all(|&&x| (0x80..0xC0).contains(&x)) =>
+                        {
+                            0x10_0000
+                                + (u128::from(b1 & 0x3F) << 12)
+                                + (u128::from(b2 & 0x3F) << 6)
+                                + u128::from(b3 & 0x3F)
+                        }
+                        _ => 0xF4,
+                    }
+                }
                 Some(b) => u128::from(b),
                 None => c as u32 as u128,
             }),
@@ -11819,10 +11830,15 @@ fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>) -> i32 {
                 })
             }
             // The same file: both exist and resolve to one path.
-            "-ef" => Ok(match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-                (Ok(x), Ok(y)) => x == y,
-                _ => false,
-            }),
+            "-ef" => Ok(
+                match (
+                    dotdot_resolves(a).then(|| std::fs::canonicalize(a)),
+                    dotdot_resolves(b).then(|| std::fs::canonicalize(b)),
+                ) {
+                    (Some(Ok(x)), Some(Ok(y))) => x == y,
+                    _ => false,
+                },
+            ),
             "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => num(a).and_then(|x| {
                 num(b).map(|y| match op {
                     "-eq" => x == y,
@@ -13621,13 +13637,16 @@ fn wc(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         7
     } else {
         // Standard input redirected from a regular file counts as that file.
-        let stdin_bytes: u64 = items
+        // GNU adds the size of standard input once for each `-`, though only
+        // the first reads anything.
+        let stdin_size = items
             .iter()
-            .filter_map(|i| match i {
+            .find_map(|i| match i {
                 Item::Row(Some(n), r) if n == "-" => Some(r[3] as u64),
                 _ => None,
             })
-            .sum();
+            .unwrap_or(0);
+        let stdin_bytes = stdin_size * files.iter().filter(|f| *f == "-").count() as u64;
         let sizes: u64 = stdin_bytes
             + files
                 .iter()
@@ -13695,86 +13714,22 @@ fn wc_max_width(d: &[u8]) -> usize {
 /// a `$` only at its end or before `\)` or `\|`; anywhere else (`a$b`, `$HOME`,
 /// `a^b`) each is an ordinary character, as in GNU sed and grep.
 pub(crate) fn bre_to_regex(p: &str, icase: bool) -> Option<String> {
-    bre_translate(p, false).map(|r| unicode_classes(&r, icase))
-}
-
-/// `re` with each `[:name:]` inside a bracket expression written out as the
-/// code points glibc's `C.UTF-8` puts in that class (`[[:alpha:]]` matches `é`
-/// and `中`, as GNU sed and grep do), where the regex crate's own `[:alpha:]`
-/// is ASCII only. A held byte (an invalid byte of the input) is in no class.
-fn unicode_classes(re: &str, icase: bool) -> String {
-    if !re.contains("[:") {
-        return re.to_string();
-    }
-    let chars: Vec<char> = re.chars().collect();
-    let mut out = String::with_capacity(re.len());
-    let mut i = 0;
-    let mut in_bracket = false;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\\' {
-            out.push(c);
-            if let Some(&n) = chars.get(i + 1) {
-                out.push(n);
-            }
-            i += 2;
-            continue;
-        }
-        if !in_bracket {
-            if c == '[' {
-                in_bracket = true;
-                out.push(c);
-                i += 1;
-                if chars.get(i) == Some(&'^') {
-                    out.push('^');
-                    i += 1;
-                }
-                // A `]` first in the bracket is a member.
-                if chars.get(i) == Some(&']') {
-                    out.push_str("\\]");
-                    i += 1;
-                }
-                continue;
-            }
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        if c == ']' {
-            in_bracket = false;
-        } else if c == '[' && chars.get(i + 1) == Some(&':') {
-            if let Some(len) = chars[i + 2..].windows(2).position(|w| w == [':', ']']) {
-                let mut name: String = chars[i + 2..i + 2 + len].iter().collect();
-                // GNU grep -i reads `[:upper:]` and `[:lower:]` as `[:alpha:]`.
-                if icase && (name == "upper" || name == "lower") {
-                    name = "alpha".to_string();
-                }
-                if let Some(runs) = ctype::table(&name) {
-                    for &(lo, hi) in runs {
-                        let hi = hi.min(0x10FF7F);
-                        if lo <= hi {
-                            out.push_str(&format!("\\x{{{lo:X}}}-\\x{{{hi:X}}}"));
-                        }
-                    }
-                    i += len + 4;
-                    continue;
-                }
-                if matches!(name.as_str(), "digit" | "xdigit") {
-                    out.push_str(if name == "digit" { "0-9" } else { "0-9A-Fa-f" });
-                    i += len + 4;
-                    continue;
-                }
-            }
-        }
-        out.push(c);
-        i += 1;
-    }
-    out
+    bre_translate_with(p, false, Some(icase))
 }
 
 /// `bre_to_regex`, optionally keeping a back-reference (`\1` to `\9`) in the
 /// output, for an engine that supports it (`fancy-regex`).
 pub(crate) fn bre_translate(p: &str, keep_backrefs: bool) -> Option<String> {
+    bre_translate_with(p, keep_backrefs, None)
+}
+
+/// `bre_translate`; with `posix` set (`Some(icase)`) a bracket expression is read
+/// as glibc's regex reads it ([`bracket::parse`]: classes as `C.UTF-8` has them,
+/// equivalence classes, collating symbols) and a letter folds as `icase` says.
+/// `None` leaves a bracket as written, for the regex engine behind the typed
+/// `grep`.
+fn bre_translate_with(p: &str, keep_backrefs: bool, posix: Option<bool>) -> Option<String> {
+    let icase = posix == Some(true);
     let mut out = String::new();
     let mut it = p.chars().peekable();
     let mut first = true;
@@ -13825,6 +13780,14 @@ pub(crate) fn bre_translate(p: &str, keep_backrefs: bool) -> Option<String> {
         let mut star_literal = false;
         let was_caret = std::mem::replace(&mut prev_caret, false);
         match c {
+            '[' if posix.is_some() => {
+                let rest: Vec<char> = it.clone().collect();
+                let (b, used) = bracket::parse(&rest, 0, icase).ok()?;
+                out.push_str(&b.to_regex());
+                for _ in 0..used {
+                    it.next();
+                }
+            }
             '[' => {
                 in_bracket = true;
                 bracket_start = true;
@@ -13869,7 +13832,7 @@ pub(crate) fn bre_translate(p: &str, keep_backrefs: bool) -> Option<String> {
                 star_literal = true;
                 prev_caret = true;
             }
-            _ => out.push(c),
+            _ => bracket::push_lit(&mut out, c, icase),
         }
         first = star_literal;
     }
@@ -13879,21 +13842,34 @@ pub(crate) fn bre_translate(p: &str, keep_backrefs: bool) -> Option<String> {
 /// An extended regex: already close to Rust's, but back-references are not,
 /// and `` \` `` and `\'` are the start and end of the text.
 fn ere_to_regex(p: &str, icase: bool) -> Option<String> {
-    ere_translate(p).map(|r| unicode_classes(&r, icase))
+    ere_translate(p, icase)
 }
 
-fn ere_translate(p: &str) -> Option<String> {
+/// An extended regex as a Rust regex: bracket expressions are read as glibc's
+/// regex reads them ([`bracket::parse`]) and letters fold as `icase` says.
+fn ere_translate(p: &str, icase: bool) -> Option<String> {
     if p.contains("\\1") || p.contains("\\2") {
         return None;
     }
+    let c: Vec<char> = p.chars().collect();
     let mut out = String::new();
-    let mut it = p.chars();
-    while let Some(c) = it.next() {
-        if c != '\\' {
-            out.push(c);
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        i += 1;
+        if ch == '[' {
+            let (b, next) = bracket::parse(&c, i, icase).ok()?;
+            out.push_str(&b.to_regex());
+            i = next;
             continue;
         }
-        match it.next() {
+        if ch != '\\' {
+            bracket::push_lit(&mut out, ch, icase);
+            continue;
+        }
+        let n = c.get(i).copied();
+        i += 1;
+        match n {
             Some('<') | Some('>') => out.push_str("\\b"),
             Some('`') => out.push_str("\\A"),
             Some('\'') => out.push_str("\\z"),
@@ -13903,7 +13879,7 @@ fn ere_translate(p: &str) -> Option<String> {
             }
             // GNU grep reads `\d` as a plain `d` (newer versions warn about the
             // stray backslash); Rust's regex would match a digit.
-            Some(o) if o.is_ascii_alphanumeric() => out.push(o),
+            Some(o) if o.is_ascii_alphanumeric() => bracket::push_lit(&mut out, o, icase),
             Some(o) => {
                 out.push('\\');
                 out.push(o);
@@ -14367,6 +14343,19 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         return Util::Done(1);
     }
     let recursive = f('r') || f('R');
+    // A bracket expression glibc's regex refuses is an error, not a pattern; one
+    // written `[:alpha:]` is refused after all of them have been read.
+    if !f('F') {
+        let all = || patterns.iter().flat_map(|p| p.split('\n'));
+        if let Some(e) = all().find_map(|p| bracket::regex_error(p, f('i'))) {
+            sink.eline(&format!("grep: {}", e.message()));
+            return Util::Done(2);
+        }
+        if all().any(|p| bracket::confusing_bracket(p, f('i'))) {
+            sink.eline(&format!("grep: {}", bracket::CONFUSING));
+            return Util::Done(2);
+        }
+    }
     let mut alts = Vec::new();
     for p in patterns.iter().flat_map(|p| p.split('\n')) {
         // A pattern ending in a lone backslash is GNU's error, status 2.
@@ -14375,7 +14364,15 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             return Util::Done(2);
         }
         let r = if f('F') {
-            Some(regex::escape(p))
+            let mut lit = String::new();
+            for ch in p.chars() {
+                if f('i') && ch.is_alphabetic() {
+                    bracket::push_lit(&mut lit, ch, true);
+                } else {
+                    lit.push_str(&regex::escape(&ch.to_string()));
+                }
+            }
+            Some(lit)
         } else if f('E') {
             ere_to_regex(p, f('i'))
         } else {
@@ -14390,7 +14387,9 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         }
         alts.push(format!("(?:{r})"));
     }
-    let src = format!("{}{}", if f('i') { "(?i)" } else { "" }, alts.join("|"));
+    // Case folding is in the translation (glibc folds with `towupper`, which
+    // the engine's own `(?i)` does not).
+    let src = alts.join("|");
     let Ok(re) = regex::bytes::Regex::new(&held_regex(&src)) else {
         return Util::Decline;
     };
@@ -15689,7 +15688,20 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     let mut fields = None;
     let mut chars = None;
     let mut only_delimited = false;
+    let mut out_delim: Option<Vec<u8>> = None;
     let mut files = Vec::new();
+    // `-sf1` is `-s -f1`.
+    let split_args: Vec<String> = args
+        .iter()
+        .flat_map(|a| {
+            if a.len() > 2 && a.starts_with("-s") && !a.starts_with("--") {
+                vec!["-s".to_string(), format!("-{}", &a[2..])]
+            } else {
+                vec![a.clone()]
+            }
+        })
+        .collect();
+    let args = &split_args[..];
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -15753,8 +15765,20 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 sink.eline("cut: invalid decreasing range\nTry 'cut --help' for more information.");
                 return Util::Done(1);
             }
-        } else if a == "-s" {
+        } else if a == "-s" || a == "--only-delimited" {
             only_delimited = true;
+        } else if a == "--output-delimiter" || a.starts_with("--output-delimiter=") {
+            let v = match a.strip_prefix("--output-delimiter=") {
+                Some(v) => Some(v.to_string()),
+                None => {
+                    i += 1;
+                    args.get(i).cloned()
+                }
+            };
+            match v {
+                Some(v) => out_delim = Some(shell_bytes(v.as_bytes()).into_owned()),
+                None => return Util::Decline,
+            }
         } else if a.starts_with('-') && a != "-" {
             return Util::Decline;
         } else {
@@ -15782,7 +15806,8 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             // through as they are, as GNU cut passes them.
             // With `-d` a newline, the line end is the delimiter too: GNU cut
             // reads the whole input as one record whose fields are its lines.
-            let records = if fields.is_some() && chars.is_none() && delim == b'\n' {
+            let newline_fields = fields.is_some() && chars.is_none() && delim == b'\n';
+            let records = if newline_fields {
                 if data.is_empty() {
                     Vec::new()
                 } else {
@@ -15803,20 +15828,31 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                     );
                     sink.out.push(b'\n');
                 } else if let Some(r) = &fields {
-                    if !line.contains(&delim) {
+                    // The whole input is one record there, and its last newline
+                    // is a delimiter too: a single line has a second, empty field.
+                    let lone = newline_fields
+                        && !only_delimited
+                        && !line.contains(&delim)
+                        && data.ends_with(b"\n");
+                    if !line.contains(&delim) && !lone {
                         if !only_delimited {
                             sink.out.extend_from_slice(line);
                             sink.out.push(b'\n');
                         }
                         continue;
                     }
-                    let picked: Vec<&[u8]> = line
-                        .split(|&b| b == delim)
+                    let mut parts: Vec<&[u8]> = line.split(|&b| b == delim).collect();
+                    if lone && !within(r, 1) {
+                        parts.push(b"");
+                    }
+                    let picked: Vec<&[u8]> = parts
+                        .into_iter()
                         .enumerate()
                         .filter(|(k, _)| within(r, k + 1))
                         .map(|(_, f)| f)
                         .collect();
-                    sink.out.extend_from_slice(&picked.join(&delim));
+                    let glue = out_delim.as_deref().unwrap_or(std::slice::from_ref(&delim));
+                    sink.out.extend_from_slice(&picked.join(glue));
                     sink.out.push(b'\n');
                 }
             }
@@ -16051,9 +16087,10 @@ fn sed_in_place(
             continue;
         }
         if Path::new(&resolved).is_dir() {
+            // GNU sed panics here: the run ends at once with status 4, and no
+            // later FILE is read or edited.
             sink.eline(&format!("sed: couldn't edit {f}: not a regular file"));
-            status = 4;
-            continue;
+            return Util::Done(4);
         }
         let data = match std::fs::read(&resolved) {
             Ok(d) => d,
@@ -16114,12 +16151,14 @@ fn sed_in_place(
     Util::Done(status)
 }
 
-/// One address of a sed command: a line number, `$` or `/re/`.
+/// One address of a sed command: a line number, `$` or `/re/` (with the flags
+/// `I` and `M`). `Err(Some(msg))` is a script error GNU reports itself; `Err(None)`
+/// is an address this sed declines.
 fn sed_addr(
     c: &[char],
     k: &mut usize,
-    to_re: &dyn Fn(&str) -> Option<regex::bytes::Regex>,
-) -> Result<Option<Addr>, ()> {
+    to_re: &dyn Fn(&str, bool, bool) -> Option<regex::bytes::Regex>,
+) -> Result<Option<Addr>, Option<&'static str>> {
     match c.get(*k) {
         Some(d) if d.is_ascii_digit() => {
             let mut n = 0usize;
@@ -16134,13 +16173,65 @@ fn sed_addr(
             Ok(Some(Addr::Last))
         }
         Some('/') => {
-            let end = c[*k + 1..].iter().position(|&x| x == '/').ok_or(())?;
-            let pat: String = c[*k + 1..*k + 1 + end].iter().collect();
-            *k += end + 2;
+            // The regex runs to the next `/` that is not escaped and not in a
+            // bracket expression (`/[/]/`).
+            let mut j = *k + 1;
+            let mut pat = String::new();
+            let mut closed = false;
+            while j < c.len() {
+                let ch = c[j];
+                j += 1;
+                if ch == '\n' {
+                    break;
+                }
+                if ch == '\\' {
+                    match c.get(j) {
+                        Some('/') => pat.push('/'),
+                        Some(&n) => {
+                            pat.push('\\');
+                            pat.push(n);
+                        }
+                        None => break,
+                    }
+                    j += 1;
+                    continue;
+                }
+                if ch == '/' {
+                    closed = true;
+                    break;
+                }
+                if ch == '[' {
+                    match bracket::scan_end(c, j, '/') {
+                        Some(end) => {
+                            pat.extend(&c[j - 1..end]);
+                            j = end;
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+                pat.push(ch);
+            }
+            if !closed {
+                return Err(Some("unterminated address regex"));
+            }
+            *k = j;
+            let (mut icase, mut multi) = (false, false);
+            while let Some(f) = c.get(*k).filter(|f| matches!(f, 'I' | 'M')) {
+                if *f == 'I' {
+                    icase = true;
+                } else {
+                    multi = true;
+                }
+                *k += 1;
+            }
             if pat.is_empty() {
+                if icase || multi {
+                    return Err(None);
+                }
                 return Ok(Some(Addr::Re(None)));
             }
-            Ok(Some(Addr::Re(Some(to_re(&pat).ok_or(())?))))
+            Ok(Some(Addr::Re(Some(to_re(&pat, icase, multi).ok_or(None)?))))
         }
         _ => Ok(None),
     }
@@ -16268,7 +16359,6 @@ fn sed_text_bytes(c: &[char]) -> Vec<u8> {
 /// `*`, `+`, `?` or `{` at the start, after `(` or `|`, or after a leading `^`.
 fn sed_dangling_repeat(p: &str, ere: bool) -> bool {
     let c: Vec<char> = p.chars().collect();
-    let mut in_bracket = false;
     // Nothing to repeat yet: the start of the regex, after `(` or `|` (in a BRE
     // `\(` or `\|`), and after a leading `^`.
     let mut start = true;
@@ -16278,20 +16368,11 @@ fn sed_dangling_repeat(p: &str, ere: bool) -> bool {
     while i < c.len() {
         let ch = c[i];
         i += 1;
-        if in_bracket {
-            if ch == ']' {
-                in_bracket = false;
-            }
-            continue;
-        }
         match ch {
             '[' => {
-                in_bracket = true;
-                if c.get(i) == Some(&'^') {
-                    i += 1;
-                }
-                if c.get(i) == Some(&']') {
-                    i += 1;
+                match bracket::scan_end(&c, i, '\0') {
+                    Some(end) => i = end,
+                    None => return false,
                 }
                 start = false;
                 star = false;
@@ -16350,8 +16431,19 @@ fn sed_bad(msg: &str, at: usize) -> String {
 /// text from the rest of the line, or from the next line after `a\`, a line
 /// ending in `\` continuing it. `Err` says what makes it decline.
 fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
-    let build = |p: &str, multiline: bool| -> Option<regex::bytes::Regex> {
+    // The message of a bracket expression glibc's regex refuses, for the caller
+    // to report with the position GNU gives.
+    let rx_err: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
+    let build = |p: &str, multiline: bool, icase: bool| -> Option<regex::bytes::Regex> {
         let p = sed_pattern_escapes(p)?;
+        if let Some(e) = bracket::regex_error(&p, icase) {
+            rx_err.set(Some(e.message()));
+            return None;
+        }
+        if bracket::confusing_bracket(&p, icase) {
+            rx_err.set(Some(bracket::CONFUSING));
+            return None;
+        }
         // GNU sed rejects a repetition with nothing to repeat (`a**`, ERE
         // `^*`); the regex engine here would accept it. Decline, so the error
         // is GNU's.
@@ -16359,9 +16451,9 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
             return None;
         }
         let r = if ere {
-            ere_to_regex(&p, false)?
+            ere_to_regex(&p, icase)?
         } else {
-            bre_to_regex(&p, false)?
+            bre_to_regex(&p, icase)?
         };
         // The pattern space can hold several lines (`N`, `G`), and in sed `.`
         // matches a newline there.
@@ -16369,8 +16461,21 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
         let flags = if multiline { "(?sm)" } else { "(?s)" };
         regex::bytes::Regex::new(&held_regex(&format!("{flags}{r}"))).ok()
     };
-    let to_re = |p: &str| build(p, false);
+    let to_re = |p: &str, icase: bool, multi: bool| build(p, multi, icase);
     let c: Vec<char> = script.chars().collect();
+    // GNU counts the characters of an error position in bytes.
+    let bad = |msg: &str, at: usize| -> String {
+        if msg == bracket::CONFUSING {
+            // GNU's `dfa.c` says this without a position, and sed exits 4.
+            return format!("\u{2}sed: {msg}");
+        }
+        let bytes: usize = c[..at.min(c.len())]
+            .iter()
+            .map(|ch| char_bytes(*ch).len())
+            .sum::<usize>()
+            + at.saturating_sub(c.len());
+        sed_bad(msg, bytes)
+    };
     // The text from `at` to the end of its command, for a refusal message.
     let segment = |at: usize| -> String {
         let end = c[at..]
@@ -16390,15 +16495,28 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
             break;
         }
         let start = k;
-        let Ok(a1) = sed_addr(&c, &mut k, &to_re) else {
-            return Err(format!("the address `{}`", segment(start)));
+        let a1 = match sed_addr(&c, &mut k, &to_re) {
+            Ok(a) => a,
+            Err(Some(msg)) => return Err(bad(msg, c.len())),
+            Err(None) => {
+                if let Some(msg) = rx_err.take() {
+                    return Err(bad(msg, k));
+                }
+                return Err(format!("the address `{}`", segment(start)));
+            }
         };
         let mut a2 = None;
         if a1.is_some() && c.get(k) == Some(&',') {
             k += 1;
             match sed_addr(&c, &mut k, &to_re) {
                 Ok(Some(a)) => a2 = Some(a),
-                _ => return Err(format!("the address range `{}`", segment(start))),
+                Err(Some(msg)) => return Err(bad(msg, c.len())),
+                _ => {
+                    if let Some(msg) = rx_err.take() {
+                        return Err(bad(msg, k));
+                    }
+                    return Err(format!("the address range `{}`", segment(start)));
+                }
             }
         }
         while matches!(c.get(k), Some(' ' | '\t')) {
@@ -16444,13 +16562,13 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                     return Err(format!("sed command `{}`", segment(start)));
                 }
                 let Some(b) = open.pop() else {
-                    return Err(sed_bad("unexpected `}'", k));
+                    return Err(bad("unexpected `}'", k));
                 };
                 prog[b].cmd = SedCmd::Block(prog.len());
                 // GNU wants the end of the command after a `}`: `2{p}3{p}`
                 // is an error, not two commands.
                 if !ends_here(&mut k) {
-                    return Err(sed_bad("extra characters after command", k + 1));
+                    return Err(bad("extra characters after command", k + 1));
                 }
                 SedCmd::EndBlock
             }
@@ -16461,7 +16579,7 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                 }
                 // `q` and `Q` take one address, not a range.
                 if matches!(cc, 'q' | 'Q') && a2.is_some() {
-                    return Err(sed_bad("command only uses one address", at + 1));
+                    return Err(bad("command only uses one address", at + 1));
                 }
                 match cc {
                     'p' => SedCmd::Print,
@@ -16570,6 +16688,19 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                 while closed < 2 && k < c.len() {
                     let ch = c[k];
                     k += 1;
+                    if ch == '[' && closed == 0 {
+                        // A delimiter inside a bracket expression is a member.
+                        match bracket::scan_end(&c, k, sep) {
+                            Some(end) => {
+                                parts[0].extend(&c[k - 1..end]);
+                                k = end;
+                                continue;
+                            }
+                            None => {
+                                return Err(bad("unterminated `s' command", c.len()));
+                            }
+                        }
+                    }
                     if ch == '\\' {
                         parts[closed].push('\\');
                         if let Some(&n) = c.get(k) {
@@ -16583,6 +16714,9 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                     }
                 }
                 if closed < 2 {
+                    if !c.contains(&'\n') {
+                        return Err(bad("unterminated `s' command", c.len()));
+                    }
                     return Err(format!("the s command with its parts not split by `{sep}`"));
                 }
                 let [pat, rep] = parts;
@@ -16613,7 +16747,7 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                             } else {
                                 format!("`{what}'")
                             };
-                            return Err(sed_bad(
+                            return Err(bad(
                                 &format!("multiple {opt} options to `s' command"),
                                 first + idx + 1,
                             ));
@@ -16625,7 +16759,11 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                 let digits: String = fl.chars().take_while(char::is_ascii_digit).collect();
                 let tail = &fl[digits.len()..];
                 let multiline = tail.contains(['M', 'm']);
-                if let Some(f) = tail.chars().find(|f| !matches!(f, 'g' | 'p' | 'M' | 'm')) {
+                let icase = tail.contains(['I', 'i']);
+                if let Some(f) = tail
+                    .chars()
+                    .find(|f| !matches!(f, 'g' | 'p' | 'M' | 'm' | 'I' | 'i'))
+                {
                     return Err(format!("the s command's flag `{f}`"));
                 }
                 if !ends_here(&mut k) {
@@ -16642,14 +16780,22 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                 // An empty regex is the last one used when the program runs;
                 // it takes no flags of its own to read here.
                 let re = if pat.is_empty() {
-                    if multiline {
-                        return Err("the s command's flag `M` on an empty regex".to_string());
+                    if multiline || icase {
+                        return Err("the s command's flag `M` or `I` on an empty regex".to_string());
                     }
                     None
                 } else {
-                    match build(pat.as_str(), multiline) {
+                    match build(pat.as_str(), multiline, icase) {
                         Some(re) => Some(re),
-                        None => return Err(format!("the regular expression `{pat}`")),
+                        None => {
+                            if let Some(msg) = rx_err.take() {
+                                // GNU compiles the regex once it has read the flags
+                                // and the `;` that ends them.
+                                let at = k + usize::from(matches!(c.get(k), Some(';' | '\n')));
+                                return Err(bad(msg, at));
+                            }
+                            return Err(format!("the regular expression `{pat}`"));
+                        }
                     }
                 };
                 let groups = re.as_ref().map(|r| r.captures_len() - 1);
@@ -16675,7 +16821,7 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                                     '0'..='9' => {
                                         let g = n as usize - '0' as usize;
                                         if groups.is_some_and(|have| g > have) {
-                                            return Err(sed_bad(
+                                            return Err(bad(
                                                 &format!(
                                                     "invalid reference \\{g} on `s' command's RHS"
                                                 ),
@@ -16720,7 +16866,7 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
         // Line 0 is only the start of a `0,/re/` range.
         let a1_zero = matches!(a1, Some(Addr::Line(0)));
         if a1_zero && !matches!(a2, Some(Addr::Re(_))) {
-            return Err(sed_bad("invalid usage of line address 0", k));
+            return Err(bad("invalid usage of line address 0", k));
         }
         prog.push(SedLine {
             a1,
@@ -16871,6 +17017,10 @@ fn sed(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 sink.eline(msg);
                 return Util::Done(1);
             }
+            if let Some(msg) = why.strip_prefix('\u{2}') {
+                sink.eline(msg);
+                return Util::Done(4);
+            }
             return Util::DeclineFor(why);
         }
     };
@@ -16900,10 +17050,20 @@ fn sed(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     } else {
         files.iter().map(|f| vec![f.clone()]).collect()
     };
-    for one in &groups {
+    // GNU sed tests for the last line by looking ahead through the files that
+    // follow, and takes one that holds nothing (a directory reads as empty
+    // there) as not there: with a `$` address a directory after the first file
+    // is passed over without a word.
+    let uses_last = prog
+        .iter()
+        .any(|l| matches!(l.a1, Some(Addr::Last)) || matches!(l.a2, Some(Addr::Last)));
+    for (idx, one) in groups.iter().enumerate() {
         let before = data.split_inclusive(|&b| b == b'\n').count();
         if let [f] = one.as_slice() {
             if f != "-" && jail_refusal("sed", f).is_none() && Path::new(f).is_dir() {
+                if uses_last && idx > 0 {
+                    continue;
+                }
                 notes.push((before, format!("sed: read error on {f}: Is a directory")));
                 read_error = true;
                 break;
