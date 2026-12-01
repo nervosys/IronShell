@@ -2340,6 +2340,14 @@ thread_local! {
 }
 
 fn open_target_inner(path: &str, append: bool) -> Result<(), String> {
+    // Round 75: `>>` (and `tee -a`) onto a file that holds a private key is
+    // an edit of the key in place, refused in agent mode as `file_append` is.
+    // A `>` replaces the file whole and discloses nothing.
+    if append {
+        if let Some(refusal) = crate::security::key_edit_refusal_for_tool(">>", path) {
+            return Err(refusal);
+        }
+    }
     let known = OPENED.with(|o| o.borrow().iter().any(|(p, _)| p == path));
     let mark = crate::journal::mark();
     if !known {

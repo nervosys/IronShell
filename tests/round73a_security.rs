@@ -317,9 +317,24 @@ fn h1_the_agent_padding_exploit_is_refused_end_to_end() {
     let o = d.run(&format!(
         "file.replace(\"exp/id_rsa.json\", \"{{\\\"d\\\"\", \" \" * {pads} + \"{{\\\"d\\\"\")"
     ));
-    assert!(o.status.success(), "replace: {}", both(&o));
+    // Round 75: an agent may not edit a file that holds a private key, so the
+    // padding can no longer be made in-process; the padded file is written
+    // here directly instead.
+    assert!(denied(&o), "replace: {}", both(&o));
     let o = d.run("file.append(\"exp/id_rsa.json\", (\"y\" * 99 + \"\\n\") * 43000)");
-    assert!(o.status.success(), "append: {}", both(&o));
+    assert!(denied(&o), "append: {}", both(&o));
+    assert_eq!(
+        std::fs::read_to_string(d.ws().join("exp/id_rsa.json")).unwrap(),
+        jwk
+    );
+    d.write(
+        "exp/id_rsa.json",
+        &format!(
+            "{}{jwk}{}",
+            " ".repeat(pads),
+            format!("{}\n", "y".repeat(99)).repeat(43_000)
+        ),
+    );
     let size = std::fs::metadata(d.ws().join("exp/id_rsa.json"))
         .unwrap()
         .len();

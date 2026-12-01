@@ -13109,34 +13109,17 @@ fn setting_value_is_no_secret(value: &str) -> bool {
         || crate::signature::Ty::is_type_name(v)
 }
 
-/// Flag names that carry a secret's location or description, not the secret.
+/// Flag names that say where a secret comes from, not the secret
+/// (`--password-stdin`, `--token-from-env`). Round 75: a setting word
+/// (`length`, `ttl`, `count`, `file`, `header`, ...) no longer exempts a flag
+/// wherever it sits; such a flag is judged as the `--flag=value` and
+/// `key = value` forms are, by [`names_a_secret_setting`] and the shape of the
+/// value, so `--password-length Zk3p9Qw2Lm` and `--token-ttl-secret Zk3p9Qw2Lm`
+/// are hidden as their `=` forms are, and `--password-length 12` is shown.
 fn flag_names_no_secret(name: &str) -> bool {
-    name_segments(name).iter().any(|s| {
-        matches!(
-            s.as_str(),
-            "file"
-                | "path"
-                | "dir"
-                | "url"
-                | "stdin"
-                | "prompt"
-                | "env"
-                | "from"
-                | "length"
-                | "len"
-                | "ttl"
-                | "timeout"
-                | "count"
-                | "policy"
-                | "name"
-                | "type"
-                | "id"
-                | "mode"
-                | "expiry"
-                | "expires"
-                | "header"
-        )
-    })
+    name_segments(name)
+        .iter()
+        .any(|s| matches!(s.as_str(), "stdin" | "prompt" | "env" | "from"))
 }
 
 /// Redact the value of `$env:NAME = v` (PowerShell), `ENV NAME v` (Dockerfile)
