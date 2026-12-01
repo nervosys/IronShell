@@ -289,8 +289,30 @@ fn item_count(v: &Value) -> usize {
     match v {
         Value::Array(a) => a.len(),
         Value::Record(m) => m.len(),
+        // A String handle counts its lines, which is how it is narrowed.
+        Value::Str(s) => s.lines().count(),
         _ => 1,
     }
+}
+
+/// How many times the handle threshold a bare String may reach before it is
+/// handled. A String is usually a file an agent asked to read, often to edit
+/// it, so it is sent whole far longer than a table is: 64 KiB by default
+/// (32 times 2048), while a 3 MB log becomes a handle. `IRONSHELL_HANDLE_BYTES`
+/// scales both, and 0 turns both off.
+const TEXT_THRESHOLD_FACTOR: usize = 32;
+
+/// The byte threshold above which a bare String is handled; 0 when handles are
+/// disabled.
+pub fn text_threshold_bytes() -> usize {
+    threshold_bytes().saturating_mul(TEXT_THRESHOLD_FACTOR)
+}
+
+/// Whether a bare String of `rendered_bytes` is handled rather than sent
+/// whole. An agent narrows it with `handle(id) | lines | where(...)`.
+pub fn worth_handling_text(rendered_bytes: usize) -> bool {
+    let t = text_threshold_bytes();
+    t != 0 && rendered_bytes > t
 }
 
 /// Most handles one session keeps. Each holds a whole result, in memory and on

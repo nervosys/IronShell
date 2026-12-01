@@ -195,7 +195,9 @@ fn a_bad_escape_is_an_error_naming_the_line() {
         ("b: \"\\x4\"\n", "line 1: \\x needs 2 hex digits"),
         ("b: \"\\uD800\"\n", "\\uD800 is not a Unicode code point"),
         ("b: \"\\UFFFFFFFF\"\n", "is not a Unicode code point"),
-        ("b: \"ends\\\"\n", "lone backslash"),
+        // `\"` is an escaped quote, so this scalar is never closed (round 69;
+        // it was called a lone backslash before multi-line scalars were read).
+        ("b: \"ends\\\"\n", "is not closed"),
     ] {
         let err = yaml::parse(text).unwrap_err().to_string();
         assert!(err.contains(expect), "parsing {text:?}: {err}");

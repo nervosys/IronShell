@@ -1,0 +1,1103 @@
+[
+{
+"yaml": "m: \"line1\n  line2\"\n",
+"expect": {
+"m": "line1 line2"
+},
+"error": false
+},
+{
+"yaml": "m: 'line1\n  line2'\n",
+"expect": {
+"m": "line1 line2"
+},
+"error": false
+},
+{
+"yaml": "a: \"x\n\n  y\"\n",
+"expect": {
+"a": "x\ny"
+},
+"error": false
+},
+{
+"yaml": "a: \"x\\\n  y\"\n",
+"expect": {
+"a": "xy"
+},
+"error": false
+},
+{
+"yaml": "a: \"x\\\n\n  y\"\n",
+"expect": {
+"a": "x\ny"
+},
+"error": false
+},
+{
+"yaml": "a: \"x  \n  y  \"\n",
+"expect": {
+"a": "x y  "
+},
+"error": false
+},
+{
+"yaml": "a: \"x\\ \n y\"\n",
+"expect": {
+"a": "x  y"
+},
+"error": false
+},
+{
+"yaml": "a: \"x\n  #y\"\n",
+"expect": {
+"a": "x #y"
+},
+"error": false
+},
+{
+"yaml": "a: 'it''s\n  ''quoted'''\n",
+"expect": {
+"a": "it's 'quoted'"
+},
+"error": false
+},
+{
+"yaml": "a: \"\\N\\_\\L\\P\\ \\\t\"\n",
+"expect": {
+"a": "\u0085\u00a0\u2028\u2029 \t"
+},
+"error": false
+},
+{
+"yaml": "a: \"x\n---\ny\"\n",
+"expect": null,
+"error": true
+},
+{
+"yaml": "a: \"never closed\n  b: 1\n",
+"expect": null,
+"error": true
+},
+{
+"yaml": "a: 'never closed\n",
+"expect": null,
+"error": true
+},
+{
+"yaml": "a: \"x\n  y\" trailing\n",
+"expect": null,
+"error": true
+},
+{
+"yaml": "a: \"x\ny\"\nb: \"p\n\n\n q\"\n",
+"expect": {
+"a": "x y",
+"b": "p\n\nq"
+},
+"error": false
+},
+{
+"yaml": "a: \"\n  x\n  \"\n",
+"expect": {
+"a": " x "
+},
+"error": false
+},
+{
+"yaml": "a: '\n\n'\n",
+"expect": {
+"a": "\n"
+},
+"error": false
+},
+{
+"yaml": "a: \"x\n\ty\"\n",
+"expect": {
+"a": "x y"
+},
+"error": false
+},
+{
+"yaml": "a:\n- \"x\n  y\"\n- z\n",
+"expect": {
+"a": [
+"x y",
+"z"
+]
+},
+"error": false
+},
+{
+"yaml": "a: \"one\n  two\n  three\n  four\"\n",
+"expect": {
+"a": "one two three four"
+},
+"error": false
+},
+{
+"yaml": "\"a\n  b\": 1\n",
+"expect": null,
+"error": true
+},
+{
+"yaml": "- \"a\n  b\": 1\n",
+"expect": null,
+"error": true
+},
+{
+"yaml": "a: 'x\n  y' z\n",
+"expect": null,
+"error": true
+},
+{
+"yaml": "- k: \"\\\"\t\nit  q?  end  \" # c\n  j: 2\n",
+"expect": [
+{
+"k": "\" it  q?  end  ",
+"j": 2
+}
+],
+"error": false
+},
+{
+"yaml": "\"\\0\t@at\\\n  \t\n\n \"\n",
+"expect": "\u0000\t@at\n\n",
+"error": false
+},
+{
+"yaml": "a:\n  b: \" \n \\n  a#b  %p  \n    x: y\n    [x]\t\\\"\t{brace}\\\n \t \"  # trailing comment\n  c: 3\nz: 4\n",
+"expect": {
+"a": {
+"b": " \n  a#b  %p x: y [x]\t\"\t{brace}",
+"c": 3
+},
+"z": 4
+},
+"error": false
+},
+{
+"yaml": "a: &x \"#not - dash \\ \t\n\t\n\n\\\\\tx: y\n{brace}  [x]  @at  \n\\t\tb\talpha\n  \n    \" # c\nb: *x\n",
+"expect": {
+"a": "#not - dash  \n\n\\\tx: y {brace}  [x]  @at \t\tb\talpha\n",
+"b": "#not - dash  \n\n\\\tx: y {brace}  [x]  @at \t\tb\talpha\n"
+},
+"error": false
+},
+{
+"yaml": "list:\n  - \"{brace}  end  - dash\n  \\U0001F600\t\"\n  - 'end '' \n\n  \n  x: y\t#not\tb  \n  \n\n  \n\t\n \t'  # trailing comment\n",
+"expect": {
+"list": [
+"{brace}  end  - dash \ud83d\ude00\t",
+"end '\n\nx: y\t#not\tb\n\n\n\n"
+]
+},
+"error": false
+},
+{
+"yaml": "a:\n  b: \"q? \\u00e9 a#b \n  #not - dash {brace}\"  # trailing comment\n  c: 3\nz: 4\n",
+"expect": {
+"a": {
+"b": "q? \u00e9 a#b #not - dash {brace}",
+"c": 3
+},
+"z": 4
+},
+"error": false
+},
+{
+"yaml": "\"end\n  q? q?\n\\ \tq?\t{brace}\n \t\\U0001F600  [x]  \"\n",
+"expect": "end q? q?  \tq?\t{brace} \ud83d\ude00  [x]  ",
+"error": false
+},
+{
+"yaml": "a: \"\n  \n  \n \t\n\t\t\" # c\nafter: 1\n",
+"expect": {
+"a": "\n\n\n",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "a: &x \"@at\n  \n  b \\0 \\\n  \n  \n \t@at\t\\e  \n    q?  end  alpha\t\n\ta#b\tq?\t#not\t\"  # trailing comment\nb: *x\n",
+"expect": {
+"a": "@at\nb \u0000 \n\n@at\t\u001b q?  end  alpha a#b\tq?\t#not\t",
+"b": "@at\nb \u0000 \n\n@at\t\u001b q?  end  alpha a#b\tq?\t#not\t"
+},
+"error": false
+},
+{
+"yaml": "- \" \\\nalpha \\e\"\n- two\n",
+"expect": [
+" alpha \u001b",
+"two"
+],
+"error": false
+},
+{
+"yaml": "\"\\x41\t\n \t\n\t\\_\t\n \t[x]\t\"  # trailing comment\n",
+"expect": "A\n\u00a0 [x]\t",
+"error": false
+},
+{
+"yaml": "\"k\": \"\n alpha  @at  \n\t@at\t\n\tb #not it\"\n",
+"expect": {
+"k": " alpha  @at @at b #not it"
+},
+"error": false
+},
+{
+"yaml": "a: \"a#b\ta#b\t[x]\n @at a#b \n    [x] q? \\t  \n  \\x41 [x] it  \n  \\_  [x]  x: y \"\nafter: 1\n",
+"expect": {
+"a": "a#b\ta#b\t[x] @at a#b [x] q? \t A [x] it \u00a0  [x]  x: y ",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "\"k\": '%p\talpha \n  ''' # c\n",
+"expect": {
+"k": "%p\talpha '"
+},
+"error": false
+},
+{
+"yaml": "a:\n  b: 'a#b @at q? \n    end x: y a#b  \n\t{brace}  ''  - dash  \n  %p\t- dash  \n  '  # trailing comment\n  c: 3\nz: 4\n",
+"expect": {
+"a": {
+"b": "a#b @at q? end x: y a#b {brace}  '  - dash %p\t- dash ",
+"c": 3
+},
+"z": 4
+},
+"error": false
+},
+{
+"yaml": "'\n\n  %p\n  %p  alpha  {brace}'  # trailing comment\n",
+"expect": "\n%p %p  alpha  {brace}",
+"error": false
+},
+{
+"yaml": "a: &x \" \n \ta#b\t\\\\ \\\n  \n    \\u00e9\t#not\\\n\\N\n \\0  @at  it  \"\nb: *x\n",
+"expect": {
+"a": " a#b\t\\ \n\u00e9\t#not\u0085 \u0000  @at  it  ",
+"b": " a#b\t\\ \n\u00e9\t#not\u0085 \u0000  @at  it  "
+},
+"error": false
+},
+{
+"yaml": "a:\n  b: '  \n  \n    b\t[x]\t\n  \n\n \t[x]\n  \n \t'\n  c: 3\nz: 4\n",
+"expect": {
+"a": {
+"b": "\nb\t[x]\n\n[x]\n",
+"c": 3
+},
+"z": 4
+},
+"error": false
+},
+{
+"yaml": "'it {brace}\n    \t\n\t\n \talpha ''  ' # c\n",
+"expect": "it {brace}\n\nalpha '  ",
+"error": false
+},
+{
+"yaml": "\"q? x: y {brace} \nend \" # c\n",
+"expect": "q? x: y {brace} end ",
+"error": false
+},
+{
+"yaml": "- 'a#b\t\n q?\tb\n    %p\tq? \n\tb '\n- two\n",
+"expect": [
+"a#b q?\tb %p\tq? b ",
+"two"
+],
+"error": false
+},
+{
+"yaml": "list:\n  - \"{brace} %p  \n\t\n\t\n   \"  # trailing comment\n  - \"\n\"\n",
+"expect": {
+"list": [
+"{brace} %p\n\n",
+" "
+]
+},
+"error": false
+},
+{
+"yaml": "a:\n  b: 'x: y\ta#b \n  alpha  \n alpha\t[x]' # c\n  c: 3\nz: 4\n",
+"expect": {
+"a": {
+"b": "x: y\ta#b alpha alpha\t[x]",
+"c": 3
+},
+"z": 4
+},
+"error": false
+},
+{
+"yaml": "\"k\": '  \n#not\tx: y\t{brace} \n\n\t\n  #not '' '''\n",
+"expect": {
+"k": " #not\tx: y\t{brace}\n\n#not ' '"
+},
+"error": false
+},
+{
+"yaml": "a: '\n  \n\n    q?' # c\nafter: 1\n",
+"expect": {
+"a": "\n\nq?",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "\"@at\tend\ta#b \n  \t\"\n",
+"expect": "@at\tend\ta#b ",
+"error": false
+},
+{
+"yaml": "- '\n\t\n  \n\tend  [x]  it\nb  q?\t\n \t[x] %p  \n x: y b #not\t'\n- two\n",
+"expect": [
+"\n\nend  [x]  it b  q? [x] %p x: y b #not\t",
+"two"
+],
+"error": false
+},
+{
+"yaml": "\"k\": \"  \n it\t\n \t- dash @at  \"  # trailing comment\n",
+"expect": {
+"k": " it - dash @at  "
+},
+"error": false
+},
+{
+"yaml": "list:\n  - 'a#b\tit\tend\n '' %p - dash\t\n \t'' {brace} it\t\n    #not  %p'\n  - '{brace} \n\n    [x]  [x]  ''  \n\n\t\n q?  #not  a#b  \n   ' # c\n",
+"expect": {
+"list": [
+"a#b\tit\tend ' %p - dash ' {brace} it #not  %p",
+"{brace}\n[x]  [x]  '\n\nq?  #not  a#b "
+]
+},
+"error": false
+},
+{
+"yaml": "a: 'x: y  x: y  a#b  \n  \n\t@at  [x]  \nend\t- dash\tx: y  '\nafter: 1\n",
+"expect": {
+"a": "x: y  x: y  a#b\n@at  [x] end\t- dash\tx: y  ",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "a:\n  b: '- dash {brace}\n \tb b #not\n\t#not  \n' # c\n  c: 3\nz: 4\n",
+"expect": {
+"a": {
+"b": "- dash {brace} b b #not #not ",
+"c": 3
+},
+"z": 4
+},
+"error": false
+},
+{
+"yaml": "\"k\": \"\\U0001F600  a#b\t\n\t\n\n\t[x]\n    - dash {brace} end\n  \n\tx: y\t- dash\t- dash  \"\n",
+"expect": {
+"k": "\ud83d\ude00  a#b\n\n[x] - dash {brace} end\nx: y\t- dash\t- dash  "
+},
+"error": false
+},
+{
+"yaml": "list:\n  - '\n  end #not \n \t'  # trailing comment\n  - \"q?  [x] \n\t[x] it\n    - dash \\x41  \"  # trailing comment\n",
+"expect": {
+"list": [
+" end #not ",
+"q?  [x] [x] it - dash A  "
+]
+},
+"error": false
+},
+{
+"yaml": "\"k\": 'q?  {brace}  - dash  \n  \n\n \t[x]\n  ''\ta#b\t\n  \n''\t'\n",
+"expect": {
+"k": "q?  {brace}  - dash\n\n[x] '\ta#b\n'\t"
+},
+"error": false
+},
+{
+"yaml": "a: &x \"\\0  \\/\n\t\\   x: y\t\n \\u00e9  [x]  \"\nb: *x\n",
+"expect": {
+"a": "\u0000  /    x: y \u00e9  [x]  ",
+"b": "\u0000  /    x: y \u00e9  [x]  "
+},
+"error": false
+},
+{
+"yaml": "a: 'end\t@at\t\n\t\n\t'  # trailing comment\nafter: 1\n",
+"expect": {
+"a": "end\t@at\n",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "a:\n  b: 'b\t- dash\ta#b\n  \n \t'' [x]  \n    - dash \n\n\n \t- dash  alpha  @at  '\n  c: 3\nz: 4\n",
+"expect": {
+"a": {
+"b": "b\t- dash\ta#b\n' [x] - dash\n\n- dash  alpha  @at  ",
+"c": 3
+},
+"z": 4
+},
+"error": false
+},
+{
+"yaml": "a:\n  b: \"\\U0001F600  \n\t\n\n \t[x]  \\u00e9  \nx: y\n  \n \ta#b\t#not\t{brace} \n \t \"\n  c: 3\nz: 4\n",
+"expect": {
+"a": {
+"b": "\ud83d\ude00\n\n[x]  \u00e9 x: y\na#b\t#not\t{brace} ",
+"c": 3
+},
+"z": 4
+},
+"error": false
+},
+{
+"yaml": "'\n [x]' # c\n",
+"expect": " [x]",
+"error": false
+},
+{
+"yaml": "\"k\": \"\\\"\t\\\"\t\n  \\U0001F600\n\n\t\n \tq?\" # c\n",
+"expect": {
+"k": "\"\t\" \ud83d\ude00\n\nq?"
+},
+"error": false
+},
+{
+"yaml": "a: 'alpha\talpha  \n\t\n\t \n \t#not\t'  # trailing comment\nafter: 1\n",
+"expect": {
+"a": "alpha\talpha\n\n#not\t",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "a:\n  b: '''  #not \nalpha #not\n  %p {brace}  '\n  c: 3\nz: 4\n",
+"expect": {
+"a": {
+"b": "'  #not alpha #not %p {brace}  ",
+"c": 3
+},
+"z": 4
+},
+"error": false
+},
+{
+"yaml": "list:\n  - \"it \\\"\t\n{brace}  q?  \n    @at  end  %p \"  # trailing comment\n  - '\t\n\tit  end \n    b \n  b  q?\n\t@at\t' # c\n",
+"expect": {
+"list": [
+"it \" {brace}  q? @at  end  %p ",
+" it  end b b  q? @at\t"
+]
+},
+"error": false
+},
+{
+"yaml": "a: 'b\n    - dash\t@at\t'' '\nafter: 1\n",
+"expect": {
+"a": "b - dash\t@at\t' ",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "\"k\": \" \n\n  \n\tb\\\n  \n\t\nend\\\n    \\\\ \\e end\t\n  \n    @at\t\\_ \"  # trailing comment\n",
+"expect": {
+"k": "\n\nb\n\nend\\ \u001b end\n@at\t\u00a0 "
+},
+"error": false
+},
+{
+"yaml": "a:\n  b: 'b q?\n '' it\t\n \tx: y\nb  #not' # c\n  c: 3\nz: 4\n",
+"expect": {
+"a": {
+"b": "b q? ' it x: y b  #not",
+"c": 3
+},
+"z": 4
+},
+"error": false
+},
+{
+"yaml": "- k: \"\\u00e9  \\\"\\\n \talpha q?\" # c\n  j: 2\n",
+"expect": [
+{
+"k": "\u00e9  \"alpha q?",
+"j": 2
+}
+],
+"error": false
+},
+{
+"yaml": "- '%p  \n\tend\tx: y \n  [x] it [x] \n end \n \tb a#b #not  '  # trailing comment\n- two\n",
+"expect": [
+"%p end\tx: y [x] it [x] end b a#b #not  ",
+"two"
+],
+"error": false
+},
+{
+"yaml": "\"\t\n \\U0001F600\t\\\" \n    [x] {brace} b\"\n",
+"expect": " \ud83d\ude00\t\" [x] {brace} b",
+"error": false
+},
+{
+"yaml": "a: &x \"- dash\n    \\U0001F600\t[x]\"\nb: *x\n",
+"expect": {
+"a": "- dash \ud83d\ude00\t[x]",
+"b": "- dash \ud83d\ude00\t[x]"
+},
+"error": false
+},
+{
+"yaml": "list:\n  - \"\\_ \n  \\\n\t\n  [x]\t\\/ \n\t\n  \\_  q?  x: y \" # c\n  - 'b\talpha\tend\n\t#not @at  ' # c\n",
+"expect": {
+"list": [
+"\u00a0 \n[x]\t/\n\u00a0  q?  x: y ",
+"b\talpha\tend #not @at  "
+]
+},
+"error": false
+},
+{
+"yaml": "a: &x \"#not\t\n\tit\\\n\t\n\n    x: y\t\\/\t\n   \"\nb: *x\n",
+"expect": {
+"a": "#not it\n\nx: y\t/ ",
+"b": "#not it\n\nx: y\t/ "
+},
+"error": false
+},
+{
+"yaml": "a: &x \"#not  b  alpha\n[x] alpha\t\n\t\\u00e9\" # c\nb: *x\n",
+"expect": {
+"a": "#not  b  alpha [x] alpha \u00e9",
+"b": "#not  b  alpha [x] alpha \u00e9"
+},
+"error": false
+},
+{
+"yaml": "\"b\tx: y\tq?\n\n    - dash x: y alpha\n    \\_ q? q?\n\t[x] \\_  \n  \\N\t\\_\tb  \"  # trailing comment\n",
+"expect": "b\tx: y\tq?\n- dash x: y alpha \u00a0 q? q? [x] \u00a0 \u0085\t\u00a0\tb  ",
+"error": false
+},
+{
+"yaml": "- 'alpha\tq?\t- dash\n \n \t- dash\t\n\t%p [x]\t\n    x: y\t'\n- two\n",
+"expect": [
+"alpha\tq?\t- dash\n- dash %p [x] x: y\t",
+"two"
+],
+"error": false
+},
+{
+"yaml": "list:\n  - '- dash  \n\tit #not {brace}  \n \ta#b  %p'  # trailing comment\n  - \"- dash\\\n    {brace}  {brace} \n\t\"\n",
+"expect": {
+"list": [
+"- dash it #not {brace} a#b  %p",
+"- dash{brace}  {brace} "
+]
+},
+"error": false
+},
+{
+"yaml": "a: ' \n\t{brace} @at\t' # c\nafter: 1\n",
+"expect": {
+"a": " {brace} @at\t",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "\"k\": 'alpha  {brace}  @at  \n#not\t\n\t\n    ''\n  #not\n\t\n\n\talpha %p\t'\n",
+"expect": {
+"k": "alpha  {brace}  @at #not\n' #not\n\nalpha %p\t"
+},
+"error": false
+},
+{
+"yaml": "a: \"b\ta#b\tb\n  - dash\t\\u00e9\t[x]\\\n \t#not  - dash  - dash  \n\t[x]\"\nafter: 1\n",
+"expect": {
+"a": "b\ta#b\tb - dash\t\u00e9\t[x]#not  - dash  - dash [x]",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "a:\n  b: \"\t\n  %p\t- dash \n\t\n \t{brace}\tit\tit  \" # c\n  c: 3\nz: 4\n",
+"expect": {
+"a": {
+"b": " %p\t- dash\n{brace}\tit\tit  ",
+"c": 3
+},
+"z": 4
+},
+"error": false
+},
+{
+"yaml": "a: &x \"x: y\t\\u00e9\tb\n    \\U0001F600 %p \\\"\n\t[x] \\n @at\n\tend\" # c\nb: *x\n",
+"expect": {
+"a": "x: y\t\u00e9\tb \ud83d\ude00 %p \" [x] \n @at end",
+"b": "x: y\t\u00e9\tb \ud83d\ude00 %p \" [x] \n @at end"
+},
+"error": false
+},
+{
+"yaml": "a: &x '  \n  \n    x: y\n \tend q? alpha'\nb: *x\n",
+"expect": {
+"a": "\nx: y end q? alpha",
+"b": "\nx: y end q? alpha"
+},
+"error": false
+},
+{
+"yaml": "a: &x '- dash\t''\t@at  \n\t@at - dash' # c\nb: *x\n",
+"expect": {
+"a": "- dash\t'\t@at @at - dash",
+"b": "- dash\t'\t@at @at - dash"
+},
+"error": false
+},
+{
+"yaml": "a: \"[x]  @at\n  b\t\n\n  \n\\\\\\\n \\e end end\t\"\nafter: 1\n",
+"expect": {
+"a": "[x]  @at b\n\n\\\u001b end end\t",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "\"\\0 \n\t@at {brace} x: y \\\n - dash  \"\n",
+"expect": "\u0000 @at {brace} x: y - dash  ",
+"error": false
+},
+{
+"yaml": "list:\n  - \"\\t\n \t\\ \tend\\\n \t{brace}\"\n  - 'alpha  \n  \n  \n  #not  \n\tend a#b \n    b\t\n\t[x]'\n",
+"expect": {
+"list": [
+"\t  \tend{brace}",
+"alpha\n\n#not end a#b b [x]"
+]
+},
+"error": false
+},
+{
+"yaml": "a: '#not alpha\nx: y  a#b  - dash\n '  # trailing comment\nafter: 1\n",
+"expect": {
+"a": "#not alpha x: y  a#b  - dash ",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "\" \n    a#b {brace}\n\\_ \\u00e9 b \n\n  \n\talpha\t@at\"\n",
+"expect": " a#b {brace} \u00a0 \u00e9 b\n\nalpha\t@at",
+"error": false
+},
+{
+"yaml": "'- dash  ''  %p\t\n  [x]  \n  \n \t'' {brace} b  '  # trailing comment\n",
+"expect": "- dash  '  %p [x]\n' {brace} b  ",
+"error": false
+},
+{
+"yaml": "'\n {brace} %p'  # trailing comment\n",
+"expect": " {brace} %p",
+"error": false
+},
+{
+"yaml": "list:\n  - 'end  {brace} \n\na#b\t' # c\n  - \"b\t- dash\t- dash \n   \n\t\"\n",
+"expect": {
+"list": [
+"end  {brace}\na#b\t",
+"b\t- dash\t- dash\n"
+]
+},
+"error": false
+},
+{
+"yaml": "\"k\": \"end\n    \\x41  alpha\"\n",
+"expect": {
+"k": "end A  alpha"
+},
+"error": false
+},
+{
+"yaml": "\"\n    \\\\ b\n\n\\\"\t\\  \n \t\t\"\n",
+"expect": " \\ b\n\"\t  ",
+"error": false
+},
+{
+"yaml": "'b [x]\n  %p\t\n    a#b  it\n \t#not\t{brace}'\n",
+"expect": "b [x] %p a#b  it #not\t{brace}",
+"error": false
+},
+{
+"yaml": "- \"\\e\tit  \n    {brace}  alpha\\\n\t\n \t \n    \\\\ \nit\" # c\n- two\n",
+"expect": [
+"\u001b\tit {brace}  alpha\n\n\\ it",
+"two"
+],
+"error": false
+},
+{
+"yaml": "a: \"\t\n\t[x]  @at\n\t\"\nafter: 1\n",
+"expect": {
+"a": " [x]  @at ",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "a: &x '#not @at '' \n\n - dash b \n\talpha\n\t '\nb: *x\n",
+"expect": {
+"a": "#not @at '\n- dash b alpha ",
+"b": "#not @at '\n- dash b alpha "
+},
+"error": false
+},
+{
+"yaml": "a: \"{brace}\t@at  \nit  end  {brace}\" # c\nafter: 1\n",
+"expect": {
+"a": "{brace}\t@at it  end  {brace}",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "a: &x \"\\\\ [x]\\\n  %p\n\talpha\"\nb: *x\n",
+"expect": {
+"a": "\\ [x]%p alpha",
+"b": "\\ [x]%p alpha"
+},
+"error": false
+},
+{
+"yaml": "a: \"\\u00e9\tend\t\n \\_ \nq?\t\n\\_ \"  # trailing comment\nafter: 1\n",
+"expect": {
+"a": "\u00e9\tend \u00a0 q? \u00a0 ",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "\"k\": \"- dash  q? \n \t\t\n  it\n    \"\n",
+"expect": {
+"k": "- dash  q?\nit "
+},
+"error": false
+},
+{
+"yaml": "\"k\": '%p\tend  \n\t%p  ''  ' # c\n",
+"expect": {
+"k": "%p\tend %p  '  "
+},
+"error": false
+},
+{
+"yaml": "a:\n  b: \"\n   \\\n  \n\t\nit\t\\u00e9 \\\n b [x] b\t\"  # trailing comment\n  c: 3\nz: 4\n",
+"expect": {
+"a": {
+"b": " \n\nit\t\u00e9 b [x] b\t",
+"c": 3
+},
+"z": 4
+},
+"error": false
+},
+{
+"yaml": "- 'b\n  \n\n    \n  #not {brace} ''\t\n\t\t' # c\n- two\n",
+"expect": [
+"b\n\n\n#not {brace} ' ",
+"two"
+],
+"error": false
+},
+{
+"yaml": "- 'b  \n@at end it\t' # c\n- two\n",
+"expect": [
+"b @at end it\t",
+"two"
+],
+"error": false
+},
+{
+"yaml": "- \"q?\t\\U0001F600\n\n \t\"\n- two\n",
+"expect": [
+"q?\t\ud83d\ude00\n",
+"two"
+],
+"error": false
+},
+{
+"yaml": "- k: 'it q? \n    q? {brace} q?  \n\t\nq?\tend\t''\n\t  ' # c\n  j: 2\n",
+"expect": [
+{
+"k": "it q? q? {brace} q?\nq?\tend\t' ",
+"j": 2
+}
+],
+"error": false
+},
+{
+"yaml": "a: \"alpha \\0\t\n  \n    \\n  \\U0001F600  \n    \\_ \\u00e9 a#b  \"  # trailing comment\nafter: 1\n",
+"expect": {
+"a": "alpha \u0000\n\n  \ud83d\ude00 \u00a0 \u00e9 a#b  ",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "a: 'a#b\t%p\t''  \n \tq?\tit\n     \n \t\nit\tend  ' # c\nafter: 1\n",
+"expect": {
+"a": "a#b\t%p\t' q?\tit\n\nit\tend  ",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "a: &x \"[x] \\_ @at\n \t\\e alpha @at\n\t\\_  #not  end\n   \"  # trailing comment\nb: *x\n",
+"expect": {
+"a": "[x] \u00a0 @at \u001b alpha @at \u00a0  #not  end ",
+"b": "[x] \u00a0 @at \u001b alpha @at \u00a0  #not  end "
+},
+"error": false
+},
+{
+"yaml": "list:\n  - \"[x] q? \\ \t\n  %p\t\\_\ta#b  \n  \n\t\n  \\/\\\n\n  \n    \" # c\n  - '  \n\ta#b'\n",
+"expect": {
+"list": [
+"[x] q?   %p\t\u00a0\ta#b\n\n/\n\n",
+" a#b"
+]
+},
+"error": false
+},
+{
+"yaml": "- '[x]  '' \n\n \tx: y [x]\t'  # trailing comment\n- two\n",
+"expect": [
+"[x]  '\nx: y [x]\t",
+"two"
+],
+"error": false
+},
+{
+"yaml": "' \n  q? '' \n  \n\n \tx: y  ''  #not\t\n\tend\n  ''  %p'\n",
+"expect": " q? '\n\nx: y  '  #not end '  %p",
+"error": false
+},
+{
+"yaml": "'\nb\t''\nit it {brace} \n \t'\n",
+"expect": " b\t' it it {brace} ",
+"error": false
+},
+{
+"yaml": "- k: \"\\\n\t\n\n \t\\n \n\n  \n \ta#b  %p  - dash\\\n\t\n    \\0 q? a#b \"  # trailing comment\n  j: 2\n",
+"expect": [
+{
+"k": "\n\n\n\n\na#b  %p  - dash\n\u0000 q? a#b ",
+"j": 2
+}
+],
+"error": false
+},
+{
+"yaml": "a: &x \"\\x41  @at  alpha\n\talpha  [x]  it\t\n    \"\nb: *x\n",
+"expect": {
+"a": "A  @at  alpha alpha  [x]  it ",
+"b": "A  @at  alpha alpha  [x]  it "
+},
+"error": false
+},
+{
+"yaml": "a:\n  b: 'q?\t''\t''\n\t\nq? a#b a#b ' # c\n  c: 3\nz: 4\n",
+"expect": {
+"a": {
+"b": "q?\t'\t'\nq? a#b a#b ",
+"c": 3
+},
+"z": 4
+},
+"error": false
+},
+{
+"yaml": "a:\n  b: 'end\tb  \n    - dash  q?  q?\t\n  \t\n  '\n  c: 3\nz: 4\n",
+"expect": {
+"a": {
+"b": "end\tb - dash  q?  q?\n",
+"c": 3
+},
+"z": 4
+},
+"error": false
+},
+{
+"yaml": "list:\n  - \"%p  - dash  \n\t\\\\\n\t\n  \n  \"\n  - 'it\n#not'\n",
+"expect": {
+"list": [
+"%p  - dash \\\n\n",
+"it #not"
+]
+},
+"error": false
+},
+{
+"yaml": "a: &x 'q?  b\n\n    [x]  '  # trailing comment\nb: *x\n",
+"expect": {
+"a": "q?  b\n[x]  ",
+"b": "q?  b\n[x]  "
+},
+"error": false
+},
+{
+"yaml": "\"k\": '''  b  \n b\n\t''\tit \n\t \n @at\ta#b  '\n",
+"expect": {
+"k": "'  b b '\tit\n@at\ta#b  "
+},
+"error": false
+},
+{
+"yaml": "- k: '#not\tq?\t@at\n\n\t'' end\n\t%p\n\ta#b  @at  ''  \n \t[x]  - dash  q?\t'\n  j: 2\n",
+"expect": [
+{
+"k": "#not\tq?\t@at\n' end %p a#b  @at  ' [x]  - dash  q?\t",
+"j": 2
+}
+],
+"error": false
+},
+{
+"yaml": "'a#b %p  \n\t \n    {brace}  %p  - dash \n\tend\t{brace}\tb'  # trailing comment\n",
+"expect": "a#b %p\n{brace}  %p  - dash end\t{brace}\tb",
+"error": false
+},
+{
+"yaml": "- k: \"\\n\t%p\tx: y\\\n \t\t\" # c\n  j: 2\n",
+"expect": [
+{
+"k": "\n\t%p\tx: y",
+"j": 2
+}
+],
+"error": false
+},
+{
+"yaml": "\"k\": \"x: y\n\n  @at\n\t\\_ \\\n    \n  \n\n \t\\U0001F600 \\U0001F600\" # c\n",
+"expect": {
+"k": "x: y\n@at \u00a0 \n\n\n\ud83d\ude00 \ud83d\ude00"
+},
+"error": false
+},
+{
+"yaml": "a: \"b\t{brace}\\\n \t\\ \n  a#b\ta#b\t\\n \n- dash\ta#b\tx: y\"\nafter: 1\n",
+"expect": {
+"a": "b\t{brace}  a#b\ta#b\t\n - dash\ta#b\tx: y",
+"after": 1
+},
+"error": false
+},
+{
+"yaml": "list:\n  - '@at\talpha\t''\n  it\t'''\n  - '#not  ''  ''  \n\t  \n\t#not\t''\n    b  q?  alpha\n\n  \n\t[x]  '\n",
+"expect": {
+"list": [
+"@at\talpha\t' it\t'",
+"#not  '  '\n#not\t' b  q?  alpha\n\n[x]  "
+]
+},
+"error": false
+},
+{
+"yaml": "- k: \"#not  \\_  \n  \n#not\tx: y\" # c\n  j: 2\n",
+"expect": [
+{
+"k": "#not  \u00a0\n#not\tx: y",
+"j": 2
+}
+],
+"error": false
+},
+{
+"yaml": "a: &x \"a#b  \n \t\nend  q?  - dash\n \talpha \\\"  \n\t\n\n  [x]  @at  @at\"  # trailing comment\nb: *x\n",
+"expect": {
+"a": "a#b\nend  q?  - dash alpha \"\n\n[x]  @at  @at",
+"b": "a#b\nend  q?  - dash alpha \"\n\n[x]  @at  @at"
+},
+"error": false
+},
+{
+"yaml": "- \"it  \n  \t\"  # trailing comment\n- two\n",
+"expect": [
+"it ",
+"two"
+],
+"error": false
+},
+{
+"yaml": "- k: ' \n\n '\n  j: 2\n",
+"expect": [
+{
+"k": "\n",
+"j": 2
+}
+],
+"error": false
+},
+{
+"yaml": "- k: '  \n     \n\talpha'  # trailing comment\n  j: 2\n",
+"expect": [
+{
+"k": "\nalpha",
+"j": 2
+}
+],
+"error": false
+},
+{
+"yaml": "\"k\": '{brace} @at\n \t\t\n \t \n    '\n",
+"expect": {
+"k": "{brace} @at\n\n"
+},
+"error": false
+},
+{
+"yaml": "a: &x 'end '' alpha\t\n\n\t\n    b\t\n    x: y\n\n  \n \t#not\t{brace} \n\n  x: y  {brace}  - dash '\nb: *x\n",
+"expect": {
+"a": "end ' alpha\n\nb x: y\n\n#not\t{brace}\nx: y  {brace}  - dash ",
+"b": "end ' alpha\n\nb x: y\n\n#not\t{brace}\nx: y  {brace}  - dash "
+},
+"error": false
+},
+{
+"yaml": "- \"{brace} \\\n\t[x]\tend\"\n- two\n",
+"expect": [
+"{brace} [x]\tend",
+"two"
+],
+"error": false
+},
+{
+"yaml": "- '{brace}\n  ''\t''\t'\n- two\n",
+"expect": [
+"{brace} '\t'\t",
+"two"
+],
+"error": false
+},
+{
+"yaml": "- k: \"\n[x] \\0\"\n  j: 2\n",
+"expect": [
+{
+"k": " [x] \u0000",
+"j": 2
+}
+],
+"error": false
+}
+]

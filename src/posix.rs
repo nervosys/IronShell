@@ -5438,11 +5438,18 @@ impl Shell {
         flow
     }
 
-    /// A shell script found on PATH whose text the subset does not run: `Some`
-    /// with the result of running it with the real `sh` (through the effect
-    /// gate, with the script named in the approval), or of refusing it when
-    /// there is no `sh`. `None` for a script the subset runs, or whose text
-    /// cannot be read here.
+    /// A shell script found on PATH whose text the subset does not run, or
+    /// that lies outside the workspace jail: `Some` with the result of running
+    /// it with the real `sh` (through the effect gate, with the script named in
+    /// the approval), or of refusing it when there is no `sh`. `None` for a
+    /// script inside the jail that the subset runs, or whose text cannot be
+    /// read here.
+    ///
+    /// A script found on PATH is a program, not a file of the user's: reading
+    /// its text to decide how to run it is the shell's lookup, as reading a
+    /// program's shebang is, not an agent's read of a workspace file. So one
+    /// outside the workspace (Git's `zcat` and `gunzip` in `usr\bin`) is not
+    /// E_OUTSIDE_WORKSPACE: it goes through the approval gate as `gzip` does.
     fn path_script_outside_subset(
         &mut self,
         script: &str,
@@ -5451,21 +5458,27 @@ impl Shell {
         stdin: &mut Input,
         sink: &mut Sink,
     ) -> Option<Flow> {
-        if jail_refusal("sh", script).is_some() {
-            return None;
-        }
+        let outside_jail = jail_refusal("sh", script).is_some();
         let bytes = std::fs::read(script).ok().filter(|b| b.len() <= 4 << 20)?;
         let src = String::from_utf8_lossy(&bytes);
-        let why = refusal(&src).filter(|r| !r.syntax)?;
+        let why = refusal(&src).filter(|r| !r.syntax);
+        if why.is_none() && !outside_jail {
+            return None;
+        }
         let sh = self
             .command_path(env)
             .and_then(|path| find_in("sh", &path))
             .map(|p| p.to_string_lossy().into_owned());
         let Some(sh) = sh else {
-            sink.eline(&format!(
-                "{SHELL_NAME}: {script}: this shell script, found on PATH, uses {} at line {}, which is outside the in-process POSIX subset, and no `sh` was found on PATH to run it",
-                why.construct, why.line
-            ));
+            match why {
+                Some(why) => sink.eline(&format!(
+                    "{SHELL_NAME}: {script}: this shell script, found on PATH, uses {} at line {}, which is outside the in-process POSIX subset, and no `sh` was found on PATH to run it",
+                    why.construct, why.line
+                )),
+                None => sink.eline(&format!(
+                    "{SHELL_NAME}: {script}: this shell script, found on PATH, is outside the workspace, and no `sh` was found on PATH to run it as a program"
+                )),
+            }
             return Some(Flow::Next(POLICY_DENY_STATUS));
         };
         let mut sh_argv = vec![sh, script.to_string()];
@@ -15749,11 +15762,40 @@ pub fn in_process_reads(name: &str) -> Option<bool> {
     match name {
         "cat" | "head" | "tail" | "wc" | "grep" | "sort" | "uniq" | "cut" | "sed" | "ls"
         | "find" | "test" | "[" => Some(true),
+        // `set` and `command -v` run in-process too (any other `command` is
+        // outside the subset, refused before anything runs).
         "echo" | "printf" | "date" | "basename" | "dirname" | "seq" | "tr" | "mktemp" | "yes"
         | "true" | ":" | "false" | "exit" | "break" | "continue" | "export" | "unset" | "shift"
-        | "cd" | "read" | "pwd" => Some(false),
+        | "cd" | "read" | "pwd" | "set" | "command" => Some(false),
         _ => None,
     }
+}
+
+/// Whether `name` still runs in-process when the command has prefix
+/// assignments (`X=1 cmd`): the shell's own builtins do, while a utility
+/// (`ls`, `cat`, `echo`...), `test`, `command -v` and `mktemp` run as the
+/// program of that name, as `Shell` dispatches them. `printf` with an option
+/// first (`printf -v v x`) stays in-process; plain `printf` does not.
+pub fn in_process_with_env(name: &str, args: &[String]) -> bool {
+    matches!(
+        name,
+        "true"
+            | ":"
+            | "false"
+            | "exit"
+            | "break"
+            | "continue"
+            | "export"
+            | "unset"
+            | "set"
+            | "shift"
+            | "cd"
+            | "read"
+            | "pwd"
+    ) || (name == "printf"
+        && args
+            .first()
+            .is_some_and(|a| a.len() > 1 && a.starts_with('-')))
 }
 
 /// Whether `src` is inside the subset, without running it.
@@ -15892,6 +15934,9 @@ pub struct ExplainCommand {
     pub writes: Vec<(String, String)>,
     /// The input files its `<` redirections name (empty when computed).
     pub reads: Vec<String>,
+    /// Whether the command has prefix assignments (`X=1 ls`): a utility the
+    /// subset runs itself then runs as the program of that name instead.
+    pub env: bool,
 }
 
 /// Every command in `src` in source order, including those inside `if`, loops
@@ -15974,8 +16019,42 @@ pub fn read_operands(head: &str, args: &[String]) -> Option<Vec<String>> {
                 .cloned()
                 .collect(),
         ),
+        "test" | "[" => Some(test_file_operands(args)),
         _ => None,
     }
+}
+
+/// The files `test` and `[` judge by the read jail, as the run judges them:
+/// the word after a file-test operator (`-f x`, `-d x`, ...) where an
+/// operator may stand (first, or after `!`, `(`, `-a` or `-o`), and both sides
+/// of `-nt`, `-ot` and `-ef`. They read only metadata, but a path outside the
+/// workspace is refused all the same.
+fn test_file_operands(args: &[String]) -> Vec<String> {
+    const FILE_TESTS: &[&str] = &[
+        "-e", "-a", "-f", "-d", "-s", "-r", "-w", "-x", "-L", "-h", "-b", "-c", "-p", "-S", "-O",
+        "-G", "-u", "-g", "-k", "-N",
+    ];
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let words = match words.split_last() {
+        Some((&"]", rest)) => rest,
+        _ => &words[..],
+    };
+    let mut files = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let operator_place = i == 0 || matches!(words[i - 1], "!" | "(" | "-a" | "-o");
+        if operator_place && FILE_TESTS.contains(w) {
+            if let Some(f) = words.get(i + 1) {
+                files.push((*f).to_string());
+            }
+        }
+        if matches!(*w, "-nt" | "-ot" | "-ef") && i > 0 {
+            files.push(words[i - 1].to_string());
+            if let Some(f) = words.get(i + 1) {
+                files.push((*f).to_string());
+            }
+        }
+    }
+    files
 }
 
 /// The files `grep` reads: its operands after the pattern, as `grep()` splits
@@ -16169,12 +16248,16 @@ fn timeout_inner(args: &[String]) -> Option<&[String]> {
 fn walk_pipeline(p: &Pipeline, out: &mut Vec<ExplainCommand>) {
     let no_words: &[Word] = &[];
     for cmd in &p.cmds {
-        let (redirs, words): (&[Redir], &[Word]) = match cmd {
-            Cmd::Simple { redirs, words, .. } => (redirs.as_slice(), words.as_slice()),
+        let (redirs, words, env): (&[Redir], &[Word], bool) = match cmd {
+            Cmd::Simple {
+                redirs,
+                words,
+                assigns,
+            } => (redirs.as_slice(), words.as_slice(), !assigns.is_empty()),
             Cmd::If { redirs, .. }
             | Cmd::For { redirs, .. }
             | Cmd::While { redirs, .. }
-            | Cmd::Group { redirs, .. } => (redirs.as_slice(), no_words),
+            | Cmd::Group { redirs, .. } => (redirs.as_slice(), no_words, false),
         };
         let head = words.first().map(literal_text);
         let writes: Vec<(String, String)> = redirs.iter().filter_map(write_of).collect();
@@ -16200,6 +16283,7 @@ fn walk_pipeline(p: &Pipeline, out: &mut Vec<ExplainCommand>) {
                 args,
                 writes,
                 reads,
+                env,
             });
         }
         match cmd {

@@ -612,6 +612,11 @@ fn significant_lines(src: &str, offset: usize) -> Result<Vec<Line>> {
         }
         let content = if flow_starts(content) {
             join_flow_lines(content, &mut rows, number)?
+        } else if let Some(at) = open_quote_offset(content) {
+            // The white space at the end of the line is the scalar's to fold,
+            // and `\ ` before it is an escaped space, not a line break.
+            let trailing = &raw.trim_start()[trimmed.len()..];
+            join_quoted_lines(&format!("{content}{trailing}"), at, &mut rows, number)?
         } else {
             content.to_string()
         };
@@ -681,6 +686,161 @@ fn flow_offset(content: &str) -> Option<usize> {
     value[skip..]
         .starts_with(['{', '['])
         .then(|| content.len() - value.len() + skip)
+}
+
+/// Where the value of this line opens a quoted scalar that the line does not
+/// close (`k: "a`, `- 'a`, `- k: &x "a`): the index of the quote. `None` when
+/// the value is not quoted, or its quote closes on this line.
+fn open_quote_offset(content: &str) -> Option<usize> {
+    let mut start = 0usize;
+    while content[start..].starts_with("- ") {
+        start += 1;
+        start += content[start..].len() - content[start..].trim_start().len();
+    }
+    let rest = &content[start..];
+    // `k: "a` (and `"k": "a`): the value after the key. A line that opens a
+    // quote it never closes has no `: ` outside quotes, so it is the value.
+    let value_at = match split_key(rest) {
+        Some((_, value)) => content.len() - value.len(),
+        None => start,
+    };
+    let value = &content[value_at..];
+    let at = value_at + anchor_len(value);
+    let quoted = &content[at..];
+    (quoted.starts_with(['"', '\'']) && quote_end(quoted).is_none()).then_some(at)
+}
+
+/// A quoted scalar that runs over several lines, joined into one line: the
+/// same line with the scalar written as one double-quoted scalar, then
+/// whatever followed its closing quote (a comment). The lines are folded as
+/// YAML 1.2 and PyYAML fold a flow scalar: white space at the end of a line
+/// and at the start of the next goes, one line break becomes a space, and each
+/// empty line between two lines becomes a line break. In double quotes a `\`
+/// at the end of a line joins the lines with nothing between them, and the
+/// escapes are read as they are on one line. A scalar that never closes is
+/// an error naming its key, not quoting its text.
+fn join_quoted_lines(
+    first: &str,
+    at: usize,
+    rows: &mut std::iter::Enumerate<std::str::Lines<'_>>,
+    number: usize,
+) -> Result<String> {
+    let quote = if first[at..].starts_with('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let double = quote == '"';
+    let whose = match split_key(first[..at].trim_start_matches("- ").trim_start()) {
+        Some((key, _)) if !key.is_empty() => format!("of `{}`", key.trim()),
+        _ => "that starts here".to_string(),
+    };
+    let unclosed = || {
+        anyhow!(
+            "line {number}: the {} scalar {whose} is not closed before the end of the document",
+            if double {
+                "double-quoted"
+            } else {
+                "single-quoted"
+            }
+        )
+    };
+    // The scalar's text with escapes still written (double quotes) or already
+    // read (single quotes); the folds are put in as the characters they make.
+    let mut raw = String::new();
+    let mut line: &str = &first[at + 1..];
+    let mut continuation = false;
+    loop {
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0usize;
+        if continuation {
+            while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+                i += 1;
+            }
+        }
+        let mut ended_escaped = false;
+        while i < chars.len() {
+            let c = chars[i];
+            if double && c == '\\' {
+                match chars.get(i + 1) {
+                    Some(n) => {
+                        raw.push(c);
+                        raw.push(*n);
+                        i += 2;
+                    }
+                    None => {
+                        ended_escaped = true;
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if c == quote {
+                if !double && chars.get(i + 1) == Some(&quote) {
+                    raw.push(quote);
+                    i += 2;
+                    continue;
+                }
+                let text = if double {
+                    unescape_double(&raw, number)?
+                } else {
+                    raw
+                };
+                let after: String = chars[i + 1..].iter().collect();
+                // An implicit key is one line long in YAML, so `"a\n b": 1` is
+                // an error (PyYAML's too), not the key "a b".
+                if continuation && after.trim_start().starts_with(':') {
+                    return Err(anyhow!(
+                        "line {number}: a quoted mapping key cannot run over several lines"
+                    ));
+                }
+                return Ok(format!(
+                    "{}\"{}\"{}",
+                    &first[..at],
+                    escape_double(&text),
+                    after
+                ));
+            }
+            if matches!(c, ' ' | '\t') {
+                let run_end = (i..chars.len())
+                    .find(|&k| !matches!(chars[k], ' ' | '\t'))
+                    .unwrap_or(chars.len());
+                if run_end < chars.len() {
+                    raw.extend(&chars[i..run_end]);
+                }
+                i = run_end;
+                continue;
+            }
+            raw.push(c);
+            i += 1;
+        }
+        // The line break after this line was escaped (`\` at its end).
+        let escaped_break = ended_escaped;
+        // The next line that holds text; each empty line on the way is a break.
+        let mut breaks = 0usize;
+        let next = loop {
+            let Some((_, next)) = rows.next() else {
+                return Err(unclosed());
+            };
+            // A document marker at column 0 ends the document, inside a
+            // quoted scalar too, as PyYAML reads it.
+            if is_marker(next, "---") || is_marker(next, "...") {
+                return Err(unclosed());
+            }
+            if next.trim_matches([' ', '\t']).is_empty() {
+                breaks += 1;
+                continue;
+            }
+            break next;
+        };
+        if breaks > 0 {
+            raw.extend(std::iter::repeat_n('\n', breaks));
+        } else if !escaped_break {
+            raw.push(' ');
+        }
+        line = next;
+        continuation = true;
+    }
 }
 
 /// Bracket and quote state while reading a flow collection, which may run over
@@ -1076,9 +1236,15 @@ fn parse_scalar(raw: &str, number: usize) -> Result<Value> {
         None => s.len() >= 2 && s.ends_with(s.chars().next().unwrap_or('"')),
     };
     if s.starts_with(['"', '\'']) && !quote_ok {
-        return Err(anyhow!(
-            "line {number}: the quoted scalar {s:?} is not closed, or has text after its closing quote"
-        ));
+        return Err(match quote_end(s) {
+            Some(end) => {
+                let after: String = s[end + 1..].chars().take(40).collect();
+                anyhow!(
+                    "line {number}: a quoted scalar has text after its closing quote: {after:?}"
+                )
+            }
+            None => anyhow!("line {number}: a quoted scalar is not closed"),
+        });
     }
 
     // Quoted strings keep everything inside verbatim (after escapes), so a `#`
@@ -1484,6 +1650,12 @@ fn unescape_double(s: &str, number: usize) -> Result<String> {
             '"' => out.push('"'),
             '/' => out.push('/'),
             '\\' => out.push('\\'),
+            ' ' => out.push(' '),
+            '\t' => out.push('\t'),
+            'N' => out.push('\u{85}'),
+            '_' => out.push('\u{a0}'),
+            'L' => out.push('\u{2028}'),
+            'P' => out.push('\u{2029}'),
             'x' => out.push(hex_escape(&mut chars, 'x', 2, number)?),
             'u' => out.push(hex_escape(&mut chars, 'u', 4, number)?),
             'U' => out.push(hex_escape(&mut chars, 'U', 8, number)?),

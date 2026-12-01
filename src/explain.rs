@@ -1075,6 +1075,10 @@ pub fn explain_posix(src: &str) -> Result<Value> {
         // file.write, so the decision here is the policy's.
         // `mkdir` and `touch` write their operands the same way.
         let head = cmd.head.clone().unwrap_or_default();
+        // With prefix assignments (`X=1 ls`) a utility runs as the program of
+        // that name, through the effect gate, as the run dispatches it; only the
+        // shell's own builtins stay in-process.
+        let as_program = cmd.env && !crate::posix::in_process_with_env(&head, &cmd.args);
         // Files the run opens for reading outside a utility's operands: a `<`
         // redirection's file, and the directory `cd` enters. The run refuses
         // each outside the workspace, so each is judged here as it is there.
@@ -1116,20 +1120,32 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                 calls.push(Value::Record(fr));
             }
         }
-        let tee_files = crate::posix::write_operands(&head, &cmd.args);
+        let tee_files = if as_program {
+            None
+        } else {
+            crate::posix::write_operands(&head, &cmd.args)
+        };
         let tee_in_subset = tee_files.is_some();
         // `rm` and `rmdir` run in process as their builtins do: each operand is
         // a `delete` (destructive), judged by the jail as the run judges it.
-        let rm_files = crate::posix::remove_operands(&head, &cmd.args);
+        let rm_files = if as_program {
+            None
+        } else {
+            crate::posix::remove_operands(&head, &cmd.args)
+        };
         let rm_in_subset = rm_files.is_some();
         let mut writes: Vec<(String, String, Effect)> = cmd
             .writes
             .iter()
             .map(|(op, target)| (op.clone(), target.clone(), Effect::WriteLocal))
             .collect();
+        // Each file `tee`, `mkdir`, `touch` or `sed -i` writes is listed as its
+        // own call below, so the command's bare entry would list it again.
+        let mut write_operands_listed = false;
         for f in tee_files.unwrap_or_default() {
             if f != "/dev/null" {
                 writes.push((head.clone(), f, Effect::WriteLocal));
+                write_operands_listed = true;
             }
         }
         let rm_files = rm_files.unwrap_or_default();
@@ -1183,7 +1199,7 @@ pub fn explain_posix(src: &str) -> Result<Value> {
             calls.push(Value::Record(r));
         }
         let Some(head) = cmd.head else { continue };
-        if rm_in_subset && rm_operands_listed {
+        if (rm_in_subset && rm_operands_listed) || (tee_in_subset && write_operands_listed) {
             continue;
         }
         let mut r = BTreeMap::new();
@@ -1202,6 +1218,8 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                 Effect::WriteLocal
             } else if rm_in_subset {
                 Effect::Destructive
+            } else if as_program {
+                Effect::Exec
             } else {
                 match crate::posix::in_process_reads(&head) {
                     Some(true) => Effect::ReadLocal,
