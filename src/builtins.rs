@@ -9928,10 +9928,13 @@ fn line_read(builtin: &str, path: &str) -> Result<String> {
         )));
     }
     let file = fs::File::open(&path).map_err(|e| crate::safety::fs_error(builtin, &path, &e))?;
-    let mut content = String::new();
+    let mut raw = Vec::new();
     file.take(MAX_BYTES + 1)
-        .read_to_string(&mut content)
+        .read_to_end(&mut raw)
         .map_err(|e| crate::safety::fs_error(builtin, &path, &e))?;
+    // Bytes that are not UTF-8 are named for what they are (gzip data, UTF-16),
+    // as `cat` names them, not as a stream error.
+    let content = decode_text(builtin, std::path::Path::new(&path), raw)?;
     if content.len() as u64 > MAX_BYTES {
         return Err(crate::safety::budget_exceeded(
             builtin,
@@ -38820,13 +38823,71 @@ fn bi_net_traceroute(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 // ---- socket tables -------------------------------------------------------
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-fn net_socket_record(protocol: &str, state: &str, local: String, peer: String) -> Value {
+fn net_socket_record(
+    protocol: &str,
+    state: &str,
+    local: String,
+    peer: String,
+    pid: Option<i64>,
+) -> Value {
+    let (address, port) = net_split_endpoint(&local);
+    let (peer_address, peer_port) = net_split_endpoint(&peer);
     net_record(vec![
         ("protocol", Value::Str(protocol.to_string())),
         ("state", Value::Str(state.to_string())),
         ("local", Value::Str(local)),
         ("peer", Value::Str(peer)),
+        ("address", address),
+        ("port", port),
+        ("peer_address", peer_address),
+        ("peer_port", peer_port),
+        ("pid", pid.map_or(Value::Null, Value::Int)),
+        ("process", Value::Null),
     ])
+}
+
+/// `addr:port` as the socket tables write it (`127.0.0.1:80`, `[::1]:80`,
+/// `*:*`) as an address and an Int port. `*` for the port is Null, and so is
+/// text with no port.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn net_split_endpoint(text: &str) -> (Value, Value) {
+    let Some((addr, port)) = text.rsplit_once(':') else {
+        return (Value::Str(text.to_string()), Value::Null);
+    };
+    let addr = addr
+        .strip_prefix('[')
+        .and_then(|a| a.strip_suffix(']'))
+        .unwrap_or(addr);
+    let port = port.parse::<i64>().map_or(Value::Null, Value::Int);
+    (Value::Str(addr.to_string()), port)
+}
+
+/// Fill in `process` (the image name) of each socket row that has a `pid`, from
+/// one read of the process table.
+fn net_add_process(rows: &mut [Value]) {
+    if !rows
+        .iter()
+        .any(|r| matches!(r, Value::Record(m) if matches!(m.get("pid"), Some(Value::Int(_)))))
+    {
+        return;
+    }
+    let mut sys = System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    for row in rows.iter_mut() {
+        let Value::Record(m) = row else { continue };
+        let Some(Value::Int(pid)) = m.get("pid").cloned() else {
+            continue;
+        };
+        let Ok(pid) = u32::try_from(pid) else {
+            continue;
+        };
+        if let Some(p) = sys.process(sysinfo::Pid::from_u32(pid)) {
+            m.insert(
+                "process".to_string(),
+                Value::Str(p.name().to_string_lossy().into_owned()),
+            );
+        }
+    }
 }
 
 /// The state names of the TCP table, as `Get-NetTCPConnection` reports them by
@@ -38945,6 +39006,13 @@ fn win_tcp_table(name: &str) -> Result<Vec<WinTcpRow>> {
 
 #[cfg(windows)]
 fn net_socket_rows(name: &str) -> Result<Vec<Value>> {
+    let mut rows = win_tcp_rows(name)?;
+    rows.extend(win_udp_rows(name)?);
+    Ok(rows)
+}
+
+#[cfg(windows)]
+fn win_tcp_rows(name: &str) -> Result<Vec<Value>> {
     Ok(win_tcp_table(name)?
         .iter()
         .map(|r| {
@@ -38954,9 +39022,50 @@ fn net_socket_rows(name: &str) -> Result<Vec<Value>> {
             } else {
                 format!("{}:{}", r.peer_addr, r.remote_port)
             };
-            net_socket_record("tcp", &r.state, local, peer)
+            net_socket_record("tcp", &r.state, local, peer, Some(r.owner))
         })
         .collect())
+}
+
+/// The UDP endpoints, through `Get-NetUDPEndpoint`: bound and waiting for
+/// datagrams, so `UNCONN` as `ss` calls them.
+#[cfg(windows)]
+fn win_udp_rows(name: &str) -> Result<Vec<Value>> {
+    let script =
+        "Get-NetUDPEndpoint | Select-Object LocalAddress,LocalPort,OwningProcess | ConvertTo-Json";
+    let out = net_run(
+        name,
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+        NET_TOOL_SECS,
+    )?;
+    net_checked(name, "powershell", &out)?;
+    let mut rows = Vec::new();
+    for item in net_ps_items(name, &out.stdout)? {
+        let Some(o) = item.as_object() else {
+            return Err(net_unparsed(name, "powershell"));
+        };
+        let owner = o
+            .get("OwningProcess")
+            .and_then(|v| v.as_i64())
+            .filter(|p| *p >= 0)
+            .ok_or_else(|| net_unparsed(name, "powershell"))?;
+        let addr = net_req_str(name, "powershell", o, "LocalAddress")?;
+        let port = net_socket_port(name, o, "LocalPort")?;
+        let local = if addr.contains(':') {
+            format!("[{addr}]:{port}")
+        } else {
+            format!("{addr}:{port}")
+        };
+        rows.push(net_socket_record(
+            "udp",
+            "UNCONN",
+            local,
+            "*:*".to_string(),
+            Some(owner),
+        ));
+    }
+    Ok(rows)
 }
 
 /// lsof with no path on Windows: the TCP sockets a process holds, as `lsof -i`
@@ -39326,7 +39435,7 @@ fn lsof_rm_holders(name: &str, path: &[u16]) -> Result<Vec<RmProcessInfo>> {
 #[cfg(target_os = "linux")]
 fn net_socket_rows(name: &str) -> Result<Vec<Value>> {
     // All TCP and UDP sockets, numeric; `ss` prints one header line first.
-    let out = net_run(name, "ss", &["-tuan"], NET_TOOL_SECS)?;
+    let out = net_run(name, "ss", &["-tuanp"], NET_TOOL_SECS)?;
     net_checked(name, "ss", &out)?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut rows = Vec::new();
@@ -39336,11 +39445,21 @@ fn net_socket_rows(name: &str) -> Result<Vec<Value>> {
         if p.len() < 6 {
             return Err(net_unparsed(name, "ss"));
         }
+        // The process column, `users:(("sshd",pid=812,fd=3))`, is there only
+        // for a socket this user may see.
+        let pid = p.get(6..).and_then(|rest| {
+            rest.iter().find_map(|w| {
+                let after = w.split_once("pid=")?.1;
+                let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+                digits.parse::<i64>().ok()
+            })
+        });
         rows.push(net_socket_record(
             &p[0].to_ascii_lowercase(),
             &p[1].to_ascii_uppercase(),
             p[4].to_string(),
             p[5].to_string(),
+            pid,
         ));
     }
     Ok(rows)
@@ -39351,7 +39470,35 @@ fn net_socket_rows(name: &str) -> Result<Vec<Value>> {
     let out = net_run(name, "netstat", &["-an", "-p", "tcp"], NET_TOOL_SECS)?;
     net_checked(name, "netstat", &out)?;
     let text = String::from_utf8_lossy(&out.stdout);
-    macos_netstat_rows(name, &text)
+    let mut rows = macos_netstat_rows(name, &text)?;
+    let out = net_run(name, "netstat", &["-an", "-p", "udp"], NET_TOOL_SECS)?;
+    net_checked(name, "netstat", &out)?;
+    rows.extend(macos_netstat_udp_rows(
+        name,
+        &String::from_utf8_lossy(&out.stdout),
+    )?);
+    Ok(rows)
+}
+
+/// The UDP table as macOS netstat prints it: `Proto Recv-Q Send-Q Local
+/// Foreign`, with no state column. A bound socket is `UNCONN`, as `ss` says.
+#[cfg(any(target_os = "macos", test))]
+fn macos_netstat_udp_rows(name: &str, text: &str) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    for line in text.lines().skip(2).filter(|l| !l.trim().is_empty()) {
+        let p: Vec<&str> = line.split_whitespace().collect();
+        if p.len() < 5 {
+            return Err(net_unparsed(name, "netstat"));
+        }
+        rows.push(net_socket_record(
+            "udp",
+            "UNCONN",
+            macos_netstat_endpoint(p[3]),
+            macos_netstat_endpoint(p[4]),
+            None,
+        ));
+    }
+    Ok(rows)
 }
 
 /// The TCP table as macOS netstat prints it. An endpoint is written `addr.port`
@@ -39372,6 +39519,7 @@ fn macos_netstat_rows(name: &str, text: &str) -> Result<Vec<Value>> {
             &p[5].to_ascii_uppercase(),
             macos_netstat_endpoint(p[3]),
             macos_netstat_endpoint(p[4]),
+            None,
         ));
     }
     Ok(rows)
@@ -39400,7 +39548,9 @@ fn net_socket_rows(name: &str) -> Result<Vec<Value>> {
 fn bi_net_connections(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const NAME: &str = "net_connections";
     no_args_or_input(NAME, &args, &input)?;
-    net_cap(NAME, net_socket_rows(NAME)?)
+    let mut rows = net_socket_rows(NAME)?;
+    net_add_process(&mut rows);
+    net_cap(NAME, rows)
 }
 
 #[path = "tcp_sockets.rs"]
@@ -39422,14 +39572,18 @@ fn bi_net_close(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 }
 
 /// The sockets that are listening: TCP in LISTEN and UDP sockets bound and
-/// waiting for datagrams (UNCONN).
+/// waiting for datagrams (UNCONN). Each row has `protocol`, `state`, `local` and
+/// `peer` as text, and typed `address`, `port`, `peer_address`, `peer_port`
+/// (Int, or Null for `*`), `pid` (Int, Null when the table does not say) and
+/// `process` (the image name, Null when unknown).
 fn bi_net_ports(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const NAME: &str = "net_ports";
     no_args_or_input(NAME, &args, &input)?;
-    let listening: Vec<Value> = net_socket_rows(NAME)?
+    let mut listening: Vec<Value> = net_socket_rows(NAME)?
         .into_iter()
         .filter(net_is_listening)
         .collect();
+    net_add_process(&mut listening);
     net_cap(NAME, listening)
 }
 
@@ -46079,11 +46233,20 @@ fn gunzip_to_vec<R: std::io::Read>(
             ),
             "raise max_file_size_mb, or write the file out with gzip_decompress and read part of it with head, tail or line_read",
         )),
-        Err(e) => Err(crate::safety::bad_arg(
-            builtin,
-            "valid gzip data",
-            &format!("{label}: {e}"),
-        )),
+        Err(e) => {
+            // `unexpected end of file` for both a cut-off stream and text that
+            // is no gzip at all hid which one the file was.
+            let what = if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                format!(
+                    "{label}: the gzip data ends early (a stream cut off, such as a log still being written, or a file too short to be gzip); nothing is returned for it"
+                )
+            } else if e.to_string().contains("invalid gzip header") {
+                format!("{label}: not gzip data (no gzip header)")
+            } else {
+                format!("{label}: {e}")
+            };
+            Err(crate::safety::bad_arg(builtin, "valid gzip data", &what))
+        }
     }
 }
 
