@@ -133,8 +133,8 @@ fn a_flag_with_no_gnu_program_is_refused_with_status_2() {
             "ish: ls: the in-process ls does not support -R; a GNU-compatible ls on PATH would run it, and none was found\n",
         ),
         (
-            "sort -h nums.txt",
-            "ish: sort: the in-process sort does not support -h; a GNU-compatible sort on PATH would run it, and none was found\n",
+            "sort -M nums.txt",
+            "ish: sort: the in-process sort does not support -M; a GNU-compatible sort on PATH would run it, and none was found\n",
         ),
     ] {
         let (out, err, code) = sb.run(script);
@@ -154,12 +154,12 @@ fn system32_is_never_the_fallback_for_a_subset_name() {
     let sb = Sandbox::new("system32");
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     let sys = PathBuf::from(root).join("System32");
-    let out = sb.run_with_path("sort -h nums.txt", &sys);
+    let out = sb.run_with_path("sort -M nums.txt", &sys);
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     assert!(
-        err.contains("the in-process sort does not support -h"),
+        err.contains("the in-process sort does not support -M"),
         "stderr was {err:?}"
     );
 }
@@ -181,11 +181,11 @@ mod unix_falls_back_by_name {
         let bin = sb.0.join("abs-bin");
         std::fs::create_dir_all(&bin).unwrap();
         write_program(&bin, "sort", "echo \"path sort: $*\"");
-        let out = sb.run_with_path("sort -h nums.txt", &bin);
+        let out = sb.run_with_path("sort -M nums.txt", &bin);
         assert_eq!(out.status.code(), Some(0));
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
-            "path sort: -h nums.txt\n"
+            "path sort: -M nums.txt\n"
         );
     }
 
@@ -197,7 +197,7 @@ mod unix_falls_back_by_name {
         write_program(&rel, "sort", "echo \"ran from a relative entry\"");
         // The entry `rel-bin` is relative to the working folder, which is the
         // sandbox: a program there must not be run.
-        let out = sb.run_with_path("sort -h nums.txt", Path::new("rel-bin"));
+        let out = sb.run_with_path("sort -M nums.txt", Path::new("rel-bin"));
         assert_eq!(out.status.code(), Some(127));
         assert!(out.stdout.is_empty());
         assert_eq!(
