@@ -10460,6 +10460,15 @@ fn bi_grep(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     // every other pattern keeps the regex crate. With {extended: true} the
     // pattern is an extended regular expression (grep -E): it is handed to the
     // engine as written.
+    // A pattern ending in a lone backslash escapes nothing: GNU grep says
+    // "Trailing backslash" and exits 2, for -E too; the translation dropped it.
+    if (pattern.len() - pattern.trim_end_matches('\\').len()) % 2 == 1 {
+        return Err(crate::safety::bad_arg_in(
+            "grep",
+            format!("grep: {pattern:?}: Trailing backslash"),
+            "a backslash at the end of the pattern escapes nothing; write \\\\ for a literal backslash",
+        ));
+    }
     let backref = grep_has_backref(pattern);
     let translated = if extended {
         grep_ere_brackets(pattern)
@@ -28426,6 +28435,18 @@ fn take_redacted_count() -> usize {
 /// marker even when its value doesn't match a shape. Structure is preserved —
 /// only secret leaves change — and the transform is deterministic.
 pub fn redact_value(v: &Value) -> Value {
+    // A value copied from a secret (a YAML alias of an anchor under a secret
+    // name) is a secret wherever it lands.
+    let known = match v {
+        Value::Str(s) | Value::Uri(s) => crate::safety::is_registered_secret(s),
+        Value::Int(i) => crate::safety::is_registered_secret(&i.to_string()),
+        Value::Float(f) => crate::safety::is_registered_secret(&f.to_string()),
+        _ => false,
+    };
+    if known {
+        note_redacted(true);
+        return Value::Str(crate::safety::REDACTION_MARKER.to_string());
+    }
     match v {
         Value::Str(s) => {
             let (r, _) = crate::safety::redact_str(s);

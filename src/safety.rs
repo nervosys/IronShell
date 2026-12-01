@@ -10472,6 +10472,10 @@ lazy_static! {
     /// A YAML key with no value on its line, after an optional anchor or tag
     /// (`password:`, `password: &p`): the line before a sequence. Group 1 is
     /// the indent and any `- `, group 2 the key.
+    static ref YAML_ANY_KEY_RE: regex::Regex = regex::Regex::new(
+        r#"^([ \t]*(?:-[ \t]+)*)([\p{L}\p{N}_.\-]+|"[^"]*"|'[^']*')[ \t]*:(?:[ \t]+(.*))?$"#
+    ).unwrap();
+
     static ref YAML_LIST_KEY_RE: regex::Regex = regex::Regex::new(
         r#"^([ \t]*(?:-[ \t]+)?)([\p{L}\p{N}_.\-]+|"[^"]*"|'[^']*')[ \t]*:(?:[ \t]+[&!][^\s]*)*[ \t]*(?:#.*)?$"#
     ).unwrap();
@@ -11124,6 +11128,10 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "TSAN_OPTIONS",
         "HF_HOME",
         "MAILPATH",
+        // Round 71: the Hugging Face caches next to `HF_HOME` (models and
+        // code are loaded from them).
+        "HUGGINGFACE_HUB_CACHE",
+        "TRANSFORMERS_CACHE",
         "TCLLIBPATH",
         "TCL_LIBRARY",
         "TK_LIBRARY",
@@ -11241,6 +11249,12 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "IRONSHELL_",
         "IRONGATE_",
+        // Round 71: `HF_HUB_CACHE`, `HF_MODULES_CACHE`, `HF_ENDPOINT` and the
+        // rest of the Hugging Face family pick where models and remote code
+        // are loaded from.
+        "HF_",
+        "HUGGINGFACE_",
+        "TRANSFORMERS_",
         // `KUBECTL_EXTERNAL_DIFF` and `KUBECTL_PLUGINS_PATH` run a program.
         "KUBECTL_",
         "OLLAMA_",
@@ -11479,6 +11493,41 @@ pub fn redact_str(s: &str) -> (String, bool) {
     (cur, n > 0)
 }
 
+thread_local! {
+    /// Scalars known to be secrets wherever they appear: the values of YAML
+    /// anchors defined under a secret name (see `yaml`), so an alias that
+    /// copies one under another name is redacted too. At most
+    /// [`SECRET_VALUES_MAX`] are kept.
+    static SECRET_VALUES: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::new());
+}
+
+/// How many known secret scalars a thread keeps.
+const SECRET_VALUES_MAX: usize = 4096;
+
+/// Remember `value` as a secret: output redaction replaces a string (or a
+/// number) equal to it wherever it appears. Empty values and the marker are
+/// not kept.
+pub fn register_secret_value(value: &str) {
+    if value.is_empty() || value == REDACTION_MARKER {
+        return;
+    }
+    SECRET_VALUES.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.len() < SECRET_VALUES_MAX {
+            s.insert(value.to_string());
+        }
+    });
+}
+
+/// Whether `value` is a secret remembered by [`register_secret_value`].
+pub fn is_registered_secret(value: &str) -> bool {
+    SECRET_VALUES.with(|s| {
+        let s = s.borrow();
+        !s.is_empty() && s.contains(value)
+    })
+}
+
 /// Whether [`redact_str`] would replace anything in `s`; nothing is counted.
 pub fn text_holds_secret(s: &str) -> bool {
     redact_str_counted(s).1 > 0
@@ -11537,11 +11586,332 @@ fn redact_jwk_text(text: &str) -> (String, usize) {
             continue;
         }
         out.push_str(&text[at..s]);
-        out.push_str(REDACTION_MARKER);
+        push_marker_lines(&mut out, &text[s..e]);
         at = e;
         count += 1;
     }
     out.push_str(&text[at..]);
+    (out, count)
+}
+
+/// Write the marker for `hidden`, a secret that may run over several lines:
+/// one marker for its first line and one at the indent of each later line that
+/// is not blank, so the text keeps its line count.
+fn push_marker_lines(out: &mut String, hidden: &str) {
+    for (n, piece) in hidden.split('\n').enumerate() {
+        let body = piece.trim_end_matches('\r');
+        let cr = &piece[body.len()..];
+        if n == 0 {
+            out.push_str(REDACTION_MARKER);
+            out.push_str(cr);
+            continue;
+        }
+        out.push('\n');
+        if body.trim().is_empty() {
+            out.push_str(piece);
+        } else {
+            out.push_str(&body[..indent_of(body)]);
+            out.push_str(REDACTION_MARKER);
+            out.push_str(cr);
+        }
+    }
+}
+
+/// A YAML (or JSON) key line: its indent and `- ` marks, the key, and what
+/// follows the `:`.
+fn yaml_key_line(body: &str) -> Option<(usize, &str, &str)> {
+    let caps = YAML_ANY_KEY_RE.captures(body)?;
+    let key_col = caps.get(1)?.end();
+    let name = caps.get(2)?.as_str().trim_matches(['"', '\'']);
+    let rest = caps.get(3).map_or("", |m| m.as_str());
+    Some((key_col, name, rest))
+}
+
+/// Where the flow collection that opens at `text[start]` (`[` or `{`) closes,
+/// past quoted text, within 64 lines: the index just after its closing bracket.
+fn flow_end(text: &str, start: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut depth = 0usize;
+    let mut lines = 0usize;
+    let mut i = start;
+    while i < b.len() && lines <= 64 {
+        match b[i] {
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            b'"' | b'\'' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' && q == b'"' {
+                        i += 1;
+                    }
+                    if i < b.len() && b[i] == b'\n' {
+                        lines += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'\n' => lines += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Where the quoted scalar whose opening quote is `text[start]` closes, within
+/// 64 lines: the index of the closing quote.
+fn quoted_end(text: &str, start: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let q = b[start];
+    let mut i = start + 1;
+    let mut lines = 0usize;
+    while i < b.len() && lines <= 64 {
+        match b[i] {
+            b'\\' if q == b'"' => i += 1,
+            b'\n' => lines += 1,
+            c if c == q => {
+                if q == b'\'' && b.get(i + 1) == Some(&b'\'') {
+                    i += 1;
+                } else {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether a scalar under a secret name stays readable: empty, already the
+/// marker, an alias, a block-scalar header, a null or a Bool, or a reference.
+fn yaml_value_stays(name: &str, v: &str) -> bool {
+    let t = v.trim().trim_matches(['"', '\'']);
+    t.is_empty()
+        || t == REDACTION_MARKER
+        || v.trim().starts_with(['*', '|', '>'])
+        || matches!(t, "~" | "null" | "true" | "false")
+        || value_is_no_secret_reference(name, t)
+}
+
+/// Where the value of a YAML line starts in `rest` (the text after the `:`):
+/// past blanks, an anchor and a tag.
+fn yaml_value_offset(rest: &str) -> usize {
+    let mut v = rest.trim_start();
+    while v.starts_with(['&', '!']) {
+        v = v.find([' ', '\t']).map_or("", |p| v[p..].trim_start());
+    }
+    rest.len() - v.len()
+}
+
+/// The value of a YAML line after its anchor and tag (`&a`, `!!str`), with a
+/// trailing comment dropped.
+fn yaml_bare_value(rest: &str) -> &str {
+    let mut v = rest.trim_start();
+    while v.starts_with(['&', '!']) {
+        v = v.find([' ', '\t']).map_or("", |p| v[p..].trim_start());
+    }
+    if !v.starts_with(['"', '\'']) {
+        if let Some(p) = v.find(" #") {
+            v = &v[..p];
+        }
+    }
+    v.trim_end()
+}
+
+/// Redact the whole value node under a YAML secret name, as `open` redacts
+/// every string under such a key: a plain or quoted scalar that runs over
+/// several lines, a flow collection (`password: [a, b]`, `{a: x}`, also over
+/// lines), and a nested block (`password:` then `user: x` lines, items that are
+/// mappings): each value becomes the marker, and the keys, dashes and line
+/// count stay. A one-line scalar is left to the other rules.
+fn redact_yaml_secret_nodes(text: &str) -> (String, usize) {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut starts = Vec::with_capacity(lines.len());
+    let mut acc = 0usize;
+    for l in &lines {
+        starts.push(acc);
+        acc += l.len();
+    }
+    let body_of = |l: &str| l.trim_end_matches(['\r', '\n']).len();
+    let mut out = String::with_capacity(text.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+    // Write line `k` with its value from byte `from` (within the line) hidden.
+    let hide_from = |out: &mut String, k: usize, from: usize| {
+        let l = lines[k];
+        let b = body_of(l);
+        out.push_str(&l[..from]);
+        out.push_str(REDACTION_MARKER);
+        out.push_str(&l[b..]);
+    };
+    while i < lines.len() {
+        let line = lines[i];
+        let body = &line[..body_of(line)];
+        let Some((key_col, name, rest)) = yaml_key_line(body) else {
+            out.push_str(line);
+            i += 1;
+            continue;
+        };
+        if !is_secret_name(name) {
+            out.push_str(line);
+            i += 1;
+            continue;
+        }
+        let value = yaml_bare_value(rest);
+        let value_at = body.len() - rest.len() + yaml_value_offset(rest);
+        // The lines of the node below the key: deeper than the key, or a
+        // sequence at the key's own indent under a key with no value.
+        let mut end = i + 1;
+        let mut last = i;
+        while end < lines.len() {
+            let nb = &lines[end][..body_of(lines[end])];
+            if nb.trim().is_empty() {
+                end += 1;
+                continue;
+            }
+            let ind = indent_of(nb);
+            let seq_here = value.is_empty() && ind == key_col && nb[ind..].starts_with('-');
+            if ind > key_col || seq_here {
+                last = end;
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let node_end = last + 1;
+        if value.starts_with(['|', '>', '*']) {
+            out.push_str(line);
+            i += 1;
+            continue;
+        }
+        if value.starts_with(['[', '{']) && !value.starts_with(REDACTION_MARKER) {
+            // A flow collection: from its bracket to its closing bracket.
+            let open = starts[i] + value_at;
+            let Some(close) = flow_end(text, open) else {
+                out.push_str(line);
+                i += 1;
+                continue;
+            };
+            let inner = &text[open + 1..close - 1];
+            if inner.trim().is_empty() || inner.trim() == REDACTION_MARKER {
+                out.push_str(line);
+                i += 1;
+                continue;
+            }
+            out.push_str(&text[starts[i]..open]);
+            push_marker_lines(&mut out, &text[open..close]);
+            let k = starts.partition_point(|s| *s <= close) - 1;
+            let tail_end = starts[k] + lines[k].len();
+            out.push_str(&text[close..tail_end]);
+            count += 1;
+            i = k + 1;
+            continue;
+        }
+        if value.starts_with(['"', '\'']) {
+            let open = starts[i] + value_at;
+            match quoted_end(text, open) {
+                Some(close) if close >= starts[i] + body.len() => {
+                    // A quoted scalar that runs over lines.
+                    out.push_str(&text[starts[i]..open + 1]);
+                    push_marker_lines(&mut out, &text[open + 1..close]);
+                    let k = starts.partition_point(|s| *s <= close) - 1;
+                    let tail_end = starts[k] + lines[k].len();
+                    out.push_str(&text[close..tail_end]);
+                    count += 1;
+                    i = k + 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if node_end == i + 1 {
+            // A one-line value: the other rules judge it.
+            out.push_str(line);
+            i += 1;
+            continue;
+        }
+        let mut hid = false;
+        if !value.is_empty() {
+            // A plain scalar whose deeper lines continue it.
+            if yaml_value_stays(name, value) {
+                out.push_str(line);
+            } else {
+                hide_from(&mut out, i, value_at);
+                hid = true;
+            }
+            for k in i + 1..node_end {
+                let nb = &lines[k][..body_of(lines[k])];
+                if nb.trim().is_empty() || nb.trim() == REDACTION_MARKER {
+                    out.push_str(lines[k]);
+                } else {
+                    hide_from(&mut out, k, indent_of(nb));
+                    hid = true;
+                }
+            }
+        } else {
+            out.push_str(line);
+            let mut k = i + 1;
+            while k < node_end {
+                let l = lines[k];
+                let nb = &l[..body_of(l)];
+                let ind = indent_of(nb);
+                let mut at = ind;
+                while nb[at..].starts_with("- ") || &nb[at..] == "-" {
+                    at = (at + 1..=nb.len())
+                        .find(|p| *p == nb.len() || !nb[*p..].starts_with([' ', '\t']))
+                        .unwrap_or(nb.len());
+                }
+                let item = &nb[at..];
+                if item.trim().is_empty()
+                    || item.trim() == REDACTION_MARKER
+                    || item.starts_with('#')
+                {
+                    out.push_str(l);
+                    k += 1;
+                    continue;
+                }
+                let (inner_name, v, v_at) = match yaml_key_line(item) {
+                    Some((_, n, r)) => (
+                        n,
+                        yaml_bare_value(r),
+                        at + item.len() - r.len() + yaml_value_offset(r),
+                    ),
+                    None => (name, item.trim_end(), at),
+                };
+                if v.starts_with(['[', '{']) && !v.starts_with(REDACTION_MARKER) {
+                    let open = starts[k] + v_at;
+                    if let Some(close) = flow_end(text, open) {
+                        out.push_str(&text[starts[k]..open]);
+                        push_marker_lines(&mut out, &text[open..close]);
+                        let k2 = starts.partition_point(|s| *s <= close) - 1;
+                        let tail_end = starts[k2] + lines[k2].len();
+                        out.push_str(&text[close..tail_end]);
+                        hid = true;
+                        k = k2 + 1;
+                        continue;
+                    }
+                }
+                if v.is_empty() || yaml_value_stays(inner_name, v) {
+                    out.push_str(l);
+                } else {
+                    hide_from(&mut out, k, v_at);
+                    hid = true;
+                }
+                k += 1;
+            }
+        }
+        if hid {
+            count += 1;
+        }
+        i = node_end;
+    }
     (out, count)
 }
 
@@ -11770,6 +12140,11 @@ fn redact_str_counted(s: &str) -> (String, usize) {
     }
     if cur.contains(':') && cur.contains("- ") {
         let (text, n) = redact_yaml_secret_lists(&cur);
+        cur = text;
+        count += n;
+    }
+    if cur.contains(':') && (cur.contains('\n') || cur.contains('[') || cur.contains('{')) {
+        let (text, n) = redact_yaml_secret_nodes(&cur);
         cur = text;
         count += n;
     }
@@ -12968,6 +13343,14 @@ fn redact_json_under_secret(v: &mut Json, name: &str) {
 
 pub fn redact_json(v: &mut Json) {
     match v {
+        Json::String(s) if is_registered_secret(s) => {
+            add_redactions(1);
+            *v = Json::String(REDACTION_MARKER.to_string());
+        }
+        Json::Number(n) if is_registered_secret(&n.to_string()) => {
+            add_redactions(1);
+            *v = Json::String(REDACTION_MARKER.to_string());
+        }
         Json::String(s) => {
             let (r, changed) = redact_str(s);
             if changed {

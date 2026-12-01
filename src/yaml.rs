@@ -71,12 +71,59 @@ const MERGE_KEY: &str = "\u{1}<<";
 
 #[derive(Default)]
 struct Anchors {
-    defined: HashMap<String, (Value, usize)>,
+    /// The value of each anchor, its node count, and whether it was defined
+    /// under a secret name.
+    defined: HashMap<String, (Value, usize, bool)>,
     expanded: usize,
 }
 
 thread_local! {
     static ANCHORS: RefCell<Anchors> = RefCell::new(Anchors::default());
+    /// How many secret-named keys (`password:`) enclose the node being read.
+    static SECRET_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether the document being read can define an anchor (it holds `&`):
+    /// only then are key names judged for [`SecretScope`].
+    static MAY_ANCHOR: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Counts one secret-named key around the node being read, while it lives.
+struct SecretScope(bool);
+
+impl SecretScope {
+    fn enter(key: &str) -> SecretScope {
+        let secret = MAY_ANCHOR.with(|m| m.get()) && crate::safety::is_secret_name(key);
+        if secret {
+            SECRET_DEPTH.with(|d| d.set(d.get() + 1));
+        }
+        SecretScope(secret)
+    }
+}
+
+impl Drop for SecretScope {
+    fn drop(&mut self) {
+        if self.0 {
+            SECRET_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+}
+
+/// Whether the node being read sits under a secret-named key.
+fn under_secret() -> bool {
+    SECRET_DEPTH.with(|d| d.get() > 0)
+}
+
+/// Hand each scalar of `v` to the output redaction as a known secret: the
+/// value of an anchor defined under a secret name, reached through an alias
+/// or a merge key under another name, stays redacted there.
+fn register_secret_scalars(v: &Value) {
+    match v {
+        Value::Str(s) => crate::safety::register_secret_value(s),
+        Value::Int(i) => crate::safety::register_secret_value(&i.to_string()),
+        Value::Float(f) => crate::safety::register_secret_value(&f.to_string()),
+        Value::Array(items) => items.iter().for_each(register_secret_scalars),
+        Value::Record(m) => m.values().for_each(register_secret_scalars),
+        _ => {}
+    }
 }
 
 /// How many nodes `v` holds, itself included.
@@ -92,10 +139,11 @@ fn node_count(v: &Value) -> usize {
 /// replaces it, as in YAML).
 fn define_anchor(name: &str, value: &Value) {
     let n = node_count(value);
+    let secret = under_secret();
     ANCHORS.with(|a| {
         a.borrow_mut()
             .defined
-            .insert(name.to_string(), (value.clone(), n));
+            .insert(name.to_string(), (value.clone(), n, secret));
     });
 }
 
@@ -103,7 +151,7 @@ fn define_anchor(name: &str, value: &Value) {
 fn resolve_alias(name: &str, number: usize) -> Result<Value> {
     ANCHORS.with(|a| {
         let mut a = a.borrow_mut();
-        let Some((v, n)) = a.defined.get(name).cloned() else {
+        let Some((v, n, secret)) = a.defined.get(name).cloned() else {
             return Err(anyhow!(
                 "line {number}: the alias *{name} names no anchor (&{name}) earlier in the document"
             ));
@@ -117,6 +165,9 @@ fn resolve_alias(name: &str, number: usize) -> Result<Value> {
                 ),
                 "write the repeated part out, or split the document; a document that expands to this many nodes is not read",
             ));
+        }
+        if secret {
+            register_secret_scalars(&v);
         }
         Ok(v)
     })
@@ -516,7 +567,9 @@ fn scrub_secret_error(src: &str, e: anyhow::Error) -> anyhow::Error {
 /// numbers in an error count from there.
 fn parse_at(src: &str, offset: usize) -> Result<Value> {
     ANCHORS.with(|a| *a.borrow_mut() = Anchors::default());
+    MAY_ANCHOR.with(|m| m.set(src.contains('&')));
     let out = parse_document(src, offset);
+    MAY_ANCHOR.with(|m| m.set(true));
     ANCHORS.with(|a| *a.borrow_mut() = Anchors::default());
     out
 }
@@ -1061,6 +1114,7 @@ fn insert_entry(
 ) -> Result<()> {
     let is_merge = key.trim() == "<<";
     let key = key_name(&key, number)?;
+    let _scope = SecretScope::enter(&key);
     let (anchor, value) = split_anchor(&value, number)?;
     let value = value.to_string();
     let parsed = if value.trim().is_empty() || value.trim().starts_with('#') {
@@ -1429,9 +1483,12 @@ fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<
                 }
                 *i += 1;
                 flow_skip_ws(c, i);
-                let value = match c.get(*i) {
-                    Some(',') | Some('}') => Value::Null,
-                    _ => flow_value(c, i, number, depth + 1)?,
+                let value = {
+                    let _scope = SecretScope::enter(&key);
+                    match c.get(*i) {
+                        Some(',') | Some('}') => Value::Null,
+                        _ => flow_value(c, i, number, depth + 1)?,
+                    }
                 };
                 if plain_key && key == "<<" {
                     queue_merge(&mut map, value, number)?;

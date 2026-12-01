@@ -2433,11 +2433,148 @@ fn refuse_steering(sink: &mut Sink, name: &str, value: Option<&str>) -> bool {
 /// `env` starts gets those variables, so each is judged by the rule `set_env`
 /// applies. `None` when `argv` is no `env` command or nothing in it is refused.
 fn env_program_refusal(argv: &[String]) -> Option<String> {
-    let program = argv.first()?.rsplit(['/', '\\']).next()?;
-    if !program.eq_ignore_ascii_case("env") && !program.eq_ignore_ascii_case("env.exe") {
+    wrapped_env_refusal(argv, 0)
+}
+
+/// The base name of a program word, lower case, without `.exe`.
+fn program_base(word: &str) -> String {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let lower = base.to_ascii_lowercase();
+    match lower.strip_suffix(".exe") {
+        Some(stem) => stem.to_string(),
+        None => lower,
+    }
+}
+
+/// The programs that run the command in their operands with the environment
+/// they were given: for each, its options that take a separate value, and how
+/// many operands come before the command (`timeout`'s duration, `chrt`'s
+/// priority, `taskset`'s mask).
+const COMMAND_WRAPPERS: &[(&str, &[&str], usize)] = &[
+    ("nice", &["-n", "--adjustment"], 0),
+    ("nohup", &[], 0),
+    ("setsid", &[], 0),
+    (
+        "stdbuf",
+        &["-i", "-o", "-e", "--input", "--output", "--error"],
+        0,
+    ),
+    ("timeout", &["-k", "-s", "--kill-after", "--signal"], 1),
+    (
+        "xargs",
+        &[
+            "-a",
+            "-d",
+            "-E",
+            "-I",
+            "-L",
+            "-n",
+            "-P",
+            "-s",
+            "--arg-file",
+            "--delimiter",
+            "--eof",
+            "--replace",
+            "--max-lines",
+            "--max-args",
+            "--max-procs",
+            "--max-chars",
+            "--process-slot-var",
+        ],
+        0,
+    ),
+    (
+        "sudo",
+        &[
+            "-u",
+            "-g",
+            "-C",
+            "-h",
+            "-p",
+            "-r",
+            "-t",
+            "-U",
+            "-D",
+            "-R",
+            "-T",
+            "--user",
+            "--group",
+            "--close-from",
+            "--host",
+            "--prompt",
+            "--role",
+            "--type",
+            "--other-user",
+            "--chdir",
+            "--chroot",
+            "--command-timeout",
+        ],
+        0,
+    ),
+    ("doas", &["-u", "-C"], 0),
+    ("time", &["-o", "-f", "--output", "--format"], 0),
+    ("command", &[], 0),
+    ("exec", &["-a"], 0),
+    ("builtin", &[], 0),
+    (
+        "ionice",
+        &["-c", "-n", "-p", "--class", "--classdata", "--pid"],
+        0,
+    ),
+    ("chrt", &[], 1),
+    ("taskset", &[], 1),
+    ("unbuffer", &[], 0),
+];
+
+/// [`env_program_refusal`] for `argv`, whose first word is the program: `env`
+/// is judged by [`env_words_refusal`], and a wrapper of [`COMMAND_WRAPPERS`]
+/// (`nice env PATH=/x prog`, `timeout 5 env ...`, `sudo PATH=/x prog`) by the
+/// command it runs, which gets the same environment. `sudo` and `doas` also
+/// pass `NAME=value` operands into that environment, so those are judged too.
+fn wrapped_env_refusal(argv: &[String], depth: usize) -> Option<String> {
+    if depth > 16 {
         return None;
     }
-    env_words_refusal(&argv[1..], 0)
+    let program = program_base(argv.first()?);
+    if program == "env" {
+        return env_words_refusal(&argv[1..], depth);
+    }
+    let (_, takes_value, operands) = COMMAND_WRAPPERS.iter().find(|(n, _, _)| *n == program)?;
+    let args = &argv[1..];
+    let mut i = 0usize;
+    let mut skipped = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            i += if takes_value.contains(&a) { 2 } else { 1 };
+            continue;
+        }
+        if matches!(program.as_str(), "sudo" | "doas") {
+            if let Some((name, value)) = a.split_once('=') {
+                if valid_name(name) && crate::safety::env_set_refusal(name, Some(value)).is_some() {
+                    return Some(steering_refusal_text(name));
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if skipped < *operands {
+            skipped += 1;
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    // Operands left before the command after `--` (`timeout -- 5 env ...`).
+    while skipped < *operands && i < args.len() {
+        skipped += 1;
+        i += 1;
+    }
+    wrapped_env_refusal(args.get(i..)?, depth + 1)
 }
 
 /// The words of `env -S STRING` (`--split-string`), as GNU env splits them:
@@ -2543,12 +2680,9 @@ fn env_words_refusal(args: &[String], depth: usize) -> Option<String> {
             i += 1;
             continue;
         }
-        // The program env runs: another `env` gets the same reading.
-        let program = a.rsplit(['/', '\\']).next().unwrap_or(a);
-        if program.eq_ignore_ascii_case("env") || program.eq_ignore_ascii_case("env.exe") {
-            return env_words_refusal(&args[i + 1..], depth + 1);
-        }
-        return None;
+        // The program env runs: another `env`, or a wrapper that runs one,
+        // gets the same reading.
+        return wrapped_env_refusal(&args[i..], depth + 1);
     }
     None
 }

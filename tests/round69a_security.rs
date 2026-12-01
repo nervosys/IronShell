@@ -472,14 +472,14 @@ fn an_anchor_or_a_list_under_a_secret_name_is_redacted() {
         let (r, changed) = redact_str(text);
         assert!(changed && !r.contains(secret), "{text:?}: {r}");
     }
-    for text in [
-        "names:\n  - alice\n  - bob\n",
-        "password:\n  - name: web\n",
-        "x: &p plainvalue\n",
-    ] {
+    for text in ["names:\n  - alice\n  - bob\n", "x: &p plainvalue\n"] {
         let (r, _) = redact_str(text);
         assert_eq!(r, text, "{text:?}");
     }
+    // Round 71a: the whole value node under a secret name is redacted, a list
+    // item that is a mapping included (as `open` redacts it); the key stays.
+    let (r, _) = redact_str("password:\n  - name: web\n");
+    assert_eq!(r, "password:\n  - name: [REDACTED]\n");
     let d = Dirs::new("anchorcat");
     d.write("t3.yaml", "password: &p ANCHPWVAL123456\n");
     d.write("t5.yaml", "password: &p\n  - LISTPW1234567\n");
