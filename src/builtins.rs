@@ -5980,7 +5980,9 @@ fn bi_keys(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let val = if let Some(input_val) = input {
         input_val
     } else if !args.is_empty() {
-        args[0].clone()
+        // Taken, not cloned: `len(rows)` deep-copied a 150,000-row
+        // table only to count it.
+        args.into_iter().next().unwrap_or(Value::Null)
     } else {
         return Err(crate::safety::arg_err(
             "keys: requires a Record as input or argument",
@@ -6003,7 +6005,9 @@ fn bi_values(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let val = if let Some(input_val) = input {
         input_val
     } else if !args.is_empty() {
-        args[0].clone()
+        // Taken, not cloned: `len(rows)` deep-copied a 150,000-row
+        // table only to count it.
+        args.into_iter().next().unwrap_or(Value::Null)
     } else {
         return Err(crate::safety::arg_err(
             "values: requires a Record as input or argument",
@@ -6050,7 +6054,9 @@ fn bi_sum(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let arr = if let Some(input_val) = input {
         input_val
     } else if !args.is_empty() {
-        args[0].clone()
+        // Taken, not cloned: `len(rows)` deep-copied a 150,000-row
+        // table only to count it.
+        args.into_iter().next().unwrap_or(Value::Null)
     } else {
         return Err(crate::safety::arg_err(
             "sum: requires an Array as input or argument",
@@ -6203,7 +6209,9 @@ fn bi_avg(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let arr = if let Some(input_val) = input {
         input_val
     } else if !args.is_empty() {
-        args[0].clone()
+        // Taken, not cloned: `len(rows)` deep-copied a 150,000-row
+        // table only to count it.
+        args.into_iter().next().unwrap_or(Value::Null)
     } else {
         return Err(crate::safety::arg_err(
             "avg: requires an Array as input or argument",
@@ -6425,7 +6433,9 @@ fn bi_product(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let arr = if let Some(input_val) = input {
         input_val
     } else if !args.is_empty() {
-        args[0].clone()
+        // Taken, not cloned: `len(rows)` deep-copied a 150,000-row
+        // table only to count it.
+        args.into_iter().next().unwrap_or(Value::Null)
     } else {
         return Err(crate::safety::arg_err(
             "product: requires an Array as input or argument",
@@ -7060,7 +7070,9 @@ fn bi_len(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let val = if let Some(input_val) = input {
         input_val
     } else if !args.is_empty() {
-        args[0].clone()
+        // Taken, not cloned: `len(rows)` deep-copied a 150,000-row
+        // table only to count it.
+        args.into_iter().next().unwrap_or(Value::Null)
     } else {
         return Err(crate::safety::arg_err("len: requires input or argument"));
     };
@@ -10473,11 +10485,16 @@ fn bi_grep(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             translated
         };
         GrepMatcher::Fancy(fancy_regex::Regex::new(&source).map_err(|e| invalid(e.to_string()))?)
+    } else if let Some(re) = regex_cache_get(&translated, 2 | u8::from(case_insensitive)) {
+        // grep() over each row of a pipeline compiles the same pattern again
+        // and again; the cache keeps it (flags 2, and 1 for -i).
+        GrepMatcher::Plain(re)
     } else {
         GrepMatcher::Plain(
             regex::RegexBuilder::new(&translated)
                 .case_insensitive(case_insensitive)
                 .build()
+                .map(|re| regex_cache_put(&translated, 2 | u8::from(case_insensitive), re))
                 .map_err(|e| {
                     // The compiler's last "error:" line is the reason; the lines above it
                     // only quote the pattern with a caret.
@@ -18701,10 +18718,14 @@ fn pad_text(builtin: &str, args: Vec<Value>, input: Option<Value>, left: bool) -
 /// regex crate refuses, including one over the size cap, is E_BAD_ARG, and the
 /// refusal names the pattern and the regex error.
 fn text_regex(builtin: &str, pattern: &str) -> Result<regex::Regex> {
+    if let Some(re) = regex_cache_get(pattern, 0) {
+        return Ok(re);
+    }
     regex::RegexBuilder::new(pattern)
         .size_limit(REGEX_SIZE_LIMIT)
         .dfa_size_limit(REGEX_SIZE_LIMIT)
         .build()
+        .map(|re| regex_cache_put(pattern, 0, re))
         .map_err(|e| {
             crate::safety::bad_arg_in(
                 builtin,
@@ -18716,6 +18737,74 @@ fn text_regex(builtin: &str, pattern: &str) -> Result<regex::Regex> {
                 "write the pattern in Rust regex syntax; escape a literal . ( ) [ ] * + ? with a backslash; compiled patterns are limited to 1 MiB",
             )
         })
+}
+
+/// How many compiled regexes the cache keeps, per thread.
+const REGEX_CACHE_ENTRIES: usize = 128;
+
+/// The longest pattern the cache keeps, in bytes. A longer one is compiled
+/// on every call, as before, so the cache cannot hold large patterns.
+const REGEX_CACHE_MAX_PATTERN: usize = 4096;
+
+thread_local! {
+    /// Compiled regexes by (pattern, flags), with the tick of their last use.
+    /// `regex_replace` over 20,000 rows compiled its pattern 20,000 times, at
+    /// about half a millisecond each: the cache makes the second call a lookup.
+    /// A regex is an `Arc` inside, so a hit is a cheap clone. Bounded by
+    /// [`REGEX_CACHE_ENTRIES`]; the least recently used entry goes first.
+    static REGEX_CACHE: std::cell::RefCell<(u64, RegexCacheMap)> =
+        std::cell::RefCell::new((0, HashMap::new()));
+}
+
+/// The regex cache's map: (pattern, flags) to (tick of last use, regex).
+type RegexCacheMap = HashMap<(String, u8), (u64, regex::Regex)>;
+
+/// A cached regex for `pattern` compiled with `flags` (a bit set the caller
+/// defines: 0 for [`text_regex`], 1 for a case-insensitive grep).
+fn regex_cache_get(pattern: &str, flags: u8) -> Option<regex::Regex> {
+    if pattern.len() > REGEX_CACHE_MAX_PATTERN {
+        return None;
+    }
+    REGEX_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.0 += 1;
+        let tick = c.0;
+        let entry = c.1.get_mut(&(pattern.to_string(), flags))?;
+        entry.0 = tick;
+        Some(entry.1.clone())
+    })
+}
+
+/// Keep `re` as the regex for `pattern` and `flags`, and give it back.
+fn regex_cache_put(pattern: &str, flags: u8, re: regex::Regex) -> regex::Regex {
+    if pattern.len() > REGEX_CACHE_MAX_PATTERN {
+        return re;
+    }
+    REGEX_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        c.0 += 1;
+        let tick = c.0;
+        if c.1.len() >= REGEX_CACHE_ENTRIES {
+            let oldest =
+                c.1.iter()
+                    .min_by_key(|(_, (t, _))| *t)
+                    .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                c.1.remove(&k);
+            }
+        }
+        c.1.insert((pattern.to_string(), flags), (tick, re.clone()));
+    });
+    re
+}
+
+/// `regex::Regex::new(pattern)` through the cache (flags 4): `sed_replace` and
+/// `sd_replace` take piped text, so a pipeline calls them once per row.
+fn default_regex_cached(pattern: &str) -> std::result::Result<regex::Regex, regex::Error> {
+    if let Some(re) = regex_cache_get(pattern, 4) {
+        return Ok(re);
+    }
+    regex::Regex::new(pattern).map(|re| regex_cache_put(pattern, 4, re))
 }
 
 /// The reason a regex was refused, without the copy of the whole pattern that
@@ -19125,7 +19214,7 @@ fn iso_instant(text: &str) -> Option<(crate::clock::Naive, bool)> {
 /// The refusal for text that is not a date in the form asked for.
 fn not_a_date(builtin: &str, text: &str) -> anyhow::Error {
     let hint = if builtin == "date_parse" {
-        "write an ISO 8601 date such as 2024-02-29, or a datetime such as 2024-02-29T10:00:00Z; for another layout pass a strftime format as the second argument, such as date_parse(s, '%d/%b/%Y:%H:%M:%S %z') (the nginx and Apache log stamp, which is also read without one)"
+        "write an ISO 8601 date such as 2024-02-29, or a datetime such as 2024-02-29T10:00:00Z; for another layout pass a strftime format as the second argument, such as date_parse(s, '%d/%b/%Y:%H:%M:%S %z') (the nginx and Apache log stamp, which is also read without one); a stamp with no year, such as syslog's `Nov 30 13:55:36`, is read in the current year (UTC), with no format or with one that names no year"
     } else {
         "write an ISO 8601 date such as 2024-02-29, or a datetime such as 2024-02-29T10:00:00Z; date_parse(text, format) reads other layouts and answers ISO 8601"
     };
@@ -19477,6 +19566,55 @@ fn parse_with_layout(builtin: &str, text: &str, layout: &str) -> Result<Value> {
 /// The nginx and Apache access-log timestamp, `10/Oct/2026:13:55:36 +0000`.
 const CLF_LAYOUT: &str = "%d/%b/%Y:%H:%M:%S %z";
 
+/// The year now, in UTC: the year a stamp that has none is read in.
+fn current_utc_year() -> i32 {
+    crate::clock::current_utc_year()
+}
+
+/// Whether a strftime layout names the year (`%Y`, `%y`, `%C`, `%G`, `%g`, a
+/// whole date `%F`, `%D`, `%x`, `%c`, or seconds since the epoch `%s`).
+fn layout_has_year(layout: &str) -> bool {
+    let mut chars = layout.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
+        }
+        // Skip the flags and width chrono allows between `%` and the letter.
+        for n in chars.by_ref() {
+            if matches!(n, '-' | '_' | '0' | '^' | '#' | '.' | ':') || n.is_ascii_digit() {
+                continue;
+            }
+            if matches!(
+                n,
+                'Y' | 'y' | 'C' | 'G' | 'g' | 'F' | 'D' | 'x' | 'c' | 's' | '+'
+            ) {
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
+/// The classic syslog stamp, `Nov 30 13:55:36` (also `Nov  1 13:55:36`, the
+/// day padded with a space), which carries no year: read in the current year,
+/// in UTC. `None` for any other text.
+fn parse_syslog_stamp(builtin: &str, text: &str) -> Option<Result<Value>> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let [month, day, time] = words.as_slice() else {
+        return None;
+    };
+    let month_ok = month.len() == 3 && month.chars().all(|c| c.is_ascii_alphabetic());
+    let day_ok = (1..=2).contains(&day.len()) && day.chars().all(|c| c.is_ascii_digit());
+    let time_ok = time.len() == 8 && time.as_bytes()[2] == b':' && time.as_bytes()[5] == b':';
+    if !(month_ok && day_ok && time_ok) {
+        return None;
+    }
+    let with_year = format!("{} {month} {day} {time}", current_utc_year());
+    let naive = crate::clock::parse_naive_datetime(&with_year, "%Y %b %d %H:%M:%S")?;
+    Some(check_instant(builtin, text, naive).map(|()| Value::Str(iso_text(naive, false))))
+}
+
 /// date_parse(text, format?) - Read a date or datetime and answer it as ISO 8601.
 /// Args:
 ///   - text: String (or the piped text)
@@ -19489,6 +19627,9 @@ const CLF_LAYOUT: &str = "%d/%b/%Y:%H:%M:%S %z";
 /// `t` or a space, and an offset may be `Z`, `+05:30`, `+0530` or `-08`. A datetime is answered
 /// in UTC, ending in Z; an offset in the text is converted. A date is answered
 /// as a date. Text that is not a date is E_BAD_VALUE and the refusal names it.
+/// A stamp with no year, the syslog `Nov 30 13:55:36` without a format or any
+/// text read with a format that names no year (`"%b %d %H:%M:%S"`), is read
+/// in the current year, in UTC.
 ///
 /// Example:
 ///   date_parse("2024-02-29")                        # "2024-02-29"
@@ -19507,13 +19648,26 @@ fn bi_date_parse(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                 check_instant(B, &text, instant)?;
                 return Ok(Value::Str(iso_text(instant, false)));
             }
+            // The syslog stamp (`Nov 30 13:55:36`) has no year: the current
+            // year, in UTC, is taken.
+            if let Some(read) = parse_syslog_stamp(B, &text) {
+                return read;
+            }
             let (instant, date_only) = parse_iso(B, &text)?;
             Ok(Value::Str(iso_text(instant, date_only)))
         }
         [layout] => {
             let layout = string_arg(B, "a strftime format String", layout)?;
             check_strftime(B, layout)?;
-            parse_with_layout(B, &text, layout)
+            match parse_with_layout(B, &text, layout) {
+                // A layout with no year (`%b %d %H:%M:%S`, a syslog stamp) is
+                // read in the current year, in UTC, as the stamp is without one.
+                Err(e) if !layout_has_year(layout) => {
+                    let with_year = format!("{} {text}", current_utc_year());
+                    parse_with_layout(B, &with_year, &format!("%Y {layout}")).map_err(|_| e)
+                }
+                other => other,
+            }
         }
         _ => Err(arity_error(B, "an optional format", rest.len())),
     }
@@ -27587,11 +27741,25 @@ pub fn render_agent(v: &Value, budget: Option<usize>) -> Option<String> {
         // A bare `null` prints as `null`, so it is not mistaken for no output.
         Value::Null => Some("null".to_string()),
         Value::Str(s) => {
-            if aecon_top_str_needs_quote(s) {
-                Some(json_quote(s))
+            let text = if aecon_top_str_needs_quote(s) {
+                json_quote(s)
             } else {
-                Some(s.clone())
+                s.clone()
+            };
+            // A String too large to send whole (a 3 MB log read with `cat`) is
+            // kept as a handle too, as the same lines in an Array are: the
+            // agent narrows it with `handle(id) | lines | where(...)`.
+            let whole = crate::handles::take_show_whole();
+            if !whole && budget.is_none() && crate::handles::worth_handling_text(text.len()) {
+                let bytes = text.len();
+                return Some(match render_text_handle(v.into_owned(), bytes) {
+                    Ok(handle) => handle,
+                    Err(e) => format!(
+                        "@handle refused: {e}\nthe result ({bytes} bytes) is over the output budget and was not shown; release a handle with handle_drop(id) and run it again"
+                    ),
+                });
             }
+            Some(text)
         }
         _ => {
             let full = match budget {
@@ -28141,6 +28309,52 @@ fn render_handle(v: Value, full_bytes: usize) -> anyhow::Result<String> {
     out.push_str(&format!(
         "\n@hint {}  — full value kept, nothing lost",
         narrow.replace("{id}", &h.id)
+    ));
+    Ok(out)
+}
+
+/// How many lines of a String handle's preview are shown, and how many
+/// characters of each.
+const TEXT_PREVIEW_LINES: usize = 5;
+const TEXT_PREVIEW_CHARS: usize = 200;
+
+/// Render a large String as a handle: its size in bytes and lines, its first
+/// lines (each cut at 200 characters, as an AECON list of Strings, so a line
+/// that starts with `@` is not read as a directive), and the call that
+/// narrows it down.
+fn render_text_handle(v: Value, full_bytes: usize) -> anyhow::Result<String> {
+    let Value::Str(text) = &v else {
+        return render_handle(v, full_bytes);
+    };
+    let total_lines = text.lines().count();
+    let preview: Vec<Value> = text
+        .lines()
+        .take(TEXT_PREVIEW_LINES)
+        .map(|l| {
+            let mut cut: String = l.chars().take(TEXT_PREVIEW_CHARS).collect();
+            if cut.len() < l.len() {
+                cut.push('…');
+            }
+            Value::Str(cut)
+        })
+        .collect();
+    let shown = preview.len();
+    let h = crate::handles::put(v, full_bytes)?;
+    let mut out = String::new();
+    out.push_str(&format!("@handle {}\n", h.id));
+    out.push_str("@shape str\n");
+    out.push_str(&format!("@bytes {}\n", h.bytes));
+    out.push_str(&format!("@lines {total_lines}\n"));
+    out.push_str(&format!(
+        "@preview the first {shown} lines, each cut at {TEXT_PREVIEW_CHARS} characters\n"
+    ));
+    out.push_str(&aecon_render(&Value::Array(preview)));
+    if total_lines > shown {
+        out.push_str(&format!("\n@omitted {} lines", total_lines - shown));
+    }
+    out.push_str(&format!(
+        "\n@hint handle(\"{id}\") | lines | where(fn(l) => l | contains(\"...\")) | take(5), or handle(\"{id}\") | lines | slice(0, 100)  — full value kept, nothing lost; handle(\"{id}\") alone prints it whole",
+        id = h.id
     ));
     Ok(out)
 }
@@ -81807,7 +82021,7 @@ fn bi_sed_replace(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     if file_mode {
         refuse_empty_find("sed", &pattern)?;
     }
-    let re = regex::Regex::new(&pattern)
+    let re = default_regex_cached(&pattern)
         .map_err(|e| crate::safety::arg_err(format!("sed invalid regex: {e}")))?;
     if file_mode {
         refuse_empty_matching_regex("sed", &pattern, &re)?;
@@ -85460,7 +85674,7 @@ fn bi_sd_replace(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let Some(Value::Str(text)) = input.or_else(|| args.next()) else {
         return Err(crate::safety::arg_err("sd requires input String"));
     };
-    let re = regex::Regex::new(&pattern)
+    let re = default_regex_cached(&pattern)
         .map_err(|e| crate::safety::arg_err(format!("sd invalid regex: {e}")))?;
     Ok(Value::Str(regex_substitute(&re, &replacement, text, true)))
 }

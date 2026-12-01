@@ -1075,9 +1075,12 @@ pub fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Value> {
                     }
                 }
             }
-            env.set_input(pin.clone());
-
-            // 1) If callee is a plain identifier, prefer builtin (unless a var is bound)
+            // 1) If callee is a plain identifier, prefer builtin (unless a var is bound).
+            // The input is handed to the call and not put back first: putting a
+            // copy back deep-copied the whole piped value on every stage, so
+            // `rows | count_by(.path)` copied 150,000 rows to count them, and
+            // nothing reads the copy (a lambda the call runs takes the input
+            // and restores it; the enclosing pipe restores its own).
             if let Expr::Ident(name) = &**callee {
                 if let Some(v) = env.get_var(name).cloned() {
                     // If the bound var is a Lambda or AsyncLambda, call it. Otherwise fall back
@@ -1110,7 +1113,9 @@ pub fn eval_expr(expr: &Expr, env: &mut Env) -> Result<Value> {
                 }
             }
 
-            // 2) Otherwise evaluate callee and dispatch
+            // 2) Otherwise evaluate callee and dispatch. The callee is evaluated
+            // with the input in place, as it always was (`x | a(1).b(2)`).
+            env.set_input(pin.clone());
             if let Expr::MemberAccess { object, field } = &**callee {
                 if let Some(e) = method_on_non_record(object, field, &vals, env) {
                     return Err(e);

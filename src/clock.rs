@@ -1937,6 +1937,11 @@ pub fn now_utc_secs() -> String {
     n.rfc3339(0, true)
 }
 
+/// The year now, in UTC.
+pub fn current_utc_year() -> i32 {
+    UtcTime::now().naive().year
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
