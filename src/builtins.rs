@@ -4741,6 +4741,7 @@ fn call_with_input_inner(
     // link is judged by where it sits (see `safety::within_workspace`).
     let _link_scope = (name == "rm").then(crate::safety::link_leaf_scope);
     crate::security::read_jail_dispatch(name, &args, input.is_some())?;
+    crate::security::refuse_key_edit_dispatch(name, &args, input.as_ref())?;
     crate::safety::guard_dispatch(name, &args)?;
 
     // Capture what a mutating call is about to overwrite, so the session can be
@@ -29536,6 +29537,7 @@ fn bi_apply(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             "append" => {
                 use std::io::Write;
                 crate::safety::refuse_hard_linked_write("apply", path)
+                    .and_then(|()| crate::security::refuse_key_edit("apply", path))
                     .map_err(|e| std::io::Error::other(e.to_string()))
                     .and_then(|()| {
                         crate::safety::open_in_place("apply", std::path::Path::new(path), true)
@@ -29554,14 +29556,21 @@ fn bi_apply(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
                 // The source is opened first: a missing source must leave an
                 // existing destination as it was.
                 let to = dest.as_deref().unwrap_or("");
-                std::fs::File::open(path).and_then(|mut from| {
-                    crate::safety::refuse_hard_linked_write("apply", to)
-                        .and_then(|()| {
-                            crate::safety::open_in_place("apply", std::path::Path::new(to), false)
-                        })
-                        .map_err(|e| std::io::Error::other(e.to_string()))
-                        .and_then(|mut out| std::io::copy(&mut from, &mut out).map(|_| ()))
-                })
+                crate::security::refuse_key_edit("apply", path)
+                    .map_err(|e| std::io::Error::other(e.to_string()))
+                    .and_then(|()| std::fs::File::open(path))
+                    .and_then(|mut from| {
+                        crate::safety::refuse_hard_linked_write("apply", to)
+                            .and_then(|()| {
+                                crate::safety::open_in_place(
+                                    "apply",
+                                    std::path::Path::new(to),
+                                    false,
+                                )
+                            })
+                            .map_err(|e| std::io::Error::other(e.to_string()))
+                            .and_then(|mut out| std::io::copy(&mut from, &mut out).map(|_| ()))
+                    })
             }
             "move" => std::fs::rename(path, dest.as_deref().unwrap_or("")),
             _ => Ok(()),
@@ -43161,6 +43170,9 @@ fn zip_add_tree(
             }
         }
     }
+    // A file found in a folder member is judged as a named member is: one that
+    // holds a private key is not compressed into an archive in agent mode.
+    crate::security::refuse_key_edit(builtin, &shown)?;
     zip_claim_name(builtin, st, entry_name)?;
     #[cfg(unix)]
     let opts = {
@@ -44825,6 +44837,11 @@ fn tar_add_tree<W: std::io::Write>(
         {
             return Ok(());
         }
+    }
+    // A file found in a folder member is judged as a named member is: one that
+    // holds a private key is not put into an archive in agent mode.
+    if meta.is_file() {
+        crate::security::refuse_key_edit(B, &shown)?;
     }
     if let (Some(t), true) = (epoch, meta.is_file()) {
         let mut f =

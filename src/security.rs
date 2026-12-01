@@ -2121,23 +2121,101 @@ fn json_unescape(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What the readers around JWK markers have learnt about the objects of one
+/// buffer (round 75): the objects already read whole, by their opening brace
+/// (the end, and each was judged when it was read), and the braces whose
+/// reading failed for a reason other than the end of the text. Reading an
+/// object is the same wherever it is entered from, so a reading that reaches a
+/// known brace jumps over it or fails at once: the work around all the markers
+/// of a buffer grows with its size, not with the number of markers.
+#[derive(Default)]
+struct JMemo {
+    closed: std::collections::HashMap<usize, usize>,
+    failed: HashSet<usize>,
+}
+
+/// The deepest nesting the tolerant reader parses; a value deeper than that is
+/// skipped by its brackets (round 75: it used to fail the whole object, so a
+/// deep member hid the JWK around it).
+const JNEST_MAX: usize = 24;
+
 /// A tolerant reader of objects in JSON, YAML flow (`{kty: RSA, d: x}`) and TOML
 /// inline tables (`{kty = "RSA"}`). `work` counts the bytes it has looked at in
-/// all its attempts; past `limit` it gives up.
+/// all its attempts; past `limit` it gives up. `ran_out` is set when a reading
+/// failed because the text ended, not because of what it holds.
 struct JParser<'a> {
     b: &'a [u8],
     i: usize,
     work: usize,
     limit: usize,
+    memo: Option<&'a JMemo>,
+    ran_out: bool,
 }
 
-impl JParser<'_> {
+impl<'a> JParser<'a> {
+    fn new(b: &'a [u8], i: usize, limit: usize) -> JParser<'a> {
+        JParser {
+            b,
+            i,
+            work: 0,
+            limit,
+            memo: None,
+            ran_out: false,
+        }
+    }
+
+    /// The byte at the reading position; at the end of the text, `None` and
+    /// `ran_out` set.
+    fn peek(&mut self) -> Option<u8> {
+        let c = self.b.get(self.i).copied();
+        if c.is_none() {
+            self.ran_out = true;
+        }
+        c
+    }
+
     fn ws(&mut self) {
         let from = self.i;
         while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
             self.i += 1;
         }
         self.work += self.i - from;
+    }
+
+    /// Skip the object or array at the reading position by its brackets (a
+    /// double-quoted string's brackets are not counted): a value nested deeper
+    /// than [`JNEST_MAX`], read as `Other`.
+    fn skip_nested(&mut self) -> Option<JNode> {
+        let b = self.b;
+        let mut depth = 0usize;
+        let mut j = self.i;
+        while j < b.len() {
+            match b[j] {
+                b'"' => {
+                    j += 1;
+                    while j < b.len() && b[j] != b'"' {
+                        if b[j] == b'\\' {
+                            j += 1;
+                        }
+                        j += 1;
+                    }
+                }
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        self.work += j + 1 - self.i;
+                        self.i = j + 1;
+                        return Some(JNode::Other);
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        self.work += j - self.i;
+        self.ran_out = true;
+        None
     }
 
     fn quoted(&mut self) -> Option<(usize, usize)> {
@@ -2158,11 +2236,12 @@ impl JParser<'_> {
         }
         // A string that does not close was read to the end: that is work too.
         self.work += j - s;
+        self.ran_out = true;
         None
     }
 
     fn name(&mut self) -> Option<String> {
-        match self.b.get(self.i)? {
+        match self.peek()? {
             b'"' | b'\'' => {
                 let (s, e) = self.quoted()?;
                 Some(String::from_utf8_lossy(&json_unescape(&self.b[s..e])).into_owned())
@@ -2182,36 +2261,65 @@ impl JParser<'_> {
 
     fn value(&mut self, depth: usize) -> Option<JNode> {
         self.ws();
-        match *self.b.get(self.i)? {
-            b'{' => self.obj(depth + 1),
-            b'[' => self.arr(depth + 1),
+        match self.peek()? {
+            c @ (b'{' | b'[') => {
+                if let Some(m) = self.memo.filter(|_| c == b'{') {
+                    // An object read before: jump over it (it was judged).
+                    if let Some(&e) = m.closed.get(&self.i) {
+                        self.work += 1;
+                        self.i = e;
+                        return Some(JNode::Other);
+                    }
+                    if depth < JNEST_MAX && m.failed.contains(&self.i) {
+                        return None;
+                    }
+                }
+                if depth >= JNEST_MAX {
+                    return self.skip_nested();
+                }
+                if c == b'{' {
+                    self.obj(depth + 1)
+                } else {
+                    self.arr(depth + 1)
+                }
+            }
             b'"' | b'\'' => self.quoted().map(|(s, e)| JNode::Str(s, e)),
             _ => {
                 let s = self.i;
                 while self.i < self.b.len()
-                    && !matches!(self.b[self.i], b',' | b'}' | b']' | b'\n' | b'\r')
+                    && !matches!(
+                        self.b[self.i],
+                        b',' | b'}' | b']' | b'\n' | b'\r' | b'{' | b'['
+                    )
                 {
                     self.i += 1;
+                }
+                self.work += self.i - s;
+                // No flow scalar holds a bracket (YAML's flow indicators), and
+                // no TOML bare value does: text such as `<user> {"a":[` is not
+                // a value, and reading on from it would take the rest of the
+                // text as one array (round 75, M3).
+                if matches!(self.b.get(self.i), Some(b'{' | b'[')) {
+                    return None;
                 }
                 let mut e = self.i;
                 while e > s && matches!(self.b[e - 1], b' ' | b'\t') {
                     e -= 1;
                 }
-                self.work += self.i - s;
                 (e > s).then_some(JNode::Str(s, e))
             }
         }
     }
 
     fn arr(&mut self, depth: usize) -> Option<JNode> {
-        if depth > 24 || self.work > self.limit {
+        if self.work > self.limit {
             return None;
         }
         self.i += 1;
         let mut items = Vec::new();
         loop {
             self.ws();
-            match self.b.get(self.i)? {
+            match self.peek()? {
                 b']' => {
                     self.i += 1;
                     return Some(JNode::Arr(items));
@@ -2226,14 +2334,14 @@ impl JParser<'_> {
     }
 
     fn obj(&mut self, depth: usize) -> Option<JNode> {
-        if depth > 24 || self.work > self.limit {
+        if self.work > self.limit {
             return None;
         }
         self.i += 1;
         let mut members = Vec::new();
         loop {
             self.ws();
-            match self.b.get(self.i)? {
+            match self.peek()? {
                 b'}' => {
                     self.i += 1;
                     return Some(JNode::Obj(members));
@@ -2243,7 +2351,7 @@ impl JParser<'_> {
                     self.work += 1;
                     let name = self.name()?;
                     self.ws();
-                    if !matches!(self.b.get(self.i)?, b':' | b'=') {
+                    if !matches!(self.peek()?, b':' | b'=') {
                         return None;
                     }
                     self.i += 1;
@@ -2456,6 +2564,83 @@ fn jwk_close_group(
     }
 }
 
+/// Where the YAML node property (a tag or an anchor) that starts at `buf[at]`
+/// (its `!` or `&`) ends. A verbatim tag `!<tag:yaml.org,2002:str>` runs to its
+/// `>`, commas included (round 75: it was cut at the comma, so the key after it
+/// was not read).
+fn jwk_prop_end(buf: &[u8], at: usize, end: usize) -> usize {
+    if buf[at] == b'!' && buf.get(at + 1) == Some(&b'<') {
+        if let Some(o) = memchr::memchr(b'>', &buf[at..end]) {
+            return at + o + 1;
+        }
+    }
+    jwk_anchor_name(buf, at + 1, end).1
+}
+
+/// Every YAML anchor on a scalar in `buf` (`&dn d`, also inside a flow
+/// sequence `[&dn d]`), by name: the scalar's text, unquoted. For an alias used
+/// as a mapping key (`*dn : value`), which names the member by that text
+/// (round 75). At most 4096.
+fn jwk_scalar_anchor_texts(buf: &[u8]) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    if memchr::memchr(b'*', buf).is_none() {
+        return out;
+    }
+    for at in memchr::memchr_iter(b'&', buf) {
+        if out.len() >= 4096 {
+            break;
+        }
+        // An anchor follows a blank, a line start or a flow indicator.
+        if at > 0
+            && !matches!(
+                buf[at - 1],
+                b' ' | b'\t' | b'\n' | b'[' | b'{' | b',' | b'-'
+            )
+        {
+            continue;
+        }
+        let eol = memchr::memchr(b'\n', &buf[at..]).map_or(buf.len(), |o| at + o);
+        let (name, mut k) = jwk_anchor_name(buf, at + 1, eol);
+        if name.is_empty() {
+            continue;
+        }
+        while k < eol && matches!(buf[k], b' ' | b'\t') {
+            k += 1;
+        }
+        if k >= eol {
+            continue;
+        }
+        let text = match buf[k] {
+            q @ (b'"' | b'\'') => match buf[k + 1..eol].iter().position(|c| *c == q) {
+                Some(o) => {
+                    let raw = &buf[k + 1..k + 1 + o];
+                    if q == b'"' {
+                        json_unescape(raw)
+                    } else {
+                        raw.to_vec()
+                    }
+                }
+                None => continue,
+            },
+            _ => {
+                let mut e = k;
+                while e < eol && !matches!(buf[e], b',' | b']' | b'}' | b'#' | b'\r') {
+                    e += 1;
+                }
+                let t = buf[k..e].trim_ascii();
+                // `&a key: value` anchors the key; the text is the key's name.
+                let t = match memchr::memmem::find(t, b": ") {
+                    Some(c) => &t[..c],
+                    None => t.strip_suffix(b":").unwrap_or(t),
+                };
+                t.to_vec()
+            }
+        };
+        out.insert(name, String::from_utf8_lossy(&text).into_owned());
+    }
+    out
+}
+
 /// The name of a YAML anchor or alias that starts at `buf[at]` (after its `&`
 /// or `*`), and where it ends.
 fn jwk_anchor_name(buf: &[u8], at: usize, end: usize) -> (String, usize) {
@@ -2468,12 +2653,7 @@ fn jwk_anchor_name(buf: &[u8], at: usize, end: usize) -> (String, usize) {
 
 /// The members of the flow mapping (`{kty: RSA, n: a}`) that starts at `at`.
 fn jwk_flow_members(buf: &[u8], at: usize) -> Option<Vec<(String, JNode)>> {
-    let mut p = JParser {
-        b: buf,
-        i: at,
-        work: 0,
-        limit: 1 << 16,
-    };
+    let mut p = JParser::new(buf, at, 1 << 16);
     match p.obj(0)? {
         JNode::Obj(m) => Some(m),
         _ => None,
@@ -2517,6 +2697,7 @@ fn jwk_lines(buf: &[u8], spans: &mut Vec<(usize, usize)>) {
     let spans_before = spans.len();
     let mut stack: Vec<JwkGroup> = Vec::new();
     let mut anchors = JwkAnchors::default();
+    let alias_keys = jwk_scalar_anchor_texts(buf);
     // The anchor of a key with no value on its line (`base: &b`), and that
     // key's indent: the mapping under it takes the anchor.
     let mut pending: Option<(String, usize)> = None;
@@ -2583,11 +2764,10 @@ fn jwk_lines(buf: &[u8], spans: &mut Vec<(usize, usize)>) {
             pending = None;
             continue;
         }
-        // A tag or an anchor on the key (`!!str d: x`, `&k d: x`) is not part
-        // of its name.
+        // A tag or an anchor on the key (`!!str d: x`, `&k d: x`,
+        // `!<tag:yaml.org,2002:str> d: x`) is not part of its name.
         while i < line_end && matches!(buf[i], b'!' | b'&') {
-            let (_, k) = jwk_anchor_name(buf, i + 1, line_end);
-            i = k;
+            i = jwk_prop_end(buf, i, line_end);
             while i < line_end && matches!(buf[i], b' ' | b'\t') {
                 i += 1;
             }
@@ -2602,8 +2782,7 @@ fn jwk_lines(buf: &[u8], spans: &mut Vec<(usize, usize)>) {
                 k += 1;
             }
             while k < line_end && matches!(buf[k], b'!' | b'&') {
-                let (_, e) = jwk_anchor_name(buf, k + 1, line_end);
-                k = e;
+                k = jwk_prop_end(buf, k, line_end);
                 while k < line_end && matches!(buf[k], b' ' | b'\t') {
                     k += 1;
                 }
@@ -2627,6 +2806,24 @@ fn jwk_lines(buf: &[u8], spans: &mut Vec<(usize, usize)>) {
         } else if merge {
             i += 2;
             "<<".to_string()
+        } else if buf[i] == b'*' {
+            // An alias used as a key (`*dn : value`) names the member by the
+            // text of its anchor.
+            let (n, mut e) = jwk_anchor_name(buf, i + 1, line_end);
+            let n = match n.strip_suffix(':') {
+                Some(stem) => {
+                    e -= 1;
+                    stem.to_string()
+                }
+                None => n,
+            };
+            match alias_keys.get(&n) {
+                Some(text) => {
+                    i = e;
+                    text.clone()
+                }
+                None => continue,
+            }
         } else {
             match jwk_key_name(buf, i, line_end) {
                 Some((n, e)) => {
@@ -2654,14 +2851,19 @@ fn jwk_lines(buf: &[u8], spans: &mut Vec<(usize, usize)>) {
         // An anchor or a tag before the value (`&a`, `!!str`, both), kept aside.
         let mut anchor = None;
         while j < line_end && matches!(buf[j], b'&' | b'!') && sep == b':' {
-            let (n, k) = jwk_anchor_name(buf, j + 1, line_end);
+            let (n, _) = jwk_anchor_name(buf, j + 1, line_end);
             if buf[j] == b'&' && !n.is_empty() {
                 anchor = Some(n);
             }
-            j = k;
+            j = jwk_prop_end(buf, j, line_end);
             while j < line_end && matches!(buf[j], b' ' | b'\t') {
                 j += 1;
             }
+        }
+        // A comment after the key (`d: # note`) leaves the value to the next
+        // lines, as an empty rest of the line does (round 75).
+        if j < line_end && buf[j] == b'#' && matches!(buf[j - 1], b' ' | b'\t') {
+            j = line_end;
         }
         // Close the groups this line is not part of, and give a pending block
         // anchor to the mapping that opens below its key.
@@ -2709,7 +2911,15 @@ fn jwk_lines(buf: &[u8], spans: &mut Vec<(usize, usize)>) {
             continue;
         }
         let node = if j >= line_end {
-            match jwk_scalar_below(buf, pos, indent) {
+            // Comment lines between the key and its value are skipped.
+            let mut below = pos;
+            while let Some((_, s, e)) = jwk_next_line(buf, below) {
+                if buf[s] != b'#' {
+                    break;
+                }
+                below = memchr::memchr(b'\n', &buf[e..]).map_or(buf.len(), |o| e + o + 1);
+            }
+            match jwk_scalar_below(buf, below, indent) {
                 // `d:` with its value on the next, deeper line.
                 Some((s, e, full)) => {
                     if full > e {
@@ -2982,12 +3192,7 @@ fn jwk_scan(buf: &[u8], depth: u8) -> Vec<(usize, usize)> {
     if !jwk_hint(buf) {
         return spans;
     }
-    let mut p = JParser {
-        b: buf,
-        i: 0,
-        work: 0,
-        limit: buf.len().saturating_mul(16).saturating_add(4096),
-    };
+    let mut p = JParser::new(buf, 0, buf.len().saturating_mul(16).saturating_add(4096));
     let mut at = 0usize;
     while let Some(off) = memchr::memchr(b'{', &buf[at..]) {
         let s = at + off;
@@ -3135,73 +3340,115 @@ enum PNode {
     Other,
 }
 
-/// The most nodes one parsed document gives the JWK walk, and the deepest
-/// nesting it follows.
-const PNODE_MAX: usize = 1_000_000;
-const PNODE_DEPTH: usize = 64;
+/// A parsed document as the JWK walk reads it (round 75): the walk does not
+/// copy the document into a tree of its own, and it keeps its own stack, so a
+/// well-formed document is read whole, however many nodes it has and however
+/// deep a JWK sits in it (it used to stop after a million nodes and 64 levels).
+trait PDoc: Sized {
+    /// The value as a string, when it is one (a YAML integer as its digits).
+    fn text(&self) -> Option<String>;
+    /// The members of a mapping, when it is one.
+    fn members(&self) -> Option<Vec<(&str, &Self)>>;
+    /// The items of a sequence, when it is one.
+    fn items(&self) -> Option<Vec<&Self>>;
+}
 
-fn pnode_from_json(v: &serde_json::Value, budget: &mut usize, depth: usize) -> PNode {
-    if *budget == 0 || depth > PNODE_DEPTH {
-        return PNode::Other;
+impl PDoc for serde_json::Value {
+    fn text(&self) -> Option<String> {
+        self.as_str().map(str::to_string)
     }
-    *budget -= 1;
-    match v {
-        serde_json::Value::String(s) => PNode::Str(s.clone()),
-        serde_json::Value::Object(m) => PNode::Obj(
-            m.iter()
-                .map(|(k, x)| (k.clone(), pnode_from_json(x, budget, depth + 1)))
-                .collect(),
-        ),
-        serde_json::Value::Array(a) => PNode::Arr(
-            a.iter()
-                .map(|x| pnode_from_json(x, budget, depth + 1))
-                .collect(),
-        ),
-        _ => PNode::Other,
+    fn members(&self) -> Option<Vec<(&str, &Self)>> {
+        self.as_object()
+            .map(|m| m.iter().map(|(k, v)| (k.as_str(), v)).collect())
+    }
+    fn items(&self) -> Option<Vec<&Self>> {
+        self.as_array().map(|a| a.iter().collect())
     }
 }
 
-fn pnode_from_toml(v: &toml::Value, budget: &mut usize, depth: usize) -> PNode {
-    if *budget == 0 || depth > PNODE_DEPTH {
-        return PNode::Other;
+impl PDoc for toml::Value {
+    fn text(&self) -> Option<String> {
+        self.as_str().map(str::to_string)
     }
-    *budget -= 1;
-    match v {
-        toml::Value::String(s) => PNode::Str(s.clone()),
-        toml::Value::Table(m) => PNode::Obj(
-            m.iter()
-                .map(|(k, x)| (k.clone(), pnode_from_toml(x, budget, depth + 1)))
-                .collect(),
-        ),
-        toml::Value::Array(a) => PNode::Arr(
-            a.iter()
-                .map(|x| pnode_from_toml(x, budget, depth + 1))
-                .collect(),
-        ),
-        _ => PNode::Other,
+    fn members(&self) -> Option<Vec<(&str, &Self)>> {
+        self.as_table()
+            .map(|m| m.iter().map(|(k, v)| (k.as_str(), v)).collect())
+    }
+    fn items(&self) -> Option<Vec<&Self>> {
+        self.as_array().map(|a| a.iter().collect())
     }
 }
 
-fn pnode_from_value(v: &crate::value::Value, budget: &mut usize, depth: usize) -> PNode {
-    use crate::value::Value;
-    if *budget == 0 || depth > PNODE_DEPTH {
+impl PDoc for crate::value::Value {
+    fn text(&self) -> Option<String> {
+        match self {
+            crate::value::Value::Str(s) => Some(s.to_string()),
+            crate::value::Value::Int(i) => Some(i.to_string()),
+            _ => None,
+        }
+    }
+    fn members(&self) -> Option<Vec<(&str, &Self)>> {
+        match self {
+            crate::value::Value::Record(m) => {
+                Some(m.iter().map(|(k, v)| (k.as_str(), v)).collect())
+            }
+            _ => None,
+        }
+    }
+    fn items(&self) -> Option<Vec<&Self>> {
+        match self {
+            crate::value::Value::Array(a) => Some(a.iter().collect()),
+            _ => None,
+        }
+    }
+}
+
+/// The value `v` as the judge of the object that holds it reads it: a string,
+/// or (for the `oth` member) a sequence of mappings of strings; anything else
+/// is `Other`, since it is walked on its own.
+fn pdoc_shallow<T: PDoc>(v: &T, levels: u8) -> PNode {
+    if let Some(t) = v.text() {
+        return PNode::Str(t);
+    }
+    if levels == 0 {
         return PNode::Other;
     }
-    *budget -= 1;
-    match v {
-        Value::Str(s) => PNode::Str(s.clone()),
-        Value::Int(i) => PNode::Str(i.to_string()),
-        Value::Record(m) => PNode::Obj(
-            m.iter()
-                .map(|(k, x)| (k.clone(), pnode_from_value(x, budget, depth + 1)))
+    if let Some(m) = v.members() {
+        return PNode::Obj(
+            m.into_iter()
+                .map(|(k, x)| (k.to_string(), pdoc_shallow(x, levels - 1)))
                 .collect(),
-        ),
-        Value::Array(a) => PNode::Arr(
-            a.iter()
-                .map(|x| pnode_from_value(x, budget, depth + 1))
-                .collect(),
-        ),
-        _ => PNode::Other,
+        );
+    }
+    if let Some(a) = v.items() {
+        return PNode::Arr(a.into_iter().map(|x| pdoc_shallow(x, levels - 1)).collect());
+    }
+    PNode::Other
+}
+
+/// Walk a parsed document for JWK objects, every node, with a stack of its
+/// own; a string that holds a JSON object is parsed and walked too, four levels
+/// deep at most (round 73: was two).
+fn pdoc_walk<T: PDoc>(root: &T, plain: bool, strings: u8, out: &mut Vec<(String, String)>) {
+    let mut stack: Vec<&T> = vec![root];
+    while let Some(v) = stack.pop() {
+        if let Some(m) = v.members() {
+            let shallow: Vec<(String, PNode)> = m
+                .iter()
+                .map(|(k, x)| ((*k).to_string(), pdoc_shallow(*x, 2)))
+                .collect();
+            pjwk_judge(&shallow, plain, out);
+            stack.extend(m.into_iter().map(|(_, x)| x));
+        } else if let Some(a) = v.items() {
+            stack.extend(a);
+        } else if let Some(s) = v.text() {
+            let t = s.trim();
+            if strings < 4 && t.len() >= 24 && t.starts_with('{') {
+                if let Ok(j) = serde_json::from_str::<serde_json::Value>(t) {
+                    pdoc_walk(&j, false, strings + 1, out);
+                }
+            }
+        }
     }
 }
 
@@ -3261,39 +3508,6 @@ fn pjwk_judge(members: &[(String, PNode)], plain: bool, out: &mut Vec<(String, S
     }
 }
 
-/// Walk a parsed document for JWK objects; a string that holds a JSON object
-/// is parsed and walked too, four levels deep at most (round 73: was two).
-fn pjwk_walk(node: &PNode, plain: bool, strings: u8, out: &mut Vec<(String, String)>) {
-    match node {
-        PNode::Obj(members) => {
-            pjwk_judge(members, plain, out);
-            for (_, v) in members {
-                pjwk_walk(v, plain, strings, out);
-            }
-        }
-        PNode::Arr(items) => {
-            for v in items {
-                pjwk_walk(v, plain, strings, out);
-            }
-        }
-        PNode::Str(s) => {
-            let t = s.trim();
-            if strings < 4 && t.len() >= 24 && t.starts_with('{') {
-                if let Ok(j) = serde_json::from_str::<serde_json::Value>(t) {
-                    let mut budget = PNODE_MAX;
-                    pjwk_walk(
-                        &pnode_from_json(&j, &mut budget, 0),
-                        false,
-                        strings + 1,
-                        out,
-                    );
-                }
-            }
-        }
-        PNode::Other => {}
-    }
-}
-
 thread_local! {
     /// Set while [`parsed_jwk_privates`] runs: a YAML error inside it is
     /// judged by the redaction rules, which call it again.
@@ -3308,7 +3522,7 @@ thread_local! {
 /// `open` resolves them, so no spelling of a member hides it from this reading.
 /// A string that holds a JSON object is parsed in turn (two levels). Only text
 /// of at most [`JWK_WHOLE_MAX`] that holds a member name of a JWK is parsed;
-/// the walk takes at most [`PNODE_MAX`] nodes per document and 64 levels, and
+/// the walk reads every node (round 75: it stopped at a million), and
 /// the YAML reader stops at `--timeout`. Text that does not parse is left to
 /// the line reader of [`jwk_scan`].
 fn parsed_jwk_privates(buf: &[u8]) -> Vec<(String, String)> {
@@ -3335,27 +3549,23 @@ fn parsed_jwk_privates(buf: &[u8]) -> Vec<(String, String)> {
     let _reset = Reset;
     if let Ok(j) = serde_json::from_str::<serde_json::Value>(text) {
         // JSON is YAML too, and reads the same: one parse is enough.
-        let mut budget = PNODE_MAX;
-        pjwk_walk(&pnode_from_json(&j, &mut budget, 0), false, 0, &mut out);
+        pdoc_walk(&j, false, 0, &mut out);
         return out;
     }
     for line in text.lines() {
         let t = line.trim();
         if t.starts_with('{') && t.len() >= 8 {
             if let Ok(j) = serde_json::from_str::<serde_json::Value>(t) {
-                let mut budget = PNODE_MAX;
-                pjwk_walk(&pnode_from_json(&j, &mut budget, 0), false, 0, &mut out);
+                pdoc_walk(&j, false, 0, &mut out);
             }
         }
     }
     if let Ok(t) = toml::from_str::<toml::Value>(text) {
-        let mut budget = PNODE_MAX;
-        pjwk_walk(&pnode_from_toml(&t, &mut budget, 0), false, 0, &mut out);
+        pdoc_walk(&t, false, 0, &mut out);
     }
     if let Ok(docs) = crate::yaml::parse_all(text) {
         for d in &docs {
-            let mut budget = PNODE_MAX;
-            pjwk_walk(&pnode_from_value(d, &mut budget, 0), true, 0, &mut out);
+            pdoc_walk(d, true, 0, &mut out);
         }
     }
     out
@@ -3390,17 +3600,18 @@ fn buffer_holds_private_jwk(buf: &[u8]) -> bool {
     buffer_holds_private_jwk_at(buf, 0)
 }
 
-/// For text in UTF-16, with or without a BOM, a view of its ASCII: the NUL bytes
-/// and the BOM bytes removed. `None` when NULs are under 30% of the bytes, as in
-/// UTF-8 and other text. The view is for the marker scan only.
+/// For text in UTF-16 (or UTF-32), with or without a BOM, a view of its ASCII:
+/// the NUL bytes and the BOM bytes removed. The view is for the marker scan
+/// only. Round 75: made whenever the buffer holds a NUL byte, whatever their
+/// share. It used to need 30% NULs, so a UTF-16 key with ASCII text added
+/// before or after it (3,000 `#` were enough) was read as plain text, in which
+/// no marker is spelled. `None` for text with no NUL (UTF-8, ASCII). The view
+/// is no larger than the buffer, which every caller bounds.
 fn utf16_ascii_view(buf: &[u8]) -> Option<Vec<u8>> {
     if buf.len() < 8 {
         return None;
     }
-    let nuls = buf.iter().filter(|c| **c == 0).count();
-    if nuls * 10 < buf.len() * 3 {
-        return None;
-    }
+    memchr::memchr(0, buf)?;
     Some(
         buf.iter()
             .copied()
@@ -3525,12 +3736,27 @@ const JWK_OBJECT_MAX: usize = 256 * 1024;
 /// escape that spells a lower-case letter (`k`, `\x64`, `\U00000064`), and
 /// the UTF-16 spellings of `kty`, `crv` and `"d"`. Sorted, without repeats.
 fn jwk_marker_hits(buf: &[u8]) -> Vec<usize> {
-    const MARKERS: [&[u8]; 14] = [
+    const MARKERS: [&[u8]; 26] = [
         b"kty",
         b"? d",
         b"crv",
         b"\"d\"",
         b"'d'",
+        // Round 75: the other private member names, so a member whose object
+        // is too large to read around it is judged by itself
+        // ([`private_member_at`]).
+        b"\"p\"",
+        b"'p'",
+        b"\"q\"",
+        b"'q'",
+        b"\"dp\"",
+        b"'dp'",
+        b"\"dq\"",
+        b"'dq'",
+        b"\"qi\"",
+        b"'qi'",
+        b"\"k\"",
+        b"'k'",
         b"\\u006",
         b"\\u007",
         b"\\x6",
@@ -3565,13 +3791,18 @@ fn jwk_marker_hits(buf: &[u8]) -> Vec<usize> {
 /// [`jwk_marker_hits`]) at an offset of the file, the text around it is read
 /// from the file (a cached region, read again only when a marker nears its end)
 /// and two things are judged on their own: the JSON object that encloses the
-/// marker ([`jwk_enclosing_holds`]) and, when the marker's line is a key line of
+/// marker ([`jwk_enclosing`]) and, when the marker's line is a key line of
 /// YAML or TOML, the block that holds it ([`jwk_block_around`]). Each reaches
 /// at most [`JWK_OBJECT_MAX`] on either side of the marker, so a key of that
 /// size is found wherever it lies; a marker inside an object or block already
-/// judged is not judged again. On UTF-16 text the whole region's view is
-/// judged. All the reading together is bounded by 32 times the file's size and
-/// 64 MiB; past that, or when the file cannot be read again, the file is taken
+/// judged is not judged again. A private member whose object or block could not
+/// be read within that reach (a larger object, or text that does not parse) is
+/// judged by itself ([`private_member_at`], round 75): a key-like value under a
+/// private member's name is a key. A region that holds a NUL byte also has its
+/// UTF-16 view judged whole, once. All the reading together is bounded by 32
+/// times the file's size and 64 MiB; past that, each marker is judged by itself
+/// only (round 75: the file used to be taken as a key, so a few KB of text an
+/// attacker wrote hid a whole log); a file that cannot be read again is taken
 /// as holding a key (fail closed).
 struct JwkAround {
     file: fs::File,
@@ -3579,7 +3810,7 @@ struct JwkAround {
     start: u64,
     region: Vec<u8>,
     braces: Vec<usize>,
-    utf16: bool,
+    memo: JMemo,
     covered_to: u64,
     work: usize,
     budget: usize,
@@ -3593,7 +3824,7 @@ impl JwkAround {
             start: 0,
             region: Vec::new(),
             braces: Vec::new(),
-            utf16: false,
+            memo: JMemo::default(),
             covered_to: 0,
             work: 0,
             budget: (len as usize).saturating_mul(32).saturating_add(64 << 20),
@@ -3625,37 +3856,70 @@ impl JwkAround {
             self.work += reg.len();
             self.start = a;
             self.braces = memchr::memchr_iter(b'{', &reg).collect();
-            self.utf16 = utf16_ascii_view(&reg).is_some();
+            self.memo = JMemo::default();
+            // The UTF-16 view of the region, judged once when the region is
+            // read; the markers are still read in the bytes as they are.
+            if let Some(view) = utf16_ascii_view(&reg) {
+                self.work += reg.len();
+                if self.work <= self.budget && bytes_hold_private_jwk(&view) {
+                    return true;
+                }
+            }
             self.region = reg;
         }
         let rel = ((h - self.start) as usize).min(self.region.len());
         let reg = &self.region;
+        // Past the budget, a marker is judged by itself: no reading around it.
+        if self.work > self.budget {
+            self.covered_to = h + 1;
+            return private_member_at(reg, rel, false);
+        }
         // A region that may cut a line at its start: when the file goes on
         // before it, the reading starts at its first line.
         let at_file_start = self.start == 0;
-        if let Some(view) = self.utf16.then(|| utf16_ascii_view(reg)).flatten() {
-            self.covered_to = self.start + reg.len().saturating_sub(JWK_OBJECT_MAX / 2) as u64;
-            self.work += reg.len();
-            return bytes_hold_private_jwk(&view) || self.work > self.budget;
-        }
         let mut covered = rel + 1;
-        let mut judged = (0usize, 0usize);
         let mut work = 0usize;
-        match jwk_enclosing_holds(reg, &self.braces, rel, &mut work, &mut judged) {
-            Some(true) | None => return true,
-            Some(false) => covered = covered.max(judged.1),
+        let mut unjudged = false;
+        match jwk_enclosing(
+            reg,
+            &self.braces,
+            rel,
+            at_file_start,
+            &mut work,
+            &mut self.memo,
+        ) {
+            Around::Holds => return true,
+            Around::Clean(_, e) => covered = covered.max(e),
+            Around::Outside => {}
+            Around::Unjudged => {
+                if private_member_at(reg, rel, true) {
+                    return true;
+                }
+                unjudged = true;
+            }
         }
         self.work += work;
-        if let Some((bs, be)) = jwk_block_around(reg, rel, at_file_start) {
+        if let Some((bs, be, cut)) = jwk_block_around(reg, rel, at_file_start) {
             let block = &reg[bs..be];
             self.work += 4 * block.len();
             if buffer_holds_private_jwk(block) || parsed_holds_private_jwk(block) {
                 return true;
             }
+            // A block that was cut by the reach, or that lies in an object
+            // whose start was not found, was not judged whole: each private
+            // member marker in it is judged by itself (a quoted or bare name
+            // with a key-like value), once, and the block is then passed.
+            if (cut || unjudged)
+                && jwk_marker_hits(block)
+                    .into_iter()
+                    .any(|o| private_member_at(reg, bs + o, false))
+            {
+                return true;
+            }
             covered = covered.max(be);
         }
         self.covered_to = self.start + covered as u64;
-        self.work > self.budget
+        false
     }
 }
 
@@ -3665,8 +3929,10 @@ impl JwkAround {
 /// too), with the line of lower indent above them (its parent key, or the item
 /// `- ` that opens the mapping) and a TOML table header above them, each way up
 /// to [`JWK_OBJECT_MAX`] bytes. A line that starts with `[`, `---` or `...` ends
-/// the block. `file_start` says `buf[0]` starts a line.
-fn jwk_block_around(buf: &[u8], h: usize, file_start: bool) -> Option<(usize, usize)> {
+/// the block. `file_start` says `buf[0]` starts a line. The third value says
+/// the block was cut by that reach (or by the start of `buf` when the file goes
+/// on before it), so it may hold more than was read.
+fn jwk_block_around(buf: &[u8], h: usize, file_start: bool) -> Option<(usize, usize, bool)> {
     let line_start = |at: usize| {
         buf[..at]
             .iter()
@@ -3712,10 +3978,12 @@ fn jwk_block_around(buf: &[u8], h: usize, file_start: bool) -> Option<(usize, us
         let t = buf[s..line_end(s)].trim_ascii();
         t.is_empty() || t.starts_with(b"#")
     };
+    let mut cut = false;
     let mut start = hs;
-    while start > lo {
+    while start > 0 {
         let prev = line_start(start - 1);
         if prev < lo || (prev == 0 && !file_start) {
+            cut = true;
             break;
         }
         if blank(prev) {
@@ -3742,7 +4010,11 @@ fn jwk_block_around(buf: &[u8], h: usize, file_start: bool) -> Option<(usize, us
         }
     }
     let mut end = line_end(hs);
-    while end < hi {
+    loop {
+        if end >= hi {
+            cut |= end < buf.len();
+            break;
+        }
         if blank(end) {
             end = line_end(end);
             continue;
@@ -3753,89 +4025,222 @@ fn jwk_block_around(buf: &[u8], h: usize, file_start: bool) -> Option<(usize, us
         }
         end = line_end(end);
     }
-    Some((start, end.min(buf.len())))
+    Some((start, end.min(buf.len()), cut))
 }
 
-/// Whether the object that encloses offset `h` of `buf` is, or holds, a
-/// private JSON Web Key: the `{` before `h` (`braces`, the offsets of every `{`
-/// in `buf`; up to [`JWK_OBJECT_MAX`] back, nearest first, 64 of them at most)
-/// are read as objects on their own, and the first that reaches past `h` is
-/// judged with all it holds. Reading starts at the object, so the text before
-/// it (padding, an unrelated document) cannot change how it reads. The work
-/// done is added to `work`; `judged` is set to the range of the object judged.
-/// `None` when one marker's reading went past its bound (16 times
-/// [`JWK_OBJECT_MAX`]).
-fn jwk_enclosing_holds(
+/// What the reading of the object around one marker found.
+enum Around {
+    /// The object around the marker, or one read on the way to it, holds a
+    /// private key.
+    Holds,
+    /// The object around the marker (its range) holds none.
+    Clean(usize, usize),
+    /// The marker lies in no object: every brace between the start of the
+    /// text and the marker was read, and each closed before it.
+    Outside,
+    /// No object around the marker could be read within the reach: it is
+    /// larger than [`JWK_OBJECT_MAX`] either way, the text does not parse, or
+    /// the reading passed its bound.
+    Unjudged,
+}
+
+/// The most work the reading around one marker may take before it is
+/// [`Around::Unjudged`].
+const JWK_MARKER_WORK: usize = 16 * JWK_OBJECT_MAX;
+
+/// The object that encloses offset `h` of `buf`, read and judged: the `{`
+/// before `h` (`braces`, the offsets of every `{` in `buf`), nearest first and
+/// as far back as [`JWK_OBJECT_MAX`], are read as objects on their own until
+/// one reaches past `h`, and it is judged with all it holds. Round 75: bounded
+/// by bytes, not by a count of braces (it tried 64, so a member of 70 empty
+/// objects before the JWK's markers hid it), and each object read on the way
+/// (one that closes before `h`) is judged too. `memo` keeps what was read, so a
+/// later reading jumps over an object read before. Reading starts at the
+/// object, so the text before it (padding, an unrelated document) cannot change
+/// how it reads. The work done is added to `work`. `from_start` says `buf[0]`
+/// is the start of the text.
+fn jwk_enclosing(
     buf: &[u8],
     braces: &[usize],
     h: usize,
+    from_start: bool,
     work: &mut usize,
-    judged: &mut (usize, usize),
-) -> Option<bool> {
+    memo: &mut JMemo,
+) -> Around {
     let lo = h.saturating_sub(JWK_OBJECT_MAX);
     let hi = (h + JWK_OBJECT_MAX).min(buf.len());
     let slice = &buf[..hi];
     let mut k = braces.partition_point(|&p| p < h);
     let mut mine = 0usize;
-    for _ in 0..64 {
-        if k == 0 || braces[k - 1] < lo {
-            break;
-        }
+    let mut failed = false;
+    while k > 0 && braces[k - 1] >= lo {
         k -= 1;
         let s = braces[k];
-        let mut p = JParser {
-            b: slice,
-            i: s,
-            work: 0,
-            limit: 4 * JWK_OBJECT_MAX,
-        };
+        if memo.failed.contains(&s) {
+            failed = true;
+            continue;
+        }
+        if let Some(&e) = memo.closed.get(&s) {
+            // Read and judged before (it held no key).
+            if e > h {
+                return Around::Clean(s, e);
+            }
+            continue;
+        }
+        let mut p = JParser::new(slice, s, 4 * JWK_OBJECT_MAX);
+        p.memo = Some(&*memo);
         let node = p.obj(0);
-        let w = p.work.max(p.i.saturating_sub(s)) + 1;
+        let (end, ran_out) = (p.i, p.ran_out);
+        let w = p.work.max(end.saturating_sub(s)) + 1;
         *work += w;
         mine += w;
-        if mine > 16 * JWK_OBJECT_MAX {
-            return None;
-        }
-        if let Some(node) = node {
-            if p.i > h {
-                *judged = (s, p.i);
+        match node {
+            Some(node) => {
                 let mut spans = Vec::new();
                 jwk_collect(&node, slice, 0, &mut spans);
-                return Some(!spans.is_empty());
+                if !spans.is_empty() {
+                    return Around::Holds;
+                }
+                memo.closed.insert(s, end);
+                if end > h {
+                    return Around::Clean(s, end);
+                }
+            }
+            // A reading cut by the reach may succeed in a longer one.
+            None if ran_out && hi < buf.len() => failed = true,
+            None => {
+                failed = true;
+                memo.failed.insert(s);
             }
         }
+        if mine > JWK_MARKER_WORK {
+            return Around::Unjudged;
+        }
     }
-    Some(false)
+    if lo == 0 && from_start && !failed {
+        Around::Outside
+    } else {
+        Around::Unjudged
+    }
+}
+
+/// Whether the text at `h` (a marker) is a private member of a JSON Web Key
+/// with a key-like value, judged by itself (round 75): the name `d`, `p`, `q`,
+/// `dp`, `dq`, `qi` or `k`, quoted (escapes decoded) or, unless `json_only`,
+/// bare, then `:` or `=` and a value of at least 22 base64 or base64url
+/// characters with upper- and lower-case letters and a digit (or 40 such
+/// characters). Used only where the object or block around the member could
+/// not be read (larger than the reach, or text that does not parse), so a JWK
+/// object padded past the reach, or worn out by text before it, is still a key,
+/// and text that only names `d` (`{"a":[ d: lol`) is not.
+fn private_member_at(buf: &[u8], h: usize, json_only: bool) -> bool {
+    const NAMES: [&[u8]; 7] = [b"d", b"p", b"q", b"dp", b"dq", b"qi", b"k"];
+    if h >= buf.len() {
+        return false;
+    }
+    // A quoted name that starts at `h` or holds it (an escape marker).
+    for q in h.saturating_sub(12)..=h {
+        let quote = buf[q];
+        if !matches!(quote, b'"' | b'\'') {
+            continue;
+        }
+        let Some(close) = buf[q + 1..buf.len().min(q + 40)]
+            .iter()
+            .position(|c| *c == quote)
+            .map(|o| q + 1 + o)
+        else {
+            continue;
+        };
+        if close < h {
+            continue;
+        }
+        let name = json_unescape(&buf[q + 1..close]);
+        if NAMES.contains(&name.as_slice()) && key_like_value_after(buf, close + 1) {
+            return true;
+        }
+    }
+    if json_only {
+        return false;
+    }
+    let word = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-');
+    if h > 0 && word(buf[h - 1]) {
+        return false;
+    }
+    NAMES.iter().any(|n| {
+        buf[h..].starts_with(n)
+            && !buf.get(h + n.len()).is_some_and(|c| word(*c))
+            && key_like_value_after(buf, h + n.len())
+    })
+}
+
+/// Whether `buf` at `i` holds `:` or `=` and then a key-like value (see
+/// [`private_member_at`]), quoted or not.
+fn key_like_value_after(buf: &[u8], mut i: usize) -> bool {
+    let blank = |c: u8| matches!(c, b' ' | b'\t');
+    while i < buf.len() && blank(buf[i]) {
+        i += 1;
+    }
+    if !matches!(buf.get(i), Some(b':' | b'=')) {
+        return false;
+    }
+    i += 1;
+    while i < buf.len() && (blank(buf[i]) || matches!(buf[i], b'\r' | b'\n')) {
+        i += 1;
+    }
+    if matches!(buf.get(i), Some(b'"' | b'\'')) {
+        i += 1;
+    }
+    let s = i;
+    while i < buf.len()
+        && i - s < 8192
+        && (buf[i].is_ascii_alphanumeric() || matches!(buf[i], b'-' | b'_' | b'+' | b'/' | b'='))
+    {
+        i += 1;
+    }
+    let v = &buf[s..i];
+    let upper = v.iter().any(u8::is_ascii_uppercase);
+    let lower = v.iter().any(u8::is_ascii_lowercase);
+    let digit = v.iter().any(u8::is_ascii_digit);
+    v.len() >= 22 && upper && lower && (digit || v.len() >= 40)
 }
 
 /// Whether the object around any JWK marker of `buf` holds a private key (see
-/// [`jwk_enclosing_holds`]). Each marker's object is read on its own, so text
-/// that wears out the whole-buffer reader before the key cannot hide it. A
-/// marker inside an object already judged (with all it holds) is not read
-/// again. `true` also when the work of all the readings passes 32 times the
-/// size of `buf` (fail closed: no ordinary text costs that much).
+/// [`jwk_enclosing`]). Each marker's object is read on its own, so text that
+/// wears out the whole-buffer reader before the key cannot hide it. A marker
+/// inside an object already judged (with all it holds) is not read again. A
+/// marker whose object could not be read is judged by itself
+/// ([`private_member_at`]); so is every marker once the work of all the
+/// readings passes 32 times the size of `buf` (round 75: the buffer used to be
+/// taken as a key then, which a few KB of `{"a":[ d:` lines could cause).
 fn jwk_markers_hold(buf: &[u8]) -> bool {
     let hits = jwk_marker_hits(buf);
     if hits.is_empty() {
         return false;
     }
     let braces: Vec<usize> = memchr::memchr_iter(b'{', buf).collect();
-    if braces.is_empty() {
-        return false;
-    }
     let budget = buf.len().saturating_mul(32).saturating_add(16 << 20);
     let mut work = 0usize;
     let mut judged = (0usize, 0usize);
+    let mut memo = JMemo::default();
     for h in hits {
         if judged.0 < h && h < judged.1 {
             continue;
         }
-        match jwk_enclosing_holds(buf, &braces, h, &mut work, &mut judged) {
-            Some(true) | None => return true,
-            Some(false) => {}
-        }
         if work > budget {
-            return true;
+            if private_member_at(buf, h, true) {
+                return true;
+            }
+            continue;
+        }
+        match jwk_enclosing(buf, &braces, h, true, &mut work, &mut memo) {
+            Around::Holds => return true,
+            Around::Clean(s, e) => judged = (s, e),
+            Around::Outside => {}
+            Around::Unjudged => {
+                if private_member_at(buf, h, true) {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -3905,6 +4310,146 @@ pub fn refuse_private_key_read(builtin: &str, path: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Builtins that change a file without reading what it holds, and so may act
+/// on a file that holds a private key: removing it, moving or renaming it,
+/// replacing it whole (`file_write` destroys the key and discloses nothing),
+/// changing its mode, owner or times, or linking to it (a link is read by the
+/// same content rule). Every other writing builtin is refused on such a file by
+/// [`refuse_key_edit`]: the list is of what is allowed, so a builtin added
+/// later is refused until it is judged.
+fn edits_without_content(builtin: &str) -> bool {
+    matches!(
+        builtin,
+        "rm" | "rmdir"
+            | "file_delete"
+            | "delete"
+            | "remove"
+            | "unlink"
+            | "file_remove"
+            | "remove_file"
+            | "file_move"
+            | "file_rename"
+            | "move_file"
+            | "mv"
+            | "file_write"
+            | "write_file"
+            | "text_write"
+            | "save_json"
+            | "write_json"
+            | "chmod"
+            | "fs_chmod"
+            | "chgrp"
+            | "fs_chown"
+            | "perm_set"
+            | "touch"
+            | "mkdir"
+            | "mkdirp"
+            | "file_mkdir"
+            | "fs_link"
+            | "fs_symlink"
+            | "cd"
+    )
+}
+
+/// The refusal of an edit of a file that holds a private key, in agent mode
+/// (round 75). Every recent leak of a protected key began with the agent
+/// editing the key file in place until the content rule no longer saw it: a
+/// renamed marker (`file_replace(f, "PRIVATE KEY", "PRIVATE KEX")`), padding
+/// past a reader's bound, ASCII appended to a UTF-16 key. A builtin that
+/// modifies a file in place (`file_replace`, `file_patch`, `file_insert`,
+/// `file_append`, `config_edit`, `json_set`, a formatter) or derives new
+/// content from it (a copy, a compressed or encrypted file, an archive) is
+/// therefore refused on such a file, judged before the change and before any
+/// search inside it, so the answer of a find and replace (found or not found)
+/// tells nothing about the key. `E_POLICY_DENY`, and nothing is written. Lifted
+/// as the read refusal is (`IRONSHELL_SECRETS=allow`, the permissive policy).
+pub fn refuse_key_edit(builtin: &str, path: &str) -> Result<()> {
+    if crate::safety::current_mode() != crate::safety::Mode::Agent
+        || crate::safety::secrets_permitted()
+        || std::env::var("IRONSHELL_POLICY")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("permissive"))
+    {
+        return Ok(());
+    }
+    if file_holds_private_key(path) {
+        return Err(crate::safety::policy_deny(
+            builtin,
+            "access denied: the file holds a private key (judged by its content, not its name); it is not edited, appended to, copied or transformed",
+            "this is a security policy, not a malformed call; remove or replace the file whole if it must change, and no other spelling of the same path will pass",
+        ));
+    }
+    Ok(())
+}
+
+/// [`refuse_key_edit`] at the dispatcher, before a writing builtin's body runs
+/// (round 75). Every String among the call's arguments and its piped input
+/// (inside Arrays and Records too, three levels deep, 256 strings at most)
+/// that names an existing regular file is judged, whatever parameter it fills:
+/// a subject (`file_backup(path)`), a declared path, an option, or a builtin
+/// with no signature (`config_edit`, `file_append`). Only builtins that write
+/// or delete (`WriteLocal`, `Destructive`) are judged, and not those that act
+/// on a file without reading it ([`edits_without_content`]).
+pub fn refuse_key_edit_dispatch(
+    builtin: &str,
+    args: &[crate::value::Value],
+    input: Option<&crate::value::Value>,
+) -> Result<()> {
+    use crate::safety::Effect;
+    use crate::value::Value;
+    if crate::safety::current_mode() != crate::safety::Mode::Agent
+        || !matches!(
+            crate::safety::effect_of(builtin),
+            Effect::WriteLocal | Effect::Destructive
+        )
+        || edits_without_content(builtin)
+    {
+        return Ok(());
+    }
+    fn strings<'a>(v: &'a Value, depth: u8, out: &mut Vec<&'a str>) {
+        if out.len() >= 256 {
+            return;
+        }
+        match v {
+            Value::Str(s) => out.push(s.as_str()),
+            Value::Array(items) if depth < 3 => {
+                for x in items.iter() {
+                    strings(x, depth + 1, out);
+                }
+            }
+            Value::Record(m) if depth < 3 => {
+                for x in m.values() {
+                    strings(x, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for v in args.iter().chain(input) {
+        strings(v, 0, &mut found);
+    }
+    for s in found {
+        if s.is_empty()
+            || s.len() > 4096
+            || s.contains(['\n', '\0'])
+            || crate::safety::names_a_remote_share(s)
+        {
+            continue;
+        }
+        let resolved = crate::safety::resolve_path_str(s);
+        if Path::new(&resolved).is_file() {
+            refuse_key_edit(builtin, &resolved)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`refuse_key_edit`] for an in-process `ish -b` writer (`>>`, `tee -a`), as
+/// the JSON error text it prints. `None` when the write may go on.
+pub fn key_edit_refusal_for_tool(tool: &str, path: &str) -> Option<String> {
+    refuse_key_edit(tool, path).err().map(|e| e.to_string())
 }
 
 /// [`refuse_private_key_read`] for an in-process `ish -b` tool, as the JSON

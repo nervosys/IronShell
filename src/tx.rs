@@ -280,6 +280,12 @@ fn restore_one(u: &Undo) -> std::result::Result<bool, String> {
             if let Some(parent) = u.original.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
+            // A file with other hard links is replaced, not written into:
+            // writing through it would change the other names' file, which may
+            // lie outside the workspace (round 75).
+            if crate::safety::hard_link_count(&u.original).is_some_and(|n| n > 1) {
+                std::fs::remove_file(&u.original).map_err(|e| format!("`{at}`: {e}"))?;
+            }
             copy_file(b, &u.original).map_err(|e| format!("`{at}`: {e}"))?;
             // copy_file sets the mode on a best-effort basis. A rollback that put
             // the content back under the wrong mode must not report success.
@@ -684,8 +690,16 @@ fn record_refusal(u: &Undo, dir: &Path, workspace: &Path) -> Option<String> {
     if resolved == root || !resolved.starts_with(&root) {
         return refuse("names the workspace itself, or a path outside it");
     }
-    if resolved.starts_with(root.join(".ironshell")) {
+    if names_state_dir(&resolved, &root) {
         return refuse("names the shell's own state");
+    }
+    // A file with other hard links shares its content and mode with a file
+    // that may lie outside the workspace (a package store links them so):
+    // changing its mode or times would change that file too. Content is put
+    // back by replacing the file (see `restore_one`), which a link does not
+    // follow, so only a metadata record is refused.
+    if u.meta.is_some() && crate::safety::hard_link_count(&u.original).is_some_and(|n| n > 1) {
+        return refuse("names a file with other hard links");
     }
     let is_link = std::fs::symlink_metadata(&u.original).is_ok_and(|m| m.file_type().is_symlink());
     // Removing what the transaction created removes a link itself and never
@@ -703,6 +717,37 @@ fn record_refusal(u: &Undo, dir: &Path, workspace: &Path) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether `resolved`, a path under the canonical workspace `root`, is in the
+/// shell's own `.ironshell` folder, however it is spelled (round 75): the name
+/// is compared without regard to case, and on Windows with trailing dots and
+/// spaces and a `:stream` suffix removed, as Windows opens it (`.IRONSHELL`,
+/// `.ironshell.`, `.ironshell::$INDEX_ALLOCATION`); a short 8.3 name
+/// (`IRONSH~1`) or any other alias is caught by resolving the first folder
+/// under the root when it exists.
+fn names_state_dir(resolved: &Path, root: &Path) -> bool {
+    let Ok(rel) = resolved.strip_prefix(root) else {
+        return false;
+    };
+    let Some(first) = rel.components().next() else {
+        return false;
+    };
+    let name = first.as_os_str().to_string_lossy().to_lowercase();
+    let name = if cfg!(windows) {
+        let stem = name.split(':').next().unwrap_or("");
+        stem.trim_end_matches(['.', ' ']).to_string()
+    } else {
+        name
+    };
+    if name == ".ironshell" {
+        return true;
+    }
+    let state = root.join(".ironshell");
+    match (root.join(first).canonicalize(), state.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// End of a run (`ish -c`, a script file): a transaction still open was never
