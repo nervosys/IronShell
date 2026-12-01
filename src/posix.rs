@@ -4836,8 +4836,12 @@ impl Shell {
                 // which it forks and waits for (see `bash_time`).
                 let name = words.first().and_then(lit_text);
                 let program = !words.is_empty() && !name.as_deref().is_some_and(bash_builtin);
+                let light = words.is_empty()
+                    || matches!(name.as_deref(), Some("[" | "test" | "true" | "false" | ":"));
                 bash_time::tick(if program {
                     bash_time::PROGRAM_START
+                } else if light {
+                    bash_time::LIGHT
                 } else {
                     bash_time::BUILTIN
                 });
@@ -6931,8 +6935,10 @@ mod bash_time {
     pub const EXEC_GREP: f64 = 840.0;
     /// A compound or builtin stage (a subshell) starts this long after its fork.
     pub const SUBSHELL: f64 = 130.0;
-    /// One builtin command, assignment or test.
+    /// One builtin command that writes or reads (`echo`, `printf`, `read`).
     pub const BUILTIN: f64 = 1.7;
+    /// One test (`[`, `test`), `true`, `false`, `:` or plain assignment.
+    pub const LIGHT: f64 = 0.75;
     /// One word of a `for` list, all expanded before the first pass.
     pub const WORD: f64 = 2.0;
     /// A command substitution: the fork, its command, and the wait for it.
@@ -7053,11 +7059,25 @@ impl Timeline {
                 }
             }
         };
+        // A tool that passes its input on writes a block once the input
+        // for all of it has come: a short output is one write at the end.
+        let block_end = x
+            .div_ceil(bash_time::BLOCK)
+            .saturating_mul(bash_time::BLOCK)
+            .min(self.total);
         match &self.input {
             None => own,
             Some((before, _, true)) => own.max(before.last()),
-            Some((before, scale, false)) => own.max(before.at((x as f64 * scale) as usize)),
+            Some((_, _, false)) if block_end >= self.total => own.max(self.input_last()),
+            Some((before, scale, false)) => own.max(before.at((block_end as f64 * scale) as usize)),
         }
+    }
+
+    /// When the stage before has written all its output.
+    fn input_last(&self) -> f64 {
+        self.input
+            .as_ref()
+            .map_or(self.start, |(before, _, _)| before.last())
     }
 
     /// When the last byte has been written.
@@ -7137,23 +7157,36 @@ fn stage_timeline(
 /// and how much it reads at once: `head`, `sed Nq`, `grep -m`/`-q`, a group
 /// of `read`s or a `while read ... break`. `None` for any other stage.
 fn reader_timing(cmd: &Cmd, k: usize) -> Option<bash_time::Reader> {
+    if head_limit(cmd).is_none() {
+        reader_kind(cmd)?;
+    }
+    Some(reader_timing_of(cmd, k))
+}
+
+/// The timing of stage `k` as a reader that stopped early, whatever its
+/// form (`sed -n '1p;1q'`, a `while read` loop that breaks): `sed` and
+/// `grep` as themselves, a compound stage as a `read` loop, any other as
+/// `head`.
+fn reader_timing_of(cmd: &Cmd, k: usize) -> bash_time::Reader {
     let r = if head_limit(cmd).is_some() {
         bash_time::HEAD
     } else {
-        reader_kind(cmd)?;
         match cmd {
-            Cmd::Simple { .. } => match simple_words(cmd)?.first()?.as_deref() {
-                Some("sed") => bash_time::SED,
-                Some("grep") => bash_time::GREP,
-                _ => bash_time::HEAD,
-            },
+            Cmd::Simple { .. } => {
+                let words = simple_words(cmd).unwrap_or_default();
+                match words.first().and_then(|w| w.as_deref()) {
+                    Some("sed") => bash_time::SED,
+                    Some("grep") => bash_time::GREP,
+                    _ => bash_time::HEAD,
+                }
+            }
             _ => bash_time::READ,
         }
     };
-    Some(bash_time::Reader {
+    bash_time::Reader {
         ready: r.ready + k as f64 * bash_time::FORK,
         ..r
-    })
+    }
 }
 
 /// Under `pipefail` a stage that wrote after its reader had gone has status
@@ -7194,7 +7227,12 @@ fn pipe_sigpipe(
         let unread = lefts[j + 1];
         let total = out_lens[j];
         // Whether the stage dies, and when.
-        let verdict = if let Some(r) = reader_timing(&cmds[j + 1], j + 1) {
+        // A stage that left some of this one's output unread stopped
+        // early, whether or not its form is one the stop knows.
+        let reader = reader_timing(&cmds[j + 1], j + 1).or_else(|| {
+            (unread > 0 && statuses[j + 1] != 141).then(|| reader_timing_of(&cmds[j + 1], j + 1))
+        });
+        let verdict = if let Some(r) = reader {
             if unread == 0 {
                 None
             } else {

@@ -188,6 +188,32 @@ fn h3_seq_into_sed_and_grep_follows_the_pipe() {
     );
 }
 
+// Any stage that left output unread stopped early, whatever its form; a
+// tool that passes on its input writes a short output once, at the end.
+#[test]
+fn readers_of_any_form_and_short_filter_outputs() {
+    check(
+        "rf",
+        &[
+            (
+                r#"set -o pipefail; seq 1 100000 | sed -n '1p;1q' | cat; echo rc=$?"#,
+                b"1\nrc=141\n",
+                0,
+            ),
+            (
+                r#"set -o pipefail; seq 1 100000 | while read x; do echo $x; [ $x -ge 3 ] && break; done; echo rc=$?"#,
+                b"1\n2\n3\nrc=141\n",
+                0,
+            ),
+            (
+                r#"set -o pipefail; seq 1 100000 | cut -c1-2 | uniq | head -3; echo rc=$?"#,
+                b"1\n2\n3\nrc=0\n",
+                0,
+            ),
+        ],
+    );
+}
+
 // M3 and the loops: a loop of builtins is timed by its commands.
 #[test]
 fn loops_are_timed_by_their_commands() {
