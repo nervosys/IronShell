@@ -105,13 +105,10 @@ fn wc_max_line_length_counts_columns() {
 #[test]
 fn round72_reproducers() {
     let dir = scratch("repro");
-    let (out, _, _) = ish_raw(
-        r#"x=$'\xc3\xa9'; echo ${#x}; printf '%s' "$x" | od -An -tx1"#,
-        &dir,
-    );
-    if !out.is_empty() {
-        assert_eq!(out, b"1\n c3 a9\n");
-    }
+    // The bytes themselves, not `od`: macOS runs BSD od, which pads its columns
+    // differently from GNU od.
+    let (out, _, _) = ish_raw(r#"x=$'\xc3\xa9'; echo ${#x}; printf '%s' "$x""#, &dir);
+    assert_eq!(out, b"1\n\xc3\xa9");
     let (out, _, code) = ish_raw(
         r#"B=$(printf '\377'); printf 'a\377b\nc\n\377\n' > f; grep -a "$B" f; grep -ac "$B" f; tr "$B" X < f; sed "s/$B/X/" f; cut -d "$B" -f1 f"#,
         &dir,

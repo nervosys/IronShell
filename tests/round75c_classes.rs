@@ -554,15 +554,15 @@ fn m1_classes_in_sed_grep_and_patterns() {
                 b"W\n",
                 0,
             ),
-            // A raw invalid byte is in no class.
+            // A raw invalid byte is in no class. (Bytes compared directly: macOS runs BSD od.)
             (
-                r"printf 'a\303\251\377b\n' | sed 's/[[:alpha:]]/A/g' | od -An -tx1",
-                b" 41 41 ff 41 0a\n",
+                r"printf 'a\303\251\377b\n' | sed 's/[[:alpha:]]/A/g'",
+                b"AA\xffA\n",
                 0,
             ),
             (
-                r"printf 'a\303\251\377b\n' | grep -ao '[[:print:]]*' | od -An -tx1",
-                b" 61 c3 a9 0a 62 0a\n",
+                r"printf 'a\303\251\377b\n' | grep -ao '[[:print:]]*'",
+                b"a\xc3\xa9\nb\n",
                 0,
             ),
             (
@@ -606,8 +606,8 @@ fn m1_classes_in_sed_grep_and_patterns() {
                 0,
             ),
             (
-                r#"x=$(printf 'caf\303\251\377'); echo "${x%[[:alpha:]]}" | od -An -tx1"#,
-                b" 63 61 66 c3 a9 ff 0a\n",
+                r#"x=$(printf 'caf\303\251\377'); echo "${x%[[:alpha:]]}""#,
+                b"caf\xc3\xa9\xff\n",
                 0,
             ),
             (
@@ -657,7 +657,7 @@ fn l1_nul_ends_an_ansi_c_word_and_cut_with_a_newline_delimiter() {
             (r"x=$'\x00\x00z'; echo ${#x}", b"0\n", 0),
             (r"x=$'a\0b\0c'; echo ${#x}", b"1\n", 0),
             (r"printf '%s|' $'a\x00b'; echo", b"a|\n", 0),
-            (r"printf '%s' $'\x00' | od -An -tx1", b"", 0),
+            (r"printf '%s' $'\x00' | wc -c", b"0\n", 0),
             (r"printf 'a\nb\nc\n' | cut -d $'\n' -f2", b"b\n", 0),
             (r"printf 'a\nb\nc\n' | cut -d $'\n' -f1,3", b"a\nc\n", 0),
             (r"printf 'a\nb\nc\n' | cut -d $'\n' -f2 -s", b"b\n", 0),
