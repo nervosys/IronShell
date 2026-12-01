@@ -839,6 +839,12 @@ lazy_static::lazy_static! {
         map.insert("hex_to_base64", 1231);
         // Change one value of a TOML, YAML or JSON file in place (1232)
         map.insert("config_edit", 1232);
+        // Analyst helpers (1233-1236) and distinct, an alias of unique
+        map.insert("max_by", 1233);
+        map.insert("min_by", 1234);
+        map.insert("mode", 1235);
+        map.insert("join_rows", 1236);
+        map.insert("distinct", 134);
         // 500-519: Database
         map.insert("db_sqlite_open", 500);
         map.insert("db_sqlite_query", 1217);
@@ -3966,6 +3972,13 @@ static BUILTIN_DISPATCH: &[fn(Vec<Value>, Option<Value>, &mut Env) -> Result<Val
     |args, input, _| bi_hex_to_base64(args, input), // 1231
     // Change one value of a TOML, YAML or JSON file in place
     |args, input, _| bi_config_edit(args, input), // 1232
+    // The row with the largest / smallest key
+    |args, input, env| bi_max_by(args, input, env), // 1233
+    |args, input, env| bi_min_by(args, input, env), // 1234
+    // The most frequent value
+    |args, input, _| bi_mode(args, input), // 1235
+    // Join two Arrays of Records on a field
+    |args, input, _| bi_join_rows(args, input), // 1236
 ];
 
 /// The dispatch row that serves `name`, if the fast table has one.
@@ -4230,6 +4243,15 @@ fn mapped_spelling(name: &str) -> Vec<String> {
 /// for, when there is nothing near enough to suggest.
 pub fn no_builtin_note(name: &str) -> Option<&'static str> {
     match name {
+        "pivot" | "pivot_table" | "crosstab" | "histogram" | "hist" => Some(
+            "IronShell has no pivot or histogram builtin; sql() does it: rows | sql(\"select region, sum(case when q = 1 then amount end) as q1, sum(case when q = 2 then amount end) as q2 from t group by region\"), or count_by(fn(r) => math.floor(r.x / 10) * 10) for bins",
+        ),
+        "unique_by" | "distinct_by" | "dedupe_by" => Some(
+            "IronShell has no unique_by; group_by(key) | map(fn(g) => first(g.Group)) keeps the first row of each key, and unique drops duplicate values",
+        ),
+        "var" | "pvariance" => Some(
+            "the sample variance is variance(values) and the sample standard deviation is stddev(values)",
+        ),
         "ord" | "chr" | "codepoint" | "char_code" => Some(
             "IronShell has no ord or chr (no code point to character conversion); hex_encode(text) gives the bytes of a text as hex, and int(\"41\", 16) reads hex back as a number",
         ),
@@ -11787,6 +11809,282 @@ fn bi_count_by(args: Vec<Value>, input: Option<Value>, env: &mut Env) -> Result<
             })
             .collect(),
     ))
+}
+
+/// The subject and the remaining arguments of a call that takes an Array: the
+/// piped value when there is one, else the first argument.
+fn array_subject(
+    name: &str,
+    args: Vec<Value>,
+    input: Option<Value>,
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let (subject, rest) = match input {
+        Some(v) => (v, args),
+        None => {
+            let mut args = args;
+            if args.is_empty() {
+                return Err(crate::safety::bad_arg(
+                    name,
+                    "an Array as the subject",
+                    "nothing",
+                ));
+            }
+            let subject = args.remove(0);
+            (subject, args)
+        }
+    };
+    match subject {
+        Value::Array(a) => Ok((a, rest)),
+        other => Err(crate::safety::bad_arg(
+            name,
+            "an Array as the subject",
+            other.type_name(),
+        )),
+    }
+}
+
+/// max_by(key) / min_by(key): the row whose key is largest (smallest); the first
+/// such row on a tie. The key is a field name, a lambda or a builtin, as in
+/// `count_by`; keys must all be numbers or all Strings.
+fn extreme_by(
+    name: &str,
+    largest: bool,
+    args: Vec<Value>,
+    input: Option<Value>,
+    env: &mut Env,
+) -> Result<Value> {
+    let (rows, rest) = array_subject(name, args, input)?;
+    if rest.len() != 1
+        || !matches!(
+            &rest[0],
+            Value::Str(_) | Value::Lambda(_) | Value::Builtin(_)
+        )
+    {
+        return Err(crate::safety::bad_arg_with_hint(
+            name,
+            "one key: a field name String or a lambda",
+            &format!("{} arguments", rest.len()),
+            &format!(r#"rows | {name}("field") or rows | {name}(fn(r) => r.field)"#),
+        ));
+    }
+    if rows.is_empty() {
+        return Err(crate::safety::bad_arg_with_hint(
+            name,
+            "at least one row",
+            "an empty Array",
+            "check len(rows) > 0 first; there is no largest or smallest row of nothing",
+        ));
+    }
+    let keys = row_keys(name, &rows, &rest[0], env)?;
+    let mut kind: Option<&'static str> = None;
+    for (i, k) in keys.iter().enumerate() {
+        let this = match k {
+            Value::Int(_) | Value::Float(_) => "number",
+            Value::Str(_) => "String",
+            _ => "",
+        };
+        if this.is_empty() || matches!(kind, Some(f) if f != this) {
+            return Err(crate::safety::bad_arg_in(
+                name,
+                format!(
+                    "{name}: row {i}'s key is {}; keys must all be numbers or all strings",
+                    match k {
+                        Value::Str(s) => format!("\"{s}\""),
+                        Value::Int(_) | Value::Float(_) => k.to_display_string(),
+                        other => other.type_name().to_string(),
+                    }
+                ),
+                "filter the rows with where first, or give every row a key in the lambda, such as a default for a missing value",
+            ));
+        }
+        kind = Some(this);
+    }
+    let mut best = 0usize;
+    for i in 1..keys.len() {
+        let c = sort_compare_values(&keys[i], &keys[best]);
+        let better = if largest {
+            c == std::cmp::Ordering::Greater
+        } else {
+            c == std::cmp::Ordering::Less
+        };
+        if better {
+            best = i;
+        }
+    }
+    Ok(rows.into_iter().nth(best).unwrap_or(Value::Null))
+}
+
+fn bi_max_by(args: Vec<Value>, input: Option<Value>, env: &mut Env) -> Result<Value> {
+    extreme_by("max_by", true, args, input, env)
+}
+
+fn bi_min_by(args: Vec<Value>, input: Option<Value>, env: &mut Env) -> Result<Value> {
+    extreme_by("min_by", false, args, input, env)
+}
+
+/// mode(values): the most frequent value; the first one to reach that count
+/// (in input order) on a tie, as Python's statistics.mode does. 1 and 1.0 are
+/// one value.
+fn bi_mode(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    let (items, rest) = array_subject("mode", args, input)?;
+    if !rest.is_empty() {
+        return Err(crate::safety::bad_arg(
+            "mode",
+            "no argument after the subject",
+            &format!("{} extra arguments", rest.len()),
+        ));
+    }
+    if items.is_empty() {
+        return Err(crate::safety::bad_arg_with_hint(
+            "mode",
+            "at least one value",
+            "an empty Array",
+            "check len(values) > 0 first",
+        ));
+    }
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut keys = Vec::with_capacity(items.len());
+    for item in &items {
+        let mut key = String::new();
+        unique_key(item, &mut key);
+        *counts.entry(key.clone()).or_insert(0) += 1;
+        keys.push(key);
+    }
+    let top = counts.values().copied().max().unwrap_or(0);
+    let at = keys.iter().position(|k| counts[k] == top).unwrap_or(0);
+    Ok(items.into_iter().nth(at).unwrap_or(Value::Null))
+}
+
+/// join_rows(left, right, on, options?): join two Arrays of Records on a field
+/// (or a list of fields) they share. Inner by default; {how: "left"} keeps
+/// every left row. A joined row is the left row plus the right row's other
+/// fields; a right field whose name the left row already has is written
+/// `<name>_right`. Rows come out in left order, matches in right order.
+fn bi_join_rows(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    const B: &str = "join_rows";
+    let (left, rest) = array_subject(B, args, input)?;
+    let Some(Value::Array(right)) = rest.first().cloned() else {
+        return Err(crate::safety::bad_arg_with_hint(
+            B,
+            "an Array of Records as the second argument",
+            rest.first().map(|v| v.type_name()).unwrap_or("nothing"),
+            r#"left | join_rows(right, "id") or join_rows(left, right, "id")"#,
+        ));
+    };
+    let on: Vec<String> = match rest.get(1) {
+        Some(Value::Str(s)) => vec![s.clone()],
+        Some(Value::Array(a)) if !a.is_empty() && a.iter().all(|v| matches!(v, Value::Str(_))) => a
+            .iter()
+            .filter_map(|v| match v {
+                Value::Str(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        other => {
+            return Err(crate::safety::bad_arg_with_hint(
+                B,
+                "the field to join on: a String, or an Array of Strings",
+                other.map(|v| v.type_name()).unwrap_or("nothing"),
+                r#"name a field both tables have: join_rows(left, right, "id")"#,
+            ))
+        }
+    };
+    if rest.len() > 3 {
+        return Err(arity_error(
+            B,
+            "right, on and an optional {how: ...}",
+            rest.len(),
+        ));
+    }
+    let left_join = match rest.get(2) {
+        None => false,
+        Some(Value::Record(o)) => {
+            if let Some(k) = o.keys().find(|k| k.as_str() != "how") {
+                return Err(crate::safety::bad_arg(B, "an option `how`", k));
+            }
+            match o.get("how") {
+                None => false,
+                Some(Value::Str(s)) if s == "inner" => false,
+                Some(Value::Str(s)) if s == "left" => true,
+                Some(other) => {
+                    return Err(crate::safety::bad_arg_with_hint(
+                        B,
+                        "how: \"inner\" or \"left\"",
+                        &other.to_display_string(),
+                        "a right or full join is a left join with the tables swapped, or sql()",
+                    ))
+                }
+            }
+        }
+        Some(other) => {
+            return Err(crate::safety::bad_arg(
+                B,
+                "options: Record {how: \"inner\" or \"left\"}",
+                other.type_name(),
+            ))
+        }
+    };
+    let key_of = |side: &str, i: usize, row: &Value| -> Result<String> {
+        let Value::Record(m) = row else {
+            return Err(crate::safety::bad_arg(
+                B,
+                &format!("a Record in the {side} rows"),
+                &format!("{} at index {i}", row.type_name()),
+            ));
+        };
+        let mut key = String::new();
+        for f in &on {
+            match m.get(f) {
+                Some(v) => {
+                    unique_key(v, &mut key);
+                    key.push('\u{1}');
+                }
+                None => {
+                    let names: Vec<&str> = m.keys().map(String::as_str).collect();
+                    return Err(sort_by_missing_field(
+                        i,
+                        f,
+                        nearest_names(f, names.iter().copied()),
+                        crate::safety::record_keys_hint(names.iter().copied()),
+                    ));
+                }
+            }
+        }
+        Ok(key)
+    };
+    let mut index: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    for (i, row) in right.iter().enumerate() {
+        index.entry(key_of("right", i, row)?).or_default().push(i);
+    }
+    let mut out = Vec::new();
+    for (i, lrow) in left.iter().enumerate() {
+        let key = key_of("left", i, lrow)?;
+        let Value::Record(lm) = lrow else { continue };
+        match index.get(&key) {
+            Some(hits) => {
+                for &j in hits {
+                    let Value::Record(rm) = &right[j] else {
+                        continue;
+                    };
+                    let mut merged = lm.clone();
+                    for (k, v) in rm {
+                        if on.contains(k) {
+                            continue;
+                        }
+                        if lm.contains_key(k) {
+                            merged.insert(format!("{k}_right"), v.clone());
+                        } else {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                    }
+                    out.push(Value::Record(merged));
+                }
+            }
+            None if left_join => out.push(lrow.clone()),
+            None => {}
+        }
+    }
+    Ok(Value::Array(out))
 }
 
 /// Measure-Object: PowerShell-style count and, for one property, its statistics.
@@ -30777,17 +31075,39 @@ fn bi_sort_by(args: Vec<Value>, input: Option<Value>, env: &mut Env) -> Result<V
         Some(v) if matches!(v, Value::Str(_)) && !(positional.len() == 1 && is_direction(v)) => {
             Some(v)
         }
+        // A composite key: field names, each with an optional " desc" or " asc".
+        Some(Value::Array(a)) if !a.is_empty() && a.iter().all(|v| matches!(v, Value::Str(_))) => {
+            positional.first()
+        }
         _ => None,
     };
     let key = key.map(callable);
+    let mut multi: Vec<(String, Option<bool>)> = Vec::new();
     let (lambda, field) = match key.as_deref() {
         Some(Value::Lambda(l)) => (Some(l), None),
         Some(Value::Str(s)) => (None, Some(s)),
+        Some(Value::Array(a)) => {
+            for v in a {
+                if let Value::Str(s) = v {
+                    let s = s.trim();
+                    let lower = s.to_ascii_lowercase();
+                    if lower.ends_with(" desc") {
+                        multi.push((s[..s.len() - 5].trim_end().to_string(), Some(true)));
+                    } else if lower.ends_with(" asc") {
+                        multi.push((s[..s.len() - 4].trim_end().to_string(), Some(false)));
+                    } else {
+                        multi.push((s.to_string(), None));
+                    }
+                }
+            }
+            (None, None)
+        }
         _ => {
-            return Err(crate::safety::bad_arg(
+            return Err(crate::safety::bad_arg_with_hint(
                 "sort_by",
-                "a key: either a field name (\"size\") or a lambda (fn(x) => x.size)",
+                "a key: either a field name (\"size\"), a list of field names ([\"a\", \"b desc\"]) or a lambda (fn(x) => x.size, or fn(r) => [r.a, r.b])",
                 "neither",
+                "for a key over several columns pass [\"a\", \"b\"], or use sql(\"select * from t order by a, b desc\")",
             ))
         }
     };
@@ -30816,6 +31136,33 @@ fn bi_sort_by(args: Vec<Value>, input: Option<Value>, env: &mut Env) -> Result<V
     // given a Null key: a Null key has no place in the order.
     let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(arr.len());
     for (row, item) in arr.iter().enumerate() {
+        if !multi.is_empty() {
+            let Value::Record(m) = item else {
+                return Err(crate::safety::bad_arg_with_hint(
+                    "sort_by",
+                    "records when sorting by field names",
+                    item.type_name(),
+                    "use the lambda form, sort_by(fn(r) => [r.a, r.b]), for rows that are not records",
+                ));
+            };
+            let mut parts = Vec::with_capacity(multi.len());
+            for (f, _) in &multi {
+                match m.get(f) {
+                    Some(v) => parts.push(v.clone()),
+                    None => {
+                        let keys: Vec<&str> = m.keys().map(String::as_str).collect();
+                        return Err(sort_by_missing_field(
+                            row,
+                            f,
+                            crate::builtins::nearest_names(f, keys.iter().copied()),
+                            crate::safety::record_keys_hint(keys.iter().copied()),
+                        ));
+                    }
+                }
+            }
+            keyed.push((Value::Array(parts), item.clone()));
+            continue;
+        }
         let key = match (lambda, field) {
             (Some(l), _) => call_lambda(l, &[item.clone()], env)?,
             (None, Some(f)) => match item {
@@ -30848,6 +31195,59 @@ fn bi_sort_by(args: Vec<Value>, input: Option<Value>, env: &mut Env) -> Result<V
             (None, None) => Value::Null,
         };
         keyed.push((key, item.clone()));
+    }
+
+    // A composite key (a list of fields, or a lambda that returns an Array)
+    // compares element by element; each position must be all numbers or all
+    // Strings, and every key must have the same length.
+    if keyed.iter().any(|(k, _)| matches!(k, Value::Array(_))) {
+        let width = match &keyed[0].0 {
+            Value::Array(a) => a.len(),
+            other => return Err(sort_by_unordered_key(0, other)),
+        };
+        let mut kinds: Vec<Option<&'static str>> = vec![None; width];
+        for (row, (key, _)) in keyed.iter().enumerate() {
+            let Value::Array(parts) = key else {
+                return Err(sort_by_unordered_key(row, key));
+            };
+            if parts.len() != width {
+                return Err(crate::safety::bad_arg_in(
+                    "sort_by",
+                    format!(
+                        "sort_by: row {row}'s key has {} parts, the first has {width}; every composite key must have the same number of parts",
+                        parts.len()
+                    ),
+                    "return an Array of the same length from the lambda for every row",
+                ));
+            }
+            for (i, part) in parts.iter().enumerate() {
+                let kind = match part {
+                    Value::Int(_) | Value::Float(_) => "number",
+                    Value::Str(_) => "String",
+                    _ => "",
+                };
+                if kind.is_empty() || matches!(kinds[i], Some(f) if f != kind) {
+                    return Err(sort_by_unordered_key(row, part));
+                }
+                kinds[i] = Some(kind);
+            }
+        }
+        let desc: Vec<bool> = (0..width)
+            .map(|i| multi.get(i).and_then(|(_, d)| *d).unwrap_or(descending))
+            .collect();
+        keyed.sort_by(|(a, _), (b, _)| {
+            if let (Value::Array(a), Value::Array(b)) = (a, b) {
+                for i in 0..width {
+                    let c = sort_compare_values(&a[i], &b[i]);
+                    let c = if desc[i] { c.reverse() } else { c };
+                    if c != std::cmp::Ordering::Equal {
+                        return c;
+                    }
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+        return Ok(Value::Array(keyed.into_iter().map(|(_, v)| v).collect()));
     }
 
     // Keys must all be numbers or all Strings, as `sort` requires of its
@@ -63013,10 +63413,22 @@ fn cargo_version_from_text(builtin: &str, text: &str) -> Result<String> {
             }
         }
     }
-    Err(crate::safety::bad_state(
+    let inherits = text.lines().any(|l| {
+        let l = l.trim_start();
+        l.starts_with("version.workspace") || l.starts_with("version = { workspace")
+    });
+    Err(crate::safety::bad_state_with_hint(
         builtin,
-        "Cargo.toml has no version = line",
-        "project_type",
+        if inherits {
+            "Cargo.toml inherits its version from the workspace (version.workspace = true)"
+        } else {
+            "Cargo.toml has no version = line"
+        },
+        if inherits {
+            "read it from the workspace root: open(\"Cargo.toml\").workspace.package.version"
+        } else {
+            "add version = \"x.y.z\" under [package]; open(\"Cargo.toml\") shows what the file holds"
+        },
     ))
 }
 
@@ -63197,13 +63609,13 @@ fn bi_project_version(args: Vec<Value>, _input: Option<Value>) -> Result<Value> 
             ".",
         ));
     }
-    Err(crate::safety::bad_state(
+    Err(crate::safety::bad_state_with_hint(
         B,
         &format!(
             "{} has no version (pyproject.toml: [project].version or [tool.poetry].version; a version listed in `dynamic` is computed at build time)",
             present.join(", ")
         ),
-        "project_type",
+        "open(path) of the manifest shows where the version is set; a dynamic version is not written in the file",
     ))
 }
 
@@ -63297,6 +63709,14 @@ fn bi_config_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                 B,
                 &format!("{path}: {why}"),
                 "edit this value with file.replace, or rewrite it as one value on its line; nothing was written",
+            ));
+        }
+        Err(crate::config_edit::EditError::Mismatch(why)) => {
+            crate::journal::report_no_change();
+            return Err(crate::safety::value_not_representable(
+                B,
+                format!("{path}: {why}"),
+                "the new value cannot be written in this file so that it reads back as that value; nothing was written",
             ));
         }
         Err(crate::config_edit::EditError::Parse(why)) => {

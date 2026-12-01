@@ -86,6 +86,7 @@ diag_suppress
 diagnose
 diff_values
 digest
+distinct
 docs_api
 docs_signatures
 docs_types
@@ -156,6 +157,7 @@ is_unix
 is_windows
 job_submit
 join
+join_rows
 jq
 jq_query
 json_parse
@@ -173,6 +175,7 @@ log2
 lower
 map
 max
+max_by
 mcp_list_prompts
 mcp_list_resources
 mcp_list_tools
@@ -187,6 +190,8 @@ measure-object
 median
 merge
 min
+min_by
+mode
 nn_create
 nn_crossover
 nn_forward

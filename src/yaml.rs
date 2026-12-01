@@ -1883,8 +1883,9 @@ fn scalar_to_yaml(v: &Value) -> String {
 }
 
 /// Whether a scalar must be quoted to survive a round trip.
-fn needs_quoting(s: &str) -> bool {
-    if s.is_empty() {
+pub(crate) fn needs_quoting(s: &str) -> bool {
+    if s.is_empty() || s == "=" || s == "<<" {
+        // `=` and `<<` are the value and merge tags of a YAML 1.1 reader.
         return true;
     }
     // Anything that would re-parse as a different type, or that contains
@@ -1962,6 +1963,11 @@ fn yaml11_non_string(s: &str) -> bool {
 /// or a character a reader may take for a line or paragraph break.
 fn needs_escape(c: char) -> bool {
     c < ' ' || matches!(c, '\u{7f}' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// `s` as a double-quoted YAML scalar, escaped as `to_yaml` writes it.
+pub(crate) fn quote_double(s: &str) -> String {
+    format!("\"{}\"", escape_double(s))
 }
 
 fn escape_double(s: &str) -> String {

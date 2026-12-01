@@ -44,6 +44,9 @@ pub enum EditError {
     Unsafe(String),
     /// The file is not valid in its format.
     Parse(String),
+    /// The edited text did not read back as the old document with only the
+    /// one value changed; nothing is written (E_BAD_VALUE).
+    Mismatch(String),
 }
 
 /// The edited text and the value it held before.
@@ -105,6 +108,17 @@ pub fn edit(
                     " (or null)"
                 }
             )))
+        }
+    }
+    // A UTF-8 byte-order mark is not part of the document: edit the rest and
+    // keep the mark in the output. (JSON steps over it itself.)
+    if format != Format::Json {
+        if let Some(rest) = text.strip_prefix('\u{feff}') {
+            let edited = edit(rest, format, keys, value)?;
+            return Ok(Edited {
+                text: format!("\u{feff}{}", edited.text),
+                old: edited.old,
+            });
         }
     }
     match format {
@@ -200,7 +214,7 @@ fn splice_checked(
     new_text.push_str(with);
     new_text.push_str(&text[span.1..]);
     let after = parse(&new_text, format).map_err(|e| {
-        EditError::Unsafe(format!(
+        EditError::Mismatch(format!(
             "the edited text does not parse ({e}); nothing was written"
         ))
     })?;
@@ -208,10 +222,19 @@ fn splice_checked(
     set_in(&mut expected, keys, value.clone())
         .ok_or_else(|| EditError::NotFound(keys.join(".")))?;
     if after != expected {
+        // The key does not hold the new value: the text does not say what was
+        // asked (E_BAD_VALUE). It does, but another value moved with it: the
+        // value is shared through an anchor or a merge (E_BAD_STATE).
+        if get_in(&after, keys) != Some(value) {
+            return Err(EditError::Mismatch(format!(
+                "the edited text reads back as {}, not the new value; nothing was written",
+                get_in(&after, keys)
+                    .map(|v| v.to_display_string())
+                    .unwrap_or_else(|| "no value".to_string())
+            )));
+        }
         return Err(EditError::Unsafe(
-            "the edit would change more than that one value (the value is shared through an \
-             anchor or merge, or is written in a form this edit does not keep); nothing was \
-             written"
+            "the edit would change more than that one value (the value is shared through an              anchor or merge, or is written in a form this edit does not keep); nothing was              written"
                 .to_string(),
         ));
     }
@@ -527,6 +550,12 @@ fn yaml_key(s: &str) -> Option<(String, &str)> {
 
 /// Plain text that YAML reads back as the String `s`.
 fn yaml_plain_ok(s: &str) -> bool {
+    // The writer of to_yaml quotes what a YAML 1.1 or 1.2 consumer would read
+    // differently or reject (`@x`, `%x`, a lone `-`, `yes`, a date); this
+    // reader is more lenient, so its own re-read alone is not enough.
+    if crate::yaml::needs_quoting(s) {
+        return false;
+    }
     match crate::yaml::parse(&format!("k: {s}\n")) {
         Ok(Value::Record(r)) => r.get("k") == Some(&Value::Str(s.to_string())),
         _ => false,
@@ -647,10 +676,14 @@ fn yaml_edit_value(text: &str, keys: &[String], value: &Value) -> Result<Edited,
     };
     let with = match value {
         Value::Str(s) => {
-            if token.starts_with('\'') && !s.contains(['\n', '\r']) {
+            if token.starts_with('\'')
+                && !s
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            {
                 format!("'{}'", s.replace('\'', "''"))
             } else if token.starts_with('"') || !yaml_plain_ok(s) {
-                serde_json::to_string(s).unwrap_or_default()
+                crate::yaml::quote_double(s)
             } else {
                 s.clone()
             }
