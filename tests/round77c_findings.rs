@@ -462,8 +462,8 @@ fn low_findings() {
                 b"1\nstatus=0\n",
             ),
             (
-                "printf '%s' $'a\\u0000b' | od -An -tx1; echo \"status=$?\"",
-                b" 61\nstatus=0\n",
+                "printf '%s' $'a\\u0000b'; printf '\\nstatus=%s\\n' \"$?\"",
+                b"a\nstatus=0\n",
             ),
             (
                 "set -- $'a\\U00000000b'; printf '[%s]' \"$@\"; echo; echo \"status=$?\"",

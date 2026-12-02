@@ -273,10 +273,13 @@ fn h1_the_reported_long_path_is_refused() {
 fn h1_long_paths_are_refused_for_every_writer() {
     let d = Dirs::new("h1long");
     check_writers(&d, &|f| format!(r#"("./" * 2100 + "keys/{f}")"#), "long ./");
+    // Unix checks the raw length of paths with parent components. Keep this
+    // spelling within the OS limit so it reaches the key-file guard.
+    let parent_steps = if cfg!(windows) { 600 } else { 64 };
     check_writers(
         &d,
-        &|f| format!(r#"("keys/" + "../keys/" * 600 + "{f}")"#),
-        "long ../",
+        &|f| format!(r#"("keys/" + "../keys/" * {parent_steps} + "{f}")"#),
+        "repeated ../",
     );
 }
 
