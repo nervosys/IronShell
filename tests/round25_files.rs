@@ -245,11 +245,17 @@ fn file_patch_given_a_unified_diff_names_the_record_form() {
     );
     assert_eq!(se.code.as_str(), "E_BAD_ARG");
     assert!(
-        se.message.contains("patches must be an array of records"),
+        se.message
+            .contains("expected a patch record or an array of patch records"),
         "{}",
         se.message
     );
-    assert!(se.hint.contains("[{find, replace}]"), "{}", se.hint);
+    assert!(
+        se.hint
+            .contains(r#"{find: "old text", replace: "new text"}"#),
+        "{}",
+        se.hint
+    );
     assert!(se.hint.contains("unified diff"), "{}", se.hint);
     assert!(!se.hint.contains("takes String"), "{}", se.hint);
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "a\n");

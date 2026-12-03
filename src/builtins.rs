@@ -60169,7 +60169,10 @@ fn bi_file_patch(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                     "{builtin}: expected a patch record or an array of patch records, got {}",
                     value.type_name()
                 ),
-                r#"pass {find: "old text", replace: "new text"} for one patch or an array of those records for several"#,
+                concat!(
+                    r#"Pass {find: "old text", replace: "new text"} for one patch or an array of those records for several. "#,
+                    "Convert unified diff hunks to these records before applying them."
+                ),
             ));
         }
         None => {
