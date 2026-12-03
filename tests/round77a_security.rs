@@ -634,10 +634,9 @@ fn native_age_identity_shapes_are_protected_and_redacted() {
         d.write("identity.txt", sample.as_bytes());
         assert!(denied(&d.run(r#"cat("identity.txt")"#)));
         let output = format!("before {sample} after");
-        assert_eq!(
-            iron_shell::safety::redact_str(&output),
-            "before [REDACTED] after"
-        );
+        let (redacted, changed) = iron_shell::safety::redact_str(&output);
+        assert!(changed);
+        assert_eq!(redacted, "before [REDACTED] after");
     }
 }
 
