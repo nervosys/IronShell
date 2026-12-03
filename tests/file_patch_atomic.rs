@@ -87,6 +87,33 @@ fn run_patch(s: &Session, file: &str, patches: Vec<Value>) -> Value {
 }
 
 #[test]
+fn patch_input_errors_name_both_supported_shapes() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let s = Session::new("patch_input_shapes");
+    let path = s.path("p.txt");
+    std::fs::write(&path, "original").expect("seed");
+    let path_arg = Value::Str(path.clone());
+    let invalid = Value::Str("patch text".into());
+    for (args, input) in [
+        (vec![path_arg.clone(), invalid.clone()], None),
+        (vec![path_arg], Some(invalid)),
+    ] {
+        let mut env = iron_shell::env::Env::new();
+        let error = iron_shell::builtins::call_with_input("file_patch", args, input, &mut env)
+            .expect_err("a String cannot be applied as a structured patch");
+        let error = error
+            .downcast_ref::<iron_shell::safety::SafetyError>()
+            .expect("structured error");
+        assert_eq!(error.code, iron_shell::safety::ErrorCode::BadArg);
+        assert!(error.message.contains("a patch record or an array"));
+        assert!(error
+            .hint
+            .contains(r#"{find: "old text", replace: "new text"}"#));
+    }
+    assert_eq!(std::fs::read_to_string(path).expect("read"), "original");
+}
+
+#[test]
 fn a_batch_with_one_missing_patch_writes_nothing() {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let s = Session::new("partial");

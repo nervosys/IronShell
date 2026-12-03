@@ -623,6 +623,56 @@ fn m3_explain_says_deny_for_content_refusals() {
 // ── ops M5 / sec L1: a marker with no body is not a key ─────────────────
 
 #[test]
+fn native_age_identity_shapes_are_protected_and_redacted() {
+    let d = Dirs::new("age_identities");
+    let recipient = format!("age1{}", "q".repeat(58));
+    d.write("recipient.txt", recipient.as_bytes());
+    assert!(d.run(r#"cat("recipient.txt")"#).status.success());
+
+    for kind in ["", "PQ-"] {
+        let sample = format!("AGE-SECRET-KEY-{kind}1{}", "Q".repeat(58));
+        d.write("identity.txt", sample.as_bytes());
+        assert!(denied(&d.run(r#"cat("identity.txt")"#)));
+        let output = format!("before {sample} after");
+        assert_eq!(
+            iron_shell::safety::redact_str(&output),
+            "before [REDACTED] after"
+        );
+    }
+}
+
+#[test]
+fn java_keystore_headers_are_protected_regardless_of_extension() {
+    let d = Dirs::new("java_keystore");
+    // A container-shaped fixture with an empty entry table and no key data.
+    let mut header = [0; 32];
+    header[4..8].copy_from_slice(&2u32.to_be_bytes());
+    for magic in [0xfeed_feedu32, 0xcece_cece] {
+        header[..4].copy_from_slice(&magic.to_be_bytes());
+        d.write("store.bin", &header);
+        let out = d.run(r#"cat("store.bin")"#);
+        assert!(denied(&out));
+        assert!(both(&out).contains("Java keystore"));
+    }
+    d.write("notes.jks", b"Keystore migration notes");
+    assert!(d.run(r#"cat("notes.jks")"#).status.success());
+}
+
+#[test]
+fn pem_text_with_each_standard_line_ending_is_protected() {
+    let d = Dirs::new("pem_line_endings");
+    let content = format!("Key export\n{}", pem("PRIVATE KEY"));
+    for newline in ["\n", "\r\n", "\r"] {
+        d.write("key.pem", content.replace('\n', newline).as_bytes());
+        let path = d.ws().join("key.pem");
+        assert!(
+            iron_shell::security::file_holds_private_key(path.to_str().expect("test path")),
+            "line ending {newline:?}"
+        );
+    }
+}
+
+#[test]
 fn m5_a_marker_line_without_a_body_is_not_a_key() {
     let d = Dirs::new("m5");
     let begin = "-----BEGIN ";

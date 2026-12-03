@@ -123,6 +123,50 @@ fn sed_in_place_stops_at_a_directory() {
 }
 
 #[test]
+fn round78_sed_directory_and_empty_regex() {
+    check(
+        "r78sed",
+        &[
+            (
+                "printf '' > f; printf 'x\\ny\\n' > g; mkdir d; sed -n '$p' f d g 2>&1; echo rc=$?",
+                b"sed: read error on d: Is a directory\nrc=4\n",
+            ),
+            (
+                "printf 'x' | sed -n '/é/I{s//X/Ig;p}' 2>&1; echo rc=$?",
+                b"sed: -e expression #1, char 14: cannot specify modifiers on empty regexp\nrc=1\n",
+            ),
+            (
+                "printf 'x' | sed -n '//Ip' 2>&1; echo rc=$?",
+                b"sed: -e expression #1, char 3: cannot specify modifiers on empty regexp\nrc=1\n",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn round78_simple_case_mapping_and_single_line_fields() {
+    check(
+        "r78text",
+        &[
+            (
+                "printf 'ᾀᾈᾐᾘᾠᾨᾳᾼῃῌῳῼ\\n' | sed 's/[ᾀᾐᾠᾳῃῳ]/X/Ig'",
+                b"XXXXXXXXXXXX\n",
+            ),
+            ("printf 'ᾀᾈ\\n' | grep -io 'ᾈ'", "ᾀ\nᾈ\n".as_bytes()),
+            (
+                r#"x=$'a\c@b'; printf '[%s](%d)\n' "$x" "${#x}""#,
+                b"[a](1)\n",
+            ),
+            (r"printf 'x\n' | cut -d $'\n' -sf1", b"x\n"),
+            (r"printf 'x\n' | cut -d $'\n' -sf2", b""),
+            (r"printf 'x\n' | cut -d $'\n' -sf1,2", b"x\n"),
+            (r"printf 'x' | cut -d $'\n' -sf1", b""),
+            (r"printf '\n' | cut -d $'\n' -sf1", b"\n"),
+        ],
+    );
+}
+
+#[test]
 fn brackets_equivalence_collating_and_errors() {
     check(
         "m2",

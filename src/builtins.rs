@@ -60130,7 +60130,7 @@ thread_local! {
 }
 
 /// file_patch(path, patches) - Apply multiple search/replace operations atomically
-/// Patches is an array of records: [{find: "old", replace: "new"}, ...]
+/// Accepts one patch record or an array of patch records.
 /// Usage: file_patch("config.txt", [{find: "DEBUG=0", replace: "DEBUG=1"}])
 fn bi_file_patch(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     // Every error is reported under the builtin the caller invoked: `file_replace`
@@ -60159,29 +60159,23 @@ fn bi_file_patch(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let path = guard_local_write(builtin, &path)?;
     require_edit_target(builtin, &path)?;
 
-    let patches = if args.len() > 1 {
-        match &args[1] {
-            Value::Array(arr) => arr.clone(),
-            Value::Record(r) => vec![Value::Record(r.clone())],
-            _ => {
-                return Err(crate::safety::bad_arg_in(
-                    builtin,
-                    format!("{builtin}: patches must be an array of records"),
-                    &format!(
-                        "{builtin} takes [{{find, replace}}] records and does not read a unified diff; each record's find text is replaced with its replace text, in order"
-                    ),
-                ))
-            }
+    let patches = match args.into_iter().nth(1).or(input) {
+        Some(Value::Array(patches)) => patches,
+        Some(Value::Record(patch)) => vec![Value::Record(patch)],
+        Some(value) => {
+            return Err(crate::safety::bad_arg_in(
+                builtin,
+                format!(
+                    "{builtin}: expected a patch record or an array of patch records, got {}",
+                    value.type_name()
+                ),
+                r#"pass {find: "old text", replace: "new text"} for one patch or an array of those records for several"#,
+            ));
         }
-    } else {
-        match input {
-            Some(Value::Array(arr)) => arr,
-            Some(Value::Record(r)) => vec![Value::Record(r)],
-            _ => {
-                return Err(crate::safety::arg_err(format!(
-                    "{builtin}: patches must be provided"
-                )))
-            }
+        None => {
+            return Err(crate::safety::arg_err(format!(
+                "{builtin}: patches must be provided"
+            )));
         }
     };
 

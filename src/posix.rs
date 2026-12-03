@@ -733,11 +733,15 @@ impl<'a> Lexer<'a> {
                         'c' => match self.peek() {
                             Some(x) if x.is_ascii() => {
                                 self.i += 1;
-                                q.push(if x == '?' {
+                                let control = if x == '?' {
                                     '\x7f'
                                 } else {
                                     char::from(x as u8 & 0x1f)
-                                });
+                                };
+                                if control == '\0' {
+                                    cut.get_or_insert(q.len());
+                                }
+                                q.push(control);
                             }
                             _ => q.push_str("\\c"),
                         },
@@ -15830,23 +15834,22 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 } else if let Some(r) = &fields {
                     // The whole input is one record there, and its last newline
                     // is a delimiter too: a single line has a second, empty field.
-                    let lone = newline_fields
-                        && !only_delimited
-                        && !line.contains(&delim)
-                        && data.ends_with(b"\n");
-                    if !line.contains(&delim) && !lone {
-                        if !only_delimited {
+                    if !line.contains(&delim) {
+                        if newline_fields && data.ends_with(b"\n") {
+                            if within(r, 1) {
+                                sink.out.extend_from_slice(line);
+                                sink.out.push(b'\n');
+                            } else if !only_delimited {
+                                sink.out.push(b'\n');
+                            }
+                        } else if !only_delimited {
                             sink.out.extend_from_slice(line);
                             sink.out.push(b'\n');
                         }
                         continue;
                     }
-                    let mut parts: Vec<&[u8]> = line.split(|&b| b == delim).collect();
-                    if lone && !within(r, 1) {
-                        parts.push(b"");
-                    }
-                    let picked: Vec<&[u8]> = parts
-                        .into_iter()
+                    let picked: Vec<&[u8]> = line
+                        .split(|&b| b == delim)
                         .enumerate()
                         .filter(|(k, _)| within(r, k + 1))
                         .map(|(_, f)| f)
@@ -16213,6 +16216,7 @@ fn sed_addr(
                 pat.push(ch);
             }
             if !closed {
+                *k = c.len();
                 return Err(Some("unterminated address regex"));
             }
             *k = j;
@@ -16227,7 +16231,7 @@ fn sed_addr(
             }
             if pat.is_empty() {
                 if icase || multi {
-                    return Err(None);
+                    return Err(Some("cannot specify modifiers on empty regexp"));
                 }
                 return Ok(Some(Addr::Re(None)));
             }
@@ -16497,7 +16501,7 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
         let start = k;
         let a1 = match sed_addr(&c, &mut k, &to_re) {
             Ok(a) => a,
-            Err(Some(msg)) => return Err(bad(msg, c.len())),
+            Err(Some(msg)) => return Err(bad(msg, k)),
             Err(None) => {
                 if let Some(msg) = rx_err.take() {
                     return Err(bad(msg, k));
@@ -16510,7 +16514,7 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
             k += 1;
             match sed_addr(&c, &mut k, &to_re) {
                 Ok(Some(a)) => a2 = Some(a),
-                Err(Some(msg)) => return Err(bad(msg, c.len())),
+                Err(Some(msg)) => return Err(bad(msg, k)),
                 _ => {
                     if let Some(msg) = rx_err.take() {
                         return Err(bad(msg, k));
@@ -16766,6 +16770,7 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                 {
                     return Err(format!("the s command's flag `{f}`"));
                 }
+                let flags_end = k;
                 if !ends_here(&mut k) {
                     return Err(format!("sed command `{}`", segment(at)));
                 }
@@ -16781,7 +16786,9 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                 // it takes no flags of its own to read here.
                 let re = if pat.is_empty() {
                     if multiline || icase {
-                        return Err("the s command's flag `M` or `I` on an empty regex".to_string());
+                        let at =
+                            flags_end + usize::from(matches!(c.get(flags_end), Some(';' | '\n')));
+                        return Err(bad("cannot specify modifiers on empty regexp", at));
                     }
                     None
                 } else {
@@ -17050,18 +17057,17 @@ fn sed(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     } else {
         files.iter().map(|f| vec![f.clone()]).collect()
     };
-    // GNU sed tests for the last line by looking ahead through the files that
-    // follow, and takes one that holds nothing (a directory reads as empty
-    // there) as not there: with a `$` address a directory after the first file
-    // is passed over without a word.
+    // A `$` address can look ahead only after sed has read a line. A directory
+    // reached by look-ahead is skipped, while one reached before any line is
+    // read causes a read error.
     let uses_last = prog
         .iter()
         .any(|l| matches!(l.a1, Some(Addr::Last)) || matches!(l.a2, Some(Addr::Last)));
-    for (idx, one) in groups.iter().enumerate() {
+    for one in &groups {
         let before = data.split_inclusive(|&b| b == b'\n').count();
         if let [f] = one.as_slice() {
             if f != "-" && jail_refusal("sed", f).is_none() && Path::new(f).is_dir() {
-                if uses_last && idx > 0 {
+                if uses_last && before > 0 {
                     continue;
                 }
                 notes.push((before, format!("sed: read error on {f}: Is a directory")));

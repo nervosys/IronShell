@@ -116,8 +116,7 @@ impl CharSet {
 }
 
 /// The code points glibc's `towupper` changes, as `(char, its upper case)`,
-/// found with Unicode's simple upper-case mapping (a character whose full
-/// upper case is several characters stays as it is).
+/// using Unicode's simple upper-case mapping.
 fn case_pairs() -> &'static [(u32, u32)] {
     static PAIRS: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
     PAIRS.get_or_init(|| {
@@ -138,6 +137,17 @@ fn case_pairs() -> &'static [(u32, u32)] {
 pub(crate) fn upper(c: char) -> char {
     if c.is_ascii() {
         return c.to_ascii_uppercase();
+    }
+    // Greek letters with iota subscript expand in the full uppercase mapping
+    // but have single-character uppercase forms in UnicodeData.txt.
+    match c {
+        '\u{1f80}'..='\u{1f87}' | '\u{1f90}'..='\u{1f97}' | '\u{1fa0}'..='\u{1fa7}' => {
+            return char::from_u32(c as u32 + 8).unwrap_or(c);
+        }
+        '\u{1fb3}' => return '\u{1fbc}',
+        '\u{1fc3}' => return '\u{1fcc}',
+        '\u{1ff3}' => return '\u{1ffc}',
+        _ => {}
     }
     let mut it = c.to_uppercase();
     match (it.next(), it.next()) {

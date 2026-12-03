@@ -10547,7 +10547,7 @@ lazy_static! {
     /// Self-contained secret tokens — the whole match *is* the secret and is
     /// replaced wholesale. Ordered alternation; each branch is anchored on a
     /// distinctive prefix/structure so it can't fire on ordinary prose.
-    static ref SECRET_TOKEN_RE: regex::Regex = regex::Regex::new(concat!(
+    static ref SECRET_TOKEN_RE: regex::Regex = regex::Regex::new(&[concat!(
         // A block with no END line (a slice that cut it off) is redacted to the
         // end of the text.
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
@@ -10561,7 +10561,7 @@ lazy_static! {
         r"|\bhf_[A-Za-z0-9]{30,}",                                            // Hugging Face
         r"|github_pat_[A-Za-z0-9_]{22,}",                                     // GitHub fine-grained PAT
         r"|glpat-[A-Za-z0-9_-]{20,}",                                         // GitLab PAT
-    )).unwrap();
+    ), crate::security::AGE_IDENTITY_PATTERN].join("|")).unwrap();
 
     /// Secret-named URL query parameters: `?key=…`, `&token=…`. Only a `?` or `&`
     /// before the name counts, so prose such as "the key=value syntax" is left

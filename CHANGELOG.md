@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Round 78 follow-up
+
+- Updated `url` to 2.5.9 and `rustix` to 1.1.6 in both lockfiles for RUSTSEC-2026-0592 and RUSTSEC-2026-0486. The web lockfile now also uses `h2` 0.4.16 for RUSTSEC-2026-0258.
+- `ish -b` matches GNU tools for Greek letters with iota subscript under `sed I` and `grep -i`, a directory reached by `sed '$p'` before any input line, and modifiers on an empty `sed` regex.
+- Bash ANSI-C quoting ends a word at the NUL from `\c@`. A one-line input ending in a newline is delimited for `cut -d $'\n' -sf1`.
+- The workspace read guard checks declared file paths regardless of length or line breaks. The same paths are checked by `--explain`.
+- Private-key PEM detection accepts LF, CRLF, and CR line endings.
+- Agent-mode safeguards recognize native age X25519 and hybrid identities in files and output, and JKS and JCEKS containers by their file structure.
+- `file_patch` reports the accepted patch record formats consistently for arguments and pipeline input.
+
 ### Security (round 77a)
 
 - **Fixed:** a path longer than 4096 bytes (`"./" * 2050 + "keys/k.pem"`) passed the round 75 key-edit refusal, so `file_replace` could change a private key file and make it readable. The refusal is now made in the write guard, on the path each write resolves to, and on each file a writer reads from (`file.copy` and a folder it copies, the `gzip`, `bzip2`, `xz` and `zstd` compressors, `db_csv_to_sqlite`, archive members). A long path, a path held in a record and a path through a linked folder are refused for every content-reading writer, and the file is left unchanged.

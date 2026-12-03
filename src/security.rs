@@ -683,8 +683,9 @@ pub fn read_jail_dispatch(builtin: &str, args: &[crate::value::Value], piped: bo
         Effect::WriteLocal | Effect::Destructive
     );
     let judge = |s: &str| -> Result<()> {
-        // No file is named by these: the builtin refuses a NUL itself.
-        if s.is_empty() || s.len() > 4096 || s.contains('\n') || s.contains('\0') {
+        // Empty and NUL-containing strings name no file. Other declared paths
+        // still need a containment check before the builtin can use them.
+        if s.is_empty() || s.contains('\0') {
             return Ok(());
         }
         // A builtin that takes a remote location is not reading a local file
@@ -854,7 +855,7 @@ pub fn judged_path_literals(
     };
     candidates
         .into_iter()
-        .filter(|s| !s.is_empty() && s.len() <= 4096 && !s.contains(['\n', '\0']))
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
         .filter(|s| !(TAKES_REMOTE.contains(&builtin) && (is_url(s) || is_remote_spec(s))))
         .cloned()
         .collect()
@@ -1121,11 +1122,11 @@ fn key_marker_at(
                 break file_start || buf.len() > KEY_SCAN_OVERLAP;
             }
             let c = buf[i - 1];
-            if c == b'\n' {
+            if matches!(c, b'\r' | b'\n') {
                 break true;
             }
             // A BOM (EF BB BF) and white space may precede the marker.
-            if !(c == b' ' || c == b'\t' || c == b'\r' || c == 0xEF || c == 0xBB || c == 0xBF) {
+            if !matches!(c, b' ' | b'\t' | 0xEF | 0xBB | 0xBF) {
                 break false;
             }
             i -= 1;
@@ -1302,8 +1303,13 @@ pub(crate) fn pem_body_follows(rest: &[u8], at_end: bool) -> Option<bool> {
     let complete = at_end || rest.len() == PEM_BODY_REACH;
     let mut start = 0usize;
     for n in 0..=8 {
-        let (line, next) = match memchr::memchr(b'\n', &rest[start..]) {
-            Some(i) => (&rest[start..start + i], Some(start + i + 1)),
+        // RFC 7468 recognizes CRLF, CR and LF as line endings.
+        let (line, next) = match memchr::memchr2(b'\r', b'\n', &rest[start..]) {
+            Some(offset) => {
+                let end = start + offset;
+                let crlf = rest[end..].starts_with(b"\r\n");
+                (&rest[start..end], Some(end + 1 + usize::from(crlf)))
+            }
             None if complete => (&rest[start..], None),
             None => return None,
         };
@@ -3699,6 +3705,14 @@ fn utf16_ascii_view(buf: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
+/// Native age identities encode a 32-byte secret as 52 Bech32 data characters
+/// and a six-character checksum. Match the shape for conservative redaction.
+pub(crate) const AGE_IDENTITY_PATTERN: &str =
+    r"(?-u:\bAGE-SECRET-KEY-(?:PQ-)?1[02-9AC-HJ-NP-Z]{58}\b)";
+
+static AGE_IDENTITY_BYTES: std::sync::LazyLock<regex::bytes::Regex> =
+    std::sync::LazyLock::new(|| regex::bytes::Regex::new(AGE_IDENTITY_PATTERN).unwrap());
+
 /// Every private-key rule on one buffer: the marker at a line start or before a
 /// body, the normalized view (escapes, markup, joined literals), base64 of a
 /// PEM, and a JWK private member.
@@ -3711,7 +3725,8 @@ fn views_hold_key(buf: &[u8], file_start: bool, at_end: bool) -> bool {
     .any(|marker| {
         memchr::memmem::find_iter(buf, marker)
             .any(|at| key_marker_at(buf, at, file_start, at_end, false) == Some(true))
-    }) || normalized_view_holds_key(buf, at_end)
+    }) || AGE_IDENTITY_BYTES.is_match(buf)
+        || normalized_view_holds_key(buf, at_end)
         || buffer_holds_base64_pem(buf)
         || buffer_holds_private_jwk(buf)
 }
@@ -3745,12 +3760,14 @@ pub fn file_holds_private_key(path: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtectedContent {
     /// A private key: PEM, OpenSSH, PGP or PuTTY text, a JSON Web Key with a
-    /// private member, base64 of a PEM, or a DER private key (PKCS#1, SEC1,
-    /// PKCS#8, encrypted PKCS#8).
+    /// private member, a native age identity, base64 of a PEM, or a DER private
+    /// key (PKCS#1, SEC1, PKCS#8, encrypted PKCS#8).
     PrivateKey,
     /// A PKCS#12 container (`.p12`, `.pfx`): its bags are usually encrypted, so
     /// whether it holds a private key cannot be judged without its password.
     Pkcs12,
+    /// A JKS or JCEKS container, which can hold private or secret keys.
+    JavaKeystore,
     /// A Windows registry hive (`SAM`, `SYSTEM`, `SECURITY`, ...): it holds
     /// password hashes and the machine's secrets.
     RegistryHive,
@@ -3765,6 +3782,9 @@ impl ProtectedContent {
             }
             ProtectedContent::Pkcs12 => {
                 "is a PKCS#12 container (judged by its structure, not its name), which can hold a private key that cannot be judged without its password"
+            }
+            ProtectedContent::JavaKeystore => {
+                "is a Java keystore (JKS or JCEKS), which can hold private or secret keys"
             }
             ProtectedContent::RegistryHive => {
                 "is a Windows registry hive (judged by its structure, not its name), which holds password hashes"
@@ -3797,7 +3817,8 @@ fn der_header(b: &[u8]) -> Option<(u8, usize, Option<usize>)> {
 
 /// What a binary file is by its first bytes (`head`, at least the first 1 KiB
 /// when the file has that many) and its length: a registry hive (`regf` with
-/// major version 1), a PKCS#12 PFX (`SEQUENCE { INTEGER 3, SEQUENCE ... }`), or
+/// major version 1), a JKS or JCEKS container, a PKCS#12 PFX
+/// (`SEQUENCE { INTEGER 3, SEQUENCE ... }`), or
 /// a DER private key whose outer SEQUENCE spans the whole file:
 /// `{ INTEGER 0, INTEGER ... }` (PKCS#1 RSA, DSA), `{ INTEGER 0|1, SEQUENCE,
 /// OCTET STRING ... }` (PKCS#8), `{ INTEGER 1, OCTET STRING ... }` (SEC1 EC) or
@@ -3807,6 +3828,17 @@ fn der_header(b: &[u8]) -> Option<(u8, usize, Option<usize>)> {
 fn binary_protected_kind(head: &[u8], file_len: u64) -> Option<ProtectedContent> {
     if head.len() >= 24 && head.starts_with(b"regf") && head[20..24] == [1, 0, 0, 0] {
         return Some(ProtectedContent::RegistryHive);
+    }
+    if let [m0, m1, m2, m3, 0, 0, 0, 1 | 2, c0, c1, c2, c3, ..] = head {
+        let magic = [*m0, *m1, *m2, *m3];
+        let entry_count = u64::from(u32::from_be_bytes([*c0, *c1, *c2, *c3]));
+        // There are 12 header bytes, a 20-byte integrity digest, and at
+        // least a tag, alias length, and timestamp for each entry.
+        if matches!(magic, [0xfe, 0xed, 0xfe, 0xed] | [0xce, 0xce, 0xce, 0xce])
+            && file_len >= 32 + 14 * entry_count
+        {
+            return Some(ProtectedContent::JavaKeystore);
+        }
     }
     let (tag, hdr, len) = der_header(head)?;
     if tag != 0x30 {
@@ -3859,7 +3891,7 @@ fn binary_protected_kind(head: &[u8], file_len: u64) -> Option<ProtectedContent>
 
 /// What the file at `path` holds that is protected: a private key by its text
 /// (see [`file_holds_private_key`] for the text rules), or a DER private key, a
-/// PKCS#12 container or a registry hive by its structure. `None` for a path
+/// PKCS#12 container, Java keystore, or registry hive by its structure. `None` for a path
 /// that is not a readable regular file, or one that holds none of these.
 pub fn protected_content(path: &str) -> Option<ProtectedContent> {
     use std::io::Read;
