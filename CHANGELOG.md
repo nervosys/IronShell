@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [14.0.6]
+
 ### Round 78 follow-up
 
 - Updated `url` to 2.5.9 and `rustix` to 1.1.6 in both lockfiles for RUSTSEC-2026-0592 and RUSTSEC-2026-0486. The web lockfile now also uses `h2` 0.4.16 for RUSTSEC-2026-0258.
@@ -5282,7 +5284,8 @@ N/A - Initial release
 
 See [ROADMAP.md](ROADMAP.md) for upcoming features.
 
-[Unreleased]: https://github.com/nervosys/IronShell/compare/v14.0.5...HEAD
+[Unreleased]: https://github.com/nervosys/IronShell/compare/v14.0.6...HEAD
+[14.0.6]: https://github.com/nervosys/IronShell/compare/v14.0.5...v14.0.6
 [14.0.5]: https://github.com/nervosys/IronShell/compare/v14.0.4...v14.0.5
 [14.0.4]: https://github.com/nervosys/IronShell/compare/v14.0.3...v14.0.4
 [14.0.3]: https://github.com/nervosys/IronShell/compare/v14.0.2...v14.0.3
