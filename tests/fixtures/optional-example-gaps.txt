@@ -1,9 +1,5 @@
 # Optional parameters whose worked examples lack the listed call forms.
 # Remove entries as the examples demonstrate those forms.
-a2ui_agent_thinking.step: omitted
-a2ui_agent_thinking.thought: omitted
-a2ui_render_code.code: omitted
-a2ui_render_table.rows: omitted
 acl_set.options: supplied omitted
 act_run.event: supplied omitted
 age_decrypt.identity_file: supplied omitted
@@ -27,16 +23,11 @@ cargo_test_cmd.args: supplied omitted
 clipboard_set.text: supplied omitted
 cloud_deploy.options: supplied omitted
 cloud_instance_create.options: supplied omitted
-cluster_add_node.address: supplied omitted
-cluster_add_node.capabilities: supplied omitted
-cluster_add_node.id: supplied omitted
-cluster_create.name: supplied omitted
 cmake_build.build_dir: supplied omitted
 cmake_build.options: supplied omitted
 cmake_configure.build_dir: supplied omitted
 cmake_configure.options: supplied omitted
 cmake_configure.source_dir: supplied omitted
-config_edit.options: supplied omitted
 db_kv_store.store: omitted
 db_sqlite_delete.where: omitted
 dd_copy.options: supplied omitted
@@ -67,16 +58,8 @@ gh_pr.subcommand: supplied omitted
 gh_repo_cmd.flags: supplied omitted
 gh_repo_cmd.subcommand: supplied omitted
 git_clean.dry_run: supplied omitted
-git_diff.path: supplied omitted
-git_diff_staged.path: supplied omitted
-git_log.count_or_options: supplied omitted
-git_log.options: supplied omitted
 git_reset.mode: supplied omitted
-git_rev_parse.rev: supplied omitted
-git_show.commit: supplied omitted
-git_status.path: supplied omitted
 git_tag.options: supplied omitted
-git_tags.options: supplied
 glab_issue.flags: supplied omitted
 glab_issue.subcommand: supplied omitted
 glab_mr.flags: supplied omitted
@@ -141,8 +124,6 @@ k8s_scale.namespace: supplied omitted
 k8s_secrets.namespace: supplied omitted
 k8s_services.namespace: supplied omitted
 k8s_top_pods.namespace: supplied omitted
-kg_add.properties: supplied omitted
-kg_relate.properties: supplied
 lazygit_open.path: supplied omitted
 logrotate_run.force: supplied omitted
 make_run.options: supplied omitted
@@ -210,10 +191,6 @@ rlm_agent.config: supplied
 rlm_agent.model_uri: supplied
 rlm_agent.tools: omitted
 rlm_spawn.tools: omitted
-rm.force: supplied omitted
-rmdir.recursive: supplied omitted
-role_create.description: supplied
-role_create.permissions: omitted
 rsync_sync.options: supplied omitted
 ruff_check.path: supplied omitted
 ruff_format.path: supplied omitted
@@ -234,7 +211,6 @@ ssh_keygen.type: supplied omitted
 sudo_exec.options: supplied omitted
 svc_create.options: supplied omitted
 swarm.rest: omitted
-tar_create.options: supplied omitted
 terraform_apply.var_file: supplied omitted
 terraform_destroy.dir: supplied omitted
 terraform_init.dir: supplied omitted
@@ -272,6 +248,4 @@ wget_download.output: supplied omitted
 xargs_exec.items: supplied omitted
 yarn_install.packages: supplied omitted
 yarn_run.options: supplied omitted
-zip_add.options: supplied omitted
-zip_create.options: supplied
 zoxide_add.path: supplied omitted

@@ -4457,6 +4457,7 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Array",
         doc: "Every tag in the repository, as an Array of names in git's order (lexical, so v1.10.0 comes before v1.2.0). With an options Record: sort \"semver\" orders by semantic-version precedence, ascending (a leading v is read; tags that are not versions follow, by name), sort \"date\" by tag date, oldest first, and details: true returns records {name, ref, date, annotated} instead of names: ref is the commit the tag points at (an annotated tag is followed to its commit), date is the tagger date of an annotated tag or the commit date of a lightweight one (ISO 8601), and annotated tells the two apart. Read-only. Any other option or sort value is E_BAD_ARG. Outside a repository E_BAD_STATE.",
         examples: &[
+            (r#"typeof(git_tags({sort: "semver", details: true}))"#, r#"Array"#),
             ("typeof(git_tags())", "Array"),
             (r#"(try { git_tags({sort: "newest"}) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { git_tags({order: "semver"}) } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -4589,6 +4590,18 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Record",
         doc: "Change one value of a TOML, YAML or JSON file in place, keeping comments, key order, quoting, indentation and line ends: only the characters of that one value change, so a dependency pinned at the same version is left alone (file.replace would change every copy). Returns {path, key, old, new, changed, written, diff}; with {dry_run: true} nothing is written and diff shows the change. The edit is checked by parsing the result: it stands only when the new document equals the old one with that one value changed. A key that is not written in the file is E_NOT_FOUND; a value it cannot edit in place (a mapping, array or inline table, a YAML block scalar, anchor, alias, tag or flow collection, a TOML multi-line string, a plain scalar over several lines, a value shared through an anchor or merge, a file with several YAML documents) is E_BAD_STATE; a file that does not parse is E_BAD_VALUE; any other extension is E_BAD_ARG. Nothing is written in any of these cases. A write is journaled and taken back by a transaction rollback, as file.write is. Takes no pipeline input.",
         examples: &[
+            (
+                r#"let d = "ae_example_config-" + uuid()
+mkdir(d)
+let config_path = d + "/sample.toml"
+file_write(config_path, "[package]\nversion = \"1.0.0\"\n")
+let preview = config_edit(config_path, "package.version", "1.1.0", {dry_run: true})
+let applied = config_edit(config_path, "package.version", "1.1.0")
+rm(config_path)
+rmdir(d)
+[preview.written, applied.written]"#,
+                r#"[false, true]"#,
+            ),
             (r#"(try { config_edit("notes.txt", "a", 1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { config_edit("x.toml", "a..b", 1) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -7364,6 +7377,8 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Array",
         doc: "Porcelain status of the repository containing path, as an Array of String lines; the first is the `## branch` line. A path with non-ASCII characters is written as it is (core.quotepath off), not as git's quoted octal escapes, as git_log does. Read-only. Outside a repository E_BAD_STATE; a path that is not a directory E_NOT_FOUND; a failed git E_TOOL_FAILED with the tail of its output. Refuses pipeline input.",
         examples: &[
+            (r###"git_status() | first | starts_with("## ")"###, r#"true"#),
+            (r###"git_status("src") | first | starts_with("## ")"###, r#"true"#),
             (r#"(try { git_status(1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { git_status("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -7378,6 +7393,8 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "String",
         doc: "The unstaged changes of the repository containing path, as git's patch text (empty when nothing changed). Read-only. Outside a repository E_BAD_STATE; a path that is not a directory E_NOT_FOUND; a failed git E_TOOL_FAILED. Refuses pipeline input.",
         examples: &[
+            (r#"typeof(git_diff())"#, r#"String"#),
+            (r#"typeof(git_diff("src"))"#, r#"String"#),
             (r#"(try { git_diff(1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { git_diff("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -7392,6 +7409,8 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "String",
         doc: "The staged changes (the index against HEAD) of the repository containing path, as git's patch text. Read-only. Outside a repository E_BAD_STATE; a path that is not a directory E_NOT_FOUND; a failed git E_TOOL_FAILED. Refuses pipeline input.",
         examples: &[
+            (r#"typeof(git_diff_staged())"#, r#"String"#),
+            (r#"typeof(git_diff_staged("src"))"#, r#"String"#),
             (r#"(try { git_diff_staged(1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { git_diff_staged("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -7406,6 +7425,8 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Array",
         doc: "The commit history (log) of the current repository: the most recent count commits as an Array of `<short hash> <subject>` lines, newest first. With an options Record (`git_log({n: 20, files: true})` or `git_log(20, {files: true})`; `count` is an alias of `n`, any other key is E_BAD_ARG) it returns records {hash, author, date, subject} instead, and files: true adds `files`, the paths each commit changed (a way to count the most changed files), and `renames`, a list of {from, to} for each rename (a renamed file is listed in `files` under its new path). A merge commit lists the paths it changed against its first parent. body: true adds `body`, the message after the subject line, so a BREAKING CHANGE footer is visible without a git_show per commit. range (such as \"v1.1.0..HEAD\") walks that range and since (such as \"2026-01-01\" or \"2 weeks ago\") keeps newer commits; with either and no n, up to 10000 commits are returned, not 10. A range that is empty, holds a control character or starts with - is E_BAD_ARG, and git reads it after --end-of-options. Read-only. Outside a repository E_BAD_STATE; a repository with no commits, or a failed git, E_TOOL_FAILED. Refuses pipeline input.",
         examples: &[
+            (r#"typeof(git_log() | first)"#, r#"String"#),
+            (r#"typeof((git_log(1, {files: true}) | first).files)"#, r#"Array"#),
             (r#"(try { git_log(0) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { git_log("3") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { git_log({range: "--all"}) } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -7436,6 +7457,8 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "String",
         doc: "git show for one commit of the current repository: the header and patch text as one String. Read-only. A leading '-' is refused. Outside a repository E_BAD_STATE; an unknown revision E_TOOL_FAILED. Refuses pipeline input.",
         examples: &[
+            (r#"typeof(git_show())"#, r#"String"#),
+            (r#"typeof(git_show("HEAD"))"#, r#"String"#),
             (r#"(try { git_show(1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { git_show("--output=x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -7450,6 +7473,7 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "String",
         doc: "The full object name a revision resolves to in the current repository, as a String without a trailing newline. Read-only. A leading '-' is refused. Outside a repository E_BAD_STATE; a revision that does not resolve E_TOOL_FAILED. Refuses pipeline input.",
         examples: &[
+            (r#"git_rev_parse() == git_rev_parse("HEAD")"#, r#"true"#),
             (r#"(try { git_rev_parse(1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { git_rev_parse("--git-dir") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -8774,6 +8798,8 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Record",
         doc: "Create an RBAC role. A malformed permission entry is refused, never dropped.",
         examples: &[
+            (r#"role_create("example-empty-role").status"#, r#"created"#),
+            (r#"role_create("example-docs-role", [{resource: "docs", actions: ["read"]}], "Read the docs").status"#, r#"created"#),
             (r#"role_create("example-reader", [{resource: "docs", actions: ["read"]}]).status"#, r#"created"#),
             (r#"("example-reader" | role_create([{resource: "docs", actions: ["read"]}])).role"#, r#"example-reader"#),
         ],
@@ -8792,6 +8818,8 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Record",
         doc: "Add an entity to the process-local knowledge graph and return {entity_id, type, name}. Takes type and name as arguments, or a piped Record {type, name, properties?}; any other piped value is refused. The graph is not persisted and has no removal; it refuses past 100000 entities with E_BUDGET_EXCEEDED. Refused with E_BAD_ARG for a missing or non-string type or name, a properties value that is not a Record, or more than three arguments.",
         examples: &[
+            (r#"kg_add("person", "Ada").name"#, r#"Ada"#),
+            (r#"kg_add("person", "Ada", {team: "docs"}).name"#, r#"Ada"#),
             (r#"(try { kg_add() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { kg_add("person", "Ada", "x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -8811,6 +8839,12 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Record",
         doc: "Add a relation between two existing entities of the process-local knowledge graph and return {relation_id, source, target, relation_type}. Takes source, target and relation as arguments, or a piped Record {source, target, relation, properties?}. An entity id that does not exist is E_NOT_FOUND and nothing is added.",
         examples: &[
+            (
+                r#"let ada = kg_add("person", "Ada")
+let grace = kg_add("person", "Grace")
+kg_relate(ada.entity_id, grace.entity_id, "knows", {since: "2024"}).relation_type"#,
+                r#"knows"#,
+            ),
             (r#"(try { kg_relate("no-such-a", "no-such-b", "knows") } catch e { e.error.code })"#, "E_NOT_FOUND"),
             (r#"(try { kg_relate("a", "b", "knows", {}, 1) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -8993,6 +9027,8 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Record",
         doc: "Store a cluster in this process and answer its record {name, status: created, created_at}. In-process; nothing is started or contacted. cluster_status counts the stored clusters. Nodes added with cluster_add_node are kept in a separate registry that does not record their cluster. Refused with E_BAD_ARG for a name that is not a non-empty string of at most 128 bytes, a name already stored, or more than one argument; E_BUDGET_EXCEEDED above 64 stored clusters, since this process has no removal.",
         examples: &[
+            (r#"cluster_create().name"#, r#"default"#),
+            (r#"cluster_create("example-cluster").name"#, r#"example-cluster"#),
             (r#"(try { cluster_create("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { cluster_create(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -9011,6 +9047,8 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Record",
         doc: "Register a node in this process's cluster registry and return {id, address, capabilities, status: registered}. Nothing contacts the node, so it is registered, not online; no heartbeat or liveness is checked, and cluster_status counts it under registered_nodes, never online_nodes. Takes id and address as arguments, or a piped Record {id, address}. Refused with E_BAD_ARG for an empty id, an address that is empty or has whitespace, a capabilities value that is not an Array of strings, or more than three arguments.",
         examples: &[
+            (r#"({id: "example-node", address: "localhost:9000"} | cluster_add_node).capabilities"#, r#"["compute", "storage"]"#),
+            (r#"cluster_add_node("example-node", "localhost:9000", ["compute"]).capabilities"#, r#"["compute"]"#),
             (r#"(try { cluster_add_node() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { cluster_add_node("node-1", "bad address") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -9876,6 +9914,7 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Bool",
         doc: "Queue a table for the UI. A row that is neither an array nor a record is refused. true means queued, not displayed: with no UI attached the event waits for one, and the oldest is dropped when the queue is full.",
         examples: &[
+            (r#"[["Ada", 3]] | a2ui_render_table(["name", "tasks"])"#, r#"true"#),
             (r#"(try { a2ui_render_table("h") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"a2ui_render_table(["a"], [["1"]])"#, "true"),
         ],
@@ -9893,6 +9932,7 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Bool",
         doc: "Queue code, with its language, for the UI. true means queued, not displayed: with no UI attached the event waits for one, and the oldest is dropped when the queue is full.",
         examples: &[
+            (r#""fn main() {}" | a2ui_render_code("rust")"#, r#"true"#),
             (r#"(try { a2ui_render_code() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"a2ui_render_code("rust", "fn main() {}")"#, "true"),
         ],
@@ -9911,6 +9951,7 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Bool",
         doc: "Queue an agent's reasoning for the UI. true means queued, not displayed: with no UI attached the event waits for one, and the oldest is dropped when the queue is full.",
         examples: &[
+            (r#""Preparing the report" | a2ui_agent_thinking("demo-agent")"#, r#"true"#),
             (r#"(try { a2ui_agent_thinking() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"a2ui_agent_thinking("a1", "planning", 2)"#, "true"),
         ],
@@ -11794,6 +11835,30 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Bool",
         doc: "Create a tar archive at a new path from the given members, and return true. The archive is streamed to a new file, so an existing one is refused rather than truncated; in agent mode or when a workspace is set (`--workspace` or IRONSHELL_WORKSPACE) it is jailed to the workspace, and it is capped in size and deadlined; a partial archive is removed on failure. Names that could be read as options are refused. Piped input is refused. A member inside the current directory is stored by its relative path as written (normalised, never with `..`); one outside it under its last path component, with its tree below that for a folder, so no absolute path is stored. The member `.` (the current directory) stores its contents directly (`src/main.rs`, not `proj/src/main.rs`), as `tar -cf x .` does. A folder named `.ironshell` (IronShell's own state: journal, audit log) found while walking a folder is skipped; name it as a member to archive it. (zip_create stores every other member under its last component.) The journal step for the call is the archive it creates. While a folder is walked, a symbolic link (or junction) whose target lies outside that folder is not stored, in tar_create and zip_create alike; each such link is named on stderr (`skipped link '...'`), since the result is a Bool. A link whose target is inside the folder is stored as a link by tar_create, with a target relative to the link's own folder (`a`, `../b`), never a path of this machine, so the archive extracts inside its destination; this holds for a Windows junction and a directory or file symbolic link alike, and a link to a link is stored pointing at the final target. A link whose target is outside the folder is skipped and named on stderr, not followed and not stored. A link named itself as a member is stored as what it points to. Each entry keeps the file's modification time, or SOURCE_DATE_EPOCH (seconds since 1970) for every entry when that variable is set, so the same tree gives the same archive. zip_create stores the file a link names and leaves out a link to a folder, with the same mtime rule (UTC, to 2 seconds; a time outside 1980 to 2107 is stored as 1980-01-01).",
         examples: &[
+            (
+                r#"let work_dir = "ae_example_tar_create-" + uuid()
+mkdir(work_dir)
+let contents = work_dir + "/contents"
+mkdir(contents)
+let all_path = work_dir + "/all.tar"
+let filtered_path = work_dir + "/filtered.tar"
+let keep_path = contents + "/keep.txt"
+let other_path = contents + "/other.txt"
+file_write(keep_path, "keep")
+file_write(other_path, "other")
+tar_create(all_path, contents)
+tar_create(filtered_path, contents, {exclude: "other.txt"})
+let all_files = tar_list(all_path) | where(fn(entry) => entry.kind == "file") | len
+let kept_files = tar_list(filtered_path) | where(fn(entry) => entry.kind == "file") | len
+rm(all_path)
+rm(filtered_path)
+rm(keep_path)
+rm(other_path)
+rmdir(contents)
+rmdir(work_dir)
+[all_files, kept_files]"#,
+                r#"[2, 1]"#,
+            ),
             (r#"(try { tar_create("a.tar") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { tar_create("-x.tar", "f") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -12587,6 +12652,30 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Bool",
         doc: "Create a zip archive from files and folders, in-process on every platform. A folder is stored with everything in it, empty folders included; each member is stored under its last path component, except `.` (the current directory), whose contents are stored directly; a folder named `.ironshell` (IronShell's own state) found inside a folder being walked is skipped, and archived only when named as a member (tar_create keeps a relative path inside the current directory as written, and uses the last component only for a member outside it). An existing archive is refused (use zip_add); a missing member is E_NOT_FOUND; two members with one stored name are E_BAD_ARG. A failed run removes the archive it started. Each entry records the file's modification time (UTC, to 2 seconds; SOURCE_DATE_EPOCH, when set, replaces it for every entry, so the same tree gives the same archive; a time outside 1980 to 2107 is stored as 1980-01-01). While a folder is walked, a symbolic link (or junction) whose target lies outside that folder is not stored, in zip_create and tar_create alike; each such link is named on stderr (`skipped link '...'`), since the result is a Bool. zip_create stores the file a link inside the folder names and leaves out a link to a folder; tar_create stores links inside the folder as links. In agent mode a file that holds a private key (judged by its content; a PKCS#12 container and a registry hive too) is not archived: the call is E_POLICY_DENY naming every such member, and nothing is written; leave them out with {exclude: [...]}.",
         examples: &[
+            (
+                r#"let work_dir = "ae_example_zip_create-" + uuid()
+mkdir(work_dir)
+let contents = work_dir + "/contents"
+mkdir(contents)
+let all_path = work_dir + "/all.zip"
+let filtered_path = work_dir + "/filtered.zip"
+let keep_path = contents + "/keep.txt"
+let other_path = contents + "/other.txt"
+file_write(keep_path, "keep")
+file_write(other_path, "other")
+zip_create(all_path, contents)
+zip_create(filtered_path, contents, {exclude: "other.txt"})
+let all_files = zip_list(all_path) | where(fn(entry) => entry.kind == "file") | len
+let kept_files = zip_list(filtered_path) | where(fn(entry) => entry.kind == "file") | len
+rm(all_path)
+rm(filtered_path)
+rm(keep_path)
+rm(other_path)
+rmdir(contents)
+rmdir(work_dir)
+[all_files, kept_files]"#,
+                r#"[2, 1]"#,
+            ),
             (r#"(try { zip_create("out.zip", "no-such-file.txt") } catch e { e.error.code })"#, "E_NOT_FOUND"),
             (r#"(try { zip_create("out.zip") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { zip_create("out.zip", "-TT") } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -12606,6 +12695,29 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Bool",
         doc: "Add or refresh files and folders in an existing zip archive, in-process: a member whose stored name the archive already holds replaces that entry, and the rest are kept. A missing archive is E_NOT_FOUND; it is not created. A missing member is E_NOT_FOUND. A file that is not a zip is E_BAD_ARG. In agent mode a file that holds a private key (judged by its content; a PKCS#12 container and a registry hive too) is not archived: the call is E_POLICY_DENY naming every such member, and nothing is written; leave them out with {exclude: [...]}.",
         examples: &[
+            (
+                r#"let work_dir = "ae_example_zip_add-" + uuid()
+mkdir(work_dir)
+let bundle = work_dir + "/sample.zip"
+let base_path = work_dir + "/base.txt"
+let new_path = work_dir + "/new.txt"
+let skip_path = work_dir + "/skip.txt"
+file_write(base_path, "base")
+file_write(new_path, "new")
+file_write(skip_path, "skip")
+zip_create(bundle, base_path)
+zip_add(bundle, new_path)
+let before_filter = len(zip_list(bundle))
+zip_add(bundle, new_path, skip_path, {exclude: "skip.txt"})
+let after_filter = len(zip_list(bundle))
+rm(bundle)
+rm(base_path)
+rm(new_path)
+rm(skip_path)
+rmdir(work_dir)
+[before_filter, after_filter]"#,
+                r#"[2, 2]"#,
+            ),
             (r#"(try { zip_add("-TT", "a.txt") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { zip_add("out.zip") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -15457,6 +15569,17 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "String",
         doc: "Delete one file. The path passes the workspace jail and the Destructive gate first, and inside a transaction the file is snapshotted before it goes. Returns \"removed: <path>\", or with force, \"already absent: <path>\" when there was nothing to delete. force excuses only absence: a directory, a locked file or a permission refusal is a coded file-system error either way. A force that is not a Bool, pipeline input, surplus arguments, and a name with * or ? that names no file (rm expands no globs: list with glob(...) and remove each) are refused with E_BAD_ARG.",
         examples: &[
+            (
+                r#"let d = "ae_example_rm-" + uuid()
+mkdir(d)
+let sample_path = d + "/sample.txt"
+file_write(sample_path, "sample")
+rm(sample_path)
+let result = rm(sample_path, true)
+rmdir(d)
+result | starts_with("already absent: ")"#,
+                r#"true"#,
+            ),
             (r#"(try { rm(1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { rm("x", "yes") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { rm("no_such_dir_*.zzz") } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -15468,6 +15591,18 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "String",
         doc: "Delete one directory: an empty one, or with recursive, the whole tree. The path passes the workspace jail and the Destructive gate first, and inside a transaction the tree is snapshotted before it goes. A symbolic link inside the tree is removed, never followed. Returns \"removed directory: <path>\". A missing directory, a non-empty one without recursive, or a refusal is a coded file-system error. A recursive that is not a Bool, pipeline input and surplus arguments are refused with E_BAD_ARG.",
         examples: &[
+            (
+                r#"let empty_dir = "ae_example_empty-" + uuid()
+mkdir(empty_dir)
+rmdir(empty_dir)
+let tree = "ae_example_tree-" + uuid()
+mkdir(tree)
+let sample_path = tree + "/sample.txt"
+file_write(sample_path, "sample")
+rmdir(tree, true)
+file_exists(sample_path).exists == false"#,
+                r#"true"#,
+            ),
             (r#"(try { rmdir(1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { rmdir("x", "yes") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],

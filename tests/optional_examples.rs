@@ -169,6 +169,9 @@ fn parameter_presence(sig: &Signature, args: &[Expr], piped: bool) -> Vec<Option
                 let next = matches_literal(tail.ty, arg);
                 match (param.variadic, current, next) {
                     (_, _, Some(false)) | (false, Some(true), _) => {}
+                    // A valid call must supply the required variadic argument
+                    // before it can pass a trailing options record.
+                    (true, _, None) if param.required && presence[slot] == Some(false) => {}
                     (true, _, Some(true)) | (false, Some(false), Some(true)) => {
                         presence[slot + 1] = Some(true);
                         continue;
@@ -311,4 +314,19 @@ fn a_trailing_options_record_does_not_count_as_a_variadic_argument() {
         missing_forms(&sig, &optional_indices(&sig)),
         ["proc_spawn.args: supplied"]
     );
+}
+
+#[test]
+fn a_required_archive_member_can_be_a_variable() {
+    let sig = Signature {
+        examples: &[
+            ("zip_add(bundle_path, member_path)", "true"),
+            (
+                r#"zip_add(bundle_path, member_path, {exclude: "skip.txt"})"#,
+                "true",
+            ),
+        ],
+        ..*signature_of("zip_add").unwrap()
+    };
+    assert!(missing_forms(&sig, &optional_indices(&sig)).is_empty());
 }
