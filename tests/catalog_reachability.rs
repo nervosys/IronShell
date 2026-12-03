@@ -24,9 +24,29 @@
 //! instead of consulting a hand-copied list of the fallback names, which had
 //! drifted 27 entries out of date the moment it was needed.
 
-use iron_shell::agent_api::{ontology_describe_json, ontology_manifest_json};
+use iron_shell::agent_api::{
+    builtin_tool_specs, generate_schema, ontology_describe_json, ontology_manifest_json,
+    process_request, AgentRequest,
+};
 use iron_shell::builtins::BUILTIN_LOOKUP;
-use serde_json::Value as J;
+use serde_json::{json, Value as J};
+
+const UNAVAILABLE: &[&str] = &[
+    "cloud_deploy",
+    "cloud_instance_connect",
+    "cloud_instance_create",
+    "cloud_instance_destroy",
+    "cloud_instance_status",
+    "cloud_instances",
+    "cloud_regions",
+    "finetune_start",
+    "job_submit",
+    "repl_broadcast",
+    "sso_auth",
+    "sso_authenticate",
+    "submit",
+    "workspace_sync",
+];
 
 /// Every builtin name the ontology describes, walked category by category --
 /// the same route an agent takes.
@@ -112,6 +132,127 @@ fn the_reachability_check_can_actually_fail() {
         reachable("Some"),
         "a fallback-served name must resolve, or `is_dispatched` is only \n         seeing the lookup half"
     );
+}
+
+fn assert_discovery_names<'a>(names: impl IntoIterator<Item = &'a str>, known: &str) {
+    let names: std::collections::BTreeSet<_> = names.into_iter().collect();
+    assert!(names.contains(known), "missing working builtin: {known}");
+    for name in UNAVAILABLE {
+        assert!(
+            !names.contains(name),
+            "advertised unavailable builtin: {name}"
+        );
+    }
+}
+
+#[test]
+fn discovery_omits_refusal_only_builtins_and_their_aliases() {
+    let advertised = advertised_builtins();
+    assert_discovery_names(advertised.iter().map(String::as_str), "cloud_config");
+
+    let schema: J = serde_json::from_str(&generate_schema("json").unwrap()).unwrap();
+    assert_discovery_names(
+        schema["builtins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| {
+                std::iter::once(row["name"].as_str().unwrap()).chain(
+                    row["aliases"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(J::as_str),
+                )
+            }),
+        "cloud_config",
+    );
+    assert_discovery_names(
+        schema["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|module| {
+                module["functions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|row| row["builtin"].as_str())
+            }),
+        "cloud_config",
+    );
+    let tools = builtin_tool_specs();
+    assert_discovery_names(
+        tools.iter().filter_map(|row| row["name"].as_str()),
+        "cloud_config",
+    );
+
+    let cloud = ontology_describe_json("cloud");
+    assert_discovery_names(
+        cloud["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["builtin"].as_str()),
+        "cloud_config",
+    );
+    let listing = process_request(&AgentRequest::ListBuiltins { category: None })
+        .result
+        .expect("builtin listing");
+    assert_discovery_names(
+        listing["builtins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["name"].as_str()),
+        "cloud_config",
+    );
+}
+
+#[test]
+fn legacy_builtin_aliases_and_namespaced_calls_still_refuse() {
+    for (builtin, args) in [
+        ("submit", json!({"name": "build", "task": "cargo test"})),
+        ("cloud.deploy", json!({"name": "app"})),
+    ] {
+        let described = process_request(&AgentRequest::Describe {
+            builtin: builtin.into(),
+        });
+        assert!(described.success, "{builtin}: {described:?}");
+        let called = process_request(&AgentRequest::Call {
+            builtin: builtin.into(),
+            args,
+        });
+        assert_eq!(
+            called.code.as_deref(),
+            Some("E_UNIMPLEMENTED"),
+            "{called:?}"
+        );
+    }
+}
+
+#[test]
+fn search_and_completion_do_not_suggest_unavailable_builtins() {
+    let mut env = iron_shell::modules::env_with_modules();
+    for (builtin, query, known) in [
+        ("tool_search", "cloud", "cloud_config"),
+        ("suggest", "cloud", "cloud_config"),
+        ("complete", "cloud_", "cloud_config"),
+    ] {
+        let result = iron_shell::builtins::call(
+            builtin,
+            vec![iron_shell::value::Value::Str(query.into())],
+            &mut env,
+        )
+        .expect("discovery call")
+        .to_json();
+        let rows = result.as_array().unwrap();
+        assert_discovery_names(
+            rows.iter()
+                .filter_map(|row| row.as_str().or_else(|| row["name"].as_str())),
+            known,
+        );
+    }
 }
 
 #[test]

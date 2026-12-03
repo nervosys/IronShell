@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Agent discovery omits unavailable hosted fine-tuning, SSO authentication,
+  distributed job submission, cloud provider operations, workspace sync and
+  REPL broadcast. Existing calls and aliases keep their coded refusals.
+
 ## [14.0.6] - 2026-12-03
 
 ### Round 78 follow-up

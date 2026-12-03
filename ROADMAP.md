@@ -69,11 +69,9 @@ and proposed milestones.
 - [ ] Web, clipboard, UI and input operations: verify on a desktop host. The plan found `gui_*` and `clipboard_*` desktop paths unverified.
 - [ ] Package managers: `dnf`/`yum` and `brew` adapters are tested through their parsers only, not end to end on a host that uses them.
 - [ ] Verify each operation's positive result against real effects in owned fixtures or disposable environments, not only malformed-call refusals.
-- [ ] Decide which unsupported builtins to implement or retire. Source review
-  confirmed explicit unsupported outcomes for `job_submit`, `sso_auth`,
-  `finetune_start`, `cloud_deploy`, `cloud_instance_create`,
-  `cloud_instance_status`, `cloud_instance_connect`, `workspace_sync` and
-  `repl_broadcast`.
+- [x] Retire discovery entries for hosted fine-tuning, SSO authentication,
+  distributed job submission, cloud provider operations, workspace sync and
+  REPL broadcast. Existing direct calls keep their coded refusals.
 - [ ] Declaration quality: read each body before declaring it; reject surplus, mistyped and conflicting input before any effect; give every declaration examples that exercise optional parameters both ways; check return shape and refusal code on every applicable platform.
 - [ ] Effectful contracts: finish containment, audit identity, effect classification, budget and transaction checks, and refuse transaction use where rollback cannot restore the operation.
 - [ ] Finish mapping declarations to implementations and aliases. The catalogue test verifies that every advertised name is callable. Remove interim assertions after every callable name and alias has a declaration.
@@ -105,9 +103,9 @@ and proposed milestones.
 - [ ] Interactive debugger (only the `debug` builtin and related tools exist; no interactive debugger was found).
 - [ ] Shell history search (fzf-like).
 - [ ] Custom plugin system beyond TOML metadata registration; script builtins are refused.
-- [ ] Distributed agent execution and workflow persistence (`job_submit` refuses; no workflow persistence builtins were found).
+- [ ] Workflow persistence.
 - [ ] Business items: Pro tier, payment integration, license server, enterprise tier launch.
-- [ ] SSO (see `sso_auth` above), visual workflow builder, collaborative sessions (`workspace_sync` refuses), mobile companion app.
+- [ ] Visual workflow builder and mobile companion app.
 
 ### Benchmark follow-up
 

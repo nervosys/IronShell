@@ -15609,6 +15609,27 @@ pub fn signature_of(name: &str) -> Option<&'static Signature> {
     INDEX.get(name).copied()
 }
 
+/// Whether to advertise a builtin to agents. The dispatcher and direct help
+/// retain the declarations for these refusals, including their aliases.
+pub(crate) fn is_discoverable(name: &str) -> bool {
+    let canonical = signature_of(name).map_or(name, |sig| sig.name);
+    !matches!(
+        canonical,
+        "cloud_deploy"
+            | "cloud_instance_connect"
+            | "cloud_instance_create"
+            | "cloud_instance_destroy"
+            | "cloud_instance_status"
+            | "cloud_instances"
+            | "cloud_regions"
+            | "finetune_start"
+            | "job_submit"
+            | "repl_broadcast"
+            | "sso_auth"
+            | "workspace_sync"
+    )
+}
+
 /// Check a call against its declaration, if it has one.
 ///
 /// Returns `Ok(())` for every undeclared builtin, so migration is incremental

@@ -14177,6 +14177,7 @@ fn bi_ai_suggest(args: Vec<Value>, input: Option<Value>, _env: &mut Env) -> Resu
     let words: Vec<&str> = query.split_whitespace().collect();
     let mut hits: Vec<(usize, &crate::signature::Signature)> = crate::signature::SIGNATURES
         .iter()
+        .filter(|sig| crate::signature::is_discoverable(sig.name))
         .filter_map(|sig| {
             let name = sig.name.to_lowercase();
             let text = format!("{} {}", name, sig.doc.to_lowercase());
@@ -14252,7 +14253,7 @@ fn bi_ai_complete(args: Vec<Value>, input: Option<Value>, _env: &mut Env) -> Res
         .keys()
         .copied()
         .chain(FALLBACK_BUILTINS.iter().map(|(n, _)| *n))
-        .filter(|n| n.starts_with(partial.trim()))
+        .filter(|n| n.starts_with(partial.trim()) && crate::signature::is_discoverable(n))
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -25684,6 +25685,9 @@ fn tool_search_builtins(query: &str) -> Vec<Value> {
     let stem_match = tool_search_stem_match;
     let mut hits: Vec<(bool, usize, &crate::signature::Signature)> = Vec::new();
     for sig in crate::signature::SIGNATURES {
+        if !crate::signature::is_discoverable(sig.name) {
+            continue;
+        }
         let doc = sig.doc.to_lowercase();
         let split_words = |t: &str| -> Vec<String> {
             t.split(|c: char| !c.is_alphanumeric())

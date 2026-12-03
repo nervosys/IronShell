@@ -1211,9 +1211,8 @@ fn describe_builtin(name: &str) -> AgentResponse {
         .split_once('.')
         .and_then(|(module, member)| crate::modules::builtin_for_member(module, member));
     let name = resolved.as_deref().unwrap_or(name);
-    // The whole catalogue, as the ontology serves it. This read the 16
-    // hand-written entries, so `/api/v1/builtins/ontology_manifest` answered
-    // "not found" for a builtin the schema lists.
+    // Explicit lookups also document the refusal contracts kept for legacy
+    // calls. Use the full definitions here and when binding named arguments.
     let builtins = get_all_builtin_definitions();
 
     if let Some(builtin) = builtins.iter().find(|b| b.name == name) {
@@ -1274,7 +1273,7 @@ fn describe_builtin(name: &str) -> AgentResponse {
 
 /// List all available builtins
 fn list_builtins(category: Option<&str>) -> AgentResponse {
-    let builtins = get_all_builtin_definitions();
+    let builtins = discoverable_builtin_definitions();
     let mut matched = None;
 
     let filtered: Vec<_> = if let Some(cat) = category.map(str::trim).filter(|c| !c.is_empty()) {
@@ -2084,6 +2083,8 @@ pub fn build_language_ontology() -> LanguageOntology {
 /// schema`; only the compact and JSON Schema formats print it, so every other
 /// format, and a compact schema narrowed to one module, skip it.
 fn build_language_ontology_with(with_tools: bool) -> LanguageOntology {
+    let builtins = discoverable_builtin_definitions();
+    let categories = get_category_info(&builtins);
     LanguageOntology {
         ontology_version: "1.0.0".to_string(),
         language: LanguageInfo {
@@ -2098,7 +2099,7 @@ fn build_language_ontology_with(with_tools: bool) -> LanguageOntology {
             typing: "Hindley-Milner type inference".to_string(),
         },
         types: get_type_definitions(),
-        builtins: get_all_builtin_definitions(),
+        builtins,
         modules: get_module_definitions(),
         operators: get_operator_definitions(),
         syntax: SyntaxPatterns {
@@ -2111,7 +2112,7 @@ fn build_language_ontology_with(with_tools: bool) -> LanguageOntology {
             conditional: "if <cond> then <expr> else <expr>".to_string(),
             pattern_matching: "match <expr> { pattern => result, ... }".to_string(),
         },
-        categories: get_category_info(),
+        categories,
         os_ontology: with_tools.then(|| crate::providers::ontology::OS_ONTOLOGY.to_json_schema()),
         cli_tools: with_tools
             .then(|| crate::providers::ontology::CLI_TOOL_REGISTRY.to_json_schema()),
@@ -3719,6 +3720,12 @@ fn get_all_builtin_definitions() -> Vec<BuiltinDefinition> {
     annotate_effects(all)
 }
 
+fn discoverable_builtin_definitions() -> Vec<BuiltinDefinition> {
+    let mut definitions = get_all_builtin_definitions();
+    definitions.retain(|d| crate::signature::is_discoverable(&d.name));
+    definitions
+}
+
 /// The effect class an annotated definition carries (from its `json_schema`).
 fn def_effect(d: &BuiltinDefinition) -> &str {
     d.json_schema
@@ -3748,7 +3755,7 @@ fn def_effect_declared(d: &BuiltinDefinition) -> bool {
 /// carrying the full multi-thousand-token ontology.
 pub fn ontology_manifest_json() -> JsonValue {
     use std::collections::{BTreeMap, BTreeSet};
-    let defs = get_all_builtin_definitions();
+    let defs = discoverable_builtin_definitions();
     // Keep the root deliberately tiny: per category, just the count and the
     // effect classes present. Names/signatures live in ontology_describe so the
     // root stays a cheap index (the standing-context win).
@@ -3793,10 +3800,10 @@ pub fn ontology_manifest_json() -> JsonValue {
     })
 }
 
-/// Flat tool specs for every builtin — `{name, description, signature, effect}` —
+/// Flat tool specs for discoverable builtins — `{name, description, signature, effect}` —
 /// for exposing builtins as MCP tools annotated with their safety effect class.
 pub fn builtin_tool_specs() -> Vec<JsonValue> {
-    get_all_builtin_definitions()
+    discoverable_builtin_definitions()
         .iter()
         .map(|d| {
             json!({
@@ -3824,7 +3831,7 @@ const IMPORT_SYNTAX: &str =
 
 /// The category names the catalogue lists, sorted and without repeats.
 pub fn ontology_category_names() -> Vec<String> {
-    let mut names: Vec<String> = get_all_builtin_definitions()
+    let mut names: Vec<String> = discoverable_builtin_definitions()
         .into_iter()
         .map(|d| d.category)
         .collect();
@@ -3843,8 +3850,14 @@ pub fn ontology_describe_json(query: &str) -> JsonValue {
 fn module_describe_record(q: &str, defs: &[BuiltinDefinition]) -> JsonValue {
     let members: Vec<JsonValue> = crate::modules::module_member_names(q)
         .into_iter()
-        .map(|member| {
+        .filter_map(|member| {
             let builtin = crate::modules::builtin_for_member(q, member);
+            if builtin
+                .as_deref()
+                .is_some_and(|name| !crate::signature::is_discoverable(name))
+            {
+                return None;
+            }
             let description = match builtin.as_deref() {
                 Some(b) => defs
                     .iter()
@@ -3867,7 +3880,7 @@ fn module_describe_record(q: &str, defs: &[BuiltinDefinition]) -> JsonValue {
                     .map(|ty| format!("a constant ({ty}); read it without a call"))
                     .unwrap_or_default(),
             };
-            json!({ "name": member, "builtin": builtin, "description": description })
+            Some(json!({ "name": member, "builtin": builtin, "description": description }))
         })
         .collect();
     json!({
@@ -3903,7 +3916,7 @@ fn ontology_describe_inner(query: &str, modules: bool) -> JsonValue {
     // the builtin.
     let exact_cat: Vec<JsonValue> = defs
         .iter()
-        .filter(|d| d.category == q)
+        .filter(|d| d.category == q && crate::signature::is_discoverable(&d.name))
         .map(|d| json!({ "name": d.name, "signature": d.signature, "effect": def_effect(d) }))
         .collect();
     if !exact_cat.is_empty() {
@@ -4061,7 +4074,9 @@ fn ontology_describe_inner(query: &str, modules: bool) -> JsonValue {
 
     let in_cat: Vec<JsonValue> = defs
         .iter()
-        .filter(|d| d.category.eq_ignore_ascii_case(q))
+        .filter(|d| {
+            d.category.eq_ignore_ascii_case(q) && crate::signature::is_discoverable(&d.name)
+        })
         .map(|d| json!({ "name": d.name, "signature": d.signature, "effect": def_effect(d) }))
         .collect();
     if !in_cat.is_empty() {
@@ -4182,10 +4197,12 @@ fn get_module_definitions() -> Vec<ModuleDefinition> {
                 let Value::Builtin(bref) = member else {
                     continue;
                 };
-                let builtin_name = bref.name.clone();
+                if !crate::signature::is_discoverable(&bref.name) {
+                    continue;
+                }
                 functions.push(ModuleFunctionDef {
                     method: method.clone(),
-                    builtin: builtin_name.clone(),
+                    builtin: bref.name.clone(),
                     syntax: format!("{}.{}()", name, method),
                 });
             }
@@ -4309,11 +4326,10 @@ fn get_operator_definitions() -> Vec<OperatorDefinition> {
 }
 
 /// Get category information
-fn get_category_info() -> Vec<CategoryInfo> {
-    let builtins = get_all_builtin_definitions();
+fn get_category_info(builtins: &[BuiltinDefinition]) -> Vec<CategoryInfo> {
     let mut categories: HashMap<String, usize> = HashMap::new();
 
-    for b in &builtins {
+    for b in builtins {
         *categories.entry(b.category.clone()).or_insert(0) += 1;
     }
 
