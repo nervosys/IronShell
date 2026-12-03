@@ -650,8 +650,9 @@ fn java_keystore_headers_are_protected_regardless_of_extension() {
         header[..4].copy_from_slice(&magic.to_be_bytes());
         d.write("store.bin", &header);
         let out = d.run(r#"cat("store.bin")"#);
-        assert!(denied(&out));
-        assert!(both(&out).contains("Java keystore"));
+        let message = both(&out);
+        assert!(message.contains("E_POLICY_DENY"), "{message}");
+        assert!(message.contains("Java keystore"), "{message}");
     }
     d.write("notes.jks", b"Keystore migration notes");
     assert!(d.run(r#"cat("notes.jks")"#).status.success());

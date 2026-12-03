@@ -3737,8 +3737,8 @@ fn buffer_holds_key(buf: &[u8], file_start: bool, at_end: bool) -> bool {
         || utf16_ascii_view(buf).is_some_and(|v| views_hold_key(&v, file_start, at_end))
 }
 
-/// Whether the file at `path` holds a private key: a PEM, OpenSSH or PGP private
-/// key block, or a PuTTY key file. The whole file is scanned (to
+/// Whether the file at `path` holds protected key material, including private
+/// key blocks and native age identities. The whole file is scanned (to
 /// [`KEY_SCAN_MAX`]), not its head, so a key behind a long certificate chain is
 /// found. A marker at the start of a line counts; one in the middle of a line
 /// counts when a line break follows it, real or written as a backslash and `n`
@@ -3748,8 +3748,8 @@ fn buffer_holds_key(buf: &[u8], file_start: bool, at_end: bool) -> bool {
 /// that is not a readable regular file.
 ///
 /// Round 77: a binary file is judged by its structure too (see
-/// [`protected_content`]): a DER private key, a PKCS#12 container and a
-/// Windows registry hive count, whatever their names.
+/// [`protected_content`]): a DER private key, a PKCS#12 container, a Java
+/// keystore and a Windows registry hive count, whatever their names.
 pub fn file_holds_private_key(path: &str) -> bool {
     protected_content(path).is_some()
 }
@@ -3891,8 +3891,8 @@ fn binary_protected_kind(head: &[u8], file_len: u64) -> Option<ProtectedContent>
 
 /// What the file at `path` holds that is protected: a private key by its text
 /// (see [`file_holds_private_key`] for the text rules), or a DER private key, a
-/// PKCS#12 container, Java keystore, or registry hive by its structure. `None` for a path
-/// that is not a readable regular file, or one that holds none of these.
+/// PKCS#12 container, Java keystore, or registry hive by its structure.
+/// `None` for a path that is not a readable regular file or holds none of these.
 pub fn protected_content(path: &str) -> Option<ProtectedContent> {
     use std::io::Read;
     let meta = fs::metadata(path).ok()?;
@@ -4546,8 +4546,8 @@ pub fn refuse_decoded_key(builtin: &str, bytes: &[u8]) -> Result<()> {
 /// The refusal of a read of a private key's text, in agent mode: `E_POLICY_DENY`.
 /// Redaction hides a key's BEGIN line, but a key split into lines (`| lines`,
 /// `sed -n 2,3p`, `grep`) shows its body, so the file is not read at all. A
-/// PKCS#12 container and a registry hive are refused the same way (round 77,
-/// judged by structure; they were refused by name before). The refusal names
+/// PKCS#12 container, Java keystore, and registry hive are refused the same way.
+/// Their structure determines the result. The refusal names
 /// the file. `IRONSHELL_SECRETS=allow` or the permissive policy lifts it, as
 /// for the clipboard.
 pub fn refuse_private_key_read(builtin: &str, path: &str) -> Result<()> {
