@@ -1736,6 +1736,7 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Any",
         doc: "Combine an Array of results: concat returns it unchanged, sum adds finite numbers (any other element is refused, not skipped), count gives its length, first and last give an element and refuse an empty Array. Piped, the strategy is the only argument: [1, 2] | aggregate_results(\"sum\"). Unpiped: aggregate_results(results, strategy?). An unknown strategy is E_BAD_ARG.",
         examples: &[
+            (r#"aggregate_results([1, 2, 3])"#, r#"[1, 2, 3]"#),
             (r#"aggregate_results([1, 2, 3], "count")"#, "3"),
             (r#"[1, 2, 3] | aggregate_results("first")"#, "1"),
             (r#"(try { aggregate_results([1, "x"], "sum") } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -1801,6 +1802,7 @@ pub static SIGNATURES: &[Signature] = &[
         subject: Some(Ty::Str), params: &[opt("options", Ty::Record, "{header: false}: the file has no header row, so the columns are c1, c2, ...")], returns: "Array",
         doc: "The header row of a CSV file or of CSV text, as an Array of Strings in file order, with quoting read as from_csv reads it. A String that names an existing file is read as that file; a single line that ends in .csv, .tsv or .txt and names no file is E_NOT_FOUND; any other String is CSV text. The path or text is piped in or passed as the argument: csv_columns(path_or_text). With {header: false} the first row is data and the names are c1, c2, ... for as many fields as it has, as from_csv(text, {header: false}) names them.",
         examples: &[
+            (r#""1,Ada\n" | csv_columns({header: false}) | last"#, r#""c2""#),
             (r#"csv_columns("id,customer\n1,Ada\n") | len"#, "2"),
             (r#"(try { csv_columns("nofile.csv") } catch e { e.error.code })"#, "E_NOT_FOUND"),
             (r#""id,customer\n1,Ada\n" | csv_columns | last"#, r#""customer""#),
@@ -1864,6 +1866,7 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Any",
         doc: "Write one line to stderr, [TRACE label] Type: value, and return the value unchanged so it can sit in a pipeline. A value over 4096 characters is cut with an explicit marker. A label must be a string of at most 256 bytes. Piped, the only argument is the label.",
         examples: &[
+            (r#"trace(42)"#, r#"42"#),
             (r#"trace("step", 2 + 3)"#, "5"),
             (r#"(try { trace("a", 1, 2) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -2102,10 +2105,10 @@ pub static SIGNATURES: &[Signature] = &[
         ],
         returns: "Bool",
         doc: "Import the JSON array of objects held in a file (give its path, not JSON text) into a SQLite table named by the table argument (default \"imported\"; unlike sql(), which names a file's table after the file stem). The columns are the union of the rows' keys in first-seen order, and a row without a key stores NULL. Each column is typed as sql() reads the same file: INTEGER for integers and Booleans (1 and 0), REAL when a number has a fraction, TEXT otherwise, so ORDER BY id sorts numbers as numbers. An empty array imports nothing and returns false. Refused before anything is written: invalid JSON, and anything but an array of objects. A nested array or object is stored as JSON text. Any non-empty key is accepted and quoted for you; a control character in a name is refused. Rows go in one at a time, so a failure partway keeps the earlier rows.",
-        examples: &[(
-            r#"db_json_to_sqlite("issues.db", "issues.json", "issues")"#,
-            "true",
-        )],
+        examples: &[
+            (r#"let d = fs_tempdir("ae_json_db"); let database_path = d + "/rows.db"; let source_path = d + "/rows.json"; file_write(source_path, "[{\"id\":7}]"); let result = db_json_to_sqlite(database_path, source_path); rm(database_path); rm(source_path); rmdir(d); result"#, r#"true"#),
+            (r#"db_json_to_sqlite("issues.db", "issues.json", "issues")"#, "true"),
+        ],
     },
     Signature {
         name: "where",
@@ -2160,6 +2163,7 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Any",
         doc: "PowerShell's Select-Object: keep the named properties of each piped record. A piped item that is not a record is refused.",
         examples: &[
+            (r#"[{a: 1, b: 2}] | select | map(fn(r) => r.b)"#, r#"[2]"#),
             (r#"[{a: 1, b: 2}] | select("a") | map(fn(r) => r.a)"#, "[1]"),
             (r#"(try { [1, 2] | select("a") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -3164,6 +3168,8 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Record",
         doc: "Save a value as pretty-printed JSON to a file and return {path, bytes, overwrote, success}. In agent mode or when a workspace is set (`--workspace` or IRONSHELL_WORKSPACE) the path is jailed to the workspace like every local write, so an absolute path outside it is refused. An existing file is replaced, and overwrote says so. Takes the value as an argument or piped, not both.",
         examples: &[
+            (r#"let d = fs_tempdir("ae_json"); let f = d + "/rows.json"; save_json(f, {n: 7}); let n = open(f).n; rm(f); rmdir(d); n"#, r#"7"#),
+            (r#"let d = fs_tempdir("ae_json"); let f = d + "/rows.json"; {n: 8} | save_json(f); let n = open(f).n; rm(f); rmdir(d); n"#, r#"8"#),
             (r#"(try { save_json() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { save_json("out.json", 1, 2) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -4368,6 +4374,7 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "String|Array",
         doc: "The project version from the manifest in the working directory, read in this order: Cargo.toml (package.version), package.json (version), pyproject.toml ([project].version, then [tool.poetry].version), Chart.yaml (version). With {all: true} it is an Array of {file, key, version} rows, one per version found, so a monorepo release can compare them; Chart.yaml's appVersion is its own row. No manifest is E_NOT_FOUND; a manifest with no version (pyproject.toml whose version is dynamic) is E_BAD_STATE. To change one value in place, keeping comments, use config_edit(path, key, value). Takes no pipeline input.",
         examples: &[
+            (r#"typeof(project_version({all: true}))"#, r#""Array""#),
             ("typeof(project_version())", "String"),
             (r#"(try { project_version({each: true}) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -8504,6 +8511,7 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Array",
         doc: "The next n run times of a cron expression after a time, as ISO 8601 UTC Strings ending in Z. Standard 5-field cron (minute hour day-of-month month day-of-week) with *, lists (1,15), ranges (9-17), steps (*/15, 10-50/10, 5/20) and names (JAN-DEC, SUN-SAT; 7 is Sunday), and the shorthands @yearly, @annually, @monthly, @weekly, @daily, @midnight and @hourly. @reboot has no next time and is E_BAD_ARG. When both day-of-month and day-of-week are restricted a day matches if either does (Vixie cron's rule); when one starts with * both must match. A time equal to from is not returned. An expression whose day never occurs in its months (0 0 31 2 *) is E_BAD_VALUE after a search of nine years. The expression is read only: cron_add and cron_list manage the real schedule.",
         examples: &[
+            (r#""@hourly" | cron_next | len"#, r#"1"#),
             (r#"cron_next("*/15 * * * *", 2, "2026-11-21T10:07:00Z") | last"#, r#""2026-11-21T10:30:00Z""#),
             (r#"cron_next("0 0 29 2 *", 1, "2026-11-21T00:00:00Z") | first"#, r#""2028-02-29T00:00:00Z""#),
             (r#""@daily" | cron_next(1, "2026-11-21T10:00:00Z") | first"#, r#""2026-11-22T00:00:00Z""#),

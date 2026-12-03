@@ -1,0 +1,277 @@
+# Optional parameters whose worked examples lack the listed call forms.
+# Remove entries as the examples demonstrate those forms.
+a2ui_agent_thinking.step: omitted
+a2ui_agent_thinking.thought: omitted
+a2ui_render_code.code: omitted
+a2ui_render_table.rows: omitted
+acl_set.options: supplied omitted
+act_run.event: supplied omitted
+age_decrypt.identity_file: supplied omitted
+age_decrypt.output_file: supplied omitted
+agent.rest: omitted
+ai.config: supplied omitted
+ai_local_generate.params: supplied omitted
+ansible_playbook.extra_vars: supplied omitted
+ansible_playbook.inventory: supplied omitted
+asdf_install.version: supplied omitted
+asdf_list.plugin: supplied omitted
+audit_log.severity: supplied
+audit_tail.count: supplied
+black_format.path: supplied omitted
+buildah_build.context: supplied omitted
+bun_install.packages: supplied omitted
+bun_run.options: supplied omitted
+cargo_build_cmd.profile: supplied omitted
+cargo_run.args: supplied omitted
+cargo_test_cmd.args: supplied omitted
+clipboard_set.text: supplied omitted
+cloud_deploy.options: supplied omitted
+cloud_instance_create.options: supplied omitted
+cluster_add_node.address: supplied omitted
+cluster_add_node.capabilities: supplied omitted
+cluster_add_node.id: supplied omitted
+cluster_create.name: supplied omitted
+cmake_build.build_dir: supplied omitted
+cmake_build.options: supplied omitted
+cmake_configure.build_dir: supplied omitted
+cmake_configure.options: supplied omitted
+cmake_configure.source_dir: supplied omitted
+config_edit.options: supplied omitted
+db_kv_store.store: omitted
+db_sqlite_delete.where: omitted
+dd_copy.options: supplied omitted
+direnv_allow.path: supplied omitted
+docker_build.path: supplied omitted
+docker_compose_down.file: supplied omitted
+docker_compose_ps.file: supplied omitted
+docker_compose_up.detach: supplied omitted
+docker_compose_up.file: supplied omitted
+docker_logs.tail: supplied omitted
+docker_rm.force: supplied omitted
+docker_run.command: supplied omitted
+docker_run.flags: supplied omitted
+entr_watch.options: supplied omitted
+eslint_check.path: supplied omitted
+exit.code: supplied omitted
+eza_list.path: supplied omitted
+fd_find.options: supplied omitted
+fd_find.path: supplied omitted
+fs_mount.options: supplied omitted
+fs_unmount.options: supplied omitted
+fzf_select.query: omitted
+gdb_run.commands: supplied omitted
+gh_issue.flags: supplied omitted
+gh_issue.subcommand: supplied omitted
+gh_pr.flags: supplied omitted
+gh_pr.subcommand: supplied omitted
+gh_repo_cmd.flags: supplied omitted
+gh_repo_cmd.subcommand: supplied omitted
+git_clean.dry_run: supplied omitted
+git_diff.path: supplied omitted
+git_diff_staged.path: supplied omitted
+git_log.count_or_options: supplied omitted
+git_log.options: supplied omitted
+git_reset.mode: supplied omitted
+git_rev_parse.rev: supplied omitted
+git_show.commit: supplied omitted
+git_status.path: supplied omitted
+git_tag.options: supplied omitted
+git_tags.options: supplied
+glab_issue.flags: supplied omitted
+glab_issue.subcommand: supplied omitted
+glab_mr.flags: supplied omitted
+glab_mr.subcommand: supplied omitted
+go_build.packages: supplied omitted
+go_run.target: supplied omitted
+go_test.target: supplied omitted
+group_add.options: supplied omitted
+gui_dialog_file_open.title: supplied omitted
+gui_dialog_file_save.title: supplied omitted
+gui_dialog_folder.title: supplied omitted
+gui_dialog_input.prompt: supplied omitted
+gui_dialog_input.title: supplied omitted
+gui_dialog_message.title: supplied omitted
+gui_find_image.options: supplied omitted
+gui_mouse_click.button: supplied omitted
+gui_mouse_double_click.button: supplied omitted
+gui_mouse_scroll.amount: supplied omitted
+gui_notify.message: supplied omitted
+gui_notify.title: supplied omitted
+gui_screenshot.path: supplied omitted
+gui_screenshot_window.path: supplied omitted
+gui_wait.milliseconds: supplied omitted
+hadolint_check.path: supplied omitted
+helm_install.namespace: supplied omitted
+helm_install.values: supplied omitted
+helm_list.namespace: supplied omitted
+helm_status.namespace: supplied omitted
+helm_uninstall.namespace: supplied omitted
+helm_upgrade.namespace: supplied omitted
+helm_upgrade.values: supplied omitted
+input_confirm.prompt: supplied omitted
+input_date.prompt: supplied omitted
+input_editor.initial: supplied omitted
+input_number.prompt: supplied omitted
+input_read_char.timeout_ms: supplied omitted
+input_read_line.prompt: supplied omitted
+input_read_password.prompt: supplied omitted
+input_table.prompt: supplied omitted
+iperf3_client.port: supplied omitted
+iperf3_server.options: supplied omitted
+journalctl.count: supplied omitted
+journalctl.unit: supplied omitted
+jq_filter.json: supplied omitted
+just_run.args: supplied omitted
+k8s_apply.namespace: supplied omitted
+k8s_configmaps.namespace: supplied omitted
+k8s_context.context: supplied omitted
+k8s_delete.namespace: supplied omitted
+k8s_deployments.namespace: supplied omitted
+k8s_describe.namespace: supplied omitted
+k8s_events.namespace: supplied omitted
+k8s_exec.namespace: supplied omitted
+k8s_get.namespace: supplied omitted
+k8s_ingresses.namespace: supplied omitted
+k8s_logs.namespace: supplied omitted
+k8s_logs.tail: supplied omitted
+k8s_pods.namespace: supplied omitted
+k8s_rollout_restart.namespace: supplied omitted
+k8s_rollout_status.namespace: supplied omitted
+k8s_scale.namespace: supplied omitted
+k8s_secrets.namespace: supplied omitted
+k8s_services.namespace: supplied omitted
+k8s_top_pods.namespace: supplied omitted
+kg_add.properties: supplied omitted
+kg_relate.properties: supplied
+lazygit_open.path: supplied omitted
+logrotate_run.force: supplied omitted
+make_run.options: supplied omitted
+make_run.target: supplied omitted
+make_targets.makefile: supplied omitted
+marketplace_install.version: supplied omitted
+marketplace_search.query: supplied omitted
+mcp_call.args: supplied
+mcp_detect.endpoint: omitted
+monitor_alert_create.condition: supplied omitted
+monitor_alert_create.severity: supplied omitted
+monitor_alert_create.threshold: supplied omitted
+monitor_perf_record.output: supplied omitted
+monitor_perf_stat.events: supplied omitted
+monitor_tcpdump.count: supplied omitted
+monitor_tcpdump.interface: supplied omitted
+monitor_tcpdump.seconds: supplied omitted
+mtr_trace.cycles: supplied omitted
+mypy_check.path: supplied omitted
+nc_listen.options: supplied omitted
+net_connect.timeout_ms: supplied omitted
+net_listen.timeout_ms: supplied omitted
+net_ping.count: supplied omitted
+net_scan.timeout_ms: supplied
+net_traceroute.max_hops: supplied omitted
+ninja_build.options: supplied omitted
+nmap_scan.options: supplied omitted
+nodemon_run.options: supplied omitted
+npm_install.packages: supplied omitted
+npm_run.options: supplied omitted
+openssl_genrsa.bits: supplied omitted
+pkg_add_source.options: supplied omitted
+pkg_install.options: supplied omitted
+pkg_remove.options: supplied omitted
+pkg_upgrade.options: supplied omitted
+platform_db_store.key: supplied omitted
+platform_db_store.snapshot: supplied omitted
+pnpm_install.packages: supplied omitted
+pnpm_run.options: supplied omitted
+podman_build.path: supplied omitted
+podman_logs.tail: supplied omitted
+podman_ps.all: supplied omitted
+podman_rm.force: supplied omitted
+podman_run.command: supplied omitted
+podman_run.flags: supplied omitted
+poetry_run.args: supplied omitted
+pre_commit_run.hook: supplied omitted
+prettier_format.mode: supplied omitted
+proc_kill.options: supplied omitted
+proc_kill.signal: supplied omitted
+proc_spawn.args: supplied omitted
+proc_spawn.options: supplied omitted
+proc_wait.timeout: omitted
+pytest_run.args: supplied omitted
+rag_index.metadata: supplied omitted
+rag_index.source: supplied omitted
+rbac_login.password: omitted
+rbac_principal.user: supplied
+rbac_register.password: supplied omitted
+repl_serve.options: omitted
+rg_search.options: supplied omitted
+rg_search.path: supplied omitted
+rga_search.path: supplied omitted
+rlm_agent.config: supplied
+rlm_agent.model_uri: supplied
+rlm_agent.tools: omitted
+rlm_spawn.tools: omitted
+rm.force: supplied omitted
+rmdir.recursive: supplied omitted
+role_create.description: supplied
+role_create.permissions: omitted
+rsync_sync.options: supplied omitted
+ruff_check.path: supplied omitted
+ruff_format.path: supplied omitted
+scp_download.port: supplied omitted
+scp_upload.port: supplied omitted
+search_by_size.size: supplied omitted
+session_checkpoint.name: supplied omitted
+session_diff_since.commit: supplied omitted
+session_export.file: supplied omitted
+session_redo.options: supplied
+session_restore.index: supplied omitted
+session_rollback.commit: supplied omitted
+session_undo.options: supplied
+ssh_copy_id.key_file: supplied omitted
+ssh_exec.port: supplied omitted
+ssh_keygen.file: supplied omitted
+ssh_keygen.type: supplied omitted
+sudo_exec.options: supplied omitted
+svc_create.options: supplied omitted
+swarm.rest: omitted
+tar_create.options: supplied omitted
+terraform_apply.var_file: supplied omitted
+terraform_destroy.dir: supplied omitted
+terraform_init.dir: supplied omitted
+terraform_output.dir: supplied omitted
+terraform_plan.var_file: supplied omitted
+terraform_state.dir: supplied omitted
+terraform_validate.dir: supplied omitted
+terraform_workspace.name: supplied omitted
+tokei_count.path: supplied omitted
+tool_exec.allow_dangerous: supplied
+tool_exec.args: supplied
+tools.filter: supplied omitted
+top_snapshot.count: supplied omitted
+trivy_scan.path: supplied omitted
+undo.steps_or_options: omitted
+user_add.options: supplied omitted
+user_del.options: supplied omitted
+uv_pip.packages: supplied omitted
+uv_pip.subcommand: supplied omitted
+uv_run.args: supplied omitted
+uv_venv.path: supplied omitted
+watchexec_run.options: supplied omitted
+web_download.path: supplied omitted
+web_form_submit.fields: supplied omitted
+web_graphql.variables: supplied omitted
+web_json_post.body: supplied omitted
+web_post.data: supplied omitted
+web_rest_api.body: supplied omitted
+web_rest_api.headers: supplied omitted
+web_scrape.selector: supplied omitted
+web_upload_file.field: supplied omitted
+web_websocket.opts: supplied omitted
+web_websocket.send: supplied omitted
+wget_download.output: supplied omitted
+xargs_exec.items: supplied omitted
+yarn_install.packages: supplied omitted
+yarn_run.options: supplied omitted
+zip_add.options: supplied omitted
+zip_create.options: supplied
+zoxide_add.path: supplied omitted

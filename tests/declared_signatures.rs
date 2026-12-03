@@ -1080,55 +1080,6 @@ fn a_variadic_parameter_accepts_any_number_of_arguments() {
 }
 
 #[test]
-fn an_optional_parameter_is_demonstrated_both_ways() {
-    // An optional parameter means two call shapes, and the example-running
-    // tests can only check the shapes the examples show. `head` declared an
-    // optional `n` and demonstrated only the bare form, so `head(2)` was
-    // declared but never executed by anything.
-    //
-    // That is precisely how the too-narrow declarations survived: `first` and
-    // `last` had one example each, neither using a count, so nothing noticed
-    // that the counted form had been declared away.
-    //
-    // World-touching builtins are exempt by name -- their examples cannot run
-    // here -- and the exemption list is asserted small so it cannot grow into a
-    // way of avoiding this rule.
-    // db_kv_store: its bare form creates .ironshell_kv.db in the working
-    // directory, which here is the repository.
-    const CANNOT_DEMONSTRATE: &[&str] = &["db_json_to_sqlite", "db_kv_store"];
-    assert!(
-        CANNOT_DEMONSTRATE.len() <= 2,
-        "the exemption list is becoming a loophole"
-    );
-
-    let mut checked = 0;
-    for sig in SIGNATURES {
-        if CANNOT_DEMONSTRATE.contains(&sig.name) {
-            continue;
-        }
-        let optional = sig
-            .params
-            .iter()
-            .filter(|p| !p.required && !p.variadic)
-            .count();
-        if optional == 0 {
-            continue;
-        }
-        assert!(
-            sig.examples.len() >= 2,
-            "{} has {optional} optional parameter(s) but only {} example(s): the              form that omits them and the form that supplies them cannot both be              demonstrated, so one of them is declared and never run",
-            sig.name,
-            sig.examples.len()
-        );
-        checked += 1;
-    }
-    assert!(
-        checked >= 8,
-        "only {checked} declarations with optional parameters were checked;          either the rule stopped finding them or the exemptions have eaten it"
-    );
-}
-
-#[test]
 fn uniq_takes_its_array_directly_and_unique_refuses_a_string_with_a_hint() {
     // `uniq([1, 1, 2])` used to fail with E_UNKNOWN. It is the same call as the
     // piped form now, so the direct form answers.
