@@ -1,13 +1,121 @@
 # IronShell Roadmap
 
-> Current release status, 2026-11-20: crate **`iron-shell` 14.0.5** and
-> **`iron-shell-lsp` 14.0.5** are on crates.io. The binary is `ish`, and `ae`
-> is installed as an alias. The 14.0.x releases are tagged `v14.0.0` to
-> `v14.0.5`; the GitHub release `v14.0.5` is marked Latest. The
-> [completion plan](docs/COMPLETION_PLAN.md) and the
-> [productization plan](docs/PRODUCTIZATION_PLAN.md) are historical. Their open
-> items are carried over in the section "Carried over from the completion and
-> productization plans" below.
+IronShell 14.0.6 shipped on 2026-12-03. The binary is `ish`, and `ae` is
+installed as an alias. The GitHub release includes six platform archives, a
+WebAssembly archive, a Debian package and an RPM package. [GitHub release](https://github.com/nervosys/IronShell/releases/tag/v14.0.6)
+
+The [completion plan](docs/COMPLETION_PLAN.md) and
+[productization plan](docs/PRODUCTIZATION_PLAN.md) record earlier milestones.
+Use [the outstanding work below](#carried-over-from-the-completion-and-productization-plans)
+for current status.
+
+## Metrics
+
+### Validation
+
+- All 14 applicable jobs passed on the v14.0.6 release commit, including the
+  Windows, macOS and Linux test suites. The MSRV job checked the native
+  workspace on Rust 1.89. The Candle, ONNX and WebAssembly jobs also passed.
+  [Release candidate CI](https://github.com/nervosys/IronShell/actions/runs/47144601850)
+- `security_user_simulation::friendly_user_allowed_commands` passed on Windows
+  on 2026-12-03. [Test source](tests/security_user_simulation.rs)
+- As of 2026-12-03, 7,316 standalone `#[test]` attributes appeared under
+  `src/` and `tests/`. The same trees contained 114 `#[ignore]` attributes.
+  There were 649 Rust files directly under `tests/`. The attribute totals
+  describe source declarations. Other test macros and pass counts are outside
+  those totals.
+
+  ```sh
+  rg --count-matches --glob '*.rs' '^\s*#\[test\]\s*$' src tests
+  rg --count-matches --glob '*.rs' '^\s*#\[ignore\b' src tests
+  rg --files --maxdepth 1 --glob '*.rs' tests
+  ```
+
+### Builtin catalogue
+
+The 14.0.6 inventory lists 1,248 builtins in the ontology and accepts 1,521
+callable names including aliases. The inventory found 1,253 distinct
+implementations. [Catalogue test](tests/documented_builtin_count.rs)
+
+```sh
+cargo test --test documented_builtin_count -- --nocapture
+```
+
+### Distribution
+
+Listings checked on 2026-12-03.
+
+- **crates.io** — Both Rust crates are at 14.0.6. [iron-shell](https://crates.io/crates/iron-shell/14.0.6) · [iron-shell-lsp](https://crates.io/crates/iron-shell-lsp/14.0.6)
+- **PyPI** — The Python SDK is at 1.5.2. [ironshell](https://pypi.org/project/ironshell/1.5.2/)
+- **VS Code** — The Marketplace lists `admercs.ironshell` 1.6.1. Open VSX
+  lists 1.6.1 under the earlier `admercs.aethershell` identifier. [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=admercs.ironshell) · [Open VSX](https://open-vsx.org/extension/admercs/aethershell)
+- **Homebrew** — Tap `nervosys/ironshell` using the IronShell repository URL,
+  then install `nervosys/ironshell/ironshell`. The formula uses the verified
+  v14.0.6 source archive and SHA-256. [Formula](Formula/ironshell.rb)
+- **npm** — The WebAssembly build ships as a GitHub release asset. Both
+  candidate npm names returned HTTP 404. [@nervosys/aethershell](https://registry.npmjs.org/@nervosys%2Faethershell) · [ironshell_wasm](https://registry.npmjs.org/ironshell_wasm)
+
+---
+
+## Carried over from the completion and productization plans
+
+Reviewed on 2026-12-03 against the release, current source and test results.
+The [completion plan](docs/COMPLETION_PLAN.md) and
+[productization plan](docs/PRODUCTIZATION_PLAN.md) retain the original evidence
+and proposed milestones.
+
+### Builtin contracts and implementations
+- [ ] Recount and classify explicit unsupported branches as missing implementation, platform limits or policy constraints. See the [original implementation audit](docs/COMPLETION_PLAN.md#source-function-implementation-audit-candidates).
+- [ ] Web, clipboard, UI and input operations: verify on a desktop host. The plan found `gui_*` and `clipboard_*` desktop paths unverified.
+- [ ] Package managers: `dnf`/`yum` and `brew` adapters are tested through their parsers only, not end to end on a host that uses them.
+- [ ] Verify each operation's positive result against real effects in owned fixtures or disposable environments, not only malformed-call refusals.
+- [ ] Decide which unsupported builtins to implement or retire. Source review
+  confirmed explicit unsupported outcomes for `job_submit`, `sso_auth`,
+  `finetune_start`, `cloud_deploy`, `cloud_instance_create`,
+  `cloud_instance_status`, `cloud_instance_connect`, `workspace_sync` and
+  `repl_broadcast`.
+- [ ] Declaration quality: read each body before declaring it; reject surplus, mistyped and conflicting input before any effect; give every declaration examples that exercise optional parameters both ways; check return shape and refusal code on every applicable platform.
+- [ ] Effectful contracts: finish containment, audit identity, effect classification, budget and transaction checks, and refuse transaction use where rollback cannot restore the operation.
+- [ ] Finish mapping declarations to implementations and aliases. The catalogue test verifies that every advertised name is callable. Remove interim assertions after every callable name and alias has a declaration.
+- [x] Classify unsupported, absent-tool, failed-tool, bad-input and policy outcomes. The source ratchet pins the uncoded error count at zero. [Regression test](tests/uncoded_error_ratchet.rs)
+- [ ] Atomic publication, temporary-file cleanup and rollback for all supported filesystem changes: keep extending the tranche tests.
+
+### Security and reliability follow-ups
+- [ ] Recheck agent policy enforcement, effect provenance, aliases, audit protection and network restrictions as the catalogue grows.
+- [ ] Close the remaining findings of the 2026-10-30 rename audit (security, then discoverability, usability and performance).
+- [ ] Expand coverage for disposable-host tests and optional external tools. Review the test-run memory limits, workflow coverage on unsubmitted branches and test coverage of packaged binaries.
+
+### Build, platforms and release checks
+- [x] Validate the Rust 1.89 MSRV and supported Candle, ONNX and WebAssembly builds. The versioned CI jobs passed for 14.0.6. [Candidate CI](https://github.com/nervosys/IronShell/actions/runs/47144601850)
+- [ ] Hardware checks (`hw_battery`, `hw_gpu`, `hw_sensors`, `sys_cpu_freq`) on hardware with a battery, GPU and sensors; `hw_sensors` was null on the maintainer's host. GUI, clipboard and service contracts on a desktop host.
+- [x] Rerun the release version and preflight tests on v14.0.6. Three checks passed on Python 3.12 and eight checks passed on each of Windows PowerShell 5.1 and PowerShell 7.6.
+- [ ] Review installation, upgrade and troubleshooting instructions. The current package identities are under [Distribution](#distribution). Recheck Python extras and clean installation for each supported channel.
+- [ ] Test clean installs, upgrades and uninstall on each supported platform and channel. Exercise typed pipelines, the Agent API, SDK and LSP on those installs. The 14.0.6 Windows ZIP was downloaded, its SHA-256 matched and its binary reported `ish 14.0.6`.
+- [ ] Final pass: every number in the docs matches the command that produced it.
+
+### Distribution and ecosystem
+- [ ] Gather current adoption evidence and review GitHub Linguist's submission requirements for `.ish` files.
+- [ ] Chrome Web Store submission of `integrations/browser-extension` (0.2.0). No evidence of a listing.
+- [ ] Decide the supported npm package name and whether to publish it. The WebAssembly archive is available from [GitHub Releases](https://github.com/nervosys/IronShell/releases/tag/v14.0.6).
+- [ ] Landing page on the `ironshell.io` domain. `website/` is deployed by `.github/workflows/website.yml`; the domain was not checked.
+- [ ] Documentation: a review of the book and API reference for completeness; an introduction video; a launch post.
+- [ ] Community proposals include a Discord server, a dedicated code of conduct, a community call, a developer preview, feedback collection and a Product Hunt launch. The contribution guide adopts the Rust Code of Conduct. [Contribution guide](CONTRIBUTING.md)
+
+### Product features without evidence of completion
+- [ ] Interactive debugger (only the `debug` builtin and related tools exist; no interactive debugger was found).
+- [ ] Shell history search (fzf-like).
+- [ ] Custom plugin system beyond TOML metadata registration; script builtins are refused.
+- [ ] Distributed agent execution and workflow persistence (`job_submit` refuses; no workflow persistence builtins were found).
+- [ ] Business items: Pro tier, payment integration, license server, enterprise tier launch.
+- [ ] SSO (see `sso_auth` above), visual workflow builder, collaborative sessions (`workspace_sync` refuses), mobile companion app.
+
+### Benchmark follow-up
+
+- [ ] Run E7 with an authorized hosted-model credential. The existing E7
+  results cover subagent and local-model runs. The credentialed run was waived
+  for 14.0.0. [Benchmark evidence](benches/agentic/results/)
+
+---
 
 ## 14.0.0 preparation notes (2026-10, historical)
 
@@ -50,10 +158,9 @@ alone do not close this implementation scope.
 
 ## Historical roadmap — reference only
 
-The February snapshot below is preserved as history. Its “Complete” labels,
-versions, counts and distribution claims are historical assertions, not current
-release validation or independently verified registry status. Use the completion
-plan for outstanding 14.0.0 work and the release checklist before publication.
+The sections below preserve earlier feature and distribution checkpoints. See
+[Metrics](#metrics) and the [outstanding work](#carried-over-from-the-completion-and-productization-plans)
+for the current release and backlog.
 
 
 > **Last Updated:** February 20, 2026
@@ -269,11 +376,10 @@ This document tracks the development progress of IronShell, the world's first ag
 
 ---
 
-## In Progress
+## Q1 2026 follow-up (historical)
 
-### Q1 2026 items, status on 2026-11-20
-- [ ] **GitHub Linguist submission** — Grammar, samples, and submission guide ready; blocked on ecosystem threshold (~200 repos with `.ish` files). Not rechecked; carried over below.
-- [x] **VS Code extension marketplace update** — superseded. The extension in `editors/vscode` is at 1.6.1 (publisher `admercs`, name `ironshell`), and the completion plan recorded `admercs.aethershell` 1.6.1 on the Marketplace and Open VSX on 2026-10-27. The listing under the new name was not checked.
+- GitHub Linguist submission remains in the [ecosystem backlog](#distribution-and-ecosystem).
+- The renamed VS Code extension is published. See the [verified listings](#distribution).
 
 ---
 
@@ -356,10 +462,6 @@ This document tracks the development progress of IronShell, the world's first ag
 - [x] Builtins: consistent call syntax (pipeline vs function)
 - [x] All 88 compiler warnings fixed
 
-### Open
-- [ ] VS Code marketplace PAT expired (publisher `admercs`). Not rechecked; the completion plan found `VSCE_PAT` set on 2026-10-28.
-- [ ] Pre-existing test failure: `security_user_simulation::friendly_user_allowed_commands` (validate_command assertion). Not rerun for this edit; the test still exists in `tests/security_user_simulation.rs`.
-
 ### Recently Resolved (v1.2.0)
 - [x] Flaky `cfg_feature_enabled` test — fixed with Mutex-based env var serialization
 - [x] 9 LOW-severity builtins converted to structured output
@@ -367,96 +469,6 @@ This document tracks the development progress of IronShell, the world's first ag
 - [x] `bridge.rs` and `impls/` aligned with `LLMProvider` API (all 180 errors resolved)
 - [x] Provider routing rules wired to live completions via `complete_via_registry()`
 - [x] `platform` module triple-registration fixed
-
----
-
-## Metrics
-
-### Test Coverage
-- **Test functions (2026-11-20):** 6,701 `#[test]` attributes, counted with
-  `grep -rn "#\[test\]" tests src --include=*.rs | wc -l`: 5,683 under `tests/` and
-  1,018 under `src/`. This counts declarations only. It misses other test attributes
-  (for example `#[tokio::test]`), counts any `#[test]` in a comment, and says nothing
-  about how many pass. `#[ignore` appears 141 times in the same two folders.
-- **Test files:** 601 `.rs` files directly under `tests/` (2026-11-20)
-- **Pass counts:** none claimed here. The last pass counts in this file were from
-  2026-10-23 and are removed. Run `cargo test --workspace` for a current result.
-
-### Codebase
-- **Language:** Rust
-- **Source and test line counts:** not recounted for 2026-11-20; the earlier figures were removed
-- **Builtins:** 1,200+ in the ontology, 1,400+ callable names counting aliases (as AGENTS.md states; `tests/documented_builtin_count.rs` pins the counts)
-- **Modules:** 108
-- **Themes:** 38
-
-### Distribution
-Checked against the registries on 2026-11-20 unless noted.
-
-- **crates.io:** [iron-shell 14.0.5](https://crates.io/crates/iron-shell) and [iron-shell-lsp 14.0.5](https://crates.io/crates/iron-shell-lsp). The binary is `ish`; `ae` is an alias.
-- **PyPI:** `ironshell` 1.5.2 (the Python SDK; `integrations/python/pyproject.toml` also says 1.5.2)
-- **VS Code:** extension `admercs.ironshell`, source version 1.6.1 in `editors/vscode`. The Marketplace listing was not checked.
-- **GitHub:** [nervosys/IronShell](https://github.com/nervosys/IronShell), release v14.0.5 (Latest)
-- **Homebrew:** `brew tap nervosys/ironshell https://github.com/nervosys/IronShell`, then `brew install nervosys/ironshell/ironshell`. `Formula/ironshell.rb` names the v14.0.5 tarball, and its sha256 matches the tarball GitHub serves for that tag.
-- **npm:** nothing has ever been published. `@nervosys/aethershell` returns 404, and no `iron-shell` npm package is claimed.
-
----
-
-## Carried over from the completion and productization plans
-
-Written 2026-11-20. These are the boxes that stayed open in
-[docs/COMPLETION_PLAN.md](docs/COMPLETION_PLAN.md) and
-[docs/PRODUCTIZATION_PLAN.md](docs/PRODUCTIZATION_PLAN.md) after each was checked
-against CHANGELOG.md, the source and the registries. Items are merged where both
-plans listed them. Each is open because no evidence of completion was found, not
-because it was shown to be undone.
-
-### Builtin contracts and implementations
-- [ ] Classify the roughly 123 `bi_*` functions with explicit unsupported branches into always-missing, platform-conditional and policy constraints (completion plan, section 1).
-- [ ] Web, clipboard, UI and input operations: verify on a desktop host. The plan found `gui_*` and `clipboard_*` desktop paths unverified.
-- [ ] Package managers: `dnf`/`yum` and `brew` adapters are tested through their parsers only, not end to end on a host that uses them.
-- [ ] Verify each operation's positive result against real effects in owned fixtures or disposable environments, not only malformed-call refusals.
-- [ ] Finish the remaining unsupported branches, by module. Source shows `job_submit` refuses with E_UNIMPLEMENTED (no job executor). `sso_auth` cannot verify a callback and mints no session. ROADMAP's own entries list `finetune_start`, the `cloud_*` builtins, `workspace_sync` and `repl_broadcast` as refusing the same way; those were not rechecked.
-- [ ] Declaration quality: read each body before declaring it; reject surplus, mistyped and conflicting input before any effect; give every declaration examples that exercise optional parameters both ways; check return shape and refusal code on every applicable platform.
-- [ ] Effectful contracts: finish containment, audit identity, effect classification, budget and transaction checks, and refuse transaction use where rollback cannot restore the operation.
-- [ ] Reach full coverage of implementations and callable names, then remove the interim undeclared-builtin assertions.
-- [ ] Keep coded refusals distinct (unsupported, absent tool, failed tool, bad input, policy). `tests/uncoded_error_ratchet.rs` pins a ceiling of remaining uncoded errors.
-- [ ] Atomic publication, temporary-file cleanup and rollback for all supported filesystem changes: keep extending the tranche tests.
-
-### Security and reliability follow-ups
-- [ ] Recheck agent policy enforcement, effect provenance, aliases, audit protection and network restrictions once the catalogue is final. Reads of the audit key file are still allowed anywhere in agent mode.
-- [ ] Close the remaining findings of the 2026-10-30 rename audit (security, then discoverability, usability and performance).
-- [ ] CI gaps left for decision: the `#[ignore]` disposable-only tests never run in CI; tests that skip when `tmux`, `openssl`, `git`, `kubectl` or `sqlite3` is absent report green; no memory cap on the test run; the MSRV job only checks; `release.yml` builds tag binaries with no test run; branches without a PR are not tested.
-
-### Build, platforms and release checks
-- [ ] MSRV: the manifest now says `rust-version = "1.89"`; the plan validated 1.88. Recheck the MSRV and the `native,candle` and `native,onnx` feature sets against the current tree.
-- [ ] Hardware checks (`hw_battery`, `hw_gpu`, `hw_sensors`, `sys_cpu_freq`) on hardware with a battery, GPU and sensors; `hw_sensors` was null on the maintainer's host. GUI, clipboard and service contracts on a desktop host.
-- [ ] Rerun `scripts/test_release_version.py` and `scripts/test-release-preflight.ps1` on a release commit under PowerShell 5.1 and 7.
-- [ ] Update install, upgrade and troubleshooting instructions and verify each channel's package name and version. Not checked: the VS Code Marketplace listing under the new name, the PyPI extras.
-- [ ] Download the release assets and test a clean install on Windows, Linux and macOS (each architecture and channel); smoke-test `ish --version`, typed pipelines, the Agent API, SDK and LSP, upgrade and uninstall; verify published checksums and documentation links.
-- [ ] Final pass: every number in the docs matches the command that produced it.
-- [ ] Decide the global git `user.email` (maintainer); push the amended `infra` commit if it still exists (not checked).
-
-### Distribution and ecosystem
-- [ ] GitHub Linguist submission (needs about 200 repositories with `.ish` files).
-- [ ] Chrome Web Store submission of `integrations/browser-extension` (0.2.0). No evidence of a listing.
-- [ ] npm package: none exists. Publish one or drop the item.
-- [ ] Landing page on the `ironshell.io` domain. `website/` is deployed by `.github/workflows/website.yml`; the domain was not checked.
-- [ ] Documentation: a review of the book and API reference for completeness; an introduction video; a launch post.
-- [ ] Community: Discord server, a code of conduct (no `CODE_OF_CONDUCT.md` exists), a first community call, a developer-preview announcement, feedback collection, Product Hunt.
-
-### Product features without evidence of completion
-- [ ] Interactive debugger (only the `debug` builtin and related tools exist; no interactive debugger was found).
-- [ ] Shell history search (fzf-like).
-- [ ] Custom plugin system beyond TOML metadata registration; script builtins are refused.
-- [ ] Distributed agent execution and workflow persistence (`job_submit` refuses; no workflow persistence builtins were found).
-- [ ] Business items: Pro tier, payment integration, license server, enterprise tier launch.
-- [ ] SSO (see `sso_auth` above), visual workflow builder, collaborative sessions (`workspace_sync` refuses), mobile companion app.
-
-Two groups of boxes were left unchecked and not carried over. The six "working
-checklist for each migration tranche" items in the completion plan are a
-recurring procedure, not deliverables. The E7 live-model run is treated as
-closed: results exist under `benches/agentic/results/e7-*.md` from Claude
-subagent and local-model runs, and no run used an API credential.
 
 ---
 

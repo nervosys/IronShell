@@ -337,7 +337,7 @@ export IRONSHELL_AUDIT_LOG=/var/log/ironshell/audit.json
 ### Security Documentation
 1. ✅ `SECURITY_FIXES_IMPLEMENTED.md` - Detailed fix documentation
 2. ✅ `SECURITY_STATUS_FINAL.md` - This comprehensive report
-3. ✅ `SECURITY_COMPLETION_REPORT.md` - Session-specific completions
+3. ✅ [SECURITY_COMPLETION_REPORT.md](../archive/SECURITY_COMPLETION_REPORT.md) - Session-specific completions
 4. ✅ `SECURITY.md` - Vulnerability disclosure policy
 5. ✅ `docs/DEPENDENCY_SECURITY.md` - Dependency management guide
 

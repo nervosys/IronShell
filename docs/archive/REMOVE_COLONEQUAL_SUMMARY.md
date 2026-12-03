@@ -116,7 +116,7 @@ let mut score = 50  // Explicit mutable
 3. ✅ **docs/VARIABLE_SYNTAX_GUIDE.md** - Updated comparison tables
 4. ✅ **docs/SYNTAX_QUICK_REFERENCE.md** - Removed `:=` examples
 5. ✅ **docs/dev-notes/REMOVE_COLONEQUAL.md** - Complete change documentation
-6. ✅ **docs/dev-notes/REMOVE_COLONEQUAL_SUMMARY.md** - This summary
+6. ✅ **docs/archive/REMOVE_COLONEQUAL_SUMMARY.md** - This summary
 
 ## Migration Guide
 

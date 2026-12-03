@@ -1,8 +1,8 @@
 # IronShell Productization Plan
 
-> Historical: superseded by [ROADMAP.md](../ROADMAP.md) as of 2026-11-20; the open items are carried over there.
+> Historical productization proposal. See the [current roadmap and remaining work](../ROADMAP.md#carried-over-from-the-completion-and-productization-plans) for the status of distribution, product features and community work.
 
-A comprehensive strategy for taking IronShell from development project to market-ready product.
+The proposed milestones and pricing below are retained for reference.
 
 ## Executive Summary
 
@@ -311,7 +311,7 @@ Patreon: Community building
 - [ ] Interactive debugger
 - [ ] Shell history search (fzf-like)
 - [ ] Custom plugin system
-- [x] VSCode extension (editors/vscode, version 1.6.1)
+- [x] VS Code extension 1.6.1. The 2026-12-03 Marketplace check confirmed the renamed listing. [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=admercs.ironshell)
 - [x] Jupyter kernel (extensions/jupyterlab, version 0.1.0)
 
 **Business:**
@@ -436,7 +436,7 @@ Patreon: Community building
 ### Week 5-6: Community
 - [ ] Set up Discord server
 - [x] Create contribution guidelines (CONTRIBUTING.md and CLA.md)
-- [ ] Draft code of conduct
+- [ ] Draft a dedicated code of conduct. The contribution guide already adopts the Rust Code of Conduct. [Contribution guide](../CONTRIBUTING.md)
 - [ ] Plan first community call
 
 ### Week 7-8: Launch

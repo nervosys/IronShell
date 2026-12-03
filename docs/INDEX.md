@@ -42,12 +42,15 @@ Welcome to the IronShell documentation! This index provides a comprehensive guid
 | [security/SECURITY_AUDIT_EXCLUSIONS.md](security/SECURITY_AUDIT_EXCLUSIONS.md) | Security audit findings and exclusions         |
 | [security/DOD_CYBERSECURITY_AUDIT.md](security/DOD_CYBERSECURITY_AUDIT.md)     | DoD cybersecurity standards compliance         |
 
+The 0.1.0 assessments are archived as historical records. [DoD audit summary](archive/AUDIT_SUMMARY.md) · [Security audit](archive/SECURITY_AUDIT_REPORT.md) · [Executive summary](archive/SECURITY_SUMMARY.md) · [Remediation report](archive/SECURITY_COMPLETION_REPORT.md)
+
 ## 🚀 Release & Launch
 
 | Document                                                           | Description                          |
 | ------------------------------------------------------------------ | ------------------------------------ |
 | [release/LAUNCH_READINESS.md](release/LAUNCH_READINESS.md)         | **Complete launch readiness report** |
-| [release/RELEASE_NOTES.md](release/RELEASE_NOTES.md)               | Release notes and changelog          |
+| [CHANGELOG.md](../CHANGELOG.md)                                   | Current release notes                 |
+| [release/RELEASE_NOTES.md](release/RELEASE_NOTES.md)               | Historical release notes              |
 | [release/RELEASE_CHECKLIST.md](release/RELEASE_CHECKLIST.md)       | Pre-release verification checklist   |
 | [release/VERIFICATION_RESULTS.md](release/VERIFICATION_RESULTS.md) | Verification and testing results     |
 
@@ -101,6 +104,8 @@ Welcome to the IronShell documentation! This index provides a comprehensive guid
 | [AI_IMPLEMENTATION_REPORT.md](archive/AI_IMPLEMENTATION_REPORT.md)               | AI features implementation report      |
 | [IMPLEMENTATION_SUMMARY.md](archive/IMPLEMENTATION_SUMMARY.md)                   | Core implementation summary            |
 | [EXAMPLES_TEST_REPORT.md](archive/EXAMPLES_TEST_REPORT.md)                       | Examples testing and validation report |
+
+Other archived reports cover changes to [mutable syntax](archive/MUT_SYNTAX_SUMMARY.md), [the assignment operator](archive/REMOVE_COLONEQUAL_SUMMARY.md), [declaration syntax](archive/SIMPLIFIED_SYNTAX_SUMMARY.md) and [the HTML docs](archive/COMPLETION_SUMMARY.md).
 
 ## 🔍 Testing & Quality Assurance
 

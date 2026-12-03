@@ -229,7 +229,7 @@ cat "../../../etc/passwd"  # Currently works!
 ### Documentation
 - 📄 **Main Audit Report**: `docs/security/DOD_CYBERSECURITY_AUDIT.md` (15,000 words)
 - 📋 **Remediation Tracker**: `docs/security/REMEDIATION_TRACKER.md` (task breakdown)
-- 📊 **This Summary**: `docs/security/AUDIT_SUMMARY.md` (executive overview)
+- 📊 **This Summary**: `docs/archive/AUDIT_SUMMARY.md` (executive overview)
 
 ### Test Requirements
 - 🧪 50+ path traversal attack tests

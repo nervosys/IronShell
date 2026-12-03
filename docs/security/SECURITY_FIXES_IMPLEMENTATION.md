@@ -771,7 +771,7 @@ Error: cat: failed to read file: "nonexistent"
 
 - Main Audit Report: `docs/security/DOD_CYBERSECURITY_AUDIT.md`
 - Remediation Tracker: `docs/security/REMEDIATION_TRACKER.md`
-- Audit Summary: `docs/security/AUDIT_SUMMARY.md`
+- [Historical audit summary](../archive/AUDIT_SUMMARY.md)
 - This Document: `docs/security/SECURITY_FIXES_IMPLEMENTATION.md`
 
 ### Security Module

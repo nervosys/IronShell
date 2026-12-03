@@ -285,7 +285,7 @@ IronShell's syntax is **shorter than Rust and F#**, while maintaining explicit m
 | `docs/dev-notes/MUT_SYNTAX.md`         | +250          | Technical documentation |
 | `temp/test_mut_complete.ish`            | +47           | Test file               |
 | `examples/18_mutable_variables.ish`     | +140          | Example showcase        |
-| `docs/dev-notes/MUT_SYNTAX_SUMMARY.md` | +200          | This summary            |
+| `docs/archive/MUT_SYNTAX_SUMMARY.md` | +200          | This summary            |
 
 **Total Impact:** ~700 lines added (mostly documentation and examples)
 
