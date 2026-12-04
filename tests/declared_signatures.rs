@@ -914,6 +914,7 @@ fn every_declaration_accepts_its_own_examples_body() {
             };
             if optional_example_projects::uses_fixture(sig.name, expected)
                 || uses_loopback_fixture(code)
+                || optional_example_projects::needs_terminal(code)
             {
                 continue;
             }
@@ -974,6 +975,7 @@ fn a_self_contained_example_produces_the_result_it_claims_body() {
         for (code, want) in sig.examples {
             if optional_example_projects::uses_fixture(sig.name, want)
                 || uses_loopback_fixture(code)
+                || optional_example_projects::needs_terminal(code)
             {
                 continue;
             }

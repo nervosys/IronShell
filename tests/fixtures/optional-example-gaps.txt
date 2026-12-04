@@ -59,8 +59,6 @@ helm_status.namespace: supplied omitted
 helm_uninstall.namespace: supplied omitted
 helm_upgrade.namespace: supplied omitted
 helm_upgrade.values: supplied omitted
-input_editor.initial: supplied omitted
-input_read_char.timeout_ms: supplied omitted
 iperf3_client.port: supplied omitted
 iperf3_server.options: supplied omitted
 journalctl.count: supplied omitted
@@ -115,8 +113,6 @@ podman_run.flags: supplied omitted
 poetry_run.args: supplied omitted
 pre_commit_run.hook: supplied omitted
 prettier_format.mode: supplied omitted
-rbac_login.password: omitted
-rbac_register.password: omitted
 rga_search.path: supplied omitted
 ruff_check.path: supplied omitted
 ruff_format.path: supplied omitted

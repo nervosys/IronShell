@@ -408,13 +408,17 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 .any(|project| project.builtins.contains(&name)))
 }
 
+pub(super) fn needs_terminal(code: &str) -> bool {
+    code.starts_with("# At a terminal,")
+}
+
 fn worked_examples(builtin: &str) -> impl Iterator<Item = (&'static str, &'static str)> {
     signature_of(builtin)
         .unwrap_or_else(|| panic!("unknown builtin {builtin}"))
         .examples
         .iter()
         .copied()
-        .filter(|(_, expected)| !expected.starts_with("E_"))
+        .filter(|(code, expected)| !expected.starts_with("E_") && !needs_terminal(code))
 }
 
 struct Scratch(PathBuf);
@@ -841,6 +845,115 @@ fn assert_example_result(builtin: &str, code: &str, expected: &str, out: &Output
     let expected =
         serde_json::from_str::<Value>(expected).unwrap_or_else(|_| Value::String(expected.into()));
     assert_eq!(actual, expected, "{builtin}: {code}");
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+#[ignore = "requires a terminal and the documented sample input"]
+fn terminal_examples_produce_the_results_they_claim() {
+    use std::io::IsTerminal;
+
+    const CASE_ENV: &str = "IRONSHELL_TEST_TERMINAL_EXAMPLE";
+    const TEST: &str =
+        "optional_example_projects::terminal_examples_produce_the_results_they_claim";
+
+    assert!(
+        std::io::stdin().is_terminal()
+            && std::io::stdout().is_terminal()
+            && std::io::stderr().is_terminal(),
+        "run this test in a terminal with --nocapture"
+    );
+    let examples: Vec<_> = [
+        "input_read_char",
+        "input_editor",
+        "rbac_register",
+        "rbac_login",
+    ]
+    .into_iter()
+    .flat_map(|builtin| {
+        signature_of(builtin)
+            .unwrap()
+            .examples
+            .iter()
+            .copied()
+            .filter(|(code, _)| needs_terminal(code))
+            .map(move |(code, expected)| (builtin, code, expected))
+    })
+    .collect();
+    assert!(
+        !examples.is_empty(),
+        "declare at least one terminal example"
+    );
+    if let Ok(case) = std::env::var(CASE_ENV) {
+        let index: usize = case.parse().expect("terminal example index");
+        let (builtin, code, expected) = examples[index];
+        let statements = iron_shell::parser::parse_program(code).unwrap();
+        let actual = iron_shell::eval::eval_program(&statements, &mut iron_shell::env::Env::new())
+            .unwrap_or_else(|error| panic!("{builtin}: {error}"));
+        let expected = expected
+            .parse()
+            .map(iron_shell::value::Value::Bool)
+            .unwrap_or_else(|_| iron_shell::value::Value::Str(expected.into()));
+        assert_eq!(actual, expected, "{builtin}: {code}");
+        return;
+    }
+
+    let scratch = Scratch::new();
+    let cwd = &scratch.0;
+    let editor = if cfg!(windows) {
+        let path = cwd.join("append-ready.cmd");
+        std::fs::write(&path, "@echo off\r\necho ready>>\"%~1\"\r\n").unwrap();
+        path
+    } else {
+        let path = cwd.join("append-ready");
+        std::fs::write(&path, "#!/bin/sh\nprintf 'ready\\n' >> \"$1\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        path
+    };
+    eprintln!("The fixture editor appends ready and closes automatically.");
+    let exe = std::env::current_exe().unwrap();
+    for (index, (builtin, code, _)) in examples.into_iter().enumerate() {
+        if builtin != "input_editor" {
+            eprintln!("{}", code.lines().next().unwrap().trim_start_matches("# "));
+        }
+        // Each subprocess starts with its own principal and terminal state.
+        let mut child = Command::new(&exe)
+            .current_dir(cwd)
+            .args(["--ignored", "--exact", TEST, "--nocapture"])
+            .env(CASE_ENV, index.to_string())
+            .env("EDITOR", &editor)
+            .env("TEMP", cwd)
+            .env("TMP", cwd)
+            .env("TMPDIR", cwd)
+            .env("IRONSHELL_WORKSPACE", cwd)
+            .env("IRONSHELL_SESSION_DIR", cwd.join("session"))
+            .env("IRONSHELL_AUDIT_LOG", cwd.join("audit.jsonl"))
+            .env("IRONSHELL_DATA_HOME", cwd.join("data"))
+            .env_remove("IRONSHELL_MODE")
+            .env_remove("IRONSHELL_AGENT")
+            .env_remove("IRONSHELL_POLICY")
+            .env_remove("IRONSHELL_RBAC_CONFIG")
+            .env_remove("IRONSHELL_PRINCIPAL")
+            .spawn()
+            .expect("start the terminal example");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("{builtin} example timed out");
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "{builtin}: {code}");
+    }
 }
 
 #[test]

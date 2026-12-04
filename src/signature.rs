@@ -10888,6 +10888,9 @@ rlm_spawn("reader", "Return the word ready.").name"#, "reader"),
         examples: &[
             (r#"try { rbac_login("") } catch e { e.error.code }"#, r#"E_BAD_ARG"#),
             (r#"try { rbac_login("example-user-not-registered", "not-a-password") } catch e { e.error.code }"#, r#"E_POLICY_DENY"#),
+            (r#"# At a terminal, enter fixture-passphrase when prompted for this test account.
+rbac_register("terminal-login-example", "fixture-passphrase")
+rbac_login("terminal-login-example").user"#, "terminal-login-example"),
         ],
     },
     Signature {
@@ -10924,6 +10927,8 @@ rbac_principal()"#, "example-principal"),
             (r#"try { rbac_register("", "not-a-password") } catch e { e.error.code }"#, r#"E_BAD_ARG"#),
             (r#"# Create an account with an example password in a disposable session.
 rbac_register("example-user", "test-only-passphrase").user"#, "example-user"),
+            (r#"# At a terminal, enter fixture-passphrase twice to register this test account.
+rbac_register("terminal-registration-example").user"#, "terminal-registration-example"),
         ],
     },
     Signature {
@@ -15746,6 +15751,11 @@ input_date("Report date (YYYY-MM-DD): ")"#, r#"2026-03-01"#),
         examples: &[
             (r#"(try { input_editor(0) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { input_editor("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# At a terminal, type ready into the empty file, save it, and close the editor.
+trim(input_editor())"#, "ready"),
+            (r#"# At a terminal, append a line containing ready, save the draft, and close the editor.
+let saved = input_editor("draft" + "\n")
+contains(saved, "draft") && contains(saved, "ready")"#, "true"),
         ],
     },
     Signature {
@@ -15756,6 +15766,10 @@ input_date("Report date (YYYY-MM-DD): ")"#, r#"2026-03-01"#),
         examples: &[
             (r#"(try { "x" | input_read_char() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { input_read_char(0) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# At a terminal, press x.
+input_read_char()"#, "x"),
+            (r#"# At a terminal, let 50 milliseconds pass without pressing a key.
+input_read_char(50) == null"#, "true"),
         ],
     },
     Signature {
