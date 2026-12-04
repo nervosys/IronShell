@@ -267,7 +267,6 @@ const MACHINE_DEPENDENT: &[(&str, &str)] = &[
         "the tar program (bsdtar on Windows and macOS)",
     ),
     ("zip_extract", "unzip (Expand-Archive on Windows)"),
-    ("db_kv_store", "the sqlite3 command-line tool"),
     ("db_sqlite_open", "the sqlite3 command-line tool"),
     ("db_sqlite_vacuum", "the sqlite3 command-line tool"),
     (

@@ -20,8 +20,6 @@ bun_run.options: supplied omitted
 clipboard_set.text: supplied omitted
 cloud_deploy.options: supplied omitted
 cloud_instance_create.options: supplied omitted
-db_kv_store.store: omitted
-dd_copy.options: supplied omitted
 direnv_allow.path: supplied omitted
 docker_build.path: supplied omitted
 docker_compose_down.file: supplied omitted
@@ -48,9 +46,6 @@ gh_pr.flags: supplied omitted
 gh_pr.subcommand: supplied omitted
 gh_repo_cmd.flags: supplied omitted
 gh_repo_cmd.subcommand: supplied omitted
-git_clean.dry_run: supplied omitted
-git_reset.mode: supplied omitted
-git_tag.options: supplied omitted
 glab_issue.flags: supplied omitted
 glab_issue.subcommand: supplied omitted
 glab_mr.flags: supplied omitted
@@ -176,11 +171,6 @@ ruff_check.path: supplied omitted
 ruff_format.path: supplied omitted
 scp_download.port: supplied omitted
 scp_upload.port: supplied omitted
-search_by_size.size: supplied omitted
-session_checkpoint.name: supplied omitted
-session_export.file: omitted
-session_restore.index: supplied omitted
-session_rollback.commit: supplied omitted
 ssh_copy_id.key_file: supplied omitted
 ssh_exec.port: supplied omitted
 ssh_keygen.file: supplied omitted
@@ -197,7 +187,6 @@ terraform_state.dir: supplied omitted
 terraform_validate.dir: supplied omitted
 terraform_workspace.name: supplied omitted
 tokei_count.path: supplied omitted
-top_snapshot.count: supplied omitted
 trivy_scan.path: supplied omitted
 user_add.options: supplied omitted
 user_del.options: supplied omitted

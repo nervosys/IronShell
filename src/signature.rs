@@ -4481,6 +4481,12 @@ make_targets("tools.mk")"#, r#"["lint", "format"]"#),
         returns: "Record",
         doc: "Create a tag in the current repository on HEAD, or on ref (a commit, branch or tag name), and return {name, ref, annotated}, where ref is the tagged commit. With a message the tag is annotated (git tag -a -m, which needs a git identity); without one it is lightweight. An existing tag is E_TOOL_FAILED and is never moved. A name or ref that starts with - is refused with E_BAD_ARG. Writes the repository, so agent mode asks for approval (an Exec effect, as git_commit), and a transaction refuses it because a rollback cannot delete a tag. It is not journaled, so undo does not remove the tag: git tag -d does. Refuses pipeline input.",
         examples: &[
+            (r#"# In a disposable Git repository with a commit.
+let tag = git_tag("example-v1")
+{annotated: tag.annotated, on_head: tag.ref == git_rev_parse()}"#, r#"{"annotated": false, "on_head": true}"#),
+            (r#"# In a disposable Git repository with two commits that changed notes.txt.
+let tag = git_tag("example-v1", {message: "Review snapshot", ref: "HEAD~1"})
+{annotated: tag.annotated, on_parent: tag.ref == git_rev_parse("HEAD~1")}"#, r#"{"annotated": true, "on_parent": true}"#),
             (r#"(try { git_tag() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { git_tag("--force") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { git_tag("v1", {ref: "-x"}) } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -5006,6 +5012,14 @@ contains(go_test("./cmd/greet").stdout, "PASS: TestGreeting")"#, r#"true"#),
         returns: "Bool",
         doc: "Save the uncommitted changes in the git stash list under name, leaving the working tree as it is. Returns true when saved and false when there were no changes to save. Outside a repository E_BAD_STATE. Refuses pipeline input.",
         examples: &[
+            (r#"# In a disposable Git repository with a tracked notes.txt file.
+file_write("notes.txt", "draft")
+session_checkpoint()
+contains(session_checkpoints()[0], "checkpoint") && file.read("notes.txt") == "draft""#, r#"true"#),
+            (r#"# In a disposable Git repository with a tracked notes.txt file.
+file_write("notes.txt", "draft")
+session_checkpoint("before-review")
+contains(session_checkpoints()[0], "before-review") && file.read("notes.txt") == "draft""#, r#"true"#),
             (r#"(try { session_checkpoint(1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { session_checkpoint("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { "x" | session_checkpoint() } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -5019,8 +5033,22 @@ contains(go_test("./cmd/greet").stdout, "PASS: TestGreeting")"#, r#"true"#),
         subject: None,
         params: &[opt_range("index", Ty::Int, 0, 10000, "checkpoint position in session_checkpoints(), 0 the newest; default 0")],
         returns: "Bool",
-        doc: "Re-apply the checkpoint at position index (see session_checkpoints()) to the working tree, keeping it in the stash list. Returns true on success. A conflict or a missing checkpoint is E_TOOL_FAILED with git's output. Refuses pipeline input.",
+        doc: "Re-apply the checkpoint at position index (see session_checkpoints()) to the working tree, keeping it in the stash list. Returns true on success. A missing checkpoint is E_NOT_FOUND. A conflict is E_TOOL_FAILED with git's output. Refuses pipeline input.",
         examples: &[
+            (r#"# In a disposable Git repository with a tracked notes.txt file.
+file_write("notes.txt", "first draft")
+session_checkpoint("first draft")
+session_rollback()
+session_restore()
+file.read("notes.txt")"#, r#"first draft"#),
+            (r#"# In a disposable Git repository with a tracked notes.txt file.
+file_write("notes.txt", "first draft")
+session_checkpoint("first draft")
+file_write("notes.txt", "second draft")
+session_checkpoint("second draft")
+session_rollback()
+session_restore(1)
+file.read("notes.txt")"#, r#"first draft"#),
             (r#"(try { session_restore(-1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { session_restore("x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { "x" | session_restore() } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -5081,6 +5109,15 @@ contains(go_test("./cmd/greet").stdout, "PASS: TestGreeting")"#, r#"true"#),
         returns: "Bool",
         doc: "Discard every uncommitted change and reset the repository to commit (default HEAD), with git reset --hard. Destructive: the changes are gone. Returns true on success; a failure is E_TOOL_FAILED with git's output. Refuses pipeline input.",
         examples: &[
+            (r#"# In a disposable Git repository with a tracked notes.txt file.
+let committed = file.read("notes.txt")
+file_write("notes.txt", "draft")
+session_rollback()
+file.read("notes.txt") == committed"#, r#"true"#),
+            (r#"# In a disposable Git repository with two commits that changed notes.txt.
+let parent = git_rev_parse("HEAD~1")
+session_rollback(parent)
+git_rev_parse() == parent"#, r#"true"#),
             (r#"(try { session_rollback(1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { session_rollback("--hard") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { "x" | session_rollback() } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -5096,6 +5133,10 @@ contains(go_test("./cmd/greet").stdout, "PASS: TestGreeting")"#, r#"true"#),
         returns: "String",
         doc: "Write the working tree's diff (git diff) to file and return the path written. An existing file is replaced atomically, as file_write replaces it, and a transaction rollback restores it. Refuses pipeline input.",
         examples: &[
+            (r#"# In a disposable Git repository with a tracked notes.txt file.
+file_write("notes.txt", "draft")
+let patch_path = session_export()
+file_exists("session.patch").exists && contains(file.read(patch_path), "+draft")"#, r#"true"#),
             (r#"let patch_path = "session-" + uuid() + ".patch"; session_export(patch_path); let saved = file_exists(patch_path).exists; rm(patch_path); saved"#, r#"true"#),
             (r#"(try { session_export(1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { "x" | session_export() } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -5521,6 +5562,12 @@ contains(npm_run("status", {cwd: "frontend"}).stdout, "Frontend ready")"#, r#"tr
         returns: "Array",
         doc: "Lists the regular files under the working directory whose size matches a find-style spec (+1M is larger than one MiB, -10k smaller than ten KiB, 100c exactly 100 bytes). The spec is validated before the walk, so a malformed one is E_BAD_ARG even in an empty tree. The walk skips symlinks, the directories node_modules, .git, target, dist, build, vendor, .venv and __pycache__, and stops with E_BUDGET_EXCEEDED after 200000 entries or 30 seconds. More than 1000 matches is E_BUDGET_EXCEEDED. Takes no pipeline input.",
         examples: &[
+            (r#"# In a disposable working directory.
+file_write("payload.txt", "x" | repeat(1048577))
+search_by_size() | map(fn(path) => path_basename(path))"#, r#"["payload.txt"]"#),
+            (r#"# In a disposable working directory.
+file_write("short.txt", "abc")
+search_by_size("3c") | map(fn(path) => path_basename(path))"#, r#"["short.txt"]"#),
             (r#"(try { search_by_size("bogus") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { search_by_size(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -7519,6 +7566,14 @@ contains(npm_run("status", {cwd: "frontend"}).stdout, "Frontend ready")"#, r#"tr
         returns: "Array",
         doc: "Untracked files and directories of the current repository, as the lines git printed. With dry_run true (the default) nothing is removed. With false, git clean -d -f removes them: destructive, and ignored files are kept. Outside a repository E_BAD_STATE; a failed git E_TOOL_FAILED. Refuses pipeline input.",
         examples: &[
+            (r#"# In a disposable Git repository with a tracked notes.txt file.
+file_write("scratch.tmp", "example")
+let preview = git_clean()
+len(preview | where(fn(line) => contains(line, "scratch.tmp"))) == 1 && file_exists("scratch.tmp").exists"#, r#"true"#),
+            (r#"# In a disposable Git repository with a tracked notes.txt file.
+file_write("scratch.tmp", "example")
+let preview = git_clean(true)
+len(preview | where(fn(line) => contains(line, "scratch.tmp"))) == 1 && file_exists("scratch.tmp").exists"#, r#"true"#),
             (r#"(try { git_clean("yes") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { git_clean(true, true) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -7589,6 +7644,16 @@ contains(npm_run("status", {cwd: "frontend"}).stdout, "Frontend ready")"#, r#"tr
         returns: "Bool",
         doc: "Reset HEAD of the current repository and return true. A mode is one of --soft, --mixed (the default), --hard and --keep; a revision is reset to with --mixed semantics. Any other option is refused with E_BAD_ARG. --hard discards uncommitted changes and is destructive. A failed git is E_TOOL_FAILED. Refuses pipeline input.",
         examples: &[
+            (r#"# In a disposable Git repository with a tracked notes.txt file.
+file_write("notes.txt", "draft")
+git_add("notes.txt")
+git_reset()
+git_status() | where(fn(line) => ends_with(line, " notes.txt"))"#, r#"[" M notes.txt"]"#),
+            (r#"# In a disposable Git repository with a tracked notes.txt file.
+file_write("notes.txt", "draft")
+git_add("notes.txt")
+git_reset("--soft")
+git_status() | where(fn(line) => ends_with(line, " notes.txt"))"#, r#"["M  notes.txt"]"#),
             (r#"(try { git_reset("--bogus") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { git_reset("--soft", "--hard") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -11415,6 +11480,10 @@ contains(cmake_build("out", {target: "greet", jobs: 2}).stdout, "Ada")"#, r#"tru
         params: &[opt_range("count", Ty::Int, 1, 10000, "processes to return, largest resident memory first, default 30")], returns: "Array",
         doc: "A process snapshot as an Array of {pid, name, cpu_percent, memory_bytes, memory_mb}, largest resident memory first. CPU use is measured across one sampling interval. Takes no pipeline input.",
         examples: &[
+            (r#"let running = top_snapshot()
+len(running) > 0 && len(running) <= 30"#, r#"true"#),
+            (r#"let running = top_snapshot(3)
+len(running) > 0 && len(running) <= 3"#, r#"true"#),
             (r#"(try { top_snapshot(0) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { top_snapshot(1, 2) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -13017,9 +13086,16 @@ rmdir(work_dir)
         subject: None,
         params: &[opt("store", Ty::Str, "store file; default .ironshell_kv.db")],
         returns: "String",
-        doc: "Create a key-value store (a SQLite file with a kv table) and return its path.",
+        doc: "Create a key-value store (a SQLite file with a kv table) and return its path. Requires the sqlite3 CLI.",
         examples: &[
-            (r#"db_kv_store(fs_tempdir("ae_kv") + "/s.db")"#, r#"/tmp/ae_kv_.../s.db"#),
+            (r#"# In a disposable working directory.
+let store_path = db_kv_store()
+db_kv_set(store_path, "greeting", "hello")
+db_kv_get(".ironshell_kv.db", "greeting")"#, r#"hello"#),
+            (r#"# In a disposable working directory.
+let store_path = db_kv_store("example.db")
+db_kv_set(store_path, "greeting", "hello")
+db_kv_get("example.db", "greeting")"#, r#"hello"#),
         ],
     },
     Signature {
@@ -15694,6 +15770,14 @@ file_exists(sample_path).exists == false"#,
         returns: "Record",
         doc: "Copy with dd if=<source> of=<destination> [bs=] [count=], each operand one argument, so a path cannot add another operand. On Unix dd runs directly with a 900 s deadline and returns {success: true, output: dd's own report from stderr}; a nonzero exit is E_TOOL_FAILED. On Windows the same copy runs in-process with the same bs and count and the same 900 s limit, and output is the three report lines dd prints. An empty path, an option other than bs and count, a bad value for either, pipeline input and surplus arguments are refused with E_BAD_ARG; on Windows a copy onto its own source is E_BAD_ARG.",
         examples: &[
+            (r#"# In a disposable working directory.
+file_write("source.txt", "abcdef")
+dd_copy("source.txt", "copy.txt")
+file.read("copy.txt")"#, r#"abcdef"#),
+            (r#"# In a disposable working directory.
+file_write("source.txt", "abcdef")
+dd_copy("source.txt", "copy.txt", {bs: 2, count: 1})
+file.read("copy.txt")"#, r#"ab"#),
             (r#"(try { dd_copy("", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { dd_copy("a", "b", {skip: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
