@@ -399,6 +399,16 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 | "docker_logs"
                 | "docker_rm"
                 | "docker_run"
+                | "k8s_context"
+                | "k8s_get"
+                | "k8s_pods"
+                | "k8s_services"
+                | "k8s_configmaps"
+                | "k8s_events"
+                | "k8s_deployments"
+                | "k8s_ingresses"
+                | "k8s_logs"
+                | "k8s_describe"
                 | "proc_kill"
         ) || STDIN_EXAMPLES.iter().any(|(builtin, _)| *builtin == name)
             || PROJECTS

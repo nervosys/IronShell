@@ -1,28 +1,28 @@
 //! Contracts for the k8s_* builtins.
 //!
-//! No test here reaches a cluster. The user's kubeconfig is never read: every
-//! kubectl call a test makes runs in a child `ish` process whose `KUBECONFIG`
-//! names a temporary file, with one context and one server,
-//! https://127.0.0.1:1, where nothing listens. kubectl therefore fails at
-//! once with a connection error, or the call fails as E_TOOL_MISSING when
-//! kubectl is not installed. Each child has a 30 second deadline and a
-//! non-interactive stdin.
+//! Every test gives kubectl a disposable kubeconfig. Failure tests name a port
+//! with no listener. Worked examples use a loopback server that implements the
+//! discovery and read requests they need. Each child has a 30 second deadline.
 //!
 //! In-process calls are made only for refusals whose body returns before any
 //! process is spawned; the tests say so where they are made.
 
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use iron_shell::builtins::{call, call_with_input};
 use iron_shell::env::Env;
 use iron_shell::signature::signature_of;
 use iron_shell::value::Value;
+use serde_json::{json, Value as Json};
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
-/// The only server any kubeconfig in this file names. Nothing listens on port 1.
+/// The unreachable server used by the failure fixtures.
 const DEAD_SERVER: &str = "127.0.0.1:1";
 
 /// A kubeconfig with one context, `dead-ctx`, on the dead server.
@@ -97,14 +97,25 @@ fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::Joi
 /// Run `ish -c <expr>` in the fixture's workspace, against the dead kubeconfig,
 /// with an optional IRONSHELL_MODE. Stdout and stderr come back together.
 fn ae(fx: &Fixture, mode: Option<&str>, expr: &str) -> Run {
+    run_ish(fx, mode, &["-c", expr])
+}
+
+fn run_ish(fx: &Fixture, mode: Option<&str>, args: &[&str]) -> Run {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ish"));
     cmd.current_dir(&fx.workspace)
-        .args(["-c", expr])
+        .args(args)
         .env("KUBECONFIG", &fx.kubeconfig)
+        .env("HOME", &fx.root)
+        .env("USERPROFILE", &fx.root)
+        .env("KUBECACHEDIR", fx.root.join("cache"))
+        .env("NO_PROXY", "127.0.0.1")
         .env("IRONSHELL_SESSION_DIR", &fx.session)
         .env("IRONSHELL_WORKSPACE", &fx.workspace)
+        .env("IRONSHELL_AUDIT_LOG", fx.root.join("audit.jsonl"))
+        .env("IRONSHELL_DATA_HOME", fx.root.join("data"))
         .env_remove("IRONSHELL_MODE")
         .env_remove("IRONSHELL_AGENT")
+        .env_remove("IRONSHELL_NET_ALLOW")
         .env_remove("IRONSHELL_POLICY")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -123,7 +134,7 @@ fn ae(fx: &Fixture, mode: Option<&str>, expr: &str) -> Run {
         if started.elapsed() > DEADLINE {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("ae did not finish within 30 s: {expr}");
+            panic!("ae did not finish within 30 s: {args:?}");
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -132,6 +143,236 @@ fn ae(fx: &Fixture, mode: Option<&str>, expr: &str) -> Run {
     Run {
         success: status.success(),
         output: format!("{stdout}{stderr}"),
+    }
+}
+
+const EXAMPLE_GROUPS: &[(&str, &str, &[(&str, &str)])] = &[
+    (
+        "/api/v1",
+        "v1",
+        &[
+            ("pods", "Pod"),
+            ("services", "Service"),
+            ("configmaps", "ConfigMap"),
+            ("events", "Event"),
+        ],
+    ),
+    ("/apis/apps/v1", "apps/v1", &[("deployments", "Deployment")]),
+    (
+        "/apis/networking.k8s.io/v1",
+        "networking.k8s.io/v1",
+        &[("ingresses", "Ingress")],
+    ),
+];
+
+fn example_kubeconfig(address: std::net::SocketAddr) -> String {
+    format!(
+        "apiVersion: v1\nkind: Config\ncurrent-context: example-default\n\
+         clusters:\n- name: fixture\n  cluster:\n    server: http://{address}\n\
+         contexts:\n- name: example-default\n  context:\n    cluster: fixture\n    namespace: default\n\
+         - name: example-staging\n  context:\n    cluster: fixture\n    namespace: staging\n"
+    )
+}
+
+fn example_api_json(path: &str, describe: bool) -> Option<Json> {
+    match path {
+        "/api" => {
+            return Some(json!({"apiVersion": "v1", "kind": "APIVersions", "versions": ["v1"]}))
+        }
+        "/apis" => {
+            let groups: Vec<_> = ["apps", "networking.k8s.io"]
+                .iter()
+                .map(|name| {
+                    let version = json!({"groupVersion": format!("{name}/v1"), "version": "v1"});
+                    json!({"name": name, "versions": [version], "preferredVersion": version})
+                })
+                .collect();
+            return Some(json!({"apiVersion": "v1", "kind": "APIGroupList", "groups": groups}));
+        }
+        _ => {}
+    }
+    for (base, api, kinds) in EXAMPLE_GROUPS {
+        if path == *base {
+            let resources: Vec<_> = kinds
+                .iter()
+                .map(|(plural, kind)| {
+                    json!({"name": plural, "singularName": kind.to_lowercase(), "kind": kind,
+                           "namespaced": true, "verbs": ["get", "list"]})
+                })
+                .collect();
+            return Some(
+                json!({"apiVersion": "v1", "kind": "APIResourceList", "groupVersion": api,
+                               "resources": resources}),
+            );
+        }
+        let Some(rest) = path.strip_prefix(&format!("{base}/namespaces/")) else {
+            continue;
+        };
+        let mut parts = rest.split('/');
+        let namespace = parts.next()?;
+        let plural = parts.next()?;
+        let (_, kind) = kinds.iter().find(|(resource, _)| *resource == plural)?;
+        let name = if *kind == "Pod" {
+            "example-pod"
+        } else {
+            "example-item"
+        };
+        let mut item = json!({"apiVersion": api, "kind": kind, "metadata": {
+            "name": name, "namespace": namespace, "resourceVersion": "1"
+        }});
+        if *kind == "Pod" {
+            item["spec"] = json!({"containers": [{"name": "main", "image": "fixture"}]});
+            item["status"] = json!({"phase": "Running"});
+        }
+        return match parts.next() {
+            Some("example-pod") if *kind == "Pod" && parts.next().is_none() => Some(item),
+            None => {
+                let items = if describe && plural == "events" {
+                    vec![]
+                } else {
+                    vec![item]
+                };
+                Some(json!({"apiVersion": api, "kind": format!("{kind}List"),
+                            "metadata": {"resourceVersion": "1"}, "items": items}))
+            }
+            _ => None,
+        };
+    }
+    None
+}
+
+fn serve_example_request(mut stream: TcpStream, describe: bool) -> String {
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut reader = BufReader::new(&mut stream);
+    let mut request = String::new();
+    reader.read_line(&mut request).unwrap();
+    let mut words = request.split_whitespace();
+    assert_eq!(words.next(), Some("GET"), "{request}");
+    let uri = words.next().expect("Kubernetes HTTP request target");
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0, "HTTP headers");
+        if line == "\r\n" {
+            break;
+        }
+    }
+    drop(reader);
+
+    let (status, content_type, body) = match path {
+        "/api/v1/namespaces/default/pods/example-pod/log"
+        | "/api/v1/namespaces/staging/pods/example-pod/log" => {
+            let (tail, text) = if path.contains("/default/") {
+                ("200", "starting\nready\n")
+            } else {
+                ("1", "ready\n")
+            };
+            assert!(
+                url::form_urlencoded::parse(query.as_bytes())
+                    .any(|(key, value)| key == "tailLines" && value == tail),
+                "expected tailLines={tail} in {query}"
+            );
+            ("200 OK", "text/plain", text.to_string())
+        }
+        _ => match example_api_json(path, describe) {
+            Some(response) => ("200 OK", "application/json", response.to_string()),
+            None => (
+                "404 Not Found",
+                "application/json",
+                json!({"apiVersion": "v1", "kind": "Status", "status": "Failure",
+                       "reason": "NotFound", "code": 404})
+                .to_string(),
+            ),
+        },
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    path.to_owned()
+}
+
+#[test]
+fn worked_examples_use_the_documented_context_and_namespace() {
+    if !kubectl_present() {
+        eprintln!("kubectl is required for the loopback example fixture");
+        return;
+    }
+    for (builtin, resource) in [
+        ("k8s_context", ""),
+        ("k8s_get", "pods"),
+        ("k8s_pods", "pods"),
+        ("k8s_services", "services"),
+        ("k8s_configmaps", "configmaps"),
+        ("k8s_events", "events"),
+        ("k8s_deployments", "deployments"),
+        ("k8s_ingresses", "ingresses"),
+        ("k8s_logs", "pods"),
+        ("k8s_describe", "pods"),
+    ] {
+        for (index, &(code, expected)) in signature_of(builtin)
+            .unwrap()
+            .examples
+            .iter()
+            .filter(|(_, expected)| !expected.starts_with("E_"))
+            .enumerate()
+        {
+            let fixture = Fixture::new(&format!("{builtin}-example-{index}"));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            std::fs::write(
+                &fixture.kubeconfig,
+                example_kubeconfig(listener.local_addr().unwrap()),
+            )
+            .unwrap();
+            let (run, requests) = std::thread::scope(|scope| {
+                let (stop, stopped) = mpsc::channel::<()>();
+                let server = scope.spawn(move || {
+                    let mut requests = Vec::new();
+                    while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                        match listener.accept() {
+                            Ok((stream, _)) => requests
+                                .push(serve_example_request(stream, builtin == "k8s_describe")),
+                            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(err) => panic!("accept Kubernetes fixture request: {err}"),
+                        }
+                    }
+                    requests
+                });
+                let run = run_ish(&fixture, None, &["--deterministic", "-c", code]);
+                drop(stop);
+                (run, server.join().expect("finish loopback API fixture"))
+            });
+            assert!(run.success, "{builtin}: {code}\n{}", run.output);
+            let actual: Json = serde_json::from_str(&run.output).unwrap();
+            let expected = serde_json::from_str(expected).unwrap_or_else(|_| json!(expected));
+            assert_eq!(actual, expected, "{builtin}: {code}");
+            if resource.is_empty() {
+                assert!(
+                    requests.is_empty(),
+                    "context lookup contacted the API: {requests:?}"
+                );
+            } else {
+                let namespace = if index == 0 { "default" } else { "staging" };
+                let path = format!("/namespaces/{namespace}/{resource}");
+                assert!(
+                    requests.iter().any(|req| req.contains(&path)),
+                    "{builtin}: {requests:?}"
+                );
+            }
+        }
     }
 }
 

@@ -314,6 +314,10 @@ pub static SIGNATURES: &[Signature] = &[
         examples: &[
             (r#"(try { k8s_get(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_get("pods", "-A") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# List pods in a context configured for the default namespace.
+k8s_get("pods").items[0].metadata.namespace"#, "default"),
+            (r#"# List pods in the staging namespace.
+k8s_get("pods", "staging").items[0].metadata.namespace"#, "staging"),
         ],
     },
     Signature {
@@ -356,6 +360,10 @@ pub static SIGNATURES: &[Signature] = &[
         examples: &[
             (r#"(try { k8s_describe("pod", "-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_describe("pod", "web", 5) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Describe example-pod in a context configured for the default namespace.
+contains(k8s_describe("pod", "example-pod"), "default")"#, "true"),
+            (r#"# Describe example-pod in staging.
+contains(k8s_describe("pod", "example-pod", "staging"), "staging")"#, "true"),
         ],
     },
     Signature {
@@ -370,6 +378,11 @@ pub static SIGNATURES: &[Signature] = &[
         examples: &[
             (r#"(try { k8s_logs("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_logs("web", "default", 0) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Read the default log tail for example-pod in the current namespace.
+let logs = k8s_logs("example-pod")
+contains(logs, "starting") && contains(logs, "ready")"#, "true"),
+            (r#"# Read the last line from example-pod in staging.
+trim(k8s_logs("example-pod", "staging", 1))"#, "ready"),
         ],
     },
     Signature {
@@ -398,6 +411,10 @@ pub static SIGNATURES: &[Signature] = &[
         examples: &[
             (r#"(try { k8s_pods("-A") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_pods(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# List pods in a context configured for the default namespace.
+k8s_pods().items[0].metadata.namespace"#, "default"),
+            (r#"# List pods in the staging namespace.
+k8s_pods("staging").items[0].metadata.namespace"#, "staging"),
         ],
     },
     Signature {
@@ -412,6 +429,10 @@ pub static SIGNATURES: &[Signature] = &[
         examples: &[
             (r#"(try { k8s_services("-A") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_services(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# List services in a context configured for the default namespace.
+k8s_services().items[0].metadata.namespace"#, "default"),
+            (r#"# List services in the staging namespace.
+k8s_services("staging").items[0].metadata.namespace"#, "staging"),
         ],
     },
     Signature {
@@ -426,6 +447,10 @@ pub static SIGNATURES: &[Signature] = &[
         examples: &[
             (r#"(try { k8s_deployments("-A") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_deployments(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# List deployments in a context configured for the default namespace.
+k8s_deployments().items[0].metadata.namespace"#, "default"),
+            (r#"# List deployments in the staging namespace.
+k8s_deployments("staging").items[0].metadata.namespace"#, "staging"),
         ],
     },
     Signature {
@@ -468,6 +493,10 @@ pub static SIGNATURES: &[Signature] = &[
         examples: &[
             (r#"(try { k8s_events("-A") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_events(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# List events in a context configured for the default namespace.
+k8s_events().items[0].metadata.namespace"#, "default"),
+            (r#"# List events in the staging namespace.
+k8s_events("staging").items[0].metadata.namespace"#, "staging"),
         ],
     },
     Signature {
@@ -482,6 +511,10 @@ pub static SIGNATURES: &[Signature] = &[
         examples: &[
             (r#"(try { k8s_configmaps("-A") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_configmaps(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# List configmaps in a context configured for the default namespace.
+k8s_configmaps().items[0].metadata.namespace"#, "default"),
+            (r#"# List configmaps in the staging namespace.
+k8s_configmaps("staging").items[0].metadata.namespace"#, "staging"),
         ],
     },
     Signature {
@@ -510,6 +543,10 @@ pub static SIGNATURES: &[Signature] = &[
         examples: &[
             (r#"(try { k8s_ingresses("-A") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_ingresses(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# List ingresses in a context configured for the default namespace.
+k8s_ingresses().items[0].metadata.namespace"#, "default"),
+            (r#"# List ingresses in the staging namespace.
+k8s_ingresses("staging").items[0].metadata.namespace"#, "staging"),
         ],
     },
     Signature {
@@ -594,6 +631,11 @@ pub static SIGNATURES: &[Signature] = &[
         examples: &[
             (r#"(try { k8s_context(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_context("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Read the current context from a kubeconfig whose active context is example-default.
+k8s_context()"#, "example-default"),
+            (r#"# In a disposable kubeconfig that defines example-staging, switch to it and read it back.
+k8s_context("example-staging")
+k8s_context()"#, "example-staging"),
         ],
     },
     Signature {
