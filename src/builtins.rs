@@ -59179,6 +59179,14 @@ fn bi_db_sqlite_update(args: Vec<Value>, _input: Option<Value>) -> Result<Value>
     )
 }
 
+pub(crate) fn sqlite_delete_requires_where() -> anyhow::Error {
+    crate::safety::bad_arg_in(
+        "db_sqlite_delete",
+        "db_sqlite_delete: a where clause is required; to delete every row pass where \"1=1\"",
+        "pass the condition as the third argument, e.g. db_sqlite_delete(db, table, \"age > 40\"), or \"1=1\" to delete every row",
+    )
+}
+
 fn bi_db_sqlite_delete(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     let db_path = match args.first() {
         Some(Value::Str(s)) => s.clone(),
@@ -59206,13 +59214,7 @@ fn bi_db_sqlite_delete(args: Vec<Value>, _input: Option<Value>) -> Result<Value>
     // written out.
     let where_clause = match args.get(2) {
         Some(Value::Str(s)) if !s.trim().is_empty() => s.clone(),
-        None | Some(Value::Str(_)) => {
-            return Err(crate::safety::bad_arg_in(
-                "db_sqlite_delete",
-                "db_sqlite_delete: a where clause is required; to delete every row pass where \"1=1\"",
-                "pass the condition as the third argument, e.g. db_sqlite_delete(db, table, \"age > 40\"), or \"1=1\" to delete every row",
-            ));
-        }
+        None | Some(Value::Str(_)) => return Err(sqlite_delete_requires_where()),
         Some(other) => {
             return Err(crate::safety::bad_arg(
                 "db_sqlite_delete",

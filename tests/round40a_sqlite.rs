@@ -87,6 +87,16 @@ fn vacuum_runs() {
 
 #[test]
 fn delete_without_a_where_is_refused() {
+    let delete = iron_shell::agent_api::build_language_ontology()
+        .builtins
+        .into_iter()
+        .find(|builtin| builtin.name == "db_sqlite_delete")
+        .expect("SQLite delete is advertised to agents");
+    assert_eq!(
+        delete.json_schema["required"],
+        serde_json::json!(["db", "table", "where"])
+    );
+
     let _g = lock();
     let dir = scratch("delete");
     let db = dir.join("d.db");

@@ -91,6 +91,9 @@ const MACHINE_DEPENDENT: &[(&str, &str)] = &[
     ("db_sqlite_insert", "the sqlite3 CLI; example uses a disposable database"),
     ("db_sqlite_update", "the sqlite3 CLI; example uses a disposable database"),
     ("db_sqlite_delete", "the sqlite3 CLI; examples use disposable databases"),
+    ("jq_filter", "the jq CLI; examples use inline JSON"),
+    ("rg_search", "the ripgrep CLI; examples search the crate manifest or look for an absent string"),
+    ("session_diff_since", "Git and the requested ref in the checkout; HEAD~1 can be absent in a shallow clone"),
     ("db_sqlite_create_table", "the sqlite3 CLI; examples use disposable databases"),
     ("db_sqlite_drop_table", "the sqlite3 CLI; example uses a disposable database"),
     ("db_sqlite_exec", "the sqlite3 CLI; example uses a disposable database"),
@@ -1228,10 +1231,13 @@ fn a_machine_dependent_example_answers_in_its_type_or_says_why_not_body() {
             "list {name} by its declared name, {}",
             sig.name
         );
-        for (code, _) in sig.examples {
+        for (code, expected) in sig.examples {
             let stmts = iron_shell::parser::parse_program(code)
                 .unwrap_or_else(|e| panic!("{name}: {code}: {e}"));
             match iron_shell::eval::eval_program(&stmts, &mut env()) {
+                Ok(v) if expected.starts_with("E_") => {
+                    assert_eq!(v, Value::Str((*expected).into()), "{name}: {code}");
+                }
                 Ok(v) => assert!(
                     has_declared_type(sig.returns, &v),
                     "{name}'s example answered {} where the declaration says {}: {code}",

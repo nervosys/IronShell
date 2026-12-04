@@ -1149,6 +1149,8 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Array",
         doc: "The catalogue of OS tools as Records {name, description, command, category, safety}, sorted by name. A filter that names an OS or a category selects that set; any other string is searched. A filter that is not a string is refused.",
         examples: &[
+            (r#"len(tools()) > 0"#, r#"true"#),
+            (r#"len(tools("git")) > 0"#, r#"true"#),
             (r#"(try { tools(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { tools("linux", "windows") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -1167,6 +1169,8 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Record",
         doc: "Run a catalogue tool directly (never through a shell) with the given argv, and return {success, stdout, stdout_truncated, stderr, stderr_truncated, exit_code, tool_name, command_executed, execution_time_ms}. The run is gated as an exec. Stdout keeps its first 1 MiB and stderr its last 64 KiB; a stream that was cut says so in its truncated flag. A run still going after 120 s is killed and refused with E_BUDGET_EXCEEDED. A nonzero exit is reported in the record (success false, exit_code), not raised. A tool that does not exist is E_NOT_FOUND; a Dangerous or Critical tool without allow_dangerous is E_POLICY_DENY; a program that cannot be started is E_TOOL_MISSING.",
         examples: &[
+            (r#"tool_exec("git", ["--version"], false).success"#, r#"true"#),
+            (r#"tool_exec("git").success"#, r#"false"#),
             (r#"(try { tool_exec() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { tool_exec("no_such_tool_xyz") } catch e { e.error.code })"#, "E_NOT_FOUND"),
         ],
@@ -5030,6 +5034,8 @@ rmdir(d)
         returns: "String",
         doc: "The diff of the working tree against commit (default HEAD~1), as text. Read-only. Refuses pipeline input.",
         examples: &[
+            (r#"session_diff_since("HEAD")"#, r#"Git diff against HEAD"#),
+            (r#"session_diff_since()"#, r#"Git diff against HEAD~1"#),
             (r#"(try { session_diff_since(1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { session_diff_since("--output=x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { "x" | session_diff_since() } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -5074,6 +5080,7 @@ rmdir(d)
         returns: "String",
         doc: "Write the working tree's diff (git diff) to file and return the path written. An existing file is replaced atomically, as file_write replaces it, and a transaction rollback restores it. Refuses pipeline input.",
         examples: &[
+            (r#"let patch_path = "session-" + uuid() + ".patch"; session_export(patch_path); let saved = file_exists(patch_path).exists; rm(patch_path); saved"#, r#"true"#),
             (r#"(try { session_export(1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { "x" | session_export() } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -5422,6 +5429,8 @@ rmdir(d)
         returns: "Array",
         doc: "Runs rg --json --regexp=PATTERN PATH and returns one Record per match: {file, line, text}. Exit 1 is no matches; any other nonzero exit is E_TOOL_FAILED. More than 1000 matches is E_BUDGET_EXCEEDED. The pattern is passed as --regexp=, so a leading '-' is data. The path must lie inside the workspace and must not begin with '-'. Output is bounded at 16 MiB. Deadline 2 minutes. A missing rg is E_TOOL_MISSING; there is no native fallback. Takes no pipeline input.",
         examples: &[
+            (r#"rg_search("^NAME = \"iron-shell\"", "Cargo.toml", {ignore_case: true}) | map(fn(result) => trim(result.text))"#, r#"["name = \"iron-shell\""]"#),
+            (r#"rg_search(uuid())"#, r#"[]"#),
             (r#"(try { rg_search(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { rg_search("x", "a", {ignore_case: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -7160,6 +7169,7 @@ rmdir(d)
         returns: "Record",
         doc: "Put back the last n recorded file writes, most recent first; the same record as undo(n), with restored, removed, skipped, failed, steps and complete. Covers local file contents only: a network call, a process or a directory tree is reported as skipped, never restored. Journalling is on in agent mode or with IRONSHELL_JOURNAL=on. Each undone step is kept so session_redo() can re-apply it, until a new recorded write discards that redo stack (a write that is recorded and then refused still discards it). Redo is itself journaled, so session_undo() reverses it. The journal persists per session directory and is bounded to 8 MiB per file and 64 MiB in total, shared with the redo stack.",
         examples: &[
+            (r#"let sample_path = "undo-" + uuid() + ".txt"; file_write(sample_path, "draft"); session_undo(1, {force: false}); file_exists(sample_path).exists"#, r#"false"#),
             (r#"let d = fs_tempdir("ae_session_undo1"); file_write(d + "/u", "a"); let r = session_undo(); rmdir(d, true); typeof(r)"#, r#"Record"#),
             (r#"let d = fs_tempdir("ae_session_undo2"); file_write(d + "/u", "a"); file_write(d + "/u", "b"); let r = session_undo(2); rmdir(d, true); typeof(r)"#, r#"Record"#),
             (r#"(try { session_undo(0, {force: true}) } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -7179,6 +7189,7 @@ rmdir(d)
         returns: "Record",
         doc: "Re-apply the last n steps that session_undo() put back, most recently undone first. A file that changed (or was removed) after its undo is not overwritten: that is E_BAD_STATE naming the file, unless the first step is not the one refused, in which case the refused step is listed as skipped and the redo stops; {force: true} re-applies it anyway. Returns reapplied, removed, skipped, failed, steps and complete, where complete is false if any step could not be re-applied. Each re-applied step is first recorded in the journal, so session_undo() reverses it. A step whose re-apply fails stays on the redo stack and stops the redo, so it can be retried. Covers local file contents only. Any new recorded write discards the redo stack (a write that is recorded and then refused still discards it), which is kept per session directory and bounded with the journal to 8 MiB per file and 64 MiB in total.",
         examples: &[
+            (r#"let sample_path = "redo-" + uuid() + ".txt"; file_write(sample_path, "draft"); session_undo(1); session_redo(1, {force: false}); let restored = file.read(sample_path); rm(sample_path); restored"#, r#"draft"#),
             (r#"typeof(session_redo())"#, r#"Record"#),
             (r#"typeof(session_redo(2))"#, r#"Record"#),
         ],
@@ -11570,6 +11581,8 @@ kg_relate(ada.entity_id, grace.entity_id, "knows", {since: "2024"}).relation_typ
         returns: "Int",
         doc: "Starts a program directly, never through a shell, and answers the child's process id. The child is not waited for by this call; proc_wait waits for it. Pipeline input, a non-string argument, or a NUL byte is E_BAD_ARG; a program that does not exist is E_TOOL_MISSING. Agent mode gates it as Exec. With options {timeout_ms: N} (a positive Int, at most 86400000) the process is stopped if it is still running N ms after the spawn: on Unix the child is made the leader of its own process group, and SIGTERM goes to the group, then SIGKILL after up to 2 s, so its descendants that stayed in the group stop with it; a descendant that left the group (setsid, setpgid) is not reached. On Windows taskkill /T /F stops the process and its tree. The watcher checks the process's start time as well as its pid, so a pid that has since been reused by another process is never signalled, and a process that has ended, or been reaped by proc_wait, is left alone. The stop is logged to stderr. proc_wait still reports the exit: a process stopped on Unix reports as killed by a signal. Without the options record the spawn is unchanged. The answer is the same Int pid either way.",
         examples: &[
+            (r#"let pid = proc_spawn("git", "--version", {timeout_ms: 5000}); proc_wait(pid); pid > 0"#, r#"true"#),
+            (r#"let pid = proc_spawn("hostname"); proc_wait(pid); pid > 0"#, r#"true"#),
             (r#"(try { proc_spawn(5) } catch e { e.error.code })"#, r#"E_BAD_ARG"#),
             (r#"(try { "x" | proc_spawn("hostname") } catch e { e.error.code })"#, r#"E_BAD_ARG"#),
             (r#"(try { proc_spawn("x", {timeout_ms: 0}) } catch e { e.error.code })"#, r#"E_BAD_ARG"#),
@@ -11591,6 +11604,8 @@ kg_relate(ada.entity_id, grace.entity_id, "knows", {since: "2024"}).relation_typ
         params: &[req("command", Ty::Str, "program and fixed arguments separated by spaces; no shell"), opt("items", Ty::Sequence, "Array of scalars or a String of lines; piped input is also accepted")], returns: "Array",
         doc: "Run one program once per item, with the item as its last argument, and return one Record per item: {item, exit_code, stdout, stderr}. The command is split on whitespace and run directly. Its program and each item may not begin with '-'. At most 256 items, each run has a 120 s deadline, and the call has 600 s in all. A nonzero exit is that item's exit code, which is data.",
         examples: &[
+            (r#"xargs_exec("git check-ref-format --branch", ["feature/notes", "main"]) | map(fn(result) => result.exit_code)"#, r#"[0, 0]"#),
+            (r#"["fix/parser", "release"] | xargs_exec("git check-ref-format --branch") | map(fn(result) => result.exit_code)"#, r#"[0, 0]"#),
             (r#"(try { xargs_exec("-x", ["a"]) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { xargs_exec("x", 5) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -11608,6 +11623,8 @@ kg_relate(ada.entity_id, grace.entity_id, "knows", {since: "2024"}).relation_typ
         returns: "Bool",
         doc: "Waits for a process to end: true when it has ended, false when the timeout passes first. A child this shell spawned is reaped, so it does not linger as a zombie. The exit status is not reported. A pid that is not live when the call starts is E_NOT_FOUND, unless this shell spawned it and it has already ended: that is true.",
         examples: &[
+            (r#"let pid = proc_spawn("git", "--version"); proc_wait(pid)"#, r#"true"#),
+            (r#"let pid = proc_spawn("git", "--version"); proc_wait(pid, 5000)"#, r#"true"#),
             (r#"(try { proc_wait(0) } catch e { e.error.code })"#, r#"E_BAD_ARG"#),
             (r#"(try { proc_wait(2000000000, 0) } catch e { e.error.code })"#, r#"E_NOT_FOUND"#),
         ],
@@ -11969,7 +11986,7 @@ rmdir(work_dir)
     },
     Signature {
         name: "db_sqlite_delete", category: None, subject_required: false, aliases: &[],
-        subject: None, params: &[req("db", Ty::Str, "SQLite database path"), req("table", Ty::Str, "table name (any non-empty name; quoted for you)"), opt("where", Ty::Str, "required, nonempty caller-owned SQL condition; to delete every row pass \"1=1\"")], returns: "Bool",
+        subject: None, params: &[req("db", Ty::Str, "SQLite database path"), req("table", Ty::Str, "table name (any non-empty name; quoted for you)"), req("where", Ty::Str, "nonempty caller-owned SQL condition; to delete every row pass \"1=1\"")], returns: "Bool",
         doc: "Delete matching rows through the destructive effect gate using sqlite3. A missing or blank where is refused with E_BAD_ARG (to delete every row pass \"1=1\"), so nothing is deleted by omission; malformed conditions are refused. Return true when SQL succeeds, even with no match.",
         examples: &[(r#"db_sqlite_dump("tests/fixtures/sample.db"); let d = fs_tempdir("ae_delete"); let f = d + "/db"; file_copy("tests/fixtures/sample.db", f); let result = db_sqlite_delete(f, "people", "1=1"); rmdir(d, true); result"#, "true"), (r#"db_sqlite_dump("tests/fixtures/sample.db"); let d = fs_tempdir("ae_delete"); let f = d + "/db"; file_copy("tests/fixtures/sample.db", f); let result = db_sqlite_delete(f, "people", "age > 40"); rmdir(d, true); result"#, "true")],
     },
@@ -13059,6 +13076,8 @@ rmdir(work_dir)
         returns: "Any",
         doc: "Run a full jq filter over JSON with the jq binary, fed on stdin, with a 16 MiB output cap and a 600 s deadline. Output that parses as JSON is returned as a value, otherwise as text. A filter jq rejects is E_TOOL_FAILED with its stderr. Without jq on PATH this is E_TOOL_MISSING; it does not fall back to the native subset of jq.",
         examples: &[
+            (r#"jq_filter(".name", "{\"name\":\"Ada\"}")"#, r#"Ada"#),
+            (r#""{\"scores\":[4,5,6]}" | jq_filter(".scores | add")"#, r#"15"#),
             (r#"(try { jq_filter("-n") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { jq_filter("--slurp", "{}") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -15009,6 +15028,7 @@ rmdir(work_dir)
         returns: "Record",
         doc: "undo(n) undoes the last n steps, and n counts calls, not journal rows: a call that changed several paths is one step, and the journal rows that share a step value (journal()'s step field) go together. To undo the step with id n, write undo({id: n}); to undo every row of step n as journal() shows it in its step field, write undo({step: n}). An unknown option is E_BAD_ARG and the message lists the valid ones (id, step, force). Put back what the last steps overwrote, reporting each step (with its id, seq) and whether all of them were restored. Steps that cannot be reversed are listed, not hidden. A step whose restore fails stays in the journal and stops the undo, so it can be retried. A file changed after its step (by a hand edit, say) is not overwritten: the undo is E_BAD_STATE and names the file, unless force is set, which restores it and discards those changes. undo({id: N}) undoes the one step with journal id N and leaves the later steps in place. It is E_BAD_STATE, naming the later step, when a later step changed the same file, unless force is set; undo the later step first. Writes are recorded only in agent mode (--agent, or IRONSHELL_MODE=agent) or with IRONSHELL_JOURNAL=on; in a human session undo is refused with E_BAD_STATE, because nothing was recorded to put back.",
         examples: &[
+            (r#"let sample_path = "undo-" + uuid() + ".txt"; file_write(sample_path, "draft"); undo(); file_exists(sample_path).exists"#, r#"false"#),
             (r#"(try { undo("x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { undo(-1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { undo({id: 0}) } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -16310,6 +16330,9 @@ pub fn validate(name: &str, args: &[Value], input: Option<&Value>) -> anyhow::Re
     // body's to judge then.
     let piped_fills = input.is_some() && PIPED_FILLS_REQUIRED.contains(&sig.name);
     if supplied < required && !piped_fills {
+        if sig.name == "db_sqlite_delete" && supplied == 2 {
+            return Err(crate::builtins::sqlite_delete_requires_where());
+        }
         // `in` is a pipe stage far more often than a call with two arguments,
         // so the missing collection is the one thing worth saying in words.
         if name == "in" {
