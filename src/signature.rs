@@ -6241,12 +6241,16 @@ net_scan("127.0.0.1", port, port, 1000)[0].state"#, "open"),
         subject_required: false,
         aliases: &[],
         subject: None,
-        params: &[opt("options", Ty::Record, "host, port and stop; none is used")],
+        params: &[opt("options", Ty::Record, "host, port and stop. Defaults to 127.0.0.1 on an available port")],
         returns: "Record",
         doc: "Serve this process's evaluation on 127.0.0.1 (or ::1). Returns {address, port, token, status}; every request must present the token, and remote code runs under the same guard as local code. Needs agent mode. `{stop: true}` stops the listener.",
         examples: &[
             (r#"(try { repl_serve({stop: true}) } catch e { e.error.code })"#, "E_BAD_STATE"),
             (r#"(try { repl_serve({host: "10.0.0.1"}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In an agent session, start on an available loopback port and stop it.
+let server = repl_serve()
+let stopped = repl_serve({stop: true})
+server.port > 0 && stopped.status == "stopped""#, "true"),
         ],
     },
     Signature {
@@ -6923,6 +6927,13 @@ net_scan("127.0.0.1", port, port, 1000)[0].state"#, "open"),
         examples: &[
             (r#"(try { platform_db_store(1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { platform_db_store("k", {a: 1}, 2) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# With HOME set to a fresh temporary directory, store the current platform.
+platform_db_store()
+platform_compatible(platform_db_load(), platform_snapshot())"#, "true"),
+            (r#"# With a temporary HOME, save a snapshot under a chosen key.
+let snapshot = platform_snapshot()
+platform_db_store("build-host", snapshot)
+platform_compatible(platform_db_load("build-host"), snapshot)"#, "true"),
         ],
     },
     Signature {
@@ -10867,6 +10878,9 @@ len(audit_tail(1))"#, r#"1"#),
         examples: &[
             (r#"rbac_principal() == null"#, r#"true"#),
             (r#"try { rbac_principal("") } catch e { e.error.code }"#, r#"E_BAD_ARG"#),
+            (r#"# In a fresh human session, select a principal for this process.
+rbac_principal("example-principal")
+rbac_principal()"#, "example-principal"),
         ],
     },
     Signature {
@@ -10884,6 +10898,8 @@ len(audit_tail(1))"#, r#"1"#),
         examples: &[
             (r#"try { rbac_register("") } catch e { e.error.code }"#, r#"E_BAD_ARG"#),
             (r#"try { rbac_register("", "not-a-password") } catch e { e.error.code }"#, r#"E_BAD_ARG"#),
+            (r#"# Create an account with an example password in a disposable session.
+rbac_register("example-user", "test-only-passphrase").user"#, "example-user"),
         ],
     },
     Signature {
@@ -14329,6 +14345,11 @@ contains(cargo_test_cmd("greeting_test").stdout, "test greeting_test ... ok")"#,
         examples: &[
             (r#"(try { "x" | docker_logs("web") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { docker_logs("web", 0) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Read the default log tail from an example container.
+let logs = docker_logs("example-logs")
+contains(logs, "preparing") && contains(logs, "ready")"#, "true"),
+            (r#"# Read just the final line from the same container.
+trim(docker_logs("example-logs", 1))"#, "ready"),
         ],
     },
     Signature {
@@ -14371,6 +14392,10 @@ contains(cargo_test_cmd("greeting_test").stdout, "test greeting_test ... ok")"#,
         examples: &[
             (r#"(try { "x" | docker_rm("web") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { docker_rm("-x", true) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Remove a stopped container created for this example.
+docker_rm("example-stopped")"#, "Removed container example-stopped"),
+            (r#"# Force-remove a running container created for this example.
+docker_rm("example-running", true)"#, "Removed container example-running"),
         ],
     },
     Signature {
@@ -14385,6 +14410,10 @@ contains(cargo_test_cmd("greeting_test").stdout, "test greeting_test ... ok")"#,
         examples: &[
             (r#"(try { docker_run("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { docker_run("alpine", "echo hi") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# With a local example image whose default command prints ready.
+docker_run("example-greeting:local")"#, "ready"),
+            (r#"# Run an explicit argv and remove the example container when it exits.
+docker_run("example-greeting:local", ["echo", "ready"], {rm: true})"#, "ready"),
         ],
     },
     Signature {

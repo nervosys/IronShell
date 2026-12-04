@@ -22,10 +22,6 @@ docker_compose_down.file: supplied omitted
 docker_compose_ps.file: supplied omitted
 docker_compose_up.detach: supplied omitted
 docker_compose_up.file: supplied omitted
-docker_logs.tail: supplied omitted
-docker_rm.force: supplied omitted
-docker_run.command: supplied omitted
-docker_run.flags: supplied omitted
 entr_watch.options: supplied omitted
 eslint_check.path: supplied omitted
 eza_list.path: supplied omitted
@@ -115,8 +111,6 @@ pkg_add_source.options: supplied omitted
 pkg_install.options: supplied omitted
 pkg_remove.options: supplied omitted
 pkg_upgrade.options: supplied omitted
-platform_db_store.key: supplied omitted
-platform_db_store.snapshot: supplied omitted
 pnpm_install.packages: supplied omitted
 pnpm_run.options: supplied omitted
 podman_build.path: supplied omitted
@@ -131,9 +125,7 @@ prettier_format.mode: supplied omitted
 proc_kill.options: supplied omitted
 proc_kill.signal: supplied omitted
 rbac_login.password: omitted
-rbac_principal.user: supplied
-rbac_register.password: supplied omitted
-repl_serve.options: omitted
+rbac_register.password: omitted
 rga_search.path: supplied omitted
 rlm_agent.config: supplied
 rlm_agent.model_uri: supplied

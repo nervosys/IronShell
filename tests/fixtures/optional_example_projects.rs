@@ -312,6 +312,21 @@ const SYSTEM_WORKSPACES: &[Project] = &[
         builtins: &["mcp_call"],
         files: &[("example.txt", "fixture data\n")],
     },
+    Project {
+        name: "platform",
+        builtins: &["platform_db_store"],
+        files: &[],
+    },
+    Project {
+        name: "identity",
+        builtins: &["rbac_principal", "rbac_register"],
+        files: &[],
+    },
+    Project {
+        name: "repl",
+        builtins: &["repl_serve"],
+        files: &[],
+    },
 ];
 
 const STDIN_EXAMPLES: &[(&str, [(&str, &str, usize); 2])] = &[
@@ -355,7 +370,7 @@ const STDIN_EXAMPLES: &[(&str, [(&str, &str, usize); 2])] = &[
 
 pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
     !expected.starts_with("E_")
-        && (name == "exit"
+        && (matches!(name, "exit" | "docker_logs" | "docker_rm" | "docker_run")
             || STDIN_EXAMPLES.iter().any(|(builtin, _)| *builtin == name)
             || PROJECTS
                 .iter()
@@ -615,6 +630,21 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                     "ssh" => {
                         std::fs::create_dir(cwd.join(".ssh")).unwrap();
                         shell.env("HOME", &cwd);
+                    }
+                    "platform" => {
+                        shell.env("HOME", &cwd).env("USERPROFILE", &cwd);
+                    }
+                    "identity" => {
+                        shell
+                            .env_remove("IRONSHELL_POLICY")
+                            .env_remove("IRONSHELL_RBAC_CONFIG")
+                            .env_remove("IRONSHELL_PRINCIPAL");
+                    }
+                    "repl" => {
+                        shell
+                            .env("IRONSHELL_MODE", "agent")
+                            .env("IRONSHELL_NET_ALLOW", "127.0.0.1")
+                            .env_remove("IRONSHELL_POLICY");
                     }
                     "network" => {
                         shell

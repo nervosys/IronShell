@@ -11,11 +11,15 @@
 //!   the CLI is absent. A bare Null, false or empty answer fails the test.
 //! - Unix tests put a fake `docker` first on the child's PATH. It records the
 //!   argv it receives, so the argument shape is checked without a daemon.
+//! - Worked examples use the real Docker CLI with a temporary loopback endpoint
+//!   that checks the requests and supplies the example responses.
 
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Once;
+use std::sync::{mpsc, Once};
 use std::time::{Duration, Instant};
 
 use iron_shell::builtins::{call_with_input, is_dispatched};
@@ -334,6 +338,10 @@ fn drain<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::thread::Joi
 /// Run `ish -c <expr>` in `fixture` with the engine pointed at nowhere, and with
 /// `extra_env` applied last. Hard deadline: the child is killed after 30 s.
 fn ae_child(fixture: &Fixture, expr: &str, extra_env: &[(&str, String)]) -> Run {
+    run_ish(fixture, &["-c", expr], extra_env)
+}
+
+fn run_ish(fixture: &Fixture, args: &[&str], extra_env: &[(&str, String)]) -> Run {
     let endpoint = unreachable_endpoint();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ish"));
     cmd.current_dir(&fixture.root)
@@ -342,6 +350,10 @@ fn ae_child(fixture: &Fixture, expr: &str, extra_env: &[(&str, String)]) -> Run 
         .env("CONTAINER_HOST", &endpoint)
         .env("DOCKER_CONFIG", fixture.root.join("docker-config"))
         .env_remove("DOCKER_CONTEXT")
+        .env_remove("DOCKER_TLS")
+        .env_remove("DOCKER_TLS_VERIFY")
+        .env_remove("DOCKER_CERT_PATH")
+        .env_remove("DOCKER_API_VERSION")
         .env_remove("IRONSHELL_MODE")
         .env_remove("IRONSHELL_AGENT")
         .env_remove("IRONSHELL_POLICY");
@@ -349,7 +361,7 @@ fn ae_child(fixture: &Fixture, expr: &str, extra_env: &[(&str, String)]) -> Run 
         cmd.env(key, value);
     }
     let mut child = cmd
-        .args(["-c", expr])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -365,7 +377,7 @@ fn ae_child(fixture: &Fixture, expr: &str, extra_env: &[(&str, String)]) -> Run 
         if started.elapsed() > DEADLINE {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("ae did not finish within 30 s: {expr}");
+            panic!("ae did not finish within 30 s: {args:?}");
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -373,6 +385,184 @@ fn ae_child(fixture: &Fixture, expr: &str, extra_env: &[(&str, String)]) -> Run 
         success: status.success(),
         stdout: out.join().unwrap_or_default(),
         stderr: err.join().unwrap_or_default(),
+    }
+}
+
+const EXAMPLE_CONTAINER_ID: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn example_log_frame(text: &str) -> Vec<u8> {
+    let mut frame = vec![1, 0, 0, 0];
+    frame.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    frame.extend_from_slice(text.as_bytes());
+    frame
+}
+
+fn example_engine_request(mut stream: TcpStream, explicit_options: bool) {
+    let timeout = Some(Duration::from_secs(3));
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(timeout).unwrap();
+    stream.set_write_timeout(timeout).unwrap();
+    let mut reader = BufReader::new(&mut stream);
+    let mut request = String::new();
+    reader.read_line(&mut request).unwrap();
+    let mut words = request.split_whitespace();
+    let method = words.next().expect("HTTP method");
+    let uri = words.next().expect("HTTP target");
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    // The Docker CLI prefixes Engine requests with its negotiated API version.
+    let path = if path.starts_with("/v") {
+        let version_end = path[1..].find('/').expect("Docker API path") + 1;
+        &path[version_end..]
+    } else {
+        path
+    };
+    let has_query = |wanted: &str| query.split('&').any(|field| field == wanted);
+    let mut length = 0;
+    let mut header = String::new();
+    loop {
+        header.clear();
+        assert_ne!(reader.read_line(&mut header).unwrap(), 0, "HTTP headers");
+        if header == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            if name.eq_ignore_ascii_case("Content-Length") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+    }
+    assert!(length <= 64 * 1024, "unexpected request body size");
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    drop(reader);
+
+    const JSON: &str = "application/json";
+    const RAW_STREAM: &str = "application/vnd.docker.raw-stream";
+    let (status, content_type, response) = match (method, path) {
+        ("HEAD", "/_ping") => ("200 OK", JSON, Vec::new()),
+        ("GET", "/_ping") => ("200 OK", JSON, b"OK".to_vec()),
+        ("GET", "/containers/example-logs/json") => (
+            "200 OK",
+            JSON,
+            serde_json::to_vec(&serde_json::json!({
+                "Id": EXAMPLE_CONTAINER_ID,
+                "Config": {"Tty": false},
+                "State": {"Status": "exited"},
+            }))
+            .unwrap(),
+        ),
+        ("GET", path) if path.ends_with("/logs") => {
+            let (tail, text) = if explicit_options {
+                ("tail=1", "ready\n")
+            } else {
+                ("tail=1000", "preparing\nready\n")
+            };
+            assert!(has_query(tail), "expected {tail}, got {query}");
+            ("200 OK", RAW_STREAM, example_log_frame(text))
+        }
+        ("DELETE", "/containers/example-stopped" | "/containers/example-running") => {
+            let force = has_query("force=1") || has_query("force=true");
+            assert_eq!(force, explicit_options, "{uri}");
+            assert_eq!(force, path.ends_with("-running"), "{uri}");
+            ("204 No Content", JSON, Vec::new())
+        }
+        ("POST", "/containers/create") => {
+            let config: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(config["Image"], "example-greeting:local");
+            if explicit_options {
+                assert_eq!(config["Cmd"], serde_json::json!(["echo", "ready"]));
+            } else {
+                assert!(config["Cmd"].is_null());
+            }
+            assert_eq!(config["HostConfig"]["AutoRemove"], explicit_options);
+            (
+                "201 Created",
+                JSON,
+                serde_json::to_vec(
+                    &serde_json::json!({"Id": EXAMPLE_CONTAINER_ID, "Warnings": []}),
+                )
+                .unwrap(),
+            )
+        }
+        ("POST", path) if path.ends_with("/attach") => {
+            write!(
+                stream,
+                "HTTP/1.1 101 Switching Protocols\r\nContent-Type: {RAW_STREAM}\r\n\
+                 Connection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
+            )
+            .unwrap();
+            stream.write_all(&example_log_frame("ready\n")).unwrap();
+            return;
+        }
+        ("POST", path) if path.ends_with("/wait") => {
+            ("200 OK", JSON, b"{\"StatusCode\":0}".to_vec())
+        }
+        ("POST", path) if path.ends_with("/start") => ("204 No Content", JSON, Vec::new()),
+        _ => panic!("unexpected Docker fixture request: {method} {uri}"),
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+         API-Version: 1.44\r\nOSType: linux\r\nConnection: close\r\n\r\n",
+        response.len()
+    )
+    .unwrap();
+    stream.write_all(&response).unwrap();
+}
+
+#[test]
+fn docker_worked_examples_use_the_documented_arguments() {
+    for name in ["docker_logs", "docker_rm", "docker_run"] {
+        let examples = signature_of(name).unwrap().examples;
+        for (index, &(code, expected)) in examples
+            .iter()
+            .filter(|(_, expected)| !expected.starts_with("E_"))
+            .enumerate()
+        {
+            let fixture = Fixture::new(&format!("{name}-example-{index}"));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+            let run = std::thread::scope(|scope| {
+                let (stop, stopped) = mpsc::channel::<()>();
+                let engine = scope.spawn(move || {
+                    while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                        match listener.accept() {
+                            Ok((stream, _)) => example_engine_request(stream, index > 0),
+                            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(err) => panic!("accept Docker CLI connection: {err}"),
+                        }
+                    }
+                });
+                let run = run_ish(
+                    &fixture,
+                    &["--deterministic", "-c", code],
+                    &[
+                        ("DOCKER_HOST", endpoint),
+                        ("NO_PROXY", "127.0.0.1".into()),
+                        ("IRONSHELL_WORKSPACE", fixture.ish_path("")),
+                        ("IRONSHELL_AUDIT_LOG", fixture.ish_path("audit.jsonl")),
+                        ("IRONSHELL_DATA_HOME", fixture.ish_path("data")),
+                    ],
+                );
+                drop(stop);
+                engine.join().expect("serve Docker CLI during the example");
+                run
+            });
+            if !run.success && run.stderr.contains("E_TOOL_MISSING") {
+                eprintln!("{name} example: {}", run.stderr);
+                continue;
+            }
+            assert!(run.success, "{name}: {code}\n{}", run.stderr);
+            let actual: serde_json::Value =
+                serde_json::from_str(&run.stdout).expect("deterministic example result");
+            let expected =
+                serde_json::from_str(expected).unwrap_or_else(|_| serde_json::json!(expected));
+            assert_eq!(actual, expected, "{name}: {code}");
+        }
     }
 }
 
