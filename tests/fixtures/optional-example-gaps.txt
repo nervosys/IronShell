@@ -102,7 +102,6 @@ make_run.options: supplied omitted
 make_run.target: supplied omitted
 marketplace_install.version: supplied omitted
 marketplace_search.query: supplied omitted
-mcp_call.args: supplied
 mcp_detect.endpoint: omitted
 monitor_perf_record.output: supplied omitted
 monitor_perf_stat.events: supplied omitted
@@ -112,16 +111,11 @@ monitor_tcpdump.seconds: supplied omitted
 mtr_trace.cycles: supplied omitted
 mypy_check.path: supplied omitted
 nc_listen.options: supplied omitted
-net_connect.timeout_ms: supplied omitted
-net_listen.timeout_ms: supplied omitted
-net_ping.count: supplied omitted
 net_scan.timeout_ms: supplied
 net_traceroute.max_hops: supplied omitted
-ninja_build.options: supplied omitted
 nmap_scan.options: supplied omitted
 nodemon_run.options: supplied omitted
 npm_install.packages: supplied omitted
-openssl_genrsa.bits: supplied omitted
 pkg_add_source.options: supplied omitted
 pkg_install.options: supplied omitted
 pkg_remove.options: supplied omitted

@@ -2,8 +2,12 @@
 
 use iron_shell::signature::signature_of;
 use serde_json::Value;
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 struct Project {
     name: &'static str,
@@ -246,6 +250,32 @@ def test_multiply():
     },
 ];
 
+const SYSTEM_WORKSPACES: &[Project] = &[
+    Project {
+        name: "network",
+        builtins: &["net_connect", "net_listen", "net_ping"],
+        files: &[],
+    },
+    Project {
+        name: "ninja",
+        builtins: &["ninja_build"],
+        files: &[
+            ("build.ninja", "build all: phony\ndefault all\n"),
+            ("subproject/build.ninja", "build report: phony\n"),
+        ],
+    },
+    Project {
+        name: "openssl",
+        builtins: &["openssl_genrsa"],
+        files: &[],
+    },
+    Project {
+        name: "mcp_git",
+        builtins: &["mcp_call"],
+        files: &[("example.txt", "fixture data\n")],
+    },
+];
+
 const STDIN_EXAMPLES: &[(&str, [(&str, &str, usize); 2])] = &[
     (
         "input_read_line",
@@ -292,6 +322,7 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
             || PROJECTS
                 .iter()
                 .chain(LOCAL_WORKSPACES)
+                .chain(SYSTEM_WORKSPACES)
                 .any(|project| project.builtins.contains(&name)))
 }
 
@@ -437,6 +468,52 @@ fn local_workspace_examples_produce_the_results_they_claim() {
     run_examples(LOCAL_WORKSPACES, true);
 }
 
+#[test]
+fn system_workspace_examples_produce_the_results_they_claim() {
+    run_examples(SYSTEM_WORKSPACES, true);
+}
+
+fn tcp_example_peer(shell: &mut Command, peer_sends: bool) -> JoinHandle<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a local TCP port");
+    let address = listener.local_addr().unwrap();
+    shell.env("IRONSHELL_EXAMPLE_TCP_PORT", address.port().to_string());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let retry = Duration::from_millis(10);
+    let io_timeout = Some(Duration::from_secs(2));
+    if peer_sends {
+        listener.set_nonblocking(true).unwrap();
+        thread::spawn(move || loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_write_timeout(io_timeout).unwrap();
+                    stream.write_all(b"A").unwrap();
+                    break;
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    thread::sleep(retry);
+                }
+                Err(err) => panic!("accept the example's local connection: {err}"),
+            }
+        })
+    } else {
+        drop(listener);
+        thread::spawn(move || loop {
+            match TcpStream::connect_timeout(&address, Duration::from_millis(50)) {
+                Ok(mut stream) => {
+                    stream.set_read_timeout(io_timeout).unwrap();
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    assert_eq!(&byte, b"A");
+                    break;
+                }
+                Err(_) if Instant::now() < deadline => thread::sleep(retry),
+                Err(err) => panic!("connect to the example's local listener: {err}"),
+            }
+        })
+    }
+}
+
 fn run_examples(projects: &[Project], fresh_workspace: bool) {
     let scratch = Scratch::new();
 
@@ -466,7 +543,7 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                     shell.env("IRONSHELL_DATA_HOME", cwd.join("data"));
                 }
                 match project.name {
-                    "git" => {
+                    "git" | "mcp_git" => {
                         if !prepare_git_repository(&cwd) {
                             continue;
                         }
@@ -483,8 +560,19 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                         isolated_terraform_env(&mut shell, &cwd);
                     }
                     "python" => isolated_python_env(&mut shell, &cwd),
+                    "network" => {
+                        shell
+                            .env("IRONSHELL_NET_ALLOW", "127.0.0.1")
+                            .env_remove("IRONSHELL_POLICY")
+                            .env_remove("IRONSHELL_TEST_ALLOW_LOOPBACK");
+                    }
                     _ => {}
                 }
+                let tcp_peer = match *builtin {
+                    "net_connect" => Some(tcp_example_peer(&mut shell, true)),
+                    "net_listen" => Some(tcp_example_peer(&mut shell, false)),
+                    _ => None,
+                };
                 let out = shell
                     .env("CARGO_NET_OFFLINE", "true")
                     .env("CARGO_TARGET_DIR", cwd.join("target"))
@@ -513,6 +601,9 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                     continue;
                 }
                 assert_example_result(builtin, code, expected, &out);
+                if let Some(peer) = tcp_peer {
+                    peer.join().expect("finish the example's local TCP peer");
+                }
             }
         }
     }

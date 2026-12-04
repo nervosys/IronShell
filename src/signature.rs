@@ -2096,6 +2096,10 @@ web_graphql(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/graphql",
         examples: &[
             (r#"(try { ninja_build(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { ninja_build({target: "-t"}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a project with build.ninja and a default target.
+ninja_build().success"#, r#"true"#),
+            (r#"# In a project with the report target in subproject/build.ninja.
+ninja_build({dir: "subproject", target: "report", jobs: 2}).success"#, r#"true"#),
         ],
     },
     Signature {
@@ -5775,13 +5779,39 @@ search_by_size("3c") | map(fn(path) => path_basename(path))"#, r#"["short.txt"]"
         name: "net_connect", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[req("ip", Ty::Str, "Literal IPv4 or IPv6 address"), Param { range: Some((1, 65535)), ..req("port", Ty::Int, "Port 1..65535") }, opt_range("timeout_ms", Ty::Int, 1, 10000, "Timeout in milliseconds, default 1000; also used for later I/O")], returns: "String",
         doc: "Connect to a TCP endpoint. Return an opaque process-local connection handle. Literal IPs avoid unbounded DNS lookup. At most 128 retained handles; close explicitly. Timeout 1..10000 ms, default 1000. Network policy applies before effects. Transactions and pipeline input are refused.",
-        examples: &[(r#"(try { net_connect("invalid", 1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { net_connect("invalid", 1, 50) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"(try { net_connect("invalid", 1) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { net_connect("invalid", 1, 50) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# With a local server that sends the byte 65.
+let connection = net_connect("127.0.0.1", int(env("IRONSHELL_EXAMPLE_TCP_PORT", "9090")))
+let received = net_recv(connection, 1)
+net_close(connection)
+received.bytes"#, r#"[65]"#),
+            (r#"# Give the same local server up to 2 seconds for connection and I/O.
+let connection = net_connect("127.0.0.1", int(env("IRONSHELL_EXAMPLE_TCP_PORT", "9090")), 2000)
+let received = net_recv(connection, 1)
+net_close(connection)
+received.bytes"#, r#"[65]"#),
+        ],
     },
     Signature {
         name: "net_listen", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[req("ip", Ty::Str, "Literal IPv4 or IPv6 address"), Param { range: Some((1, 65535)), ..req("port", Ty::Int, "Port 1..65535") }, opt_range("timeout_ms", Ty::Int, 1, 10000, "Timeout in milliseconds, default 1000; also used for later I/O")], returns: "String",
         doc: "Bind a TCP endpoint and accept one connection before timeout, then drop the listener. Guard both the bind address and accepted peer. Port zero is not accepted. Return an opaque process-local connection handle. Literal IPs avoid unbounded DNS lookup. At most 128 retained handles; close explicitly. Timeout 1..10000 ms, default 1000. Network policy applies before effects. Transactions and pipeline input are refused.",
-        examples: &[(r#"(try { net_listen("invalid", 1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { net_listen("invalid", 1, 50) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"(try { net_listen("invalid", 1) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { net_listen("invalid", 1, 50) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# With a local peer ready to receive one byte.
+let connection = net_listen("127.0.0.1", int(env("IRONSHELL_EXAMPLE_TCP_PORT", "9090")))
+let sent = net_send(connection, [65])
+net_close(connection)
+sent"#, r#"1"#),
+            (r#"# Wait up to 2 seconds for a local peer.
+let connection = net_listen("127.0.0.1", int(env("IRONSHELL_EXAMPLE_TCP_PORT", "9090")), 2000)
+let sent = net_send(connection, [65])
+net_close(connection)
+sent"#, r#"1"#),
+        ],
     },
     Signature {
         name: "net_send", category: None, subject_required: false, aliases: &[], subject: None,
@@ -5843,7 +5873,14 @@ search_by_size("3c") | map(fn(path) => path_basename(path))"#, r#"["short.txt"]"
         params: &[req("host", Ty::Str, "Hostname or IP literal; option-like text is refused"), opt_range("count", Ty::Int, 1, 100, "Echo requests, default 4")],
         returns: "Record",
         doc: "Send ICMP echo requests with ping and return Record host, packets_sent, packets_received, packet_loss_pct, min_rtt, avg_rtt and max_rtt (milliseconds), with raw output kept. A host that does not answer is reported as loss, not an error. A run that prints no statistics is E_TOOL_FAILED. The host is passed as an argument and never read as an option. Count 1..100, default 4. Network policy applies. Transactions and pipeline input are refused.",
-        examples: &[(r#"(try { net_ping("-f") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { net_ping("-f", 0) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"(try { net_ping("-f") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { net_ping("-f", 0) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Send the default four echo requests to this machine.
+net_ping("127.0.0.1").packets_sent"#, r#"4"#),
+            (r#"# Send one echo request to this machine.
+net_ping("127.0.0.1", 1).packets_sent"#, r#"1"#),
+        ],
     },
     Signature {
         name: "net_latency", category: None, subject_required: false, aliases: &[], subject: None,
@@ -11554,6 +11591,16 @@ file_exists("test-env/pyvenv.cfg").exists"#, r#"true"#),
         examples: &[
             (r#"(try { openssl_genrsa("key.pem", 1024) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { openssl_genrsa("-engine") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a disposable directory, create a key with the default size.
+let key = openssl_genrsa("example.pem")
+let created = file_exists(key.file).exists
+rm(key.file)
+{bits: key.bits, created: created}"#, r#"{"bits": 4096, "created": true}"#),
+            (r#"# In a disposable directory, specify the key size.
+let key = openssl_genrsa("example.pem", 2048)
+let created = file_exists(key.file).exists
+rm(key.file)
+{bits: key.bits, created: created}"#, r#"{"bits": 2048, "created": true}"#),
         ],
     },
     // 1b: disk usage, process info, diagnostics, docs search, pager, the
@@ -15202,6 +15249,8 @@ contains(run.stdout, "test_addition") && contains(run.stdout, "1 passed")"#, r#"
         returns: "Record",
         doc: "Run a catalogue tool with named arguments and return its content. An unknown tool is E_NOT_FOUND and a tool that fails is E_TOOL_FAILED. The run is gated as an exec.",
         examples: &[
+            (r#"# In a Git repository with a new, untracked example.txt file.
+contains(mcp_call("git", {command: "status"}).content[0].text, "example.txt")"#, "true"),
             (r#"(try { mcp_call(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { mcp_call("no-such-tool-xyz") } catch e { e.error.code })"#, "E_NOT_FOUND"),
             (r#"(try { mcp_call("ls", 5) } catch e { e.error.code })"#, "E_BAD_ARG"),
