@@ -1,6 +1,5 @@
 # Optional parameters whose worked examples lack the listed call forms.
 # Remove entries as the examples demonstrate those forms.
-acl_set.options: supplied omitted
 act_run.event: supplied omitted
 age_decrypt.identity_file: supplied omitted
 age_decrypt.output_file: supplied omitted
@@ -15,7 +14,6 @@ clipboard_set.text: supplied omitted
 cloud_deploy.options: supplied omitted
 cloud_instance_create.options: supplied omitted
 direnv_allow.path: supplied omitted
-docker_build.path: supplied omitted
 docker_compose_down.file: supplied omitted
 docker_compose_ps.file: supplied omitted
 docker_compose_up.detach: supplied omitted
@@ -89,8 +87,6 @@ k8s_services.namespace: supplied omitted
 k8s_top_pods.namespace: supplied omitted
 lazygit_open.path: supplied omitted
 logrotate_run.force: supplied omitted
-make_run.options: supplied omitted
-make_run.target: supplied omitted
 marketplace_install.version: supplied omitted
 marketplace_search.query: supplied omitted
 mcp_detect.endpoint: omitted
@@ -122,7 +118,6 @@ prettier_format.mode: supplied omitted
 rbac_login.password: omitted
 rbac_register.password: omitted
 rga_search.path: supplied omitted
-rsync_sync.options: supplied omitted
 ruff_check.path: supplied omitted
 ruff_format.path: supplied omitted
 scp_download.port: supplied omitted

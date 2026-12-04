@@ -374,15 +374,24 @@ fn every_builtin_refuses_inside_a_transaction_without_touching_anything() {
 }
 
 #[test]
-fn declared_examples_are_refusals() {
+fn declarations_include_argument_refusals() {
     for name in ["acl_get", "acl_set", "fs_mount", "fs_unmount"] {
         let signature = iron_shell::signature::signature_of(name).unwrap();
-        assert!(!signature.examples.is_empty(), "{name} has no examples");
+        assert!(
+            signature
+                .examples
+                .iter()
+                .any(|(_, expected)| *expected == "E_BAD_ARG"),
+            "{name} has no invalid-argument example"
+        );
         assert!(
             !signature.doc.contains("Unsupported placeholder"),
             "{name} still describes itself as a placeholder"
         );
         for (source, expected) in signature.examples {
+            if name == "acl_set" && !expected.starts_with("E_") {
+                continue;
+            }
             assert_eq!(*expected, "E_BAD_ARG", "{name} example {source}");
         }
     }

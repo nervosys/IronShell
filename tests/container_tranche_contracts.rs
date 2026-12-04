@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{mpsc, Once};
 use std::time::{Duration, Instant};
@@ -398,6 +398,64 @@ fn example_log_frame(text: &str) -> Vec<u8> {
     frame
 }
 
+fn read_chunked_context(reader: &mut impl BufRead) -> Vec<u8> {
+    let mut body = Vec::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(
+            reader.read_line(&mut line).unwrap(),
+            0,
+            "build context chunk"
+        );
+        let size = usize::from_str_radix(line.trim(), 16).expect("chunk size");
+        if size == 0 {
+            return body;
+        }
+        let start = body.len();
+        assert!(
+            size <= 256 * 1024 - start,
+            "fixture build context too large"
+        );
+        body.resize(start + size, 0);
+        reader.read_exact(&mut body[start..]).unwrap();
+        let mut end = [0; 2];
+        reader.read_exact(&mut end).unwrap();
+        assert_eq!(&end, b"\r\n");
+    }
+}
+
+fn assert_build_context(body: &[u8], query: &str, explicit_context: bool) {
+    let (tag, marker) = if explicit_context {
+        ("example-subproject:local", "nested.txt")
+    } else {
+        ("example-build:local", "payload.txt")
+    };
+    assert!(
+        url::form_urlencoded::parse(query.as_bytes())
+            .any(|(key, value)| key == "t" && value == tag),
+        "expected build tag {tag} in {query}"
+    );
+
+    let mut archive = tar::Archive::new(body);
+    let mut dockerfile = String::new();
+    let mut has_marker = false;
+    for member in archive.entries().expect("Docker build context tar archive") {
+        let mut member = member.unwrap();
+        let path = member.path().unwrap();
+        if path == Path::new("Dockerfile") {
+            member.read_to_string(&mut dockerfile).unwrap();
+        } else if path == Path::new(marker) {
+            has_marker = true;
+        }
+    }
+    assert!(has_marker, "build context lacks {marker}");
+    assert!(
+        dockerfile.contains(&format!("COPY {marker} /proof.txt")),
+        "unexpected Dockerfile: {dockerfile}"
+    );
+}
+
 fn example_engine_request(mut stream: TcpStream, explicit_options: bool) {
     let timeout = Some(Duration::from_secs(3));
     stream.set_nonblocking(false).unwrap();
@@ -419,6 +477,7 @@ fn example_engine_request(mut stream: TcpStream, explicit_options: bool) {
     };
     let has_query = |wanted: &str| query.split('&').any(|field| field == wanted);
     let mut length = 0;
+    let mut chunked = false;
     let mut header = String::new();
     loop {
         header.clear();
@@ -429,12 +488,19 @@ fn example_engine_request(mut stream: TcpStream, explicit_options: bool) {
         if let Some((name, value)) = header.split_once(':') {
             if name.eq_ignore_ascii_case("Content-Length") {
                 length = value.trim().parse().unwrap();
+            } else if name.eq_ignore_ascii_case("Transfer-Encoding") {
+                chunked = value.trim().eq_ignore_ascii_case("chunked");
             }
         }
     }
-    assert!(length <= 64 * 1024, "unexpected request body size");
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).unwrap();
+    let body = if chunked {
+        read_chunked_context(&mut reader)
+    } else {
+        assert!(length <= 256 * 1024, "unexpected request body size");
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        body
+    };
     drop(reader);
 
     const JSON: &str = "application/json";
@@ -442,6 +508,14 @@ fn example_engine_request(mut stream: TcpStream, explicit_options: bool) {
     let (status, content_type, response) = match (method, path) {
         ("HEAD", "/_ping") => ("200 OK", JSON, Vec::new()),
         ("GET", "/_ping") => ("200 OK", JSON, b"OK".to_vec()),
+        ("POST", "/build") => {
+            assert_build_context(&body, query, explicit_options);
+            (
+                "200 OK",
+                JSON,
+                b"{\"stream\":\"Successfully built fixture\\n\"}\n".to_vec(),
+            )
+        }
         ("GET", "/containers/example-logs/json") => (
             "200 OK",
             JSON,
@@ -513,7 +587,7 @@ fn example_engine_request(mut stream: TcpStream, explicit_options: bool) {
 
 #[test]
 fn docker_worked_examples_use_the_documented_arguments() {
-    for name in ["docker_logs", "docker_rm", "docker_run"] {
+    for name in ["docker_build", "docker_logs", "docker_rm", "docker_run"] {
         let examples = signature_of(name).unwrap().examples;
         for (index, &(code, expected)) in examples
             .iter()
@@ -521,6 +595,21 @@ fn docker_worked_examples_use_the_documented_arguments() {
             .enumerate()
         {
             let fixture = Fixture::new(&format!("{name}-example-{index}"));
+            if name == "docker_build" {
+                let subproject = fixture.root.join("subproject");
+                std::fs::create_dir(&subproject).unwrap();
+                std::fs::write(
+                    fixture.root.join("Dockerfile"),
+                    "FROM scratch\nCOPY payload.txt /proof.txt\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    subproject.join("Dockerfile"),
+                    "FROM scratch\nCOPY nested.txt /proof.txt\n",
+                )
+                .unwrap();
+                std::fs::write(subproject.join("nested.txt"), "nested payload\n").unwrap();
+            }
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
             let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
@@ -542,6 +631,7 @@ fn docker_worked_examples_use_the_documented_arguments() {
                     &["--deterministic", "-c", code],
                     &[
                         ("DOCKER_HOST", endpoint),
+                        ("DOCKER_BUILDKIT", "0".into()),
                         ("NO_PROXY", "127.0.0.1".into()),
                         ("IRONSHELL_WORKSPACE", fixture.ish_path("")),
                         ("IRONSHELL_AUDIT_LOG", fixture.ish_path("audit.jsonl")),

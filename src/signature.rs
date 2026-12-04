@@ -2043,6 +2043,12 @@ web_graphql(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/graphql",
         examples: &[
             (r#"(try { rsync_sync("-x", "y") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { rsync_sync("a", "b", {bogus: true}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Copy one file between local paths in a temporary workspace.
+let run = rsync_sync("source/notes.txt", "destination/notes.txt")
+run.success && file_exists("destination/notes.txt").exists"#, "true"),
+            (r#"# Copy a local directory and exclude temporary files.
+let run = rsync_sync("source", "destination", {archive: true, exclude: "*.tmp"})
+run.success && file_exists("destination/source/notes.txt").exists && !file_exists("destination/source/skip.tmp").exists"#, "true"),
         ],
     },
     Signature {
@@ -2148,6 +2154,12 @@ ninja_build({dir: "subproject", target: "report", jobs: 2}).success"#, r#"true"#
             (r#"(try { make_run("all", {jobs: 0}) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { make_run("all", {bogus: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { "x" | make_run() } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a project with a default Makefile target.
+let run = make_run()
+run.success && contains(run.stdout, "default target")"#, "true"),
+            (r#"# Run the named target in the project subdirectory with its alternate Makefile.
+let run = make_run("preview", {dir: "subproject", file: "ci.mk", jobs: 2})
+run.success && contains(run.stdout, "preview target")"#, "true"),
         ],
     },
     Signature {
@@ -11204,6 +11216,15 @@ file_exists("test-env/pyvenv.cfg").exists"#, r#"true"#),
         examples: &[
             (r#"(try { acl_set("/", "bogus") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { acl_set("/", "u::rw-", {default: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# On Windows, grant the built-in Users group read access to a disposable file.
+let before = len(acl_get("owned.txt").entries | where(fn(e) => !e.inherited))
+let granted = acl_set("owned.txt", "*S-1-5-32-545:R")
+granted.applied && len(acl_get("owned.txt").entries | where(fn(e) => !e.inherited)) == before + 1"#, "true"),
+            (r#"# On Windows, add and then remove a permission entry on a disposable file.
+let before = len(acl_get("owned.txt").entries | where(fn(e) => !e.inherited))
+acl_set("owned.txt", "*S-1-5-32-545:R")
+let removed = acl_set("owned.txt", "*S-1-5-32-545", {remove: true})
+removed.applied && len(acl_get("owned.txt").entries | where(fn(e) => !e.inherited)) == before"#, "true"),
         ],
     },
     Signature {
@@ -14274,6 +14295,12 @@ contains(cargo_test_cmd("greeting_test").stdout, "test greeting_test ... ok")"#,
         examples: &[
             (r#"(try { docker_build("-t") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { docker_build("app:1", "-ctx") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a workspace with a Dockerfile that uses FROM scratch.
+let result = docker_build("example-build:local")
+len(result) > 0"#, "true"),
+            (r#"# Build using the Dockerfile and files in the subproject directory.
+let result = docker_build("example-subproject:local", "subproject")
+len(result) > 0"#, "true"),
         ],
     },
     Signature {

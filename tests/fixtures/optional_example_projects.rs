@@ -15,6 +15,15 @@ struct Project {
     files: &'static [(&'static str, &'static str)],
 }
 
+const MAKE_FIXTURE_FILES: &[(&str, &str)] = &[
+    (
+        "Makefile",
+        "check:\n\t@echo default target\npackage: check\n",
+    ),
+    ("tools.mk", "lint:\nformat:\n"),
+    ("subproject/ci.mk", "preview:\n\t@echo preview target\n"),
+];
+
 const PROJECTS: &[Project] = &[
     Project {
         name: "cargo",
@@ -134,20 +143,7 @@ add_custom_target(greet ALL COMMAND ${CMAKE_COMMAND} -E echo "${GREETING}")
     Project {
         name: "make",
         builtins: &["make_targets"],
-        files: &[
-            (
-                "Makefile",
-                r#"check:
-package: check
-"#,
-            ),
-            (
-                "tools.mk",
-                r#"lint:
-format:
-"#,
-            ),
-        ],
+        files: MAKE_FIXTURE_FILES,
     },
 ];
 
@@ -332,6 +328,26 @@ const SYSTEM_WORKSPACES: &[Project] = &[
         builtins: &["ai", "agent", "swarm", "rlm_agent", "rlm_spawn"],
         files: &[],
     },
+    Project {
+        name: "make",
+        builtins: &["make_run"],
+        files: MAKE_FIXTURE_FILES,
+    },
+    Project {
+        name: "rsync",
+        builtins: &["rsync_sync"],
+        files: &[
+            ("source/notes.txt", "fixture notes\n"),
+            ("source/skip.tmp", "temporary file\n"),
+            ("destination/.keep", ""),
+        ],
+    },
+    #[cfg(windows)]
+    Project {
+        name: "acl",
+        builtins: &["acl_set"],
+        files: &[("owned.txt", "fixture data\n")],
+    },
 ];
 
 const STDIN_EXAMPLES: &[(&str, [(&str, &str, usize); 2])] = &[
@@ -377,7 +393,13 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
     !expected.starts_with("E_")
         && (matches!(
             name,
-            "exit" | "docker_logs" | "docker_rm" | "docker_run" | "proc_kill"
+            "exit"
+                | "acl_set"
+                | "docker_build"
+                | "docker_logs"
+                | "docker_rm"
+                | "docker_run"
+                | "proc_kill"
         ) || STDIN_EXAMPLES.iter().any(|(builtin, _)| *builtin == name)
             || PROJECTS
                 .iter()
@@ -706,6 +728,14 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                         isolated_terraform_env(&mut shell, &cwd);
                     }
                     "javascript" => isolated_javascript_env(&mut shell, &cwd),
+                    "make" => {
+                        for var in ["MAKEFLAGS", "MFLAGS", "MAKEFILES", "GNUMAKEFLAGS"] {
+                            shell.env_remove(var);
+                        }
+                    }
+                    "acl" => {
+                        shell.env_remove("IRONSHELL_POLICY");
+                    }
                     "python" | "uv" => isolated_python_env(&mut shell, &cwd),
                     "ssh" => {
                         std::fs::create_dir(cwd.join(".ssh")).unwrap();
