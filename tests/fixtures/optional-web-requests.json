@@ -1,0 +1,217 @@
+{
+  "web_post": [
+    {
+      "method": "POST",
+      "path": "/submit",
+      "body": {
+        "text": ""
+      },
+      "response": "accepted",
+      "headers": {}
+    },
+    {
+      "method": "POST",
+      "path": "/submit",
+      "body": {
+        "text": "name=Ada"
+      },
+      "response": "accepted",
+      "headers": {}
+    }
+  ],
+  "web_json_post": [
+    {
+      "method": "POST",
+      "path": "/records",
+      "body": {
+        "json": {}
+      },
+      "response": "{\"saved\":true}",
+      "headers": {
+        "Content-Type": "application/json"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/records",
+      "body": {
+        "json": {
+          "name": "Ada"
+        }
+      },
+      "response": "{\"saved\":true}",
+      "headers": {
+        "Content-Type": "application/json"
+      }
+    }
+  ],
+  "web_form_submit": [
+    {
+      "method": "POST",
+      "path": "/form",
+      "body": {
+        "text": ""
+      },
+      "response": "accepted",
+      "headers": {
+        "Content-Type": "application/x-www-form-urlencoded"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/form",
+      "body": {
+        "text": "count=2&note=a%26b"
+      },
+      "response": "accepted",
+      "headers": {
+        "Content-Type": "application/x-www-form-urlencoded"
+      }
+    }
+  ],
+  "web_graphql": [
+    {
+      "method": "POST",
+      "path": "/graphql",
+      "body": {
+        "json": {
+          "query": "{ greeting }",
+          "variables": null
+        }
+      },
+      "response": "{\"data\":{\"greeting\":\"Hello\"}}",
+      "headers": {
+        "Content-Type": "application/json"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/graphql",
+      "body": {
+        "json": {
+          "query": "query Greet($name: String!) { greeting(name: $name) }",
+          "variables": {
+            "name": "Ada"
+          }
+        }
+      },
+      "response": "{\"data\":{\"greeting\":\"Hello Ada\"}}",
+      "headers": {
+        "Content-Type": "application/json"
+      }
+    }
+  ],
+  "web_rest_api": [
+    {
+      "method": "GET",
+      "path": "/records/1",
+      "body": {
+        "text": ""
+      },
+      "response": "{\"id\":1,\"name\":\"Ada\"}",
+      "headers": {}
+    },
+    {
+      "method": "POST",
+      "path": "/records",
+      "body": {
+        "json": {
+          "name": "Ada"
+        }
+      },
+      "response": "{\"saved\":true}",
+      "headers": {
+        "Content-Type": "application/json",
+        "X-Example-Mode": "review"
+      }
+    }
+  ],
+  "web_scrape": [
+    {
+      "method": "GET",
+      "path": "/guide",
+      "body": {
+        "text": ""
+      },
+      "response": "<h1>Guide</h1><h2>Setup</h2><h2>Usage</h2>",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/guide",
+      "body": {
+        "text": ""
+      },
+      "response": "<h1>Guide</h1><h2>Setup</h2><h2>Usage</h2>",
+      "headers": {}
+    }
+  ],
+  "web_download": [
+    {
+      "method": "GET",
+      "path": "/notes.txt",
+      "body": {
+        "text": ""
+      },
+      "response": "Sample note",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/notes.txt",
+      "body": {
+        "text": ""
+      },
+      "response": "Sample note",
+      "headers": {}
+    }
+  ],
+  "wget_download": [
+    {
+      "method": "GET",
+      "path": "/notes.txt",
+      "body": {
+        "text": ""
+      },
+      "response": "Sample note",
+      "headers": {}
+    },
+    {
+      "method": "GET",
+      "path": "/notes.txt",
+      "body": {
+        "text": ""
+      },
+      "response": "Sample note",
+      "headers": {}
+    }
+  ],
+  "web_upload_file": [
+    {
+      "method": "POST",
+      "path": "/upload",
+      "body": {
+        "multipart": {
+          "field": "file",
+          "filename": "note.txt",
+          "text": "Example note"
+        }
+      },
+      "response": "stored",
+      "headers": {}
+    },
+    {
+      "method": "POST",
+      "path": "/upload",
+      "body": {
+        "multipart": {
+          "field": "attachment",
+          "filename": "note.txt",
+          "text": "Example note"
+        }
+      },
+      "response": "stored",
+      "headers": {}
+    }
+  ]
+}

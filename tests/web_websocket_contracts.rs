@@ -280,3 +280,52 @@ fn piped_input_is_refused() {
     );
     assert_eq!(code_of(&r), "E_BAD_ARG");
 }
+
+#[test]
+fn websocket_examples_receive_the_messages_they_claim() {
+    type Socket = tungstenite::WebSocket<std::net::TcpStream>;
+    let servers: [fn(&mut Socket); 2] = [
+        |ws| {
+            ws.send(Message::text("ready")).expect("send the greeting");
+            ws.close(None).expect("close the greeting connection");
+            while ws.read().is_ok() {}
+        },
+        |ws| {
+            for _ in 0..2 {
+                let message = ws.read().expect("read the example message");
+                ws.send(message).expect("echo the example message");
+            }
+            while ws.read().is_ok() {}
+        },
+    ];
+    let examples: Vec<_> = iron_shell::signature::signature_of("web_websocket")
+        .expect("WebSocket declaration")
+        .examples
+        .iter()
+        .filter(|(_, want)| !want.starts_with("E_"))
+        .collect();
+    assert_eq!(examples.len(), servers.len(), "WebSocket fixture count");
+    let session = std::env::temp_dir().join(format!("ae_ws_examples_{}", std::process::id()));
+    for ((code, expected), serve) in examples.into_iter().zip(servers) {
+        let endpoint = server(serve);
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ish"))
+            .args(["--deterministic", "-c", code])
+            .env("IRONSHELL_EXAMPLE_WS", endpoint)
+            .env("IRONSHELL_SESSION_DIR", &session)
+            .env("IRONSHELL_NET_ALLOW", "127.0.0.1")
+            .env_remove("IRONSHELL_MODE")
+            .env_remove("IRONSHELL_AGENT")
+            .env_remove("IRONSHELL_POLICY")
+            .env_remove("IRONSHELL_TEST_ALLOW_LOOPBACK")
+            .output()
+            .expect("run the WebSocket example");
+        assert!(
+            out.status.success(),
+            "{code}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let actual: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON result");
+        let expected: serde_json::Value = serde_json::from_str(expected).expect("JSON expectation");
+        assert_eq!(actual, expected, "{code}");
+    }
+}

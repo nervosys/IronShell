@@ -881,6 +881,13 @@ fn non_vacuity_the_corpus_form_check_can_fail() {
     );
 }
 
+fn uses_loopback_fixture(code: &str) -> bool {
+    // The HTTP and WebSocket contract suites run these examples against their
+    // own local servers and supply the endpoint through these variables.
+    code.contains(r#"env("IRONSHELL_EXAMPLE_HTTP","#)
+        || code.contains(r#"env("IRONSHELL_EXAMPLE_WS","#)
+}
+
 #[test]
 fn every_declaration_accepts_its_own_examples() {
     on_eval_stack(every_declaration_accepts_its_own_examples_body);
@@ -905,7 +912,9 @@ fn every_declaration_accepts_its_own_examples_body() {
             let Ok(stmts) = iron_shell::parser::parse_program(code) else {
                 panic!("{}'s example does not parse: {code}", sig.name);
             };
-            if optional_example_projects::uses_fixture(sig.name, expected) {
+            if optional_example_projects::uses_fixture(sig.name, expected)
+                || uses_loopback_fixture(code)
+            {
                 continue;
             }
             if let Err(e) = iron_shell::eval::eval_program(&stmts, &mut env()) {
@@ -963,7 +972,9 @@ fn a_self_contained_example_produces_the_result_it_claims_body() {
             continue;
         }
         for (code, want) in sig.examples {
-            if optional_example_projects::uses_fixture(sig.name, want) {
+            if optional_example_projects::uses_fixture(sig.name, want)
+                || uses_loopback_fixture(code)
+            {
                 continue;
             }
             if code.contains("issues.json") {

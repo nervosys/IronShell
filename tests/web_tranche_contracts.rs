@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex, Once};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -424,6 +424,15 @@ fn strip_ansi(s: &str) -> String {
 /// Run `expr` through the `ish` binary with a hard deadline, returning its
 /// stdout and stderr together with colour codes removed.
 fn ae(dir: &Path, expr: &str) -> String {
+    let output = run_ish(dir, &["-c", expr], &[]);
+    strip_ansi(&format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ))
+}
+
+fn run_ish(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_ish"))
         .current_dir(dir)
         .env("IRONSHELL_SESSION_DIR", dir.join("session"))
@@ -435,7 +444,10 @@ fn ae(dir: &Path, expr: &str) -> String {
         .env_remove("IRONSHELL_MODE")
         .env_remove("IRONSHELL_AGENT")
         .env_remove("IRONSHELL_POLICY")
-        .args(["-c", expr])
+        .env("NO_PROXY", "127.0.0.1")
+        .env("no_proxy", "127.0.0.1")
+        .envs(env.iter().copied())
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -444,24 +456,22 @@ fn ae(dir: &Path, expr: &str) -> String {
     let out = drain(child.stdout.take());
     let err = drain(child.stderr.take());
     let started = Instant::now();
-    loop {
-        if child.try_wait().expect("poll ae").is_some() {
-            break;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll ae") {
+            break status;
         }
         if started.elapsed() >= DEADLINE {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("ae ran past 30 s: {expr}");
+            panic!("ae ran past 30 s: {args:?}");
         }
         std::thread::sleep(Duration::from_millis(10));
+    };
+    Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
     }
-    let out = out.join().unwrap_or_default();
-    let err = err.join().unwrap_or_default();
-    strip_ansi(&format!(
-        "{}{}",
-        String::from_utf8_lossy(&out),
-        String::from_utf8_lossy(&err)
-    ))
 }
 
 // ── positive behaviour against the loopback server ──────────────────────
@@ -772,4 +782,103 @@ fn graphql_posts_the_query_and_variables() {
         seen[0]
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(serde::Deserialize)]
+struct HttpExample {
+    method: String,
+    path: String,
+    body: ExampleBody,
+    response: String,
+    headers: BTreeMap<String, String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ExampleBody {
+    Text(String),
+    Json(serde_json::Value),
+    Multipart {
+        field: String,
+        filename: String,
+        text: String,
+    },
+}
+
+#[test]
+fn http_examples_send_and_return_what_they_claim() {
+    let fixtures: BTreeMap<String, Vec<HttpExample>> =
+        serde_json::from_str(include_str!("fixtures/optional-web-requests.json"))
+            .expect("load HTTP example fixtures");
+    for (builtin, fixtures) in fixtures {
+        let sig = iron_shell::signature::signature_of(&builtin).expect("example builtin exists");
+        let examples: Vec<_> = sig
+            .examples
+            .iter()
+            .filter(|(_, want)| !want.starts_with("E_"))
+            .collect();
+        assert_eq!(examples.len(), fixtures.len(), "{builtin} fixture count");
+
+        for (index, ((code, expected), fixture)) in examples.into_iter().zip(fixtures).enumerate() {
+            let dir = workspace(&format!("example_{builtin}_{index}"));
+            let server = serve(vec![reply(200, "", fixture.response.as_bytes())]);
+            let endpoint = format!("http://127.0.0.1:{}", server.port);
+            let out = run_ish(
+                &dir,
+                &["--deterministic", "-c", code],
+                &[
+                    ("IRONSHELL_EXAMPLE_HTTP", &endpoint),
+                    ("IRONSHELL_TEST_ALLOW_LOOPBACK", "0"),
+                ],
+            );
+            assert!(
+                out.status.success(),
+                "{builtin}: {code}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let actual: serde_json::Value = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|err| panic!("{builtin}: {code}\ninvalid JSON result: {err}"));
+            let expected = serde_json::from_str::<serde_json::Value>(expected)
+                .unwrap_or_else(|_| serde_json::Value::String((*expected).into()));
+            assert_eq!(actual, expected, "{builtin}: {code}");
+
+            let seen = server.finish();
+            let [request] = seen.as_slice() else {
+                panic!("{builtin}: expected one request, saw {seen:?}");
+            };
+            let (head, body) = request.split_once("\r\n\r\n").expect("HTTP request head");
+            assert!(
+                head.starts_with(&format!("{} {} ", fixture.method, fixture.path)),
+                "{builtin}: {head}"
+            );
+            let header = |name: &str| {
+                head.lines().find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case(name).then(|| value.trim())
+                })
+            };
+            for (name, value) in fixture.headers {
+                assert_eq!(header(&name), Some(value.as_str()), "{builtin}: {name}");
+            }
+            match fixture.body {
+                ExampleBody::Text(expected) => assert_eq!(body, expected, "{builtin}"),
+                ExampleBody::Json(expected) => assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(body).expect("JSON request"),
+                    expected,
+                    "{builtin}"
+                ),
+                ExampleBody::Multipart {
+                    field,
+                    filename,
+                    text,
+                } => {
+                    assert!(header("Content-Type")
+                        .is_some_and(|value| value.starts_with("multipart/form-data;")));
+                    assert!(body.contains(&format!("name=\"{field}\"; filename=\"{filename}\"")));
+                    assert!(body.contains(&text));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

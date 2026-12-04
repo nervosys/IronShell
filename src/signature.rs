@@ -1624,7 +1624,14 @@ terraform_validate("infra").valid"#, r#"true"#),
         name: "web_post", category: None, subject_required: false, aliases: &[],
         subject: None, params: &[req("url", Ty::Str, "absolute http or https URL"), opt("data", Ty::Any, "a String sent as is, or any other value sent as JSON; default empty")], returns: "String",
         doc: "POST data to an http or https URL and return the response body as text. The data is sent literally: a value starting with @ is never read as a file. Same refusals and limits as web_fetch.",
-        examples: &[(r#"(try { web_post("file:///x") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { web_post("file:///x", "a=1") } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"# With a test endpoint that accepts an empty POST.
+web_post(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/submit")"#, r#"accepted"#),
+            (r#"# With a test endpoint that accepts plain-text data.
+web_post(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/submit", "name=Ada")"#, r#"accepted"#),
+            (r#"(try { web_post("file:///x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { web_post("file:///x", "a=1") } catch e { e.error.code })"#, "E_BAD_ARG"),
+        ],
     },
     Signature {
         name: "web_json_get", category: None, subject_required: false, aliases: &[],
@@ -1636,25 +1643,54 @@ terraform_validate("infra").valid"#, r#"true"#),
         name: "web_json_post", category: None, subject_required: false, aliases: &[],
         subject: None, params: &[req("url", Ty::Str, "absolute http or https URL"), opt("body", Ty::Any, "value sent as JSON; default {}")], returns: "Any",
         doc: "POST a value as JSON to an http or https URL and return the parsed JSON response. A response that is not JSON is E_TOOL_FAILED. Same limits as web_json_get.",
-        examples: &[(r#"(try { web_json_post("file:///x") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { web_json_post("file:///x", {a: 1}) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"# With a test endpoint that accepts a JSON object.
+web_json_post(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/records")"#, r#"{"saved": true}"#),
+            (r#"# With a test endpoint that accepts a JSON record.
+web_json_post(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/records", {name: "Ada"})"#, r#"{"saved": true}"#),
+            (r#"(try { web_json_post("file:///x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { web_json_post("file:///x", {a: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+        ],
     },
     Signature {
         name: "web_scrape", category: None, subject_required: false, aliases: &[],
         subject: None, params: &[req("url", Ty::Str, "absolute http or https URL"), opt("selector", Ty::Str, "a bare tag name such as h1; class and id selectors are refused")], returns: "String | Array",
         doc: "GET an http or https URL. Without a selector, return the page's HTML as text. With a tag name, return each element with that name as a string, from its opening tag to its matching closing tag; more than 1000 matches is E_BUDGET_EXCEEDED. An HTTP error status is E_TOOL_FAILED.",
-        examples: &[(r#"(try { web_scrape("file:///x") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { web_scrape("https://example.invalid/", ".title") } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"# With a test page that has a title and two section headings.
+web_scrape(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/guide")"#, r#"<h1>Guide</h1><h2>Setup</h2><h2>Usage</h2>"#),
+            (r#"# Extract the whole h2 elements from the test page.
+web_scrape(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/guide", "h2")"#, r#"["<h2>Setup</h2>", "<h2>Usage</h2>"]"#),
+            (r#"(try { web_scrape("file:///x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { web_scrape("https://example.invalid/", ".title") } catch e { e.error.code })"#, "E_BAD_ARG"),
+        ],
     },
     Signature {
         name: "web_download", category: None, subject_required: false, aliases: &[],
         subject: None, params: &[req("url", Ty::Str, "absolute http or https URL"), opt("path", Ty::Str, "local file to write; default is the URL's last path segment")], returns: "Bool",
         doc: "Download an http or https URL to a local file and return true. The file path goes through the workspace write jail that file_write uses. An HTTP error status writes nothing and is E_TOOL_FAILED; a file over 512 MiB is E_BUDGET_EXCEEDED. Writes a local file and makes a request: use a temporary directory in tests.",
-        examples: &[(r#"(try { web_download("file:///etc/hosts") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { web_download("file:///etc/hosts", "hosts.txt") } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"# In a disposable directory, save the response as notes.txt.
+web_download(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/notes.txt")
+file.read("notes.txt")"#, r#"Sample note"#),
+            (r#"# In a disposable directory, choose a different local filename.
+web_download(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/notes.txt", "saved.txt")
+file.read("saved.txt")"#, r#"Sample note"#),
+            (r#"(try { web_download("file:///etc/hosts") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { web_download("file:///etc/hosts", "hosts.txt") } catch e { e.error.code })"#, "E_BAD_ARG"),
+        ],
     },
     Signature {
         name: "wget_download", category: None, subject_required: false, aliases: &["wget"], subject: None,
         params: &[req("url", Ty::Str, "http or https URL"), opt("output", Ty::Str, "output path inside the workspace; default is the URL's last path segment")], returns: "Record",
         doc: "Download one http or https URL to a file in the workspace, through curl with protocols limited to http and https for the request and every redirect. At most 5 redirects, a 1 GiB size limit, a 15 s connect limit and a 900 s deadline. An existing output is refused, and a failed transfer removes its partial file. Returns {url, output, size, status, tool}. Refused inside a transaction.",
         examples: &[
+            (r#"# In a disposable directory, use the URL's filename.
+wget_download(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/notes.txt")
+file.read("notes.txt")"#, r#"Sample note"#),
+            (r#"# In a disposable directory, use an explicit output filename.
+wget_download(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/notes.txt", "saved.txt")
+file.read("saved.txt")"#, r#"Sample note"#),
             (r#"(try { wget_download("file:///etc/hosts") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { wget_download("ftp://example.invalid/f", "f.txt") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -1673,27 +1709,55 @@ terraform_validate("infra").valid"#, r#"true"#),
     },
     Signature {
         name: "web_form_submit", category: None, subject_required: false, aliases: &[],
-        subject: None, params: &[req("url", Ty::Str, "absolute http or https URL"), opt("fields", Ty::Any, "a Record of String, Int, Float or Bool fields, percent-encoded; or an already-encoded String sent as is")], returns: "String",
+        subject: None, params: &[req("url", Ty::Str, "absolute http or https URL"), opt("fields", Ty::Any, "a Record of String, Int, Float or Bool fields, percent-encoded; or an already-encoded String sent as is; default empty")], returns: "String",
         doc: "POST a form to an http or https URL and return the response body as text. Record keys and values are percent-encoded in sorted key order. Same refusals and limits as web_fetch.",
-        examples: &[(r#"(try { web_form_submit("file:///x") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { web_form_submit("file:///x", {a: "1&b=2"}) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"# With a test endpoint that accepts an empty form.
+web_form_submit(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/form")"#, r#"accepted"#),
+            (r#"# With a test endpoint that accepts URL-encoded fields.
+web_form_submit(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/form", {note: "a&b", count: 2})"#, r#"accepted"#),
+            (r#"(try { web_form_submit("file:///x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { web_form_submit("file:///x", {a: "1&b=2"}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+        ],
     },
     Signature {
         name: "web_upload_file", category: None, subject_required: false, aliases: &[],
         subject: None, params: &[req("url", Ty::Str, "absolute http or https URL"), req("path", Ty::Str, "local file to send; no ';' or '\"' characters"), opt("field", Ty::Str, "multipart field name; default file")], returns: "Bool",
         doc: "POST a local file as multipart form data to an http or https URL and return true on success. The file is read through the same read guard file_read uses. An HTTP error status is E_TOOL_FAILED. Reads a local file and sends it over the network.",
-        examples: &[(r#"(try { web_upload_file("file:///x", "a.txt") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { web_upload_file("file:///x", "a.txt", "upload") } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"# In a disposable directory, send a sample note in the file field.
+file_write("note.txt", "Example note")
+web_upload_file(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/upload", "note.txt")"#, r#"true"#),
+            (r#"# In a disposable directory, send a sample note in the attachment field.
+file_write("note.txt", "Example note")
+web_upload_file(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/upload", "note.txt", "attachment")"#, r#"true"#),
+            (r#"(try { web_upload_file("file:///x", "a.txt") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { web_upload_file("file:///x", "a.txt", "upload") } catch e { e.error.code })"#, "E_BAD_ARG"),
+        ],
     },
     Signature {
         name: "web_rest_api", category: None, subject_required: false, aliases: &[],
         subject: None, params: &[req("method", Ty::Str, "GET, POST, PUT, PATCH, DELETE, HEAD or OPTIONS"), req("url", Ty::Str, "absolute http or https URL"), opt("body", Ty::Any, "value sent as JSON"), opt("headers", Ty::Record, "String header values; names are tokens; no control characters in values")], returns: "Any",
         doc: "Send a request with the given method, optional JSON body and string headers to an http or https URL. A JSON response is returned parsed, anything else as text. Header values containing CR, LF or other control characters are refused, not sent. Same limits as web_fetch.",
-        examples: &[(r#"(try { web_rest_api("TRACE", "https://example.invalid/") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { web_rest_api("GET", "file:///x") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { web_rest_api("GET", "https://example.invalid/", "x", {"X-A": 1}) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"# Read a record from a test API.
+web_rest_api("GET", env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/records/1")"#, r#"{"id": 1, "name": "Ada"}"#),
+            (r#"# Create a record on a test API with a JSON body and a custom header.
+web_rest_api("POST", env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/records", {name: "Ada"}, {"X-Example-Mode": "review"})"#, r#"{"saved": true}"#),
+            (r#"(try { web_rest_api("TRACE", "https://example.invalid/") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { web_rest_api("GET", "file:///x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { web_rest_api("GET", "https://example.invalid/", "x", {"X-A": 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+        ],
     },
     Signature {
         name: "web_websocket", category: None, subject_required: false, aliases: &[],
         subject: None, params: &[req("url", Ty::Str, "ws or wss URL"), opt("send", Ty::Any, "a String or Array of Strings sent as text frames after connecting; null sends nothing"), opt("opts", Ty::Record, "max_messages (Int 1..=1000, default 100), timeout_secs (Int 1..=120, default 10)")], returns: "Record",
         doc: "One bounded WebSocket exchange: connect to a ws or wss URL, send each `send` string as a text frame, collect messages until the server closes, max_messages arrive or timeout_secs pass, then close. Returns {messages, closed_by_server, timed_out}; a text frame is a String, a binary frame {binary: base64}. timeout_secs covers the whole exchange; running out while collecting is timed_out true, not an error, but a connect or handshake that runs out is E_BUDGET_EXCEEDED. More than 8 MiB received is E_BUDGET_EXCEEDED. A connection or handshake that fails is E_TOOL_FAILED. A URL that is not ws or wss, a bad send value, an unknown option, an out-of-range option or a surplus argument is E_BAD_ARG before anything is opened. wss verifies the server against the webpki root certificates.",
         examples: &[
+            (r#"# With a test WebSocket server that sends ready and closes.
+web_websocket(env("IRONSHELL_EXAMPLE_WS", "ws://127.0.0.1:8080/socket")).messages"#, r#"["ready"]"#),
+            (r#"# With a test WebSocket server that echoes text messages.
+web_websocket(env("IRONSHELL_EXAMPLE_WS", "ws://127.0.0.1:8080/socket"), ["hello", "world"], {max_messages: 2, timeout_secs: 5}).messages"#, r#"["hello", "world"]"#),
             (r#"(try { web_websocket("http://example.invalid/socket") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { web_websocket("ws://example.invalid/socket", 5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { web_websocket("ws://example.invalid/socket", null, {max_messages: 0}) } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -1702,9 +1766,16 @@ terraform_validate("infra").valid"#, r#"true"#),
     },
     Signature {
         name: "web_graphql", category: None, subject_required: false, aliases: &[],
-        subject: None, params: &[req("url", Ty::Str, "absolute http or https URL"), req("query", Ty::Str, "GraphQL document"), opt("variables", Ty::Any, "value sent as the variables object")], returns: "Any",
+        subject: None, params: &[req("url", Ty::Str, "absolute http or https URL"), req("query", Ty::Str, "GraphQL document"), opt("variables", Ty::Any, "value sent in variables; default null")], returns: "Any",
         doc: "POST a GraphQL document and optional variables as JSON to an http or https URL and return the parsed JSON response. GraphQL errors arrive in the response's errors field; a transport failure or a non-JSON response is E_TOOL_FAILED.",
-        examples: &[(r#"(try { web_graphql("file:///x", "{ a }") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { web_graphql("file:///x", "{ a }", {id: 1}) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"# With a test GraphQL endpoint that exposes greeting.
+web_graphql(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/graphql", "{ greeting }").data.greeting"#, r#"Hello"#),
+            (r#"# With a test GraphQL endpoint that accepts greeting(name:).
+web_graphql(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/graphql", "query Greet($name: String!) { greeting(name: $name) }", {name: "Ada"}).data.greeting"#, r#"Hello Ada"#),
+            (r#"(try { web_graphql("file:///x", "{ a }") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { web_graphql("file:///x", "{ a }", {id: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+        ],
     },
     Signature {
         name: "web_check_url", category: None, subject_required: false, aliases: &[],
