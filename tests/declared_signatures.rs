@@ -21,6 +21,9 @@ use iron_shell::env::Env;
 use iron_shell::signature::{signature_of, Ty, SIGNATURES};
 use iron_shell::value::Value;
 
+#[path = "fixtures/optional_example_projects.rs"]
+mod optional_example_projects;
+
 /// An environment whose undo journal is this test process's own.
 ///
 /// The journal is keyed by working directory, which here is the repository,
@@ -899,10 +902,13 @@ fn every_declaration_accepts_its_own_examples_body() {
     // reason, and that reason is still proof the call shape was accepted and
     // the body ran.
     for sig in SIGNATURES {
-        for (code, _) in sig.examples {
+        for (code, expected) in sig.examples {
             let Ok(stmts) = iron_shell::parser::parse_program(code) else {
                 panic!("{}'s example does not parse: {code}", sig.name);
             };
+            if optional_example_projects::uses_project(sig.name, expected) {
+                continue;
+            }
             if let Err(e) = iron_shell::eval::eval_program(&stmts, &mut env()) {
                 let msg = e.to_string();
                 assert!(
@@ -958,6 +964,9 @@ fn a_self_contained_example_produces_the_result_it_claims_body() {
             continue;
         }
         for (code, want) in sig.examples {
+            if optional_example_projects::uses_project(sig.name, want) {
+                continue;
+            }
             if code.contains("issues.json") {
                 continue; // needs the benchmark corpus; covered by benches/agentic
             }

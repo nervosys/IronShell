@@ -17,17 +17,9 @@ black_format.path: supplied omitted
 buildah_build.context: supplied omitted
 bun_install.packages: supplied omitted
 bun_run.options: supplied omitted
-cargo_build_cmd.profile: supplied omitted
-cargo_run.args: supplied omitted
-cargo_test_cmd.args: supplied omitted
 clipboard_set.text: supplied omitted
 cloud_deploy.options: supplied omitted
 cloud_instance_create.options: supplied omitted
-cmake_build.build_dir: supplied omitted
-cmake_build.options: supplied omitted
-cmake_configure.build_dir: supplied omitted
-cmake_configure.options: supplied omitted
-cmake_configure.source_dir: supplied omitted
 db_kv_store.store: omitted
 dd_copy.options: supplied omitted
 direnv_allow.path: supplied omitted
@@ -63,9 +55,6 @@ glab_issue.flags: supplied omitted
 glab_issue.subcommand: supplied omitted
 glab_mr.flags: supplied omitted
 glab_mr.subcommand: supplied omitted
-go_build.packages: supplied omitted
-go_run.target: supplied omitted
-go_test.target: supplied omitted
 group_add.options: supplied omitted
 gui_dialog_file_open.title: supplied omitted
 gui_dialog_file_save.title: supplied omitted
@@ -126,7 +115,6 @@ lazygit_open.path: supplied omitted
 logrotate_run.force: supplied omitted
 make_run.options: supplied omitted
 make_run.target: supplied omitted
-make_targets.makefile: supplied omitted
 marketplace_install.version: supplied omitted
 marketplace_search.query: supplied omitted
 mcp_call.args: supplied
@@ -151,7 +139,6 @@ ninja_build.options: supplied omitted
 nmap_scan.options: supplied omitted
 nodemon_run.options: supplied omitted
 npm_install.packages: supplied omitted
-npm_run.options: supplied omitted
 openssl_genrsa.bits: supplied omitted
 pkg_add_source.options: supplied omitted
 pkg_install.options: supplied omitted

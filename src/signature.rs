@@ -2029,6 +2029,10 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Array",
         doc: "The target names a Makefile declares (lines of the form name: ...), read natively without running make. A missing file is E_NOT_FOUND; a file over 4 MiB is E_BUDGET_EXCEEDED rather than read in part. Takes no pipeline input.",
         examples: &[
+            (r#"# With check and package targets in Makefile.
+make_targets()"#, r#"["check", "package"]"#),
+            (r#"# With lint and format targets in tools.mk.
+make_targets("tools.mk")"#, r#"["lint", "format"]"#),
             (r#"(try { make_targets("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { make_targets(["Makefile"]) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { "x" | make_targets() } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -4648,6 +4652,10 @@ rmdir(d)
         returns: "Record",
         doc: "Runs `go run <target>` with no shell. Compiles, then runs the package; the deadline is 15 minutes. Returns {exit_code: 0, success: true, stdout, stderr}; a nonzero exit is E_TOOL_FAILED with the tail of the output. A missing go is E_TOOL_MISSING. Takes no pipeline input.",
         examples: &[
+            (r#"# In a Go module whose main package prints Hello.
+trim(go_run().stdout)"#, r#"Hello"#),
+            (r#"# In a Go module whose cmd/greet command prints Hello from greet.
+trim(go_run("./cmd/greet").stdout)"#, r#"Hello from greet"#),
             (r#"(try { "x" | go_run() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { go_run("-exec=x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -4662,6 +4670,10 @@ rmdir(d)
         returns: "Record",
         doc: "Runs `go build <packages...>` with no shell. Build flags are refused, so no -toolexec, -exec or -o can reach the tool. The deadline is 15 minutes. Returns {exit_code: 0, success: true, stdout, stderr}; a nonzero exit is E_TOOL_FAILED. Takes no pipeline input.",
         examples: &[
+            (r#"# In a Go module, build the package in the current directory.
+go_build().success"#, r#"true"#),
+            (r#"# In a Go module with a command in cmd/greet, build that package.
+go_build("./cmd/greet").success"#, r#"true"#),
             (r#"(try { "x" | go_build() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { go_build("-toolexec=x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -4676,6 +4688,10 @@ rmdir(d)
         returns: "Record",
         doc: "Runs `go test -v <target>` with no shell. The deadline is 15 minutes. Returns {exit_code: 0, success: true, stdout, stderr}; failing tests are E_TOOL_FAILED carrying the end of the test output. Takes no pipeline input.",
         examples: &[
+            (r#"# In a Go module, run tests in all packages under the current directory.
+go_test().success"#, r#"true"#),
+            (r#"# In a Go module with a TestGreeting test in cmd/greet.
+contains(go_test("./cmd/greet").stdout, "PASS: TestGreeting")"#, r#"true"#),
             (r#"(try { "x" | go_test() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { go_test("-exec=x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -5118,6 +5134,10 @@ rmdir(d)
         returns: "Record",
         doc: "Runs `npm run <script>` with no shell. Returns {script, exit_code: 0, success: true, stdout, stderr}; a nonzero exit is E_TOOL_FAILED with the tail of the output. Deadline 10 minutes; a missing npm is E_TOOL_MISSING. Takes no pipeline input. Runs in the shell's current directory unless {cwd: \"dir\"} names a directory inside the workspace; a missing package.json there is E_TOOL_FAILED naming it.",
         examples: &[
+            (r#"# In a project with a status script in its package.json.
+contains(npm_run("status").stdout, "Project ready")"#, r#"true"#),
+            (r#"# With a package.json and status script in frontend/.
+contains(npm_run("status", {cwd: "frontend"}).stdout, "Frontend ready")"#, r#"true"#),
             (r#"(try { "x" | npm_run("build") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { npm_run("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -9104,6 +9124,10 @@ kg_relate(ada.entity_id, grace.entity_id, "knows", {since: "2024"}).relation_typ
         returns: "Record",
         doc: "cmake -S <source> -B <build> [-G generator] [-Dname=value...] with no shell, answering {source_dir, build_dir, exit_code, success, stdout, stderr}. Option names other than generator and defines are refused by name; a define name is letters, digits and _.- and a Bool define is ON or OFF. Configure runs the project's CMakeLists code, but the effect is Exec, so agent mode asks for approval. A nonzero exit is E_TOOL_FAILED with the stderr tail. Takes no pipeline input.",
         examples: &[
+            (r#"# In a disposable CMake project, configure the default build directory.
+cmake_configure().success"#, r#"true"#),
+            (r#"# With CMakeLists.txt in sample/, configure out/ and set a cache value.
+cmake_configure("sample", "out", {defines: {GREETING: "Ada"}}).success"#, r#"true"#),
             (r#"(try { cmake_configure("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { cmake_configure(".", "-B") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { cmake_configure({bogus: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -9124,6 +9148,11 @@ kg_relate(ada.entity_id, grace.entity_id, "knows", {since: "2024"}).relation_typ
         returns: "Record",
         doc: "cmake --build <build_dir> [--target t] [--config c] [-j n] with no shell, answering {build_dir, exit_code, success, stdout, stderr}. The directory must exist. Option names other than target, config and jobs are refused by name, and each value is one argument that may not start with '-'. The build runs project code, so its effect is exec and the central gate asks for approval in agent mode. A nonzero exit is E_TOOL_FAILED. Takes no pipeline input.",
         examples: &[
+            (r#"# In a disposable CMake project, configure and build with the defaults.
+cmake_configure(); cmake_build().success"#, r#"true"#),
+            (r#"# With a CMake target greet that prints GREETING, build just that target.
+cmake_configure("sample", "out", {defines: {GREETING: "Ada"}})
+contains(cmake_build("out", {target: "greet", jobs: 2}).stdout, "Ada")"#, r#"true"#),
             (r#"(try { cmake_build("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { cmake_build("build", {jobs: 0}) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { cmake_build({jobs: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -13681,6 +13710,10 @@ rmdir(work_dir)
         returns: "Record",
         doc: "Runs `cargo run [--release] [-- <args...>]` in the working directory, with no shell. Compiles, then runs the package's binary; the deadline is 15 minutes. Returns {exit_code: 0, success: true, stdout, stderr}; a nonzero exit is E_TOOL_FAILED with the tail of the output. A missing cargo is E_TOOL_MISSING. Takes no pipeline input.",
         examples: &[
+            (r#"# In a Rust project whose binary prints Hello when run without arguments.
+trim(cargo_run().stdout)"#, r#"Hello"#),
+            (r#"# In a Rust project whose binary prints its first argument.
+trim(cargo_run("Ada").stdout)"#, r#"Ada"#),
             (r#"(try { "x" | cargo_run() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { cargo_run("--config") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -13695,6 +13728,10 @@ rmdir(work_dir)
         returns: "Record",
         doc: "Runs `cargo build [--release]` in the working directory. Build scripts run as part of the build. The deadline is 15 minutes. Returns {success: true, exit_code: 0, stdout, stderr}; a nonzero exit is E_TOOL_FAILED. Any other argument is refused. Takes no pipeline input.",
         examples: &[
+            (r#"# In a Rust project, build with the default debug profile.
+cargo_build_cmd().success"#, r#"true"#),
+            (r#"# In a Rust project, build with optimizations enabled.
+cargo_build_cmd("--release").success"#, r#"true"#),
             (r#"(try { "x" | cargo_build_cmd() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { cargo_build_cmd("--verbose") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -13709,6 +13746,10 @@ rmdir(work_dir)
         returns: "Record",
         doc: "Runs `cargo test [--release] [filter]` in the working directory, with no shell. The deadline is 15 minutes. Returns {exit_code: 0, success: true, stdout, stderr}; a failing test run is E_TOOL_FAILED carrying the end of its output. Takes no pipeline input.",
         examples: &[
+            (r#"# In a Rust project with tests, run the whole suite.
+cargo_test_cmd().success"#, r#"true"#),
+            (r#"# In a Rust project with a test named greeting_test.
+contains(cargo_test_cmd("greeting_test").stdout, "test greeting_test ... ok")"#, r#"true"#),
             (r#"(try { "x" | cargo_test_cmd() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { cargo_test_cmd("--nocapture") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
