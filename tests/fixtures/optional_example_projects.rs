@@ -253,7 +253,45 @@ def test_multiply():
 const SYSTEM_WORKSPACES: &[Project] = &[
     Project {
         name: "network",
-        builtins: &["net_connect", "net_listen", "net_ping"],
+        builtins: &[
+            "net_connect",
+            "net_listen",
+            "net_ping",
+            "net_scan",
+            "net_traceroute",
+        ],
+        files: &[],
+    },
+    Project {
+        name: "javascript",
+        builtins: &["npm_install", "bun_install", "bun_run"],
+        files: &[
+            (
+                "package.json",
+                r#"{"name":"fixture-app","private":true,"scripts":{"status":"echo Project ready"},"dependencies":{"example-shared":"file:./shared"}}"#,
+            ),
+            (
+                "shared/package.json",
+                r#"{"name":"example-shared","version":"1.0.0"}"#,
+            ),
+            (
+                "extra/package.json",
+                r#"{"name":"example-extra","version":"1.0.0"}"#,
+            ),
+            (
+                "frontend/package.json",
+                r#"{"private":true,"scripts":{"status":"echo Frontend ready"}}"#,
+            ),
+        ],
+    },
+    Project {
+        name: "uv",
+        builtins: &["uv_pip"],
+        files: &[],
+    },
+    Project {
+        name: "ssh",
+        builtins: &["ssh_keygen"],
         files: &[],
     },
     Project {
@@ -437,10 +475,23 @@ fn prepare_terraform_state(cwd: &Path) -> bool {
     true
 }
 
+fn isolated_javascript_env(command: &mut Command, cwd: &Path) {
+    remove_env_prefixes(command, &["NPM_CONFIG_", "BUN_"]);
+    command
+        .env("HOME", cwd)
+        .env("USERPROFILE", cwd)
+        .env("BUN_INSTALL_CACHE_DIR", cwd.join("bun-cache"))
+        .env("npm_config_userconfig", cwd.join("npm-user.rc"))
+        .env("npm_config_globalconfig", cwd.join("npm-global.rc"))
+        .env("npm_config_ignore_scripts", "true")
+        .env("npm_config_audit", "false");
+}
+
 fn isolated_python_env(command: &mut Command, cwd: &Path) {
     remove_env_prefixes(command, &["UV_", "PYTEST_"]);
     command
         .env_remove("VIRTUAL_ENV")
+        .env_remove("CONDA_PREFIX")
         .env_remove("PYTHONPATH")
         .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
         .env("UV_CACHE_DIR", cwd.join("uv-cache"))
@@ -559,7 +610,12 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                         }
                         isolated_terraform_env(&mut shell, &cwd);
                     }
-                    "python" => isolated_python_env(&mut shell, &cwd),
+                    "javascript" => isolated_javascript_env(&mut shell, &cwd),
+                    "python" | "uv" => isolated_python_env(&mut shell, &cwd),
+                    "ssh" => {
+                        std::fs::create_dir(cwd.join(".ssh")).unwrap();
+                        shell.env("HOME", &cwd);
+                    }
                     "network" => {
                         shell
                             .env("IRONSHELL_NET_ALLOW", "127.0.0.1")
@@ -573,6 +629,14 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                     "net_listen" => Some(tcp_example_peer(&mut shell, false)),
                     _ => None,
                 };
+                let scan_listener = (*builtin == "net_scan").then(|| {
+                    let listener = TcpListener::bind("127.0.0.1:0").expect("open a local TCP port");
+                    shell.env(
+                        "IRONSHELL_EXAMPLE_TCP_PORT",
+                        listener.local_addr().unwrap().port().to_string(),
+                    );
+                    listener
+                });
                 let out = shell
                     .env("CARGO_NET_OFFLINE", "true")
                     .env("CARGO_TARGET_DIR", cwd.join("target"))
@@ -588,6 +652,7 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                     .env("npm_config_update_notifier", "false")
                     .output()
                     .unwrap_or_else(|err| panic!("run {builtin} example through ish: {err}"));
+                drop(scan_listener);
 
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 if !out.status.success()

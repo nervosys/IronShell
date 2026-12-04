@@ -5326,6 +5326,12 @@ contains(npm_run("status", {cwd: "frontend"}).stdout, "Frontend ready")"#, r#"tr
         examples: &[
             (r#"(try { "x" | npm_install("left-pad") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { npm_install("-g") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a project that lists ./shared as its only dependency.
+let install = npm_install()
+install.success && file_exists("node_modules/example-shared/package.json").exists"#, "true"),
+            (r#"# Add a package from a directory in the workspace.
+let install = npm_install("./extra")
+install.success && file_exists("node_modules/example-extra/package.json").exists"#, "true"),
         ],
     },
     Signature {
@@ -5894,7 +5900,14 @@ net_ping("127.0.0.1", 1).packets_sent"#, r#"1"#),
         params: &[req("host", Ty::Str, "Hostname or IP literal; option-like text is refused"), opt_range("max_hops", Ty::Int, 1, 30, "Hop ceiling, default 30")],
         returns: "Array",
         doc: "Trace the route to a host with tracert or traceroute, without name resolution, and return Array of Records hop, ip and rtt_ms. ip is * for a hop that did not answer. At most max_hops hops (1..30, default 30). The run is bounded at 120 s. Network policy applies. Transactions and pipeline input are refused.",
-        examples: &[(r#"(try { net_traceroute("-f") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { net_traceroute("-f", 0) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"(try { net_traceroute("-f") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { net_traceroute("-f", 0) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Trace the local route with the default hop ceiling.
+net_traceroute("127.0.0.1")[0].ip"#, "127.0.0.1"),
+            (r#"# Set the hop ceiling to one for this local route.
+net_traceroute("127.0.0.1", 1)[0].ip"#, "127.0.0.1"),
+        ],
     },
     Signature {
         name: "mtr_trace", category: None, subject_required: false, aliases: &["mtr"], subject: None,
@@ -5952,7 +5965,13 @@ net_ping("127.0.0.1", 1).packets_sent"#, r#"1"#),
         params: &[req("host", Ty::Str, "localhost, 127.0.0.1 or ::1; any other host is refused by policy"), Param { range: Some((1, 65535)), ..req("first_port", Ty::Int, "First TCP port, 1..65535") }, Param { range: Some((1, 65535)), ..req("last_port", Ty::Int, "Last TCP port, inclusive, 1..65535") }, opt_range("timeout_ms", Ty::Int, 1, 10000, "Per-port wait for an answer in milliseconds, default 3000")],
         returns: "Array",
         doc: "Probe a TCP port range on this machine and return Array of Records port and state, where state is open (accepted), closed (refused) or filtered (no answer within timeout_ms, 1..10000, default 3000). On Windows a refused loopback connect takes about 2 s to come back (the stack retries the SYN), so with timeout_ms under about 2500 a closed port reads as filtered; keep the default to tell them apart. Ports are probed 128 at a time, each batch sharing one wait. Only localhost, 127.0.0.1 and ::1 are probed; another host is E_POLICY_DENY whatever IRONSHELL_NET_ALLOW says. At most 1024 ports per call; a larger range is E_BAD_ARG. The whole call is bounded at 30 s. Connect failures other than refusal are coded I/O errors. Network policy applies. Transactions and pipeline input are refused.",
-        examples: &[(r#"(try { net_scan("example.com", 1, 2) } catch e { e.error.code })"#, "E_POLICY_DENY"), (r#"(try { net_scan("127.0.0.1", 1, 2000, 50) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"(try { net_scan("example.com", 1, 2) } catch e { e.error.code })"#, "E_POLICY_DENY"),
+            (r#"(try { net_scan("127.0.0.1", 1, 2000, 50) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Check one port already opened by a test server on this machine.
+let port = int(env("IRONSHELL_EXAMPLE_TCP_PORT", "9090"))
+net_scan("127.0.0.1", port, port, 1000)[0].state"#, "open"),
+        ],
     },
     Signature {
         name: "nmap_scan", category: None, subject_required: false, aliases: &[], subject: None,
@@ -11036,6 +11055,12 @@ trim(uv_run("hello.py", "Ada").stdout)"#, r#"Ada"#),
         examples: &[
             (r#"(try { "x" | uv_pip() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { uv_pip("compile") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a disposable project, create a virtual environment and list its packages.
+uv_venv(".venv")
+uv_pip("list").success"#, "true"),
+            (r#"# Remove a named package if it is present in the disposable virtual environment.
+uv_venv(".venv")
+uv_pip("uninstall", "example-local").success"#, "true"),
         ],
     },
     Signature {
@@ -12551,6 +12576,18 @@ rmdir(work_dir)
         examples: &[
             (r#"(try { ssh_keygen("dsa") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { ssh_keygen("ed25519", "-oX") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a disposable workspace with HOME set there and an empty .ssh directory.
+let key = ssh_keygen()
+let created = file_exists(key.private_key).exists && starts_with(read_text(key.public_key), "ssh-ed25519 ")
+rm(key.private_key)
+rm(key.public_key)
+created"#, "true"),
+            (r#"# In a disposable workspace, set both the key type and the filename.
+let key = ssh_keygen("ecdsa", "example_ecdsa")
+let created = file_exists(key.private_key).exists && starts_with(read_text(key.public_key), "ecdsa-sha2-")
+rm(key.private_key)
+rm(key.public_key)
+created"#, "true"),
         ],
     },
     Signature {
@@ -14765,6 +14802,10 @@ contains(cargo_test_cmd("greeting_test").stdout, "test greeting_test ... ok")"#,
         examples: &[
             (r#"(try { "x" | bun_run("dev") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { bun_run("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Run a script from this directory's package.json.
+contains(bun_run("status").stdout, "Project ready")"#, "true"),
+            (r#"# Run the script defined in frontend/package.json.
+contains(bun_run("status", {cwd: "frontend"}).stdout, "Frontend ready")"#, "true"),
         ],
     },
     Signature {
@@ -14779,6 +14820,12 @@ contains(cargo_test_cmd("greeting_test").stdout, "test greeting_test ... ok")"#,
         examples: &[
             (r#"(try { "x" | bun_install("left-pad") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { bun_install("-g") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a project that lists ./shared as its only dependency.
+let install = bun_install()
+install.success && file_exists("node_modules/example-shared/package.json").exists"#, "true"),
+            (r#"# Add a package from a directory in the workspace.
+let install = bun_install("./extra")
+install.success && file_exists("node_modules/example-extra/package.json").exists"#, "true"),
         ],
     },
     Signature {

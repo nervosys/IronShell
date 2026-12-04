@@ -13,8 +13,6 @@ asdf_install.version: supplied omitted
 asdf_list.plugin: supplied omitted
 black_format.path: supplied omitted
 buildah_build.context: supplied omitted
-bun_install.packages: supplied omitted
-bun_run.options: supplied omitted
 clipboard_set.text: supplied omitted
 cloud_deploy.options: supplied omitted
 cloud_instance_create.options: supplied omitted
@@ -111,11 +109,8 @@ monitor_tcpdump.seconds: supplied omitted
 mtr_trace.cycles: supplied omitted
 mypy_check.path: supplied omitted
 nc_listen.options: supplied omitted
-net_scan.timeout_ms: supplied
-net_traceroute.max_hops: supplied omitted
 nmap_scan.options: supplied omitted
 nodemon_run.options: supplied omitted
-npm_install.packages: supplied omitted
 pkg_add_source.options: supplied omitted
 pkg_install.options: supplied omitted
 pkg_remove.options: supplied omitted
@@ -151,8 +146,6 @@ scp_download.port: supplied omitted
 scp_upload.port: supplied omitted
 ssh_copy_id.key_file: supplied omitted
 ssh_exec.port: supplied omitted
-ssh_keygen.file: supplied omitted
-ssh_keygen.type: supplied omitted
 sudo_exec.options: supplied omitted
 svc_create.options: supplied omitted
 swarm.rest: omitted
@@ -160,8 +153,7 @@ tokei_count.path: supplied omitted
 trivy_scan.path: supplied omitted
 user_add.options: supplied omitted
 user_del.options: supplied omitted
-uv_pip.packages: supplied omitted
-uv_pip.subcommand: supplied omitted
+uv_pip.subcommand: omitted
 watchexec_run.options: supplied omitted
 yarn_install.packages: supplied omitted
 yarn_run.options: supplied omitted
