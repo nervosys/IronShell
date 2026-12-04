@@ -9054,6 +9054,8 @@ kg_relate(ada.entity_id, grace.entity_id, "knows", {since: "2024"}).relation_typ
         returns: "Record",
         doc: "Index one document in the process-local RAG index and return {doc_id, source, chunk_count: 1, total_docs}. A document is at most 1 MiB and the index holds at most 10000 documents; it has no removal, so past the limit the call is E_BUDGET_EXCEEDED. Piped, the content is the input and the arguments are source and metadata. Refused with E_BAD_ARG for content that is not a string, a source that is not a string, metadata that is not a Record, or more than three arguments.",
         examples: &[
+            (r#"rag_index("Solar panels produce electricity from sunlight.").source"#, r#"unknown"#),
+            (r#"rag_index("Solar panels produce electricity from sunlight.", "notes.md", {topic: "energy"}).source"#, r#"notes.md"#),
             (r#"(try { rag_index() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { rag_index(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { rag_index("a", "b", "c", "d") } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -13677,6 +13679,12 @@ db_kv_get("example.db", "greeting")"#, r#"hello"#),
         returns: "Record",
         doc: "Adds a rule to the alert store, a JSON file named alerts.json in the monitor directory of the data directory (IRONSHELL_DATA_HOME moves it), and records a created event in its history. Returns the stored rule {id, name, metric, condition, threshold, severity, status: active, created_at}. Nothing is evaluated or notified here: rules are checked when monitor_alert_list is called. The store holds at most 1000 rules (a full store is E_BUDGET_EXCEEDED). A store file that does not parse is E_IO and is left unchanged.",
         examples: &[
+            (r#"# Set IRONSHELL_DATA_HOME to a temporary directory first.
+let rule = monitor_alert_create("memory-load", "memory")
+rule.condition == ">" && rule.threshold == 80.0 && rule.severity == "warning""#, r#"true"#),
+            (r#"# Set IRONSHELL_DATA_HOME to a temporary directory first.
+let rule = monitor_alert_create("disk-load", "disk", ">=", 85.5, "critical")
+{condition: rule.condition, threshold: rule.threshold, severity: rule.severity}"#, r#"{"condition": ">=", "threshold": 85.5, "severity": "critical"}"#),
             (r#"(try { monitor_alert_create("", "cpu") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { monitor_alert_create("x", "gpu", "~", 150) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -15390,6 +15398,10 @@ contains(run.stdout, "test_addition") && contains(run.stdout, "1 passed")"#, r#"
         returns: "String",
         doc: "Read one line from stdin and answer it as a String, without its line terminator. Lines are capped at 64 KiB; a longer one is discarded to its newline and refused with E_BUDGET_EXCEEDED. Closed stdin is E_NO_UI. Refuses pipeline input, surplus arguments and a non-String prompt with E_BAD_ARG, before anything is printed or read.",
         examples: &[
+            (r#"# Type Ada and press Enter.
+input_read_line()"#, r#"Ada"#),
+            (r#"# Type Garden bench and press Enter.
+input_read_line("Project name: ")"#, r#"Garden bench"#),
             (r#"(try { input_read_line(0) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { input_read_line("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -15400,6 +15412,10 @@ contains(run.stdout, "test_addition") && contains(run.stdout, "1 passed")"#, r#"
         returns: "String",
         doc: "Read one line from stdin as a password, without echo when stdin is a terminal: stty on Unix, PowerShell Read-Host -AsSecureString on Windows. Piped stdin is read as any other line. Only the line terminator is removed, so every other character is kept. Closed stdin is E_NO_UI. Refuses pipeline input, surplus arguments and a non-String prompt with E_BAD_ARG before anything is printed or read.",
         examples: &[
+            (r#"# Type the sample password demo-pass and press Enter.
+len(input_read_password())"#, r#"9"#),
+            (r#"# Type the sample passphrase only a sample and press Enter.
+len(input_read_password("Example passphrase: "))"#, r#"13"#),
             (r#"(try { input_read_password(0) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { input_read_password("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -15410,6 +15426,10 @@ contains(run.stdout, "test_addition") && contains(run.stdout, "1 passed")"#, r#"
         returns: "Bool",
         doc: "Ask a yes-or-no question on stderr and read one answer from stdin. y or yes (any case) answers true; n, no or an empty answer answers false. Any other answer is asked again, and after 3 such answers the call refuses with E_BAD_ARG. Closed stdin is E_NO_UI. Refuses pipeline input, surplus arguments and a non-String prompt with E_BAD_ARG before anything is printed or read.",
         examples: &[
+            (r#"# Press Enter to accept the default answer.
+input_confirm()"#, r#"false"#),
+            (r#"# Type yes and press Enter.
+input_confirm("Use sample settings? [y/N] ")"#, r#"true"#),
             (r#"(try { input_confirm(0) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { input_confirm("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -15440,6 +15460,10 @@ contains(run.stdout, "test_addition") && contains(run.stdout, "1 passed")"#, r#"
         returns: "Int | Float",
         doc: "Read one line from stdin as a number: an Int when it is a whole number that fits, otherwise a finite Float. NaN and infinities are not answers. Any other answer is asked again; after 3 such answers the call refuses with E_BAD_ARG. Closed stdin is E_NO_UI. Refuses pipeline input, surplus arguments and a non-String prompt with E_BAD_ARG before anything is printed or read.",
         examples: &[
+            (r#"# Type 42 and press Enter.
+input_number()"#, r#"42"#),
+            (r#"# Type 2.5 and press Enter.
+input_number("Rate: ")"#, r#"2.5"#),
             (r#"(try { input_number(0) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { input_number("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -15450,6 +15474,10 @@ contains(run.stdout, "test_addition") && contains(run.stdout, "1 passed")"#, r#"
         returns: "String",
         doc: "Read one line from stdin as a date written YYYY-MM-DD that the calendar accepts (2028-02-29 is accepted, 2026-02-30 is not), and answer its text. Any other answer is asked again; after 3 such answers the call refuses with E_BAD_ARG. Closed stdin is E_NO_UI. Refuses pipeline input, surplus arguments and a non-String prompt with E_BAD_ARG before anything is printed or read.",
         examples: &[
+            (r#"# Type 2028-02-29 and press Enter.
+input_date()"#, r#"2028-02-29"#),
+            (r#"# Enter 2026-02-30, then enter 2026-03-01 when asked again.
+input_date("Report date (YYYY-MM-DD): ")"#, r#"2026-03-01"#),
             (r#"(try { input_date(0) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { input_date("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -15507,6 +15535,10 @@ contains(run.stdout, "test_addition") && contains(run.stdout, "1 passed")"#, r#"
         returns: "Record",
         doc: "Print the rows to stderr as a numbered table, then ask for a row number and answer that row, unchanged, as a Record. Each cell is the value's display text, cut to 40 characters with ...; at most 16 columns are shown, and the chosen row still carries every key. A reply that is not an integer in 1..=N asks again, and after 3 replies the call refuses with E_BAD_ARG. Reads one line per reply from stdin: with no UI attached (stdin closed) the call refuses with E_NO_UI. Direct-only: piped input, a non-Record row or wrong argument shapes refuse with E_BAD_ARG before anything is printed.",
         examples: &[
+            (r#"# Type 2 and press Enter to select Bea.
+input_table([{name: "Ada", score: 8}, {name: "Bea", score: 10}])"#, r#"{"name": "Bea", "score": 10}"#),
+            (r#"# Type 1 and press Enter to select Ada.
+input_table([{name: "Ada", score: 8}, {name: "Bea", score: 10}], "Choose a reviewer: ")"#, r#"{"name": "Ada", "score": 8}"#),
             (r#"(try { input_table([]) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { input_table([], "Pick: ") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -15705,7 +15737,12 @@ contains(run.stdout, "test_addition") && contains(run.stdout, "1 passed")"#, r#"
         params: &[opt("milliseconds", Ty::Numeric, "how long to wait, from 0 to 3600000 (default 1000)")],
         returns: "Bool",
         doc: "Pause for the given number of milliseconds, then answer true. Outside 0 to 3600000 is E_BAD_ARG. Pipeline input and surplus arguments are refused with E_BAD_ARG.",
-        examples: &[(r#"(try { gui_wait(-1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_wait("x") } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"gui_wait()"#, r#"true"#),
+            (r#"gui_wait(50)"#, r#"true"#),
+            (r#"(try { gui_wait(-1) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { gui_wait("x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+        ],
     },
     Signature {
         name: "gui_color_picker", category: None, subject_required: false, aliases: &[], subject: None,
@@ -15840,6 +15877,10 @@ file_exists(sample_path).exists == false"#,
         returns: "Null",
         doc: "End the shell process with an exit status. It does not return. A code outside 0..=255 (which the OS would truncate), a code that is not an Int, pipeline input and surplus arguments are refused with E_BAD_ARG, and the process keeps running.",
         examples: &[
+            (r#"# Run in a separate shell process.
+exit()"#, r#"exit status 0"#),
+            (r#"# Run in a separate shell process.
+exit(7)"#, r#"exit status 7"#),
             (r#"(try { exit(256) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { exit("1") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],

@@ -1,9 +1,9 @@
-//! Run worked examples that require a project or an isolated working directory.
+//! Run worked examples that need a fixture or a separate shell process.
 
 use iron_shell::signature::signature_of;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 
 struct Project {
     name: &'static str,
@@ -233,20 +233,87 @@ def test_multiply():
     },
     Project {
         name: "local",
-        builtins: &["db_kv_store", "dd_copy", "search_by_size", "top_snapshot"],
+        builtins: &[
+            "db_kv_store",
+            "dd_copy",
+            "gui_wait",
+            "monitor_alert_create",
+            "rag_index",
+            "search_by_size",
+            "top_snapshot",
+        ],
         files: &[],
     },
 ];
 
-pub(super) fn uses_project(name: &str, expected: &str) -> bool {
+const STDIN_EXAMPLES: &[(&str, [(&str, &str, usize); 2])] = &[
+    (
+        "input_read_line",
+        [("Ada\n", "", 0), ("Garden bench\n", "Project name: ", 1)],
+    ),
+    (
+        "input_read_password",
+        [
+            ("demo-pass\n", "Password: ", 1),
+            ("only a sample\n", "Example passphrase: ", 1),
+        ],
+    ),
+    (
+        "input_confirm",
+        [
+            ("\n", "Confirm? [y/N]: ", 1),
+            ("yes\n", "Use sample settings? [y/N] ", 1),
+        ],
+    ),
+    (
+        "input_number",
+        [("42\n", "Enter number: ", 1), ("2.5\n", "Rate: ", 1)],
+    ),
+    (
+        "input_date",
+        [
+            ("2028-02-29\n", "Enter date (YYYY-MM-DD): ", 1),
+            ("2026-02-30\n2026-03-01\n", "Report date (YYYY-MM-DD): ", 2),
+        ],
+    ),
+    (
+        "input_table",
+        [
+            ("2\n", "Select a row (1-2): ", 1),
+            ("1\n", "Choose a reviewer: ", 1),
+        ],
+    ),
+];
+
+pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
     !expected.starts_with("E_")
-        && PROJECTS
-            .iter()
-            .chain(LOCAL_WORKSPACES)
-            .any(|project| project.builtins.contains(&name))
+        && (name == "exit"
+            || STDIN_EXAMPLES.iter().any(|(builtin, _)| *builtin == name)
+            || PROJECTS
+                .iter()
+                .chain(LOCAL_WORKSPACES)
+                .any(|project| project.builtins.contains(&name)))
+}
+
+fn worked_examples(builtin: &str) -> impl Iterator<Item = (&'static str, &'static str)> {
+    signature_of(builtin)
+        .unwrap_or_else(|| panic!("unknown builtin {builtin}"))
+        .examples
+        .iter()
+        .copied()
+        .filter(|(_, expected)| !expected.starts_with("E_"))
 }
 
 struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("optional-examples-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).expect("create workspace for the examples");
+        Self(root)
+    }
+}
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -371,11 +438,7 @@ fn local_workspace_examples_produce_the_results_they_claim() {
 }
 
 fn run_examples(projects: &[Project], fresh_workspace: bool) {
-    let scratch = Scratch(
-        Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("optional-projects-{}", uuid::Uuid::new_v4())),
-    );
-    std::fs::create_dir_all(&scratch.0).expect("create project example workspace");
+    let scratch = Scratch::new();
 
     for project in projects {
         let project_dir = scratch.0.join(project.name);
@@ -384,12 +447,7 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
         }
 
         for builtin in project.builtins {
-            let sig = signature_of(builtin).unwrap_or_else(|| panic!("unknown builtin {builtin}"));
-            let mut examples = sig
-                .examples
-                .iter()
-                .filter(|(_, want)| uses_project(builtin, want))
-                .peekable();
+            let mut examples = worked_examples(builtin).peekable();
             assert!(
                 examples.peek().is_some(),
                 "{builtin} has no worked project examples"
@@ -402,9 +460,10 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                 } else {
                     project_dir.clone()
                 };
-                let mut shell = Command::new(env!("CARGO_BIN_EXE_ish"));
+                let mut shell = example_shell(&cwd, code);
                 if fresh_workspace {
                     shell.env("IRONSHELL_AUDIT_LOG", cwd.join("audit.jsonl"));
+                    shell.env("IRONSHELL_DATA_HOME", cwd.join("data"));
                 }
                 match project.name {
                     "git" => {
@@ -427,13 +486,6 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                     _ => {}
                 }
                 let out = shell
-                    .current_dir(&cwd)
-                    .args(["--deterministic", "--workspace"])
-                    .arg(&cwd)
-                    .args(["-c", code])
-                    .env_remove("IRONSHELL_MODE")
-                    .env_remove("IRONSHELL_AGENT")
-                    .env("IRONSHELL_SESSION_DIR", cwd.join("session"))
                     .env("CARGO_NET_OFFLINE", "true")
                     .env("CARGO_TARGET_DIR", cwd.join("target"))
                     .env("GOENV", "off")
@@ -460,13 +512,91 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                     eprintln!("{builtin} example: {stderr}");
                     continue;
                 }
-                assert!(out.status.success(), "{builtin}: {code}\n{stderr}");
-                let actual: Value = serde_json::from_slice(&out.stdout)
-                    .unwrap_or_else(|err| panic!("{builtin}: {code}\ninvalid JSON result: {err}"));
-                let expected = serde_json::from_str::<Value>(expected)
-                    .unwrap_or_else(|_| Value::String((*expected).into()));
-                assert_eq!(actual, expected, "{builtin}: {code}");
+                assert_example_result(builtin, code, expected, &out);
             }
         }
+    }
+}
+
+fn example_shell(cwd: &Path, code: &str) -> Command {
+    let mut shell = Command::new(env!("CARGO_BIN_EXE_ish"));
+    shell
+        .current_dir(cwd)
+        .args(["--deterministic", "--workspace"])
+        .arg(cwd)
+        .args(["-c", code])
+        .env_remove("IRONSHELL_MODE")
+        .env_remove("IRONSHELL_AGENT")
+        .env("IRONSHELL_SESSION_DIR", cwd.join("session"));
+    shell
+}
+
+fn assert_example_result(builtin: &str, code: &str, expected: &str, out: &Output) {
+    assert!(
+        out.status.success(),
+        "{builtin}: {code}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let actual: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|err| panic!("{builtin}: {code}\ninvalid JSON result: {err}"));
+    let expected =
+        serde_json::from_str::<Value>(expected).unwrap_or_else(|_| Value::String(expected.into()));
+    assert_eq!(actual, expected, "{builtin}: {code}");
+}
+
+#[test]
+fn stdin_examples_produce_the_results_they_claim() {
+    let scratch = Scratch::new();
+    for (builtin, inputs) in STDIN_EXAMPLES {
+        let examples: Vec<_> = worked_examples(builtin).collect();
+        assert_eq!(examples.len(), inputs.len(), "{builtin} fixture count");
+        for (index, ((code, expected), (answers, prompt, prompt_count))) in
+            examples.into_iter().zip(inputs).enumerate()
+        {
+            let cwd = scratch.0.join(format!("{builtin}-{index}"));
+            std::fs::create_dir(&cwd).unwrap();
+            let stdin = cwd.join("stdin.txt");
+            std::fs::write(&stdin, answers).unwrap();
+            // The input file has finite replies, so the child sees EOF after
+            // the last one even if it unexpectedly asks another question.
+            let out = example_shell(&cwd, code)
+                .stdin(Stdio::from(std::fs::File::open(&stdin).unwrap()))
+                .output()
+                .expect("run stdin example through ish");
+
+            assert_example_result(builtin, code, expected, &out);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if prompt.is_empty() {
+                assert_eq!(stderr, "", "{builtin}: {code}");
+            } else {
+                assert_eq!(
+                    stderr.matches(prompt).count(),
+                    *prompt_count,
+                    "{builtin}: {code}\nstderr: {stderr}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn exit_examples_set_the_child_status_they_claim() {
+    let scratch = Scratch::new();
+    for (code, expected) in worked_examples("exit") {
+        let status: i32 = expected
+            .strip_prefix("exit status ")
+            .expect("exit example must describe its process status")
+            .parse()
+            .unwrap();
+        let out = example_shell(&scratch.0, code)
+            .output()
+            .expect("run exit example through ish");
+        assert_eq!(
+            out.status.code(),
+            Some(status),
+            "{code}\nstderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "{code} printed a value");
     }
 }

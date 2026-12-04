@@ -30,7 +30,6 @@ docker_run.command: supplied omitted
 docker_run.flags: supplied omitted
 entr_watch.options: supplied omitted
 eslint_check.path: supplied omitted
-exit.code: supplied omitted
 eza_list.path: supplied omitted
 fd_find.options: supplied omitted
 fd_find.path: supplied omitted
@@ -63,7 +62,6 @@ gui_notify.message: supplied omitted
 gui_notify.title: supplied omitted
 gui_screenshot.path: supplied omitted
 gui_screenshot_window.path: supplied omitted
-gui_wait.milliseconds: supplied omitted
 hadolint_check.path: supplied omitted
 helm_install.namespace: supplied omitted
 helm_install.values: supplied omitted
@@ -72,14 +70,8 @@ helm_status.namespace: supplied omitted
 helm_uninstall.namespace: supplied omitted
 helm_upgrade.namespace: supplied omitted
 helm_upgrade.values: supplied omitted
-input_confirm.prompt: supplied omitted
-input_date.prompt: supplied omitted
 input_editor.initial: supplied omitted
-input_number.prompt: supplied omitted
 input_read_char.timeout_ms: supplied omitted
-input_read_line.prompt: supplied omitted
-input_read_password.prompt: supplied omitted
-input_table.prompt: supplied omitted
 iperf3_client.port: supplied omitted
 iperf3_server.options: supplied omitted
 journalctl.count: supplied omitted
@@ -112,9 +104,6 @@ marketplace_install.version: supplied omitted
 marketplace_search.query: supplied omitted
 mcp_call.args: supplied
 mcp_detect.endpoint: omitted
-monitor_alert_create.condition: supplied omitted
-monitor_alert_create.severity: supplied omitted
-monitor_alert_create.threshold: supplied omitted
 monitor_perf_record.output: supplied omitted
 monitor_perf_stat.events: supplied omitted
 monitor_tcpdump.count: supplied omitted
@@ -152,8 +141,6 @@ pre_commit_run.hook: supplied omitted
 prettier_format.mode: supplied omitted
 proc_kill.options: supplied omitted
 proc_kill.signal: supplied omitted
-rag_index.metadata: supplied omitted
-rag_index.source: supplied omitted
 rbac_login.password: omitted
 rbac_principal.user: supplied
 rbac_register.password: supplied omitted

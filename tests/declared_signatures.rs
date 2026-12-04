@@ -905,7 +905,7 @@ fn every_declaration_accepts_its_own_examples_body() {
             let Ok(stmts) = iron_shell::parser::parse_program(code) else {
                 panic!("{}'s example does not parse: {code}", sig.name);
             };
-            if optional_example_projects::uses_project(sig.name, expected) {
+            if optional_example_projects::uses_fixture(sig.name, expected) {
                 continue;
             }
             if let Err(e) = iron_shell::eval::eval_program(&stmts, &mut env()) {
@@ -963,7 +963,7 @@ fn a_self_contained_example_produces_the_result_it_claims_body() {
             continue;
         }
         for (code, want) in sig.examples {
-            if optional_example_projects::uses_project(sig.name, want) {
+            if optional_example_projects::uses_fixture(sig.name, want) {
                 continue;
             }
             if code.contains("issues.json") {
