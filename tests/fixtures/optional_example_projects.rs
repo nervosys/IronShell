@@ -147,7 +147,77 @@ format:
     },
 ];
 
+const TERRAFORM_GREETING: &str = r#"terraform {
+  required_version = ">= 1.4.0"
+}
+
+variable "greeting" {
+  type    = string
+  default = "Hello"
+}
+
+resource "terraform_data" "greeting" {
+  input = var.greeting
+}
+
+output "greeting" {
+  value = terraform_data.greeting.output
+}
+"#;
+
 const LOCAL_WORKSPACES: &[Project] = &[
+    Project {
+        name: "terraform",
+        builtins: &[
+            "terraform_init",
+            "terraform_validate",
+            "terraform_plan",
+            "terraform_apply",
+            "terraform_output",
+            "terraform_state",
+            "terraform_workspace",
+            "terraform_destroy",
+        ],
+        files: &[
+            ("main.tf", TERRAFORM_GREETING),
+            ("infra/main.tf", TERRAFORM_GREETING),
+            (
+                "review.tfvars",
+                r#"greeting = "Reviewed"
+"#,
+            ),
+            ("terraform.rc", r#""#),
+            ("terraform.tfstate.d/review/.keep", r#""#),
+        ],
+    },
+    Project {
+        name: "python",
+        builtins: &["uv_run", "uv_venv", "pytest_run"],
+        files: &[
+            (
+                "hello.py",
+                r#"import sys
+
+print(sys.argv[1] if len(sys.argv) > 1 else "Hello")
+"#,
+            ),
+            (
+                "test_math.py",
+                r#"def test_addition():
+    assert 2 + 3 == 5
+
+
+def test_multiply():
+    assert 2 * 3 == 6
+"#,
+            ),
+        ],
+    },
+    Project {
+        name: "audit",
+        builtins: &["audit_log", "audit_tail"],
+        files: &[],
+    },
     Project {
         name: "git",
         builtins: &[
@@ -184,18 +254,19 @@ impl Drop for Scratch {
     }
 }
 
-// Keep both setup and example commands pointed at the repository that this test
-// created, even when the parent process inherits Git overrides.
-fn isolated_git_env(command: &mut Command, cwd: &Path) {
+fn remove_env_prefixes(command: &mut Command, prefixes: &[&str]) {
     for (name, _) in std::env::vars_os() {
-        if name
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if prefixes.iter().any(|prefix| upper.starts_with(prefix)) {
             command.env_remove(name);
         }
     }
+}
+
+// Keep both setup and example commands pointed at the repository that this test
+// created, even when the parent process inherits Git overrides.
+fn isolated_git_env(command: &mut Command, cwd: &Path) {
+    remove_env_prefixes(command, &["GIT_"]);
     command
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", cwd.join(".git/fixture-global-config"))
@@ -209,13 +280,18 @@ fn isolated_git_env(command: &mut Command, cwd: &Path) {
 fn fixture_git(cwd: &Path, args: &[&str]) -> bool {
     let mut git = Command::new("git");
     isolated_git_env(&mut git, cwd);
-    match git.current_dir(cwd).args(args).output() {
+    run_fixture_command(git.current_dir(cwd), args)
+}
+
+fn run_fixture_command(command: &mut Command, args: &[&str]) -> bool {
+    let program = command.get_program().to_string_lossy().into_owned();
+    match command.args(args).output() {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-        Err(err) => panic!("could not run git {args:?}: {err}"),
+        Err(err) => panic!("could not run {program} {args:?}: {err}"),
         Ok(out) => {
             assert!(
                 out.status.success(),
-                "git {args:?}: {}",
+                "{program} {args:?}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
             true
@@ -234,6 +310,54 @@ fn prepare_git_repository(cwd: &Path) -> bool {
         assert!(fixture_git(cwd, &["commit", "--quiet", "-m", contents]));
     }
     true
+}
+
+fn isolated_terraform_env(command: &mut Command, cwd: &Path) {
+    remove_env_prefixes(command, &["TF_"]);
+    command
+        .env_remove("TERRAFORM_CONFIG")
+        .env("TF_CLI_CONFIG_FILE", cwd.join("terraform.rc"))
+        .env("TF_IN_AUTOMATION", "1")
+        .env("CHECKPOINT_DISABLE", "1");
+}
+
+fn prepare_terraform_state(cwd: &Path) -> bool {
+    // The nested configuration uses only Terraform's built-in terraform_data
+    // resource, which keeps initialization and apply within this directory.
+    let steps: &[&[&str]] = &[
+        &["init", "-input=false", "-no-color"],
+        &["apply", "-input=false", "-no-color", "-auto-approve"],
+    ];
+    for args in steps {
+        let mut terraform = Command::new("terraform");
+        isolated_terraform_env(&mut terraform, cwd);
+        if !run_fixture_command(terraform.current_dir(cwd.join("infra")), args) {
+            eprintln!("local state examples need terraform on PATH");
+            return false;
+        }
+    }
+    true
+}
+
+fn isolated_python_env(command: &mut Command, cwd: &Path) {
+    remove_env_prefixes(command, &["UV_", "PYTEST_"]);
+    command
+        .env_remove("VIRTUAL_ENV")
+        .env_remove("PYTHONPATH")
+        .env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+        .env("UV_CACHE_DIR", cwd.join("uv-cache"))
+        .env("UV_OFFLINE", "1")
+        .env("UV_PYTHON_DOWNLOADS", "never")
+        .env("UV_NO_CONFIG", "1");
+}
+
+fn write_project_files(project: &Project, cwd: &Path) {
+    std::fs::create_dir_all(cwd).expect("create a workspace for the examples");
+    for (path, content) in project.files {
+        let path = cwd.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
 }
 
 #[test]
@@ -255,10 +379,8 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
 
     for project in projects {
         let project_dir = scratch.0.join(project.name);
-        for (path, content) in project.files {
-            let path = project_dir.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, content).unwrap();
+        if !fresh_workspace {
+            write_project_files(project, &project_dir);
         }
 
         for builtin in project.builtins {
@@ -275,7 +397,7 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
             for (index, (code, expected)) in examples.enumerate() {
                 let cwd = if fresh_workspace {
                     let dir = project_dir.join(format!("{builtin}-{index}"));
-                    std::fs::create_dir_all(&dir).expect("create a workspace for the example");
+                    write_project_files(project, &dir);
                     dir
                 } else {
                     project_dir.clone()
@@ -284,11 +406,25 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                 if fresh_workspace {
                     shell.env("IRONSHELL_AUDIT_LOG", cwd.join("audit.jsonl"));
                 }
-                if project.name == "git" {
-                    if !prepare_git_repository(&cwd) {
-                        continue;
+                match project.name {
+                    "git" => {
+                        if !prepare_git_repository(&cwd) {
+                            continue;
+                        }
+                        isolated_git_env(&mut shell, &cwd);
                     }
-                    isolated_git_env(&mut shell, &cwd);
+                    "terraform" => {
+                        if matches!(
+                            *builtin,
+                            "terraform_output" | "terraform_state" | "terraform_destroy"
+                        ) && !prepare_terraform_state(&cwd)
+                        {
+                            continue;
+                        }
+                        isolated_terraform_env(&mut shell, &cwd);
+                    }
+                    "python" => isolated_python_env(&mut shell, &cwd),
+                    _ => {}
                 }
                 let out = shell
                     .current_dir(&cwd)

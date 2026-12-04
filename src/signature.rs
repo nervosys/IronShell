@@ -1037,6 +1037,10 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "String",
         doc: "terraform init -input=false -no-color in the directory, returning the tail of its report. Downloads the providers the configuration names. The directory must lie inside the workspace and must exist. Runs with a 15 minute deadline. Takes no pipeline input.",
         examples: &[
+            (r#"# In a disposable Terraform project with only a terraform_data resource.
+contains(terraform_init(), "successfully initialized")"#, r#"true"#),
+            (r#"# In a disposable workspace with a local Terraform configuration in infra/.
+contains(terraform_init("infra"), "successfully initialized")"#, r#"true"#),
             (r#"(try { "x" | terraform_init() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { terraform_init("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -1051,6 +1055,13 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "String",
         doc: "terraform plan -input=false -no-color in the workspace root, returning the plan. Terraform may refresh state through providers, so this reaches the remote services the configuration names. The variable file must lie inside the workspace. Runs with a 15 minute deadline. Takes no pipeline input.",
         examples: &[
+            (r#"# In a disposable Terraform project with only a terraform_data resource.
+terraform_init()
+contains(terraform_plan(), "Hello")"#, r#"true"#),
+            (r#"# In a disposable Terraform project with only a terraform_data resource.
+# review.tfvars sets greeting to Reviewed.
+terraform_init()
+contains(terraform_plan("review.tfvars"), "Reviewed")"#, r#"true"#),
             (r#"(try { "x" | terraform_plan() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { terraform_plan("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -1065,6 +1076,15 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "String",
         doc: "terraform apply -input=false -no-color -auto-approve in the workspace root, returning the tail of its report. Changes the infrastructure the configuration describes, with no confirmation prompt; approval-gated in agent mode. The variable file must lie inside the workspace. Runs with a 15 minute deadline; a killed apply can leave state locked or half applied. Takes no pipeline input.",
         examples: &[
+            (r#"# In a disposable Terraform project with only a terraform_data resource.
+terraform_init()
+terraform_apply()
+terraform_output().greeting.value"#, r#"Hello"#),
+            (r#"# In a disposable Terraform project with only a terraform_data resource.
+# review.tfvars sets greeting to Reviewed.
+terraform_init()
+terraform_apply("review.tfvars")
+terraform_output().greeting.value"#, r#"Reviewed"#),
             (r#"(try { "x" | terraform_apply() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { terraform_apply("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -1079,6 +1099,16 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "String",
         doc: "terraform destroy -input=false -no-color -auto-approve in the directory, returning the tail of its report. Destroys every resource the configuration manages. -auto-approve means Terraform never asks, so the call is approval-gated here, and the approval names the resolved directory. The directory must lie inside the workspace and must exist. Runs with a 15 minute deadline. Takes no pipeline input.",
         examples: &[
+            (r#"# In a disposable Terraform project with only a terraform_data resource.
+terraform_init()
+terraform_apply()
+terraform_destroy()
+terraform_state()"#, r#"[]"#),
+            (r#"# After applying a disposable local Terraform configuration in infra/.
+terraform_init()
+terraform_apply()
+terraform_destroy("infra")
+{root: terraform_state(), infra: terraform_state("infra")}"#, r#"{"root": ["terraform_data.greeting"], "infra": []}"#),
             (r#"(try { "x" | terraform_destroy() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { terraform_destroy("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -1093,6 +1123,12 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Array",
         doc: "terraform state list in the directory, as an Array of resource addresses. A missing state file is E_TOOL_FAILED with the stderr tail. The directory must lie inside the workspace and must exist. Takes no pipeline input.",
         examples: &[
+            (r#"# In a disposable Terraform project with only a terraform_data resource.
+terraform_init()
+terraform_apply()
+terraform_state()"#, r#"["terraform_data.greeting"]"#),
+            (r#"# After applying a disposable local Terraform configuration in infra/.
+terraform_state("infra")"#, r#"["terraform_data.greeting"]"#),
             (r#"(try { "x" | terraform_state() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { terraform_state("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -1105,8 +1141,14 @@ pub static SIGNATURES: &[Signature] = &[
         subject: None,
         params: &[opt("dir", Ty::Str, "configuration directory inside the workspace; omitted uses the workspace root")],
         returns: "Record",
-        doc: "terraform output -json in the directory, as a Record of output name to value. Sensitive outputs are included with their values, as terraform output -json prints them, so their values reach the caller. The directory must lie inside the workspace and must exist. Failures are E_TOOL_FAILED with the stderr tail. Takes no pipeline input.",
+        doc: "terraform output -json in the directory, as a Record keyed by output name. Each output contains value, type and sensitive. Sensitive outputs are included with their values, as terraform output -json prints them, so their values reach the caller. The directory must lie inside the workspace and must exist. Failures are E_TOOL_FAILED with the stderr tail. Takes no pipeline input.",
         examples: &[
+            (r#"# In a disposable Terraform project with only a terraform_data resource.
+terraform_init()
+terraform_apply()
+terraform_output().greeting.value"#, r#"Hello"#),
+            (r#"# After applying a disposable local Terraform configuration in infra/.
+terraform_output("infra").greeting.value"#, r#"Hello"#),
             (r#"(try { "x" | terraform_output() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { terraform_output("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -1121,6 +1163,14 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "String",
         doc: "With no name, terraform workspace show in the workspace root. With a name, terraform workspace select <name>, which changes the selected workspace of this configuration. The name is checked before terraform runs, so it is never read as a flag. Takes no pipeline input.",
         examples: &[
+            (r#"# In a disposable Terraform project with only a terraform_data resource.
+terraform_init()
+terraform_workspace()"#, r#"default"#),
+            (r#"# In a disposable Terraform project with only a terraform_data resource.
+# A workspace named review already exists.
+terraform_init()
+terraform_workspace("review")
+terraform_workspace()"#, r#"review"#),
             (r#"(try { "x" | terraform_workspace() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { terraform_workspace("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -1135,6 +1185,12 @@ pub static SIGNATURES: &[Signature] = &[
         returns: "Record",
         doc: "terraform validate -json in the directory, as a Record with valid and the diagnostics. An invalid configuration is an answer (valid is false), not a failure. The directory must lie inside the workspace and must exist. Failures that print no JSON are E_TOOL_FAILED with the stderr tail. Takes no pipeline input.",
         examples: &[
+            (r#"# In a disposable Terraform project with only a terraform_data resource.
+terraform_init()
+terraform_validate().valid"#, r#"true"#),
+            (r#"# In a disposable workspace with a local Terraform configuration in infra/.
+terraform_init("infra")
+terraform_validate("infra").valid"#, r#"true"#),
             (r#"(try { "x" | terraform_validate() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { terraform_validate("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -9372,6 +9428,8 @@ contains(cmake_build("out", {target: "greet", jobs: 2}).stdout, "Ada")"#, r#"tru
         returns: "Record",
         doc: "Record an entry the agent asserts about its own work. It is kept in the in-process audit list (at most 10000 entries, then E_BUDGET_EXCEEDED) and, when a chained audit log is active, in that log labelled decision asserted, so an assertion is attributable and cannot be quietly edited. Returns {status: logged, id}. Text fields must be strings of at most 4096 bytes with no control characters; an unknown severity is E_BAD_ARG. When IRONSHELL_AUDIT_REQUIRED is set and the chained log cannot be written, the call is E_IO and the entry is neither kept nor reported as logged.",
         examples: &[
+            (r#"# With IRONSHELL_AUDIT_LOG set to a temporary file.
+audit_log("review", "report.csv", "Rows were skipped", "warning").status"#, r#"logged"#),
             (r#"audit_log("example-action", "example-resource").status"#, r#"logged"#),
             (r#"audit_log("example-action", "example-resource", "with details").status"#, r#"logged"#),
             (r#"try { audit_log("example-action", "example-resource", "d", "bogus") } catch e { e.error.code }"#, r#"E_BAD_ARG"#),
@@ -9387,6 +9445,13 @@ contains(cmake_build("out", {target: "greet", jobs: 2}).stdout, "Ada")"#, r#"tru
         returns: "Array",
         doc: "The newest entries of the active chained audit log, oldest first, as records. A log that does not exist yet is an empty array; a log that exists and cannot be read is E_IO. With no active log (human mode without IRONSHELL_AUDIT_LOG) it is E_BAD_STATE. A count outside 0 to 10000 is E_BAD_ARG.",
         examples: &[
+            (r#"# With IRONSHELL_AUDIT_LOG set to a temporary file.
+audit_log("review", "report.csv")
+len(audit_tail() | where(fn(row) => row.decision == "asserted"))"#, r#"1"#),
+            (r#"# With IRONSHELL_AUDIT_LOG set to a temporary file.
+audit_log("review", "report.csv")
+audit_log("review", "summary.csv")
+len(audit_tail(1))"#, r#"1"#),
             (r#"try { audit_tail() } catch e { e.error.code }"#, r#"E_BAD_STATE"#),
             (r#"try { audit_tail(-1) } catch e { e.error.code }"#, r#"E_BAD_ARG"#),
         ],
@@ -10841,6 +10906,10 @@ contains(cmake_build("out", {target: "greet", jobs: 2}).stdout, "Ada")"#, r#"tru
         returns: "Record",
         doc: "Runs `uv run <script> <args...>` in the working directory, with no shell. Returns {exit_code: 0, success: true, stdout, stderr}; a nonzero exit is E_TOOL_FAILED carrying the tail of the output. Deadline 10 minutes; a missing uv is E_TOOL_MISSING. Takes no pipeline input.",
         examples: &[
+            (r#"# With a local hello.py script that prints a default greeting.
+trim(uv_run("hello.py").stdout)"#, r#"Hello"#),
+            (r#"# With a script that prints the first argument when supplied.
+trim(uv_run("hello.py", "Ada").stdout)"#, r#"Ada"#),
             (r#"(try { "x" | uv_run("a.py") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { uv_run("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -10869,6 +10938,12 @@ contains(cmake_build("out", {target: "greet", jobs: 2}).stdout, "Ada")"#, r#"tru
         returns: "Record",
         doc: "Runs `uv venv <path>`, creating a virtual environment. The path must lie inside the workspace and is refused when option-like. Returns {path, exit_code: 0, success: true, stdout, stderr}. Deadline 2 minutes. Takes no pipeline input.",
         examples: &[
+            (r#"# In a disposable Python project, create the default environment.
+uv_venv()
+file_exists(".venv/pyvenv.cfg").exists"#, r#"true"#),
+            (r#"# In a disposable Python project, name the environment directory.
+uv_venv("test-env")
+file_exists("test-env/pyvenv.cfg").exists"#, r#"true"#),
             (r#"(try { "x" | uv_venv() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { uv_venv("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
@@ -14798,6 +14873,11 @@ contains(cargo_test_cmd("greeting_test").stdout, "test greeting_test ... ok")"#,
         returns: "Record",
         doc: "Runs pytest -v with the given arguments, directly and never through a shell, and returns {exit_code: 0, success: true, stdout, stderr}. Each argument must be a String. A path-shaped argument that is not an option must lie inside the workspace; options are passed through as given, so an option that names a path outside it is not checked. A failing test run is a nonzero exit and so E_TOOL_FAILED, with the end of its output in the message. Deadline 10 minutes. pytest imports the project's test code, so the call is classified Exec. A missing pytest is E_TOOL_MISSING. Takes no pipeline input.",
         examples: &[
+            (r#"# In a Python project with two passing tests.
+contains(pytest_run().stdout, "2 passed")"#, r#"true"#),
+            (r#"# In a Python project with a test named test_addition.
+let run = pytest_run("-k", "addition")
+contains(run.stdout, "test_addition") && contains(run.stdout, "1 passed")"#, r#"true"#),
             (r#"(try { pytest_run(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { pytest_run("-k", 5) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],

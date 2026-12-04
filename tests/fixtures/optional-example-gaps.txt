@@ -11,8 +11,6 @@ ansible_playbook.extra_vars: supplied omitted
 ansible_playbook.inventory: supplied omitted
 asdf_install.version: supplied omitted
 asdf_list.plugin: supplied omitted
-audit_log.severity: supplied
-audit_tail.count: supplied
 black_format.path: supplied omitted
 buildah_build.context: supplied omitted
 bun_install.packages: supplied omitted
@@ -154,7 +152,6 @@ pre_commit_run.hook: supplied omitted
 prettier_format.mode: supplied omitted
 proc_kill.options: supplied omitted
 proc_kill.signal: supplied omitted
-pytest_run.args: supplied omitted
 rag_index.metadata: supplied omitted
 rag_index.source: supplied omitted
 rbac_login.password: omitted
@@ -178,22 +175,12 @@ ssh_keygen.type: supplied omitted
 sudo_exec.options: supplied omitted
 svc_create.options: supplied omitted
 swarm.rest: omitted
-terraform_apply.var_file: supplied omitted
-terraform_destroy.dir: supplied omitted
-terraform_init.dir: supplied omitted
-terraform_output.dir: supplied omitted
-terraform_plan.var_file: supplied omitted
-terraform_state.dir: supplied omitted
-terraform_validate.dir: supplied omitted
-terraform_workspace.name: supplied omitted
 tokei_count.path: supplied omitted
 trivy_scan.path: supplied omitted
 user_add.options: supplied omitted
 user_del.options: supplied omitted
 uv_pip.packages: supplied omitted
 uv_pip.subcommand: supplied omitted
-uv_run.args: supplied omitted
-uv_venv.path: supplied omitted
 watchexec_run.options: supplied omitted
 web_download.path: supplied omitted
 web_form_submit.fields: supplied omitted
