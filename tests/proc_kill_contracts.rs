@@ -15,6 +15,9 @@
 use iron_shell::{
     builtins::{call, call_with_input},
     env::Env,
+    eval::eval_program,
+    parser::parse_program,
+    signature::signature_of,
     value::Value,
 };
 use std::{
@@ -426,4 +429,36 @@ fn without_tree_the_child_survives_and_is_cleaned_up_here() {
         within_ten_seconds(|| gone(cpid)),
         "the child did not end after its own kill"
     );
+}
+
+#[test]
+fn worked_examples_signal_only_fixture_processes() {
+    let _g = lock();
+    sandbox();
+    let examples = signature_of("proc_kill").unwrap().examples;
+    // The examples request TERM, KILL, and KILL for a process tree, in that order.
+    for (index, &(code, expected)) in examples
+        .iter()
+        .filter(|(_, expected)| !expected.starts_with("E_"))
+        .enumerate()
+    {
+        let tree = index == 2;
+        let mut child = if tree { parent_with_child() } else { sleeper() };
+        let descendant = tree.then(|| {
+            ChildOfParent(child_of(child.pid() as u32).expect("the fixture started a child"))
+        });
+        let program = format!("let child_pid = {}\n{code}", child.pid());
+        let statements = parse_program(&program).expect("parse the proc_kill example");
+        let result = eval_program(&statements, &mut Env::new()).expect("run the proc_kill example");
+        assert_eq!(result, Value::Bool(expected.parse().unwrap()), "{code}");
+
+        if index == 0 && cfg!(windows) {
+            assert!(child.alive(), "a Windows console child should refuse TERM");
+        } else {
+            assert!(within_ten_seconds(|| !child.alive()), "{code}");
+        }
+        if let Some(descendant) = descendant {
+            assert!(within_ten_seconds(|| gone(descendant.0)), "{code}");
+        }
+    }
 }

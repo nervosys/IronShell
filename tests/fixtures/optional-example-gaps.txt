@@ -4,8 +4,6 @@ acl_set.options: supplied omitted
 act_run.event: supplied omitted
 age_decrypt.identity_file: supplied omitted
 age_decrypt.output_file: supplied omitted
-agent.rest: omitted
-ai.config: supplied omitted
 ai_local_generate.params: supplied omitted
 ansible_playbook.extra_vars: supplied omitted
 ansible_playbook.inventory: supplied omitted
@@ -29,7 +27,6 @@ fd_find.options: supplied omitted
 fd_find.path: supplied omitted
 fs_mount.options: supplied omitted
 fs_unmount.options: supplied omitted
-fzf_select.query: omitted
 gdb_run.commands: supplied omitted
 gh_issue.flags: supplied omitted
 gh_issue.subcommand: supplied omitted
@@ -122,15 +119,9 @@ podman_run.flags: supplied omitted
 poetry_run.args: supplied omitted
 pre_commit_run.hook: supplied omitted
 prettier_format.mode: supplied omitted
-proc_kill.options: supplied omitted
-proc_kill.signal: supplied omitted
 rbac_login.password: omitted
 rbac_register.password: omitted
 rga_search.path: supplied omitted
-rlm_agent.config: supplied
-rlm_agent.model_uri: supplied
-rlm_agent.tools: omitted
-rlm_spawn.tools: omitted
 rsync_sync.options: supplied omitted
 ruff_check.path: supplied omitted
 ruff_format.path: supplied omitted
@@ -140,12 +131,10 @@ ssh_copy_id.key_file: supplied omitted
 ssh_exec.port: supplied omitted
 sudo_exec.options: supplied omitted
 svc_create.options: supplied omitted
-swarm.rest: omitted
 tokei_count.path: supplied omitted
 trivy_scan.path: supplied omitted
 user_add.options: supplied omitted
 user_del.options: supplied omitted
-uv_pip.subcommand: omitted
 watchexec_run.options: supplied omitted
 yarn_install.packages: supplied omitted
 yarn_run.options: supplied omitted

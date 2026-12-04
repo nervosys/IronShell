@@ -2703,6 +2703,10 @@ make_targets("tools.mk")"#, r#"["lint", "format"]"#),
         examples: &[
             (r#"(try { ai(1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { ai("p", 1) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Send a plain text prompt to the configured provider.
+typeof(ai("What is two plus two?"))"#, "String"),
+            (r#"# Request a text answer with an empty image list.
+typeof(ai("What is two plus two?", {images: []}))"#, "String"),
         ],
     },
     Signature {
@@ -5672,6 +5676,7 @@ install.success && file_exists("node_modules/example-extra/package.json").exists
         doc: "Filters piped items (an Array, or the lines of a String) to those containing the query as a case-insensitive substring, and returns them as an Array of Strings. No process is started: this is not fuzzy matching and offers no interactive picker, so it never needs a terminal and never blocks. Items must be piped in; a direct call is E_BAD_ARG. Takes at most one argument.",
         examples: &[
             (r#"["apple", "banana"] | fzf_select("AN")"#, r#"["banana"]"#),
+            (r#"["apple", "banana"] | fzf_select()"#, r#"["apple", "banana"]"#),
             (r#"(try { fzf_select("x") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
     },
@@ -10318,6 +10323,11 @@ len(audit_tail(1))"#, r#"1"#),
         examples: &[
             (r#"(try { rlm_agent() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { rlm_agent("summarise", ["no_such_builtin_xyz"]) } catch e { e.error.code })"#, "E_NOT_FOUND"),
+            (r#"# Run a simple prompt with the default tools and budgets.
+typeof(rlm_agent("Return the word ready.").output)"#, "String"),
+            (r#"# Set a tool list, recursion limits, and an explicit model URI.
+let run = rlm_agent("Return the word ready.", ["len"], {max_depth: 0, max_agents: 1}, "compat:fixture")
+run.total_agents"#, "1"),
         ],
     },
     Signature {
@@ -10336,6 +10346,8 @@ len(audit_tail(1))"#, r#"1"#),
         examples: &[
             (r#"(try { rlm_spawn("worker") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { rlm_spawn("worker", "count the files", ["no_such_builtin_xyz"]) } catch e { e.error.code })"#, "E_NOT_FOUND"),
+            (r#"# Start a worker with the default tool list.
+rlm_spawn("reader", "Return the word ready.").name"#, "reader"),
         ],
     },
     Signature {
@@ -11077,6 +11089,11 @@ uv_pip("list").success"#, "true"),
             (r#"# Remove a named package if it is present in the disposable virtual environment.
 uv_venv(".venv")
 uv_pip("uninstall", "example-local").success"#, "true"),
+            (r#"# In a temporary project, the default install subcommand requires a package.
+uv_venv()
+try { uv_pip() } catch e {
+    e.error.code == "E_TOOL_FAILED" && contains(e.error.message, "uv pip install")
+}"#, "true"),
         ],
     },
     Signature {
@@ -11691,13 +11708,23 @@ rm(key.file)
             (r#"(try { proc_kill(0) } catch e { e.error.code })"#, r#"E_BAD_ARG"#),
             (r#"(try { proc_kill(0, "TERM", {tree: "yes"}) } catch e { e.error.code })"#, r#"E_BAD_ARG"#),
             (r#"(try { proc_kill(1, "BOGUS") } catch e { e.error.code })"#, r#"E_BAD_ARG"#),
+            (r#"# Set child_pid to the PID of a console child you started.
+# Windows console children report E_TOOL_FAILED for this request.
+try { proc_kill(child_pid).signal == "TERM" } catch e {
+    sys_os() == "windows" && e.error.code == "E_TOOL_FAILED"
+}"#, "true"),
+            (r#"# Set child_pid to the PID of a child you started.
+proc_kill(child_pid, "KILL").sent"#, "true"),
+            (r#"# Set child_pid to the PID of a child you started that has descendants.
+let stopped = proc_kill(child_pid, "KILL", {tree: true})
+stopped.sent && len(stopped.killed) >= 2"#, "true"),
         ],
     },
     // proc_* (process management). The readers answer for a live pid and say
     // E_NOT_FOUND for one that is not; their examples are refusals, which need
     // no live process. proc_list, proc_children and proc_parent answer for pid
     // 1, which is live on Unix and absent on Windows, so they are machine-
-    // dependent. The mutators' examples are refusals only.
+    // dependent.
     Signature {
         name: "proc_list",
         category: None,
@@ -15450,12 +15477,15 @@ contains(mcp_call("git", {command: "status"}).content[0].text, "example.txt")"#,
             opt_rest("rest", Ty::Any, "tool names as Strings, or one Array of them; then max_steps Int in 1..=1000 and dry_run Bool; or, after a goal, a JSON object String as the whole config"),
         ],
         returns: "String",
-        doc: "Run a model-driven agent over the named builtin tools and return its final answer. A dry run plans without acting. A malformed argument, an unknown key or an unknown tool is refused before any model is called.",
+        doc: "Run a model-driven agent over the named builtin tools and return its final answer. A dry run calls the configured model and simulates tool calls. A malformed argument, an unknown key or an unknown tool is refused before any model is called.",
         examples: &[
             (r#"(try { agent(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { agent() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { agent("x", "print", 3, true, "extra") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { agent("x", ["no_such_tool_xyz"]) } catch e { e.error.code })"#, "E_NOT_FOUND"),
+            (r#"# Configure the goal and limits in one record for a dry run.
+let answer = agent({goal: "Return the word ready.", tools: ["len"], max_steps: 1, dry_run: true})
+typeof(answer)"#, "String"),
         ],
     },
     Signature {
@@ -15469,12 +15499,15 @@ contains(mcp_call("git", {command: "status"}).content[0].text, "example.txt")"#,
             opt_rest("rest", Ty::Any, "tool names as Strings, or one Array of them; then max_steps Int in 1..=1000 and dry_run Bool; or, after a goal, a JSON object String as the whole config"),
         ],
         returns: "String",
-        doc: "Run a swarm of model-driven agents over the named builtin tools and return the combined answer. A dry run plans without acting. A malformed argument, an unknown key or an unknown tool is refused before any model is called.",
+        doc: "Run a swarm of model-driven agents over the named builtin tools and return the combined answer. A dry run calls the configured model and simulates tool calls. A malformed argument, an unknown key or an unknown tool is refused before any model is called.",
         examples: &[
             (r#"(try { swarm(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { swarm() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { swarm("x", "print", 3, true, "extra") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { swarm("x", ["no_such_tool_xyz"]) } catch e { e.error.code })"#, "E_NOT_FOUND"),
+            (r#"# Use a single configuration record for a dry run.
+let answer = swarm({goal: "Return the word ready.", tools: ["len"], max_steps: 1, dry_run: true})
+typeof(answer)"#, "String"),
         ],
     },
     Signature {

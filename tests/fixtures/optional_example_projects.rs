@@ -2,7 +2,7 @@
 
 use iron_shell::signature::signature_of;
 use serde_json::Value;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -327,6 +327,11 @@ const SYSTEM_WORKSPACES: &[Project] = &[
         builtins: &["repl_serve"],
         files: &[],
     },
+    Project {
+        name: "model",
+        builtins: &["ai", "agent", "swarm", "rlm_agent", "rlm_spawn"],
+        files: &[],
+    },
 ];
 
 const STDIN_EXAMPLES: &[(&str, [(&str, &str, usize); 2])] = &[
@@ -370,8 +375,10 @@ const STDIN_EXAMPLES: &[(&str, [(&str, &str, usize); 2])] = &[
 
 pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
     !expected.starts_with("E_")
-        && (matches!(name, "exit" | "docker_logs" | "docker_rm" | "docker_run")
-            || STDIN_EXAMPLES.iter().any(|(builtin, _)| *builtin == name)
+        && (matches!(
+            name,
+            "exit" | "docker_logs" | "docker_rm" | "docker_run" | "proc_kill"
+        ) || STDIN_EXAMPLES.iter().any(|(builtin, _)| *builtin == name)
             || PROJECTS
                 .iter()
                 .chain(LOCAL_WORKSPACES)
@@ -539,6 +546,23 @@ fn system_workspace_examples_produce_the_results_they_claim() {
     run_examples(SYSTEM_WORKSPACES, true);
 }
 
+fn accept_example_peer(listener: TcpListener) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("accept the example's local connection: {err}"),
+        }
+    }
+}
+
 fn tcp_example_peer(shell: &mut Command, peer_sends: bool) -> JoinHandle<()> {
     let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a local TCP port");
     let address = listener.local_addr().unwrap();
@@ -547,20 +571,10 @@ fn tcp_example_peer(shell: &mut Command, peer_sends: bool) -> JoinHandle<()> {
     let retry = Duration::from_millis(10);
     let io_timeout = Some(Duration::from_secs(2));
     if peer_sends {
-        listener.set_nonblocking(true).unwrap();
-        thread::spawn(move || loop {
-            match listener.accept() {
-                Ok((mut stream, _)) => {
-                    stream.set_nonblocking(false).unwrap();
-                    stream.set_write_timeout(io_timeout).unwrap();
-                    stream.write_all(b"A").unwrap();
-                    break;
-                }
-                Err(err) if err.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
-                    thread::sleep(retry);
-                }
-                Err(err) => panic!("accept the example's local connection: {err}"),
-            }
+        thread::spawn(move || {
+            let mut stream = accept_example_peer(listener);
+            stream.set_write_timeout(io_timeout).unwrap();
+            stream.write_all(b"A").unwrap();
         })
     } else {
         drop(listener);
@@ -578,6 +592,72 @@ fn tcp_example_peer(shell: &mut Command, peer_sends: bool) -> JoinHandle<()> {
             }
         })
     }
+}
+
+fn model_example_peer(shell: &mut Command, agent_reply: bool) -> JoinHandle<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("open the model fixture on loopback");
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    shell
+        .env("IRONSHELL_AI", "openai_compat")
+        .env("IRONSHELL_MODEL_URI", "compat:fixture")
+        .env("IRONSHELL_AGENT_MODEL_URI", "compat:fixture")
+        .env("IRONSHELL_RLM_MODEL_URI", "compat:fixture")
+        .env("IRONSHELL_COMPAT_BASE", format!("{endpoint}/v1"))
+        .env("IRONSHELL_COMPAT_MODEL", "fixture")
+        .env("HTTP_PROXY", &endpoint)
+        .env("HTTPS_PROXY", &endpoint)
+        .env("ALL_PROXY", &endpoint)
+        .env("NO_PROXY", "127.0.0.1")
+        .env_remove("IRONSHELL_AI_ROUTER")
+        .env_remove("IRONSHELL_NET_ALLOW")
+        .env_remove("IRONSHELL_MAX_NET")
+        .env_remove("IRONSHELL_POLICY");
+    thread::spawn(move || {
+        let mut stream = accept_example_peer(listener);
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("POST /v1/chat/completions "), "{line}");
+        let mut length = 0;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("Content-Length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+        }
+        assert!((1..=64 * 1024).contains(&length), "model request length");
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        let request: Value = serde_json::from_slice(&body).expect("model request JSON");
+        assert_eq!(request["model"], "fixture");
+        assert!(request["messages"].is_array());
+        let reply = if agent_reply {
+            r#"{"type":"final","output":"ready"}"#
+        } else {
+            "ready"
+        };
+        let response =
+            serde_json::json!({"choices": [{"message": {"content": reply}}]}).to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{response}",
+            response.len()
+        )
+        .unwrap();
+    })
 }
 
 fn run_examples(projects: &[Project], fresh_workspace: bool) {
@@ -657,6 +737,9 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                 let tcp_peer = match *builtin {
                     "net_connect" => Some(tcp_example_peer(&mut shell, true)),
                     "net_listen" => Some(tcp_example_peer(&mut shell, false)),
+                    name if project.name == "model" => {
+                        Some(model_example_peer(&mut shell, name != "ai"))
+                    }
                     _ => None,
                 };
                 let scan_listener = (*builtin == "net_scan").then(|| {
