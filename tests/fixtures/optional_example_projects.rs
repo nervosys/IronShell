@@ -416,6 +416,19 @@ const PACKAGE_WORKSPACES: &[Project] = &[
     },
 ];
 
+const DISCOVERY_WORKSPACES: &[Project] = &[Project {
+    name: "file-discovery",
+    builtins: &["fd_find", "eza_list", "tokei_count", "zoxide_add"],
+    files: &[
+        ("notes.txt", "Project notes\n"),
+        ("main.rs", "fn main() {}\n"),
+        ("sample/notes.txt", "Sample notes\n"),
+        ("sample/notes.md", "# Workshop notes\n"),
+        ("sample/notes-dir.txt/.keep", ""),
+        ("sample/lib.rs", "pub fn greeting() {}\n"),
+    ],
+}];
+
 const STDIN_EXAMPLES: &[(&str, [(&str, &str, usize); 2])] = &[
     (
         "input_read_line",
@@ -483,6 +496,7 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 .chain(SYSTEM_WORKSPACES)
                 .chain(STYLE_WORKSPACES)
                 .chain(PACKAGE_WORKSPACES)
+                .chain(DISCOVERY_WORKSPACES)
                 .any(|project| project.builtins.contains(&name)))
 }
 
@@ -705,6 +719,11 @@ fn style_workspace_examples_produce_the_results_they_claim() {
 #[test]
 fn package_workspace_examples_produce_the_results_they_claim() {
     run_examples(PACKAGE_WORKSPACES, true);
+}
+
+#[test]
+fn discovery_workspace_examples_produce_the_results_they_claim() {
+    run_examples(DISCOVERY_WORKSPACES, true);
 }
 
 fn accept_example_peer(listener: TcpListener) -> TcpStream {
@@ -932,6 +951,19 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                     }
                     "platform" => {
                         shell.env("HOME", &cwd).env("USERPROFILE", &cwd);
+                    }
+                    "file-discovery" => {
+                        remove_env_prefixes(&mut shell, &["_ZO_", "EZA_"]);
+                        shell
+                            .env("HOME", &cwd)
+                            .env("USERPROFILE", &cwd)
+                            .env("APPDATA", cwd.join("app-data"))
+                            .env("LOCALAPPDATA", cwd.join("app-data"))
+                            .env("XDG_CONFIG_HOME", cwd.join("config"))
+                            .env("XDG_CACHE_HOME", cwd.join("cache"))
+                            .env("_ZO_DATA_DIR", cwd.join("zoxide-db"))
+                            .env_remove("CLICOLOR_FORCE")
+                            .env("NO_COLOR", "1");
                     }
                     "identity" => {
                         shell

@@ -18,9 +18,6 @@ docker_compose_ps.file: supplied omitted
 docker_compose_up.detach: supplied omitted
 docker_compose_up.file: supplied omitted
 entr_watch.options: supplied omitted
-eza_list.path: supplied omitted
-fd_find.options: supplied omitted
-fd_find.path: supplied omitted
 fs_mount.options: supplied omitted
 fs_unmount.options: supplied omitted
 gdb_run.commands: supplied omitted
@@ -102,9 +99,7 @@ ssh_copy_id.key_file: supplied omitted
 ssh_exec.port: supplied omitted
 sudo_exec.options: supplied omitted
 svc_create.options: supplied omitted
-tokei_count.path: supplied omitted
 trivy_scan.path: supplied omitted
 user_add.options: supplied omitted
 user_del.options: supplied omitted
 watchexec_run.options: supplied omitted
-zoxide_add.path: supplied omitted

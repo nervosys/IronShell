@@ -678,6 +678,8 @@ k8s_context()"#, "example-staging"),
         examples: &[
             (r#"(try { tokei_count(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { tokei_count("--sort") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"tokei_count().Rust.code"#, "2"),
+            (r#"tokei_count("sample").Rust.code"#, "1"),
         ],
     },
     Signature {
@@ -5689,6 +5691,9 @@ install.success && file_exists("node_modules/example-extra/package.json").exists
         examples: &[
             (r#"(try { fd_find(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { fd_find("x", "a", {type: "q"}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"fd_find("notes") | len"#, "4"),
+            (r#"fd_find("notes", "sample") | len"#, "3"),
+            (r#"fd_find("notes", "sample", {type: "f", extension: "txt"}) | map(path_basename)"#, r#"["notes.txt"]"#),
         ],
     },
     Signature {
@@ -5733,6 +5738,8 @@ install.success && file_exists("node_modules/example-extra/package.json").exists
         examples: &[
             (r#"(try { eza_list(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { eza_list("-la") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"eza_list() | where(fn(line) => ends_with(line, " notes.txt")) | len"#, "1"),
+            (r#"eza_list("sample") | where(fn(line) => ends_with(line, " notes.md")) | len"#, "1"),
         ],
     },
     Signature {
@@ -12259,6 +12266,12 @@ len(running) > 0 && len(running) <= 3"#, r#"true"#),
             (r#"(try { zoxide_add({a: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { zoxide_add("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { "x" | zoxide_add() } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"let added = zoxide_add()
+let directory = zoxide_query(path_basename(pwd()))
+added.path == "." && file_exists(directory + "/notes.txt").exists"#, "true"),
+            (r#"let added = zoxide_add("sample")
+let directory = zoxide_query("sample")
+added.path == "sample" && file_exists(directory + "/notes.md").exists"#, "true"),
         ],
     },
     Signature {
