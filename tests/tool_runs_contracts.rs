@@ -4,11 +4,10 @@
 //! Ordinary tests run everywhere: bad arguments, pipeline input and surplus
 //! arguments are refused with a coded E_BAD_ARG before any process starts.
 //!
-//! The real runs are `#[ignore]`d and run only in the disposable distro, via
-//! scripts/disposable_linux_tests.sh. Each one checks its effect from outside
-//! the builtin (a log file, a marker file, pgrep) and checks that no process of
-//! the tool is left behind. Margins are generous: a deadline kill is allowed to
-//! take a moment to be reflected in the process table.
+//! Worked examples use their installed tools in private projects. The process
+//! table checks are `#[ignore]`d and run in the disposable distro via
+//! scripts/disposable_linux_tests.sh. They allow time for a deadline kill to
+//! be reflected in the process table.
 
 #[cfg(target_os = "linux")]
 #[path = "support/disposable.rs"]
@@ -16,6 +15,7 @@ mod disposable;
 
 use iron_shell::builtins::{call, call_with_input};
 use iron_shell::env::Env;
+use iron_shell::signature::signature_of;
 use iron_shell::value::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -96,6 +96,84 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+fn watch_examples(builtin: &str, tool: &str) {
+    let installed = which::which(tool).is_ok()
+        || (cfg!(windows) && tool == "nodemon" && which::which("nodemon.cmd").is_ok());
+    if !installed {
+        eprintln!("{builtin} examples require {tool} on PATH");
+        return;
+    }
+    if tool != "entr" && which::which("node").is_err() {
+        eprintln!("{builtin} examples require node on PATH");
+        return;
+    }
+    let fixture = Scratch(
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("watch-{}", uuid::Uuid::new_v4())),
+    );
+    let root = &fixture.0;
+    std::fs::create_dir_all(root).expect("create private watcher project");
+    std::fs::create_dir(root.join("tasks")).unwrap();
+    std::fs::write(root.join("package.json"), "{\"private\":true}\n").unwrap();
+    std::fs::write(root.join("report.txt"), "report updated\n").unwrap();
+    std::fs::write(
+        root.join("tasks/report.js"),
+        "console.log('report updated');\n",
+    )
+    .unwrap();
+    for &(code, expected) in signature_of(builtin).unwrap().examples {
+        if expected.starts_with("E_") {
+            continue;
+        }
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ish"));
+        for (key, _) in std::env::vars_os() {
+            let name = key.to_string_lossy().to_ascii_uppercase();
+            if ["IRONSHELL_", "NODEMON_", "WATCHEXEC_"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            {
+                command.env_remove(key);
+            }
+        }
+        command
+            .current_dir(root)
+            .args(["--deterministic", "--workspace"])
+            .arg(root)
+            .args(["-c", code])
+            .env("APPDATA", root)
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("XDG_CONFIG_HOME", root)
+            .env("NO_UPDATE_NOTIFIER", "1")
+            .env("IRONSHELL_SESSION_DIR", root.join("session"))
+            .env("IRONSHELL_AUDIT_LOG", root.join("audit.jsonl"))
+            .env_remove("NODE_OPTIONS")
+            .env_remove("NODE_PATH");
+        let run = iron_shell::safety::output_with_timeout(command, 50)
+            .expect("run watcher example within the fixture deadline");
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{builtin}: {code}\n{stderr}");
+        let actual: serde_json::Value =
+            serde_json::from_slice(&run.stdout).expect("deterministic example result");
+        let expected: serde_json::Value = serde_json::from_str(expected).unwrap();
+        assert_eq!(actual, expected, "{builtin}: {code}");
+    }
+}
+
+#[test]
+fn entr_worked_examples_respect_the_watch_deadline() {
+    watch_examples("entr_watch", "entr");
+}
+
+#[test]
+fn watchexec_worked_examples_respect_the_watch_deadline() {
+    watch_examples("watchexec_run", "watchexec");
+}
+
+#[test]
+fn nodemon_worked_examples_respect_the_watch_deadline() {
+    watch_examples("nodemon_run", "nodemon");
 }
 
 // ---------------------------------------------------------------- refusals

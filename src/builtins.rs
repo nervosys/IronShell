@@ -87517,7 +87517,7 @@ fn pkg_run(builtin: &str, program: &str, args: &[&str], deadline_secs: u64) -> R
     )
 }
 
-/// The Node package managers are `.cmd` shims on Windows, which a bare program
+/// The npm-installed tools are `.cmd` shims on Windows, which a bare program
 /// name does not find.
 fn node_tool(name: &'static str) -> &'static str {
     match name {
@@ -87526,6 +87526,7 @@ fn node_tool(name: &'static str) -> &'static str {
         "yarn" if cfg!(windows) => "yarn.cmd",
         "prettier" if cfg!(windows) => "prettier.cmd",
         "eslint" if cfg!(windows) => "eslint.cmd",
+        "nodemon" if cfg!(windows) => "nodemon.cmd",
         _ => name,
     }
 }

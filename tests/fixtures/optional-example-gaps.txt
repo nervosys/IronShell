@@ -11,7 +11,6 @@ clipboard_set.text: supplied omitted
 cloud_deploy.options: supplied omitted
 cloud_instance_create.options: supplied omitted
 direnv_allow.path: supplied omitted
-entr_watch.options: supplied omitted
 fs_mount.options: supplied omitted
 fs_unmount.options: supplied omitted
 gdb_run.commands: supplied omitted
@@ -57,7 +56,6 @@ monitor_tcpdump.seconds: supplied omitted
 mtr_trace.cycles: supplied omitted
 nc_listen.options: supplied omitted
 nmap_scan.options: supplied omitted
-nodemon_run.options: supplied omitted
 pkg_add_source.options: supplied omitted
 pkg_install.options: supplied omitted
 pkg_remove.options: supplied omitted
@@ -78,4 +76,3 @@ svc_create.options: supplied omitted
 trivy_scan.path: supplied omitted
 user_add.options: supplied omitted
 user_del.options: supplied omitted
-watchexec_run.options: supplied omitted

@@ -473,8 +473,13 @@ pub(super) fn nodemon_run(args: Vec<Value>, input: Option<Value>) -> Result<Valu
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| ".".to_string());
 
+    let program = if cfg!(windows) && which::which("nodemon.exe").is_err() {
+        super::node_tool("nodemon")
+    } else {
+        "nodemon"
+    };
     let argv = vec![
-        "nodemon".to_string(),
+        program.to_string(),
         "--exitcrash".to_string(),
         "--watch".to_string(),
         dir,

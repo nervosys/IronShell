@@ -526,6 +526,7 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 | "docker_logs"
                 | "docker_rm"
                 | "docker_run"
+                | "entr_watch"
                 | "helm_list"
                 | "helm_install"
                 | "helm_upgrade"
@@ -549,7 +550,9 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 | "k8s_rollout_restart"
                 | "k8s_scale"
                 | "k8s_top_pods"
+                | "nodemon_run"
                 | "proc_kill"
+                | "watchexec_run"
         ) || STDIN_EXAMPLES.iter().any(|(builtin, _)| *builtin == name)
             || PROJECTS
                 .iter()

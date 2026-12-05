@@ -13837,6 +13837,12 @@ run.success && file_exists("node_modules/example-extra/package.json").exists"#, 
         examples: &[
             (r#"(try { entr_watch(["/nonexistent-ae-path"], ["true"]) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { entr_watch(["/nonexistent-ae-path"], ["true"], {timeout_ms: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Start with report.txt containing 'report updated'. Watch it for the default 30 seconds.
+let run = entr_watch(["report.txt"], ["cat", "report.txt"])
+run.timed_out && run.exit_code == null && contains(run.stdout, "report updated")"#, "true"),
+            (r#"# Print report.txt on startup and after edits during a five-second watch.
+let run = entr_watch(["report.txt"], ["cat", "report.txt"], {timeout_ms: 5000})
+run.timed_out && run.duration_ms < 30000 && contains(run.stdout, "report updated")"#, "true"),
         ],
     },
     Signature {
@@ -13847,6 +13853,12 @@ run.success && file_exists("node_modules/example-extra/package.json").exists"#, 
         examples: &[
             (r#"(try { watchexec_run(["/nonexistent-ae-path"], ["true"]) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { watchexec_run(["/nonexistent-ae-path"], ["true"], {timeout_ms: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# With tasks/report.js printing 'report updated', watch the tasks directory for 30 seconds.
+let run = watchexec_run(["tasks"], ["node", "tasks/report.js"])
+run.timed_out && run.exit_code == null && contains(run.stdout, "report updated")"#, "true"),
+            (r#"# Run the report script on startup and again when tasks changes during a five-second watch.
+let run = watchexec_run(["tasks"], ["node", "tasks/report.js"], {timeout_ms: 5000})
+run.timed_out && run.duration_ms < 30000 && contains(run.stdout, "report updated")"#, "true"),
         ],
     },
     Signature {
@@ -13857,6 +13869,12 @@ run.success && file_exists("node_modules/example-extra/package.json").exists"#, 
         examples: &[
             (r#"(try { nodemon_run("/nonexistent-ae-path/app.js") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { nodemon_run("/nonexistent-ae-path/app.js", {timeout_ms: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# With tasks/report.js printing 'report updated', watch the script's directory for 30 seconds.
+let run = nodemon_run("tasks/report.js")
+run.timed_out && run.exit_code == null && contains(run.stdout, "report updated")"#, "true"),
+            (r#"# Run the report script on startup and after JavaScript edits during a five-second watch.
+let run = nodemon_run("tasks/report.js", {timeout_ms: 5000})
+run.timed_out && run.duration_ms < 30000 && contains(run.stdout, "report updated")"#, "true"),
         ],
     },
     Signature {
