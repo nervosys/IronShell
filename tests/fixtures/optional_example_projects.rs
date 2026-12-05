@@ -352,6 +352,57 @@ const SYSTEM_WORKSPACES: &[Project] = &[
     },
 ];
 
+const ADMIN_WORKSPACES: &[Project] = &[
+    Project {
+        name: "ansible",
+        builtins: &["ansible_playbook"],
+        files: &[
+            ("ansible.cfg", "[defaults]\ninventory = default.ini\n"),
+            (
+                "default.ini",
+                "[sample]\nlocal_default ansible_connection=local release_channel=dev\n",
+            ),
+            (
+                "staging.ini",
+                "[sample]\nlocal_staging ansible_connection=local release_channel=staging\n",
+            ),
+            (
+                "report.yml",
+                r#"- hosts: sample
+  connection: local
+  gather_facts: false
+  vars:
+    retries: 1
+    preview: false
+  tasks:
+    - name: Report selected settings
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} channel={{ release_channel }} retries={{ retries }} preview={{ preview | ternary('yes', 'no') }}"
+"#,
+            ),
+        ],
+    },
+    Project {
+        name: "direnv",
+        builtins: &["direnv_allow"],
+        files: &[
+            (".envrc", "export EXAMPLE_SECTION=project\n"),
+            ("docs/.envrc", "export EXAMPLE_SECTION=docs\n"),
+        ],
+    },
+    Project {
+        name: "logrotate",
+        builtins: &["logrotate_run"],
+        files: &[
+            (
+                "logs/app.conf",
+                "\"app.log\" {\n    daily\n    rotate 1\n    create\n}\n",
+            ),
+            ("logs/app.log", "service ready\n"),
+        ],
+    },
+];
+
 const STYLE_WORKSPACES: &[Project] = &[
     Project {
         name: "python-style",
@@ -558,6 +609,7 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 .iter()
                 .chain(LOCAL_WORKSPACES)
                 .chain(SYSTEM_WORKSPACES)
+                .chain(ADMIN_WORKSPACES)
                 .chain(STYLE_WORKSPACES)
                 .chain(PACKAGE_WORKSPACES)
                 .chain(DISCOVERY_WORKSPACES)
@@ -774,6 +826,11 @@ fn local_workspace_examples_produce_the_results_they_claim() {
 #[test]
 fn system_workspace_examples_produce_the_results_they_claim() {
     run_examples(SYSTEM_WORKSPACES, true);
+}
+
+#[test]
+fn administration_workspace_examples_produce_the_results_they_claim() {
+    run_examples(ADMIN_WORKSPACES, true);
 }
 
 #[test]
@@ -995,6 +1052,22 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                         for var in ["MAKEFLAGS", "MFLAGS", "MAKEFILES", "GNUMAKEFLAGS"] {
                             shell.env_remove(var);
                         }
+                    }
+                    "ansible" => {
+                        remove_env_prefixes(&mut shell, &["ANSIBLE_"]);
+                        shell
+                            .env("ANSIBLE_CONFIG", cwd.join("ansible.cfg"))
+                            .env("ANSIBLE_HOME", cwd.join("ansible-home"))
+                            .env("ANSIBLE_NOCOLOR", "1")
+                            .env_remove("PYTHONHOME")
+                            .env_remove("PYTHONPATH")
+                            .env_remove("IRONSHELL_NET_ALLOW");
+                    }
+                    "direnv" => {
+                        remove_env_prefixes(&mut shell, &["DIRENV_"]);
+                        shell
+                            .env("XDG_CONFIG_HOME", cwd.join("direnv-config"))
+                            .env("XDG_DATA_HOME", cwd.join("direnv-data"));
                     }
                     "acl" => {
                         shell.env_remove("IRONSHELL_POLICY");

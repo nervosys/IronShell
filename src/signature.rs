@@ -911,6 +911,12 @@ contains(report, "Ship, carefully from staging revision 2")"#, "true"),
         examples: &[
             (r#"(try { logrotate_run("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { logrotate_run("x", 1) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In logs/app.conf, use a fresh daily rotation stanza with the quoted path "app.log".
+let run = logrotate_run("logs/app.conf")
+!run.forced && file_exists("logs/app.log").exists && !file_exists("logs/app.log.1").exists"#, "true"),
+            (r#"# Rotate logs/app.log immediately and read the archived entry.
+let run = logrotate_run("logs/app.conf", true)
+run.forced && contains(cat("logs/app.log.1"), "service ready")"#, "true"),
         ],
     },
     Signature {
@@ -2928,6 +2934,15 @@ typeof(ai("What is two plus two?", {images: []}))"#, "String"),
         examples: &[
             (r#"(try { ansible_playbook() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { ansible_playbook("-x", "-i") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Run the report with the default inventory configured in ansible.cfg.
+let output = ansible_playbook("report.yml")
+contains(output, "local_default channel=dev retries=1 preview=no")"#, "true"),
+            (r#"# Select staging.ini and keep the playbook defaults.
+let output = ansible_playbook("report.yml", "staging.ini")
+contains(output, "local_staging channel=staging retries=1 preview=no")"#, "true"),
+            (r#"# Select staging.ini and override the report's scalar variables for this run.
+let output = ansible_playbook("report.yml", "staging.ini", {release_channel: "review candidate", retries: 3, preview: true})
+contains(output, "local_staging channel=review candidate retries=3 preview=yes")"#, "true"),
         ],
     },
     Signature {
@@ -8132,6 +8147,15 @@ git_status() | where(fn(line) => ends_with(line, " notes.txt"))"#, r#"["M  notes
             (r#"(try { direnv_allow(["x"]) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { direnv_allow("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { "x" | direnv_allow() } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Allow the reviewed .envrc in the current project directory.
+let approval = direnv_allow()
+let status = direnv_status().status
+approval.success && (contains(status, "Found RC allowed true") || contains(status, "Found RC allowed 0"))"#, "true"),
+            (r#"# Allow the reviewed .envrc in docs and check its status from that directory.
+let approval = direnv_allow("docs/.envrc")
+cd("docs")
+let status = direnv_status().status
+approval.success && (contains(status, "Found RC allowed true") || contains(status, "Found RC allowed 0"))"#, "true"),
         ],
     },
     Signature {
