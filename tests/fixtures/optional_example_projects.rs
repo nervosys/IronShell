@@ -246,6 +246,25 @@ def test_multiply():
     },
 ];
 
+const JAVASCRIPT_FIXTURE_FILES: &[(&str, &str)] = &[
+    (
+        "package.json",
+        r#"{"name":"fixture-app","private":true,"scripts":{"status":"echo Project ready"},"dependencies":{"example-shared":"file:./shared"}}"#,
+    ),
+    (
+        "shared/package.json",
+        r#"{"name":"example-shared","version":"1.0.0"}"#,
+    ),
+    (
+        "extra/package.json",
+        r#"{"name":"example-extra","version":"1.0.0"}"#,
+    ),
+    (
+        "frontend/package.json",
+        r#"{"private":true,"scripts":{"status":"echo Frontend ready"}}"#,
+    ),
+];
+
 const SYSTEM_WORKSPACES: &[Project] = &[
     Project {
         name: "network",
@@ -261,24 +280,7 @@ const SYSTEM_WORKSPACES: &[Project] = &[
     Project {
         name: "javascript",
         builtins: &["npm_install", "bun_install", "bun_run"],
-        files: &[
-            (
-                "package.json",
-                r#"{"name":"fixture-app","private":true,"scripts":{"status":"echo Project ready"},"dependencies":{"example-shared":"file:./shared"}}"#,
-            ),
-            (
-                "shared/package.json",
-                r#"{"name":"example-shared","version":"1.0.0"}"#,
-            ),
-            (
-                "extra/package.json",
-                r#"{"name":"example-extra","version":"1.0.0"}"#,
-            ),
-            (
-                "frontend/package.json",
-                r#"{"private":true,"scripts":{"status":"echo Frontend ready"}}"#,
-            ),
-        ],
+        files: JAVASCRIPT_FIXTURE_FILES,
     },
     Project {
         name: "uv",
@@ -380,6 +382,40 @@ const STYLE_WORKSPACES: &[Project] = &[
     },
 ];
 
+const PACKAGE_WORKSPACES: &[Project] = &[
+    Project {
+        name: "node-packages",
+        builtins: &["pnpm_install", "pnpm_run", "yarn_install", "yarn_run"],
+        files: JAVASCRIPT_FIXTURE_FILES,
+    },
+    Project {
+        name: "pre-commit",
+        builtins: &["pre_commit_run"],
+        files: &[
+            ("published.txt", "Published notes\n"),
+            (
+                ".pre-commit-config.yaml",
+                r#"repos:
+  - repo: local
+    hooks:
+      - id: note-attributes
+        name: Check note attributes
+        language: system
+        entry: git check-attr text --
+        files: '\.txt$'
+        verbose: true
+      - id: review-staged
+        name: Review staged changes
+        language: system
+        entry: git diff --cached --check
+        pass_filenames: false
+        always_run: true
+"#,
+            ),
+        ],
+    },
+];
+
 const STDIN_EXAMPLES: &[(&str, [(&str, &str, usize); 2])] = &[
     (
         "input_read_line",
@@ -446,6 +482,7 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 .chain(LOCAL_WORKSPACES)
                 .chain(SYSTEM_WORKSPACES)
                 .chain(STYLE_WORKSPACES)
+                .chain(PACKAGE_WORKSPACES)
                 .any(|project| project.builtins.contains(&name)))
 }
 
@@ -537,6 +574,24 @@ fn prepare_git_repository(cwd: &Path) -> bool {
     true
 }
 
+fn prepare_pre_commit_repository(cwd: &Path) -> bool {
+    if !fixture_git(cwd, &["init", "--quiet", "--template="]) {
+        eprintln!("pre-commit examples need git on PATH");
+        return false;
+    }
+    assert!(fixture_git(
+        cwd,
+        &["add", "--", ".pre-commit-config.yaml", "published.txt"]
+    ));
+    assert!(fixture_git(
+        cwd,
+        &["commit", "--quiet", "-m", "Publish notes"]
+    ));
+    std::fs::write(cwd.join("draft.txt"), "Draft notes\n").unwrap();
+    assert!(fixture_git(cwd, &["add", "--", "draft.txt"]));
+    true
+}
+
 fn isolated_terraform_env(command: &mut Command, cwd: &Path) {
     remove_env_prefixes(command, &["TF_"]);
     command
@@ -574,6 +629,35 @@ fn isolated_javascript_env(command: &mut Command, cwd: &Path) {
         .env("npm_config_globalconfig", cwd.join("npm-global.rc"))
         .env("npm_config_ignore_scripts", "true")
         .env("npm_config_audit", "false");
+}
+
+fn prepare_package_archive(cwd: &Path) {
+    let file = std::fs::File::create(cwd.join("example-extra-1.0.0.tgz")).unwrap();
+    let gzip = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    let mut archive = tar::Builder::new(gzip);
+    archive
+        .append_path_with_name(cwd.join("extra/package.json"), "package/package.json")
+        .unwrap();
+    archive.into_inner().unwrap().finish().unwrap();
+}
+
+fn prepare_yarn_scripts(shell: &Command, cwd: &Path) -> bool {
+    let program = if cfg!(windows) { "yarn.cmd" } else { "yarn" };
+    for directory in [cwd, &cwd.join("frontend")] {
+        let mut yarn = Command::new(program);
+        yarn.current_dir(directory);
+        for (key, value) in shell.get_envs() {
+            match value {
+                Some(value) => yarn.env(key, value),
+                None => yarn.env_remove(key),
+            };
+        }
+        if !run_fixture_command(&mut yarn, &["install"]) {
+            eprintln!("Yarn script examples need yarn on PATH");
+            return false;
+        }
+    }
+    true
 }
 
 fn isolated_python_env(command: &mut Command, cwd: &Path) {
@@ -616,6 +700,11 @@ fn system_workspace_examples_produce_the_results_they_claim() {
 #[test]
 fn style_workspace_examples_produce_the_results_they_claim() {
     run_examples(STYLE_WORKSPACES, true);
+}
+
+#[test]
+fn package_workspace_examples_produce_the_results_they_claim() {
+    run_examples(PACKAGE_WORKSPACES, true);
 }
 
 fn accept_example_peer(listener: TcpListener) -> TcpStream {
@@ -778,6 +867,41 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                         isolated_terraform_env(&mut shell, &cwd);
                     }
                     "javascript" => isolated_javascript_env(&mut shell, &cwd),
+                    "node-packages" => {
+                        isolated_javascript_env(&mut shell, &cwd);
+                        remove_env_prefixes(&mut shell, &["PNPM_", "YARN_"]);
+                        shell
+                            .env_remove("NODE_OPTIONS")
+                            .env_remove("NODE_PATH")
+                            .env("npm_config_registry", "http://127.0.0.1:1")
+                            .env("npm_config_store_dir", cwd.join("pnpm-store"))
+                            .env("YARN_CACHE_FOLDER", cwd.join("yarn-cache"))
+                            .env("YARN_GLOBAL_FOLDER", cwd.join("yarn-global"));
+                        if builtin.starts_with("yarn_") {
+                            // Classic reads .yarnrc, and modern Yarn reads .yarnrc.yml.
+                            std::fs::write(cwd.join(".yarnrc"), "registry http://127.0.0.1:1\n")
+                                .unwrap();
+                            std::fs::write(
+                                cwd.join(".yarnrc.yml"),
+                                "enableNetwork: false\nenableScripts: false\nenableImmutableInstalls: false\nnodeLinker: node-modules\n",
+                            )
+                            .unwrap();
+                            std::fs::write(cwd.join("frontend/yarn.lock"), "").unwrap();
+                        }
+                        if *builtin == "yarn_run" && !prepare_yarn_scripts(&shell, &cwd) {
+                            continue;
+                        }
+                        if matches!(*builtin, "pnpm_install" | "yarn_install") {
+                            prepare_package_archive(&cwd);
+                        }
+                    }
+                    "pre-commit" => {
+                        if !prepare_pre_commit_repository(&cwd) {
+                            continue;
+                        }
+                        isolated_git_env(&mut shell, &cwd);
+                        shell.env("PRE_COMMIT_HOME", cwd.join("pre-commit-cache"));
+                    }
                     "make" => {
                         for var in ["MAKEFLAGS", "MFLAGS", "MAKEFILES", "GNUMAKEFLAGS"] {
                             shell.env_remove(var);

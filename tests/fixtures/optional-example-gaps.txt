@@ -88,8 +88,6 @@ pkg_add_source.options: supplied omitted
 pkg_install.options: supplied omitted
 pkg_remove.options: supplied omitted
 pkg_upgrade.options: supplied omitted
-pnpm_install.packages: supplied omitted
-pnpm_run.options: supplied omitted
 podman_build.path: supplied omitted
 podman_logs.tail: supplied omitted
 podman_ps.all: supplied omitted
@@ -97,7 +95,6 @@ podman_rm.force: supplied omitted
 podman_run.command: supplied omitted
 podman_run.flags: supplied omitted
 poetry_run.args: supplied omitted
-pre_commit_run.hook: supplied omitted
 rga_search.path: supplied omitted
 scp_download.port: supplied omitted
 scp_upload.port: supplied omitted
@@ -110,6 +107,4 @@ trivy_scan.path: supplied omitted
 user_add.options: supplied omitted
 user_del.options: supplied omitted
 watchexec_run.options: supplied omitted
-yarn_install.packages: supplied omitted
-yarn_run.options: supplied omitted
 zoxide_add.path: supplied omitted

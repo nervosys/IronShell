@@ -3589,6 +3589,12 @@ typeof(ai("What is two plus two?", {images: []}))"#, "String"),
         examples: &[
             (r#"(try { "x" | pre_commit_run() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { pre_commit_run("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"let run = pre_commit_run()
+contains(run.stdout, "Review staged changes") && contains(run.stdout, "draft.txt: text:") && !contains(run.stdout, "published.txt: text:")"#, "true"),
+            (r#"let run = pre_commit_run("note-attributes")
+contains(run.stdout, "draft.txt: text:") && !contains(run.stdout, "Review staged changes")"#, "true"),
+            (r#"let run = pre_commit_run("--all-files")
+contains(run.stdout, "draft.txt: text:") && contains(run.stdout, "published.txt: text:")"#, "true"),
         ],
     },
     Signature {
@@ -13581,6 +13587,8 @@ db_kv_get("example.db", "greeting")"#, r#"hello"#),
         examples: &[
             (r#"(try { "x" | pnpm_run("build") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { pnpm_run("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"contains(pnpm_run("status").stdout, "\nProject ready")"#, "true"),
+            (r#"contains(pnpm_run("status", {cwd: "frontend"}).stdout, "\nFrontend ready")"#, "true"),
         ],
     },
     Signature {
@@ -13595,6 +13603,10 @@ db_kv_get("example.db", "greeting")"#, r#"hello"#),
         examples: &[
             (r#"(try { "x" | pnpm_install("left-pad") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { pnpm_install("-g") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"let run = pnpm_install()
+run.success && file_exists("node_modules/example-shared/package.json").exists"#, "true"),
+            (r#"let run = pnpm_install("./example-extra-1.0.0.tgz")
+run.success && file_exists("node_modules/example-extra/package.json").exists"#, "true"),
         ],
     },
     Signature {
@@ -15284,6 +15296,8 @@ contains(run.stdout, "test_addition") && contains(run.stdout, "1 passed")"#, r#"
         examples: &[
             (r#"(try { "x" | yarn_run("build") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { yarn_run("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"contains(yarn_run("status").stdout, "Project ready")"#, "true"),
+            (r#"contains(yarn_run("status", {cwd: "frontend"}).stdout, "Frontend ready")"#, "true"),
         ],
     },
     Signature {
@@ -15298,6 +15312,10 @@ contains(run.stdout, "test_addition") && contains(run.stdout, "1 passed")"#, r#"
         examples: &[
             (r#"(try { "x" | yarn_install("left-pad") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { yarn_install("-g") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"let run = yarn_install()
+run.success && file_exists("node_modules/example-shared/package.json").exists"#, "true"),
+            (r#"let run = yarn_install("./example-extra-1.0.0.tgz")
+run.success && file_exists("node_modules/example-extra/package.json").exists"#, "true"),
         ],
     },
     // 1c: the in-process MCP server's listings. They read only the
