@@ -82838,8 +82838,14 @@ fn bi_wget_download(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 
 /// An age recipient: an age1… key or an ssh- public key, and no other text.
 fn age_recipient_ok(recipient: &str) -> bool {
+    // An age 1.4 post-quantum recipient encodes a larger public key.
+    let max_len = if recipient.starts_with("age1pq1") {
+        2048
+    } else {
+        1024
+    };
     (recipient.starts_with("age1") || recipient.starts_with("ssh-"))
-        && recipient.len() <= 1024
+        && recipient.len() <= max_len
         && recipient.chars().all(|c| {
             c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '+' | '/' | '=' | '.' | '@')
         })
@@ -88317,11 +88323,21 @@ fn bi_hadolint_check(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     if !std::path::Path::new(&path).is_file() {
         return Err(crate::safety::not_found(B, "file", &path));
     }
+    let mut argv = vec!["--format", "json"];
+    // Hadolint gives these files first priority, but tries to resolve the
+    // Windows user directories before it checks either file.
+    if let Some(config) = [".hadolint.yaml", ".hadolint.yml"]
+        .into_iter()
+        .find(|name| std::path::Path::new(name).is_file())
+    {
+        argv.extend(["--config", config]);
+    }
+    argv.push(path.as_str());
     let run = tool_run(
         B,
         "hadolint",
         None,
-        &["--format", "json", path.as_str()],
+        &argv,
         Keep::Head(TOOL_MAX_JSON),
         TOOL_DEADLINE_SECS,
     )?;

@@ -429,6 +429,51 @@ const DISCOVERY_WORKSPACES: &[Project] = &[Project {
     ],
 }];
 
+const PROJECT_TOOL_WORKSPACES: &[Project] = &[
+    Project {
+        name: "age",
+        builtins: &["age_decrypt"],
+        files: &[(".age/.keep", ""), ("notes.txt", "Local sample note\n")],
+    },
+    Project {
+        name: "just",
+        builtins: &["just_run"],
+        files: &[(
+            "justfile",
+            r#"set windows-shell := ["cmd.exe", "/c"]
+
+greet name="world":
+    @echo Hello {{name}}
+"#,
+        )],
+    },
+    Project {
+        name: "poetry",
+        builtins: &["poetry_run"],
+        files: &[(
+            "pyproject.toml",
+            r#"[project]
+name = "example-project"
+version = "0.1.0"
+requires-python = ">=3.10"
+
+[tool.poetry]
+package-mode = false
+"#,
+        )],
+    },
+    Project {
+        name: "hadolint",
+        builtins: &["hadolint_check"],
+        files: &[
+            ("Dockerfile", "FROM alpine:latest\n"),
+            ("containers/Dockerfile", "FROM scratch\n"),
+            (".hadolint.yaml", "ignored: []\n"),
+            (".hadolint.yml", "ignored: [DL3007]\n"),
+        ],
+    },
+];
+
 const STDIN_EXAMPLES: &[(&str, [(&str, &str, usize); 2])] = &[
     (
         "input_read_line",
@@ -497,6 +542,7 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 .chain(STYLE_WORKSPACES)
                 .chain(PACKAGE_WORKSPACES)
                 .chain(DISCOVERY_WORKSPACES)
+                .chain(PROJECT_TOOL_WORKSPACES)
                 .any(|project| project.builtins.contains(&name)))
 }
 
@@ -726,6 +772,11 @@ fn discovery_workspace_examples_produce_the_results_they_claim() {
     run_examples(DISCOVERY_WORKSPACES, true);
 }
 
+#[test]
+fn project_tool_examples_produce_the_results_they_claim() {
+    run_examples(PROJECT_TOOL_WORKSPACES, true);
+}
+
 fn accept_example_peer(listener: TcpListener) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -949,8 +1000,27 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                         std::fs::create_dir(cwd.join(".ssh")).unwrap();
                         shell.env("HOME", &cwd);
                     }
-                    "platform" => {
+                    "platform" | "age" => {
                         shell.env("HOME", &cwd).env("USERPROFILE", &cwd);
+                    }
+                    "just" => remove_env_prefixes(&mut shell, &["JUST_"]),
+                    "poetry" => {
+                        isolated_python_env(&mut shell, &cwd);
+                        remove_env_prefixes(&mut shell, &["POETRY_", "VIRTUALENV_", "PIP_"]);
+                        shell
+                            .env("POETRY_CONFIG_DIR", cwd.join("poetry-config"))
+                            .env("POETRY_CACHE_DIR", cwd.join("poetry-cache"))
+                            .env("POETRY_DATA_DIR", cwd.join("poetry-data"))
+                            .env("POETRY_VIRTUALENVS_IN_PROJECT", "true")
+                            .env("VIRTUALENV_OVERRIDE_APP_DATA", cwd.join("virtualenv-cache"))
+                            .env("VIRTUALENV_NO_PERIODIC_UPDATE", "true");
+                    }
+                    "hadolint" => {
+                        remove_env_prefixes(&mut shell, &["HADOLINT_"]);
+                        shell
+                            .env("HOME", &cwd)
+                            .env("USERPROFILE", &cwd)
+                            .env("XDG_CONFIG_HOME", cwd.join("config"));
                     }
                     "file-discovery" => {
                         remove_env_prefixes(&mut shell, &["_ZO_", "EZA_"]);

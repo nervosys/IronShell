@@ -8188,6 +8188,8 @@ git_status() | where(fn(line) => ends_with(line, " notes.txt"))"#, r#"["M  notes
             (r#"(try { just_run("build", "-v") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { just_run() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { "x" | just_run("build") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"trim(just_run("greet").stdout)"#, "Hello world"),
+            (r#"trim(just_run("greet", "Ada").stdout)"#, "Hello Ada"),
         ],
     },
     Signature {
@@ -11670,7 +11672,7 @@ removed.applied && len(acl_get("owned.txt").entries | where(fn(e) => !e.inherite
         params: &[
             req("input_file", Ty::Str, "the file to encrypt"),
             req("output_file", Ty::Str, "the encrypted file to create; must not exist"),
-            req("recipient", Ty::Str, "an age1... or ssh- public key"),
+            req("recipient", Ty::Str, "an age1... (including age1pq1...) or ssh- public key"),
         ],
         returns: "Record",
         doc: "Encrypt a file to one recipient with age. The output is refused if it exists, and a failed run removes its partial output. Returns {input, output, recipient, status}.",
@@ -11695,6 +11697,20 @@ removed.applied && len(acl_get("owned.txt").entries | where(fn(e) => !e.inherite
         examples: &[
             (r#"(try { age_decrypt("plain.bin") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { age_decrypt("-i", "key.txt") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a disposable workspace used as the home directory.
+let key = age_keygen(".age/key.txt")
+let sealed = age_encrypt("notes.txt", "sealed.txt.age", key.public_key)
+let restored = age_decrypt(sealed.output)
+path_basename(restored.output) == "sealed.txt" && file.read(restored.output) == "Local sample note\n""#, "true"),
+            (r#"# In a disposable workspace used as the home directory.
+let key = age_keygen(".age/key.txt")
+let sealed = age_encrypt("notes.txt", "sealed.age", key.public_key)
+let restored = age_decrypt(sealed.output, "review.txt")
+path_basename(restored.output) == "review.txt" && file.read(restored.output) == "Local sample note\n""#, "true"),
+            (r#"let key = age_keygen("review-key.txt")
+let sealed = age_encrypt("notes.txt", "sealed.age", key.public_key)
+let restored = age_decrypt(sealed.output, "review.txt", key.identity_file)
+path_basename(restored.output) == "review.txt" && file.read(restored.output) == "Local sample note\n""#, "true"),
             (r#"(try { age_decrypt("x.age", "y.txt", "-i") } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],
     },
@@ -14727,6 +14743,8 @@ docker_run("example-greeting:local", ["echo", "ready"], {rm: true})"#, "ready"),
         examples: &[
             (r#"(try { "x" | poetry_run("pytest") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { poetry_run("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"contains(poetry_run("pip").stdout, "Usage:")"#, "true"),
+            (r#"starts_with(poetry_run("pip", "--version").stdout, "pip ")"#, "true"),
         ],
     },
     Signature {
@@ -15169,10 +15187,12 @@ install.success && file_exists("node_modules/example-extra/package.json").exists
         subject: None,
         params: &[opt("path", Ty::Str, "a Dockerfile inside the workspace; defaults to ./Dockerfile")],
         returns: "Array",
-        doc: "Runs hadolint --format json on a Dockerfile and returns its findings as an Array (empty when clean). Exit 0 and exit 1 (findings) are both answers; any other exit is E_TOOL_FAILED with the stderr tail, and so is output that is not JSON. A file that does not exist is E_NOT_FOUND. The path must lie inside the workspace and must not begin with '-'. Output is bounded at 16 MiB. Deadline 2 minutes. A missing hadolint is E_TOOL_MISSING. Takes no pipeline input.",
+        doc: "Runs hadolint --format json on a Dockerfile and returns its findings as an Array (empty when clean). Uses .hadolint.yaml or .hadolint.yml from the working directory when present, in that order. Exit 0 and exit 1 (findings) are both answers; any other exit is E_TOOL_FAILED with the stderr tail, and so is output that is not JSON. A file that does not exist is E_NOT_FOUND. The path must lie inside the workspace and must not begin with '-'. Output is bounded at 16 MiB. Deadline 2 minutes. A missing hadolint is E_TOOL_MISSING. Takes no pipeline input.",
         examples: &[
             (r#"(try { hadolint_check(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { hadolint_check("-v") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"hadolint_check() | where(fn(issue) => issue.code == "DL3007") | len"#, "1"),
+            (r#"hadolint_check("containers/Dockerfile")"#, "[]"),
         ],
     },
     Signature {

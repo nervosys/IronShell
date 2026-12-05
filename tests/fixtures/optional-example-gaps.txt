@@ -1,8 +1,6 @@
 # Optional parameters whose worked examples lack the listed call forms.
 # Remove entries as the examples demonstrate those forms.
 act_run.event: supplied omitted
-age_decrypt.identity_file: supplied omitted
-age_decrypt.output_file: supplied omitted
 ai_local_generate.params: supplied omitted
 ansible_playbook.extra_vars: supplied omitted
 ansible_playbook.inventory: supplied omitted
@@ -46,7 +44,6 @@ gui_notify.message: supplied omitted
 gui_notify.title: supplied omitted
 gui_screenshot.path: supplied omitted
 gui_screenshot_window.path: supplied omitted
-hadolint_check.path: supplied omitted
 helm_install.namespace: supplied omitted
 helm_install.values: supplied omitted
 helm_list.namespace: supplied omitted
@@ -58,7 +55,6 @@ iperf3_client.port: supplied omitted
 iperf3_server.options: supplied omitted
 journalctl.count: supplied omitted
 journalctl.unit: supplied omitted
-just_run.args: supplied omitted
 k8s_apply.namespace: supplied omitted
 k8s_delete.namespace: supplied omitted
 k8s_exec.namespace: supplied omitted
@@ -91,7 +87,6 @@ podman_ps.all: supplied omitted
 podman_rm.force: supplied omitted
 podman_run.command: supplied omitted
 podman_run.flags: supplied omitted
-poetry_run.args: supplied omitted
 rga_search.path: supplied omitted
 scp_download.port: supplied omitted
 scp_upload.port: supplied omitted

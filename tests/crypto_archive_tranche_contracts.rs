@@ -319,6 +319,14 @@ fn age_recipients_and_decrypt_output_are_checked_before_a_tool_runs() {
         vec![s(&input), s(&out), s("not-a-key")],
         "E_BAD_ARG",
     );
+    for (prefix, limit) in [("age1", 1024), ("age1pq1", 2048)] {
+        let recipient = format!("{prefix}{}", "a".repeat(limit + 1 - prefix.len()));
+        refused(
+            "age_encrypt",
+            vec![s(&input), s(&out), s(&recipient)],
+            "E_BAD_ARG",
+        );
+    }
     refused(
         "age_encrypt",
         vec![s("-x"), s(&out), s("age1example")],
@@ -521,7 +529,10 @@ fn age_keygen_then_encrypt_and_decrypt_round_trip_without_printing_the_key() {
     );
     let secret = std::fs::read_to_string(&identity).unwrap();
     assert!(
-        secret.contains("AGE-SECRET-KEY-1"),
+        secret
+            .lines()
+            .any(|line| line.starts_with("AGE-SECRET-KEY-1")
+                || line.starts_with("AGE-SECRET-KEY-PQ-1")),
         "identity file has no key"
     );
 
