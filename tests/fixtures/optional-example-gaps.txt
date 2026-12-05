@@ -8,7 +8,6 @@ ansible_playbook.extra_vars: supplied omitted
 ansible_playbook.inventory: supplied omitted
 asdf_install.version: supplied omitted
 asdf_list.plugin: supplied omitted
-black_format.path: supplied omitted
 buildah_build.context: supplied omitted
 clipboard_set.text: supplied omitted
 cloud_deploy.options: supplied omitted
@@ -19,7 +18,6 @@ docker_compose_ps.file: supplied omitted
 docker_compose_up.detach: supplied omitted
 docker_compose_up.file: supplied omitted
 entr_watch.options: supplied omitted
-eslint_check.path: supplied omitted
 eza_list.path: supplied omitted
 fd_find.options: supplied omitted
 fd_find.path: supplied omitted
@@ -83,7 +81,6 @@ monitor_tcpdump.count: supplied omitted
 monitor_tcpdump.interface: supplied omitted
 monitor_tcpdump.seconds: supplied omitted
 mtr_trace.cycles: supplied omitted
-mypy_check.path: supplied omitted
 nc_listen.options: supplied omitted
 nmap_scan.options: supplied omitted
 nodemon_run.options: supplied omitted
@@ -101,10 +98,7 @@ podman_run.command: supplied omitted
 podman_run.flags: supplied omitted
 poetry_run.args: supplied omitted
 pre_commit_run.hook: supplied omitted
-prettier_format.mode: supplied omitted
 rga_search.path: supplied omitted
-ruff_check.path: supplied omitted
-ruff_format.path: supplied omitted
 scp_download.port: supplied omitted
 scp_upload.port: supplied omitted
 ssh_copy_id.key_file: supplied omitted

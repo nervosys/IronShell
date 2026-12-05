@@ -350,6 +350,36 @@ const SYSTEM_WORKSPACES: &[Project] = &[
     },
 ];
 
+const STYLE_WORKSPACES: &[Project] = &[
+    Project {
+        name: "python-style",
+        builtins: &["ruff_check", "ruff_format", "black_format", "mypy_check"],
+        files: &[
+            (
+                "pyproject.toml",
+                "[tool.ruff]\n[tool.black]\n[tool.mypy]\nshow_error_codes = true\n",
+            ),
+            ("main.py", "VALUE=1\n"),
+            ("other.py", "OTHER=2\n"),
+            ("unused.py", "import os\n"),
+            ("mismatch.py", "count: int = \"three\"\n"),
+        ],
+    },
+    Project {
+        name: "javascript-style",
+        builtins: &["eslint_check", "prettier_format"],
+        files: &[
+            (
+                "eslint.config.mjs",
+                r#"export default [{ rules: { "no-undef": "error" } }];"#,
+            ),
+            (".prettierrc.json", r#"{"endOfLine":"lf"}"#),
+            ("main.js", "export const total={value:1}\n"),
+            ("bad.js", "missingName();\n"),
+        ],
+    },
+];
+
 const STDIN_EXAMPLES: &[(&str, [(&str, &str, usize); 2])] = &[
     (
         "input_read_line",
@@ -415,6 +445,7 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 .iter()
                 .chain(LOCAL_WORKSPACES)
                 .chain(SYSTEM_WORKSPACES)
+                .chain(STYLE_WORKSPACES)
                 .any(|project| project.builtins.contains(&name)))
 }
 
@@ -580,6 +611,11 @@ fn local_workspace_examples_produce_the_results_they_claim() {
 #[test]
 fn system_workspace_examples_produce_the_results_they_claim() {
     run_examples(SYSTEM_WORKSPACES, true);
+}
+
+#[test]
+fn style_workspace_examples_produce_the_results_they_claim() {
+    run_examples(STYLE_WORKSPACES, true);
 }
 
 fn accept_example_peer(listener: TcpListener) -> TcpStream {
@@ -751,6 +787,21 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                         shell.env_remove("IRONSHELL_POLICY");
                     }
                     "python" | "uv" => isolated_python_env(&mut shell, &cwd),
+                    "python-style" => {
+                        isolated_python_env(&mut shell, &cwd);
+                        shell
+                            .env_remove("MYPYPATH")
+                            .env("MYPY_CACHE_DIR", cwd.join("mypy-cache"))
+                            .env("RUFF_CACHE_DIR", cwd.join("ruff-cache"))
+                            .env("BLACK_CACHE_DIR", cwd.join("black-cache"));
+                    }
+                    "javascript-style" => {
+                        isolated_javascript_env(&mut shell, &cwd);
+                        shell
+                            .env_remove("NODE_OPTIONS")
+                            .env_remove("NODE_PATH")
+                            .env("ESLINT_USE_FLAT_CONFIG", "true");
+                    }
                     "ssh" => {
                         std::fs::create_dir(cwd.join(".ssh")).unwrap();
                         shell.env("HOME", &cwd);

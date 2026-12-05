@@ -2105,6 +2105,8 @@ run.success && file_exists("destination/source/notes.txt").exists && !file_exist
         examples: &[
             (r#"(try { "x" | ruff_check() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { ruff_check("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"ruff_check()[0].code"#, "F401"),
+            (r#"ruff_check("main.py")"#, "[]"),
         ],
     },
     Signature {
@@ -2119,6 +2121,10 @@ run.success && file_exists("destination/source/notes.txt").exists && !file_exist
         examples: &[
             (r#"(try { "x" | ruff_format() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { ruff_format("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"let run = ruff_format()
+run.success && file.read("main.py") == "VALUE = 1\n" && file.read("other.py") == "OTHER = 2\n""#, "true"),
+            (r#"let run = ruff_format("main.py")
+run.success && file.read("main.py") == "VALUE = 1\n" && file.read("other.py") == "OTHER=2\n""#, "true"),
         ],
     },
     Signature {
@@ -3990,6 +3996,10 @@ typeof(ai("What is two plus two?", {images: []}))"#, "String"),
         examples: &[
             (r#"(try { "x" | black_format() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { black_format("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"let run = black_format()
+run.success && file.read("main.py") == "VALUE = 1\n" && file.read("other.py") == "OTHER = 2\n""#, "true"),
+            (r#"let run = black_format("main.py")
+run.success && file.read("main.py") == "VALUE = 1\n" && file.read("other.py") == "OTHER=2\n""#, "true"),
         ],
     },
     Signature {
@@ -15122,6 +15132,8 @@ install.success && file_exists("node_modules/example-extra/package.json").exists
         examples: &[
             (r#"(try { eslint_check(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { eslint_check("--fix") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"eslint_check() | where(fn(report) => report.errorCount > 0) | len"#, "1"),
+            (r#"eslint_check("bad.js")[0].messages[0].ruleId"#, "no-undef"),
         ],
     },
     Signature {
@@ -15150,6 +15162,9 @@ install.success && file_exists("node_modules/example-extra/package.json").exists
         examples: &[
             (r#"(try { mypy_check(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { mypy_check("--strict") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"let report = mypy_check()
+!report.success && contains(report.issues[0], "[assignment]")"#, "true"),
+            (r#"mypy_check("main.py")"#, r#"{"success":true,"issues":[]}"#),
         ],
     },
     Signature {
@@ -15164,6 +15179,10 @@ install.success && file_exists("node_modules/example-extra/package.json").exists
         examples: &[
             (r#"(try { prettier_format(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { prettier_format("x.js", "--check") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"let run = prettier_format("main.js")
+run.stdout == "export const total = { value: 1 };" && file.read("main.js") == "export const total={value:1}\n""#, "true"),
+            (r#"let run = prettier_format("main.js", "--write")
+run.success && file.read("main.js") == "export const total = { value: 1 };\n""#, "true"),
         ],
     },
     Signature {
