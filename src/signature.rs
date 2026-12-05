@@ -14441,6 +14441,12 @@ len(result) > 0"#, "true"),
         examples: &[
             (r#"(try { "x" | docker_compose_down() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { docker_compose_down("-f") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Stop the sample-default project started from compose.yaml.
+let report = docker_compose_down()
+contains(report, "sample-default-demo-1") && contains(report, "Removed")"#, "true"),
+            (r#"# Stop the sample-explicit project started from alternate.yaml.
+let report = docker_compose_down("alternate.yaml")
+contains(report, "sample-explicit-demo-1") && contains(report, "Removed")"#, "true"),
         ],
     },
     Signature {
@@ -14455,6 +14461,12 @@ len(result) > 0"#, "true"),
         examples: &[
             (r#"(try { "x" | docker_compose_ps() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { docker_compose_ps("-f") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Inspect the running demo service from compose.yaml.
+let container = docker_compose_ps()[0]
+{name: container.Name, state: container.State}"#, r#"{"name":"sample-default-demo-1","state":"running"}"#),
+            (r#"# Inspect the running demo service from alternate.yaml.
+let container = docker_compose_ps("alternate.yaml")[0]
+{name: container.Name, state: container.State}"#, r#"{"name":"sample-explicit-demo-1","state":"running"}"#),
         ],
     },
     Signature {
@@ -14469,6 +14481,12 @@ len(result) > 0"#, "true"),
         examples: &[
             (r#"(try { "x" | docker_compose_up() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { docker_compose_up(false) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Start the sample-default project's demo service from compose.yaml, detached by default.
+let report = docker_compose_up()
+contains(report, "sample-default-demo-1") && contains(report, "Started")"#, "true"),
+            (r#"# Start the sample-explicit project's demo service from alternate.yaml in detached mode.
+let report = docker_compose_up(true, "alternate.yaml")
+contains(report, "sample-explicit-demo-1") && contains(report, "Started")"#, "true"),
         ],
     },
     Signature {

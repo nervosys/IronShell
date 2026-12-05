@@ -11,10 +11,6 @@ clipboard_set.text: supplied omitted
 cloud_deploy.options: supplied omitted
 cloud_instance_create.options: supplied omitted
 direnv_allow.path: supplied omitted
-docker_compose_down.file: supplied omitted
-docker_compose_ps.file: supplied omitted
-docker_compose_up.detach: supplied omitted
-docker_compose_up.file: supplied omitted
 entr_watch.options: supplied omitted
 fs_mount.options: supplied omitted
 fs_unmount.options: supplied omitted
