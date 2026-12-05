@@ -1,13 +1,13 @@
-//! Contracts for the k8s_* builtins.
+//! Contracts for the Kubernetes and Helm builtins.
 //!
-//! Every test gives kubectl a disposable kubeconfig. Failure tests name a port
-//! with no listener. Worked examples use a loopback server that implements the
-//! discovery and read requests they need. Each child has a 30 second deadline.
+//! Client processes use disposable kubeconfigs, pointing to an unreachable port
+//! for failure tests and loopback fixtures for worked examples. Each child has
+//! a 30 second deadline.
 //!
 //! In-process calls are made only for refusals whose body returns before any
 //! process is spawned; the tests say so where they are made.
 
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,6 +19,9 @@ use iron_shell::env::Env;
 use iron_shell::signature::signature_of;
 use iron_shell::value::Value;
 use serde_json::{json, Value as Json};
+
+#[path = "fixtures/helm_examples.rs"]
+mod helm_examples;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -101,6 +104,15 @@ fn ae(fx: &Fixture, mode: Option<&str>, expr: &str) -> Run {
 }
 
 fn run_ish(fx: &Fixture, mode: Option<&str>, args: &[&str]) -> Run {
+    run_ish_configured(fx, mode, args, |_| {})
+}
+
+fn run_ish_configured(
+    fx: &Fixture,
+    mode: Option<&str>,
+    args: &[&str],
+    configure: impl FnOnce(&mut Command),
+) -> Run {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ish"));
     cmd.current_dir(&fx.workspace)
         .args(args)
@@ -123,6 +135,7 @@ fn run_ish(fx: &Fixture, mode: Option<&str>, args: &[&str]) -> Run {
     if let Some(mode) = mode {
         cmd.env("IRONSHELL_MODE", mode);
     }
+    configure(&mut cmd);
     let mut child = cmd.spawn().expect("spawn ae");
     let out = drain(child.stdout.take());
     let err = drain(child.stderr.take());
@@ -241,7 +254,13 @@ fn example_api_json(path: &str, describe: bool) -> Option<Json> {
     None
 }
 
-fn serve_example_request(mut stream: TcpStream, describe: bool) -> String {
+struct ApiRequest {
+    method: String,
+    target: String,
+    body: Vec<u8>,
+}
+
+fn read_api_request(stream: &mut TcpStream) -> ApiRequest {
     stream.set_nonblocking(false).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -249,13 +268,16 @@ fn serve_example_request(mut stream: TcpStream, describe: bool) -> String {
     stream
         .set_write_timeout(Some(Duration::from_secs(3)))
         .unwrap();
-    let mut reader = BufReader::new(&mut stream);
+    let mut reader = BufReader::new(stream);
     let mut request = String::new();
     reader.read_line(&mut request).unwrap();
     let mut words = request.split_whitespace();
-    assert_eq!(words.next(), Some("GET"), "{request}");
-    let uri = words.next().expect("Kubernetes HTTP request target");
-    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let method = words.next().expect("Kubernetes HTTP method").to_owned();
+    let target = words
+        .next()
+        .expect("Kubernetes HTTP request target")
+        .to_owned();
+    let mut content_length = 0;
     let mut line = String::new();
     loop {
         line.clear();
@@ -263,9 +285,58 @@ fn serve_example_request(mut stream: TcpStream, describe: bool) -> String {
         if line == "\r\n" {
             break;
         }
+        if let Some((_, length)) = line
+            .split_once(':')
+            .filter(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+        {
+            content_length = length.trim().parse::<usize>().expect("HTTP content length");
+        }
     }
-    drop(reader);
+    assert!(
+        content_length <= 1024 * 1024,
+        "oversized Kubernetes fixture request"
+    );
+    let mut body = vec![0; content_length];
+    reader.read_exact(&mut body).unwrap();
+    ApiRequest {
+        method,
+        target,
+        body,
+    }
+}
 
+fn write_api_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
+fn serve_api(
+    listener: TcpListener,
+    stopped: mpsc::Receiver<()>,
+    mut handle: impl FnMut(TcpStream),
+) {
+    listener.set_nonblocking(true).unwrap();
+    while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
+        match listener.accept() {
+            Ok((stream, _)) => handle(stream),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!("accept Kubernetes fixture request: {err}"),
+        }
+    }
+}
+
+fn serve_example_request(mut stream: TcpStream, describe: bool) -> String {
+    let request = read_api_request(&mut stream);
+    assert_eq!(request.method, "GET");
+    let uri = request.target.as_str();
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
     let (status, content_type, body) = match path {
         "/api/v1/namespaces/default/pods/example-pod/log"
         | "/api/v1/namespaces/staging/pods/example-pod/log" => {
@@ -292,13 +363,7 @@ fn serve_example_request(mut stream: TcpStream, describe: bool) -> String {
             ),
         },
     };
-    write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-         Connection: close\r\n\r\n{body}",
-        body.len()
-    )
-    .unwrap();
+    write_api_response(&mut stream, status, content_type, &body);
     path.to_owned()
 }
 
@@ -329,7 +394,6 @@ fn worked_examples_use_the_documented_context_and_namespace() {
         {
             let fixture = Fixture::new(&format!("{builtin}-example-{index}"));
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
             std::fs::write(
                 &fixture.kubeconfig,
                 example_kubeconfig(listener.local_addr().unwrap()),
@@ -339,16 +403,9 @@ fn worked_examples_use_the_documented_context_and_namespace() {
                 let (stop, stopped) = mpsc::channel::<()>();
                 let server = scope.spawn(move || {
                     let mut requests = Vec::new();
-                    while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
-                        match listener.accept() {
-                            Ok((stream, _)) => requests
-                                .push(serve_example_request(stream, builtin == "k8s_describe")),
-                            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                                std::thread::sleep(Duration::from_millis(10));
-                            }
-                            Err(err) => panic!("accept Kubernetes fixture request: {err}"),
-                        }
-                    }
+                    serve_api(listener, stopped, |stream| {
+                        requests.push(serve_example_request(stream, builtin == "k8s_describe"));
+                    });
                     requests
                 });
                 let run = run_ish(&fixture, None, &["--deterministic", "-c", code]);

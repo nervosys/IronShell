@@ -44,13 +44,6 @@ gui_notify.message: supplied omitted
 gui_notify.title: supplied omitted
 gui_screenshot.path: supplied omitted
 gui_screenshot_window.path: supplied omitted
-helm_install.namespace: supplied omitted
-helm_install.values: supplied omitted
-helm_list.namespace: supplied omitted
-helm_status.namespace: supplied omitted
-helm_uninstall.namespace: supplied omitted
-helm_upgrade.namespace: supplied omitted
-helm_upgrade.values: supplied omitted
 iperf3_client.port: supplied omitted
 iperf3_server.options: supplied omitted
 journalctl.count: supplied omitted
