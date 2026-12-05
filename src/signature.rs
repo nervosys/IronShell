@@ -332,6 +332,8 @@ k8s_get("pods", "staging").items[0].metadata.namespace"#, "staging"),
         examples: &[
             (r#"(try { k8s_apply(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_apply("https://example.invalid/app.yaml") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"k8s_apply("example-config.yaml")"#, "configmap/example-config created"),
+            (r#"k8s_apply("example-config.yaml", "staging")"#, "configmap/example-config created"),
         ],
     },
     Signature {
@@ -346,6 +348,8 @@ k8s_get("pods", "staging").items[0].metadata.namespace"#, "staging"),
         examples: &[
             (r#"(try { k8s_delete("pods", "-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_delete("pods", "web", 5) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"contains(k8s_delete("configmap", "example-config"), "configmap \"example-config\" deleted")"#, "true"),
+            (r#"contains(k8s_delete("configmap", "example-config", "staging"), "configmap \"example-config\" deleted")"#, "true"),
         ],
     },
     Signature {
@@ -397,6 +401,8 @@ trim(k8s_logs("example-pod", "staging", 1))"#, "ready"),
         examples: &[
             (r#"(try { k8s_exec("web", "id") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_exec("web", []) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"k8s_exec("example-pod", ["printf", "default pod ready"])"#, "default pod ready"),
+            (r#"k8s_exec("example-pod", ["printf", "staging pod ready"], "staging")"#, "staging pod ready"),
         ],
     },
     Signature {
@@ -529,6 +535,8 @@ k8s_configmaps("staging").items[0].metadata.namespace"#, "staging"),
         examples: &[
             (r#"(try { k8s_secrets("-A") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_secrets(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"k8s_secrets()"#, r#"["default-demo-secret"]"#),
+            (r#"k8s_secrets("staging")"#, r#"["staging-demo-secret"]"#),
         ],
     },
     Signature {
@@ -561,6 +569,8 @@ k8s_ingresses("staging").items[0].metadata.namespace"#, "staging"),
         examples: &[
             (r#"(try { k8s_rollout_status("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_rollout_status("web", 5) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"k8s_rollout_status("example-web")"#, r#"deployment "example-web" successfully rolled out"#),
+            (r#"k8s_rollout_status("example-web", "staging")"#, r#"deployment "example-web" successfully rolled out"#),
         ],
     },
     Signature {
@@ -575,6 +585,8 @@ k8s_ingresses("staging").items[0].metadata.namespace"#, "staging"),
         examples: &[
             (r#"(try { k8s_rollout_restart("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_rollout_restart("web", 5) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"k8s_rollout_restart("example-web")"#, "deployment.apps/example-web restarted"),
+            (r#"k8s_rollout_restart("example-web", "staging")"#, "deployment.apps/example-web restarted"),
         ],
     },
     Signature {
@@ -589,6 +601,8 @@ k8s_ingresses("staging").items[0].metadata.namespace"#, "staging"),
         examples: &[
             (r#"(try { k8s_scale("web", -1) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_scale("web", "3") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"k8s_scale("example-web", 2)"#, "deployment.apps/example-web scaled"),
+            (r#"k8s_scale("example-web", 3, "staging")"#, "deployment.apps/example-web scaled"),
         ],
     },
     Signature {
@@ -603,6 +617,8 @@ k8s_ingresses("staging").items[0].metadata.namespace"#, "staging"),
         examples: &[
             (r#"(try { k8s_top_pods("-A") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { k8s_top_pods(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"k8s_top_pods()"#, r#"[{"name":"default-demo-pod","cpu_cores":"10m","memory_bytes":"32Mi"}]"#),
+            (r#"k8s_top_pods("staging")"#, r#"[{"name":"staging-demo-pod","cpu_cores":"25m","memory_bytes":"64Mi"}]"#),
         ],
     },
     Signature {

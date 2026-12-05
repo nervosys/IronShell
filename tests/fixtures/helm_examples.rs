@@ -1,10 +1,9 @@
 //! Run the worked Helm lifecycle against a local release store.
 
 use super::{
-    example_kubeconfig, read_api_request, run_ish_configured, serve_api, write_api_response,
+    example_kubeconfig, read_api_request, run_namespace_example, serve_api, write_api_response,
     ApiRequest, Fixture,
 };
-use iron_shell::signature::signature_of;
 use serde_json::{json, Value as Json};
 use std::collections::BTreeMap;
 use std::net::{TcpListener, TcpStream};
@@ -287,24 +286,9 @@ fn worked_examples_use_the_documented_helm_namespaces_and_values() {
                 "helm_upgrade",
                 "helm_uninstall",
             ] {
-                let examples: Vec<_> = signature_of(builtin)
-                    .unwrap()
-                    .examples
-                    .iter()
-                    .filter(|(_, expected)| !expected.starts_with("E_"))
-                    .collect();
-                assert_eq!(examples.len(), 2, "{builtin} namespace examples");
-                let &(code, expected) = examples[index];
-                let run = run_ish_configured(
-                    &fixture,
-                    None,
-                    &["--deterministic", "-c", code],
-                    |command| configure_helm(command, &fixture),
-                );
-                assert!(run.success, "{builtin}: {code}\n{}", run.output);
-                let actual: Json = serde_json::from_str(&run.output).unwrap();
-                let expected = serde_json::from_str(expected).unwrap_or_else(|_| json!(expected));
-                assert_eq!(actual, expected, "{builtin}: {code}");
+                run_namespace_example(&fixture, builtin, index, |command| {
+                    configure_helm(command, &fixture);
+                });
             }
             drop(stop);
             server.join().expect("finish Helm loopback fixture")

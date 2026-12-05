@@ -538,6 +538,14 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 | "k8s_ingresses"
                 | "k8s_logs"
                 | "k8s_describe"
+                | "k8s_apply"
+                | "k8s_delete"
+                | "k8s_exec"
+                | "k8s_secrets"
+                | "k8s_rollout_status"
+                | "k8s_rollout_restart"
+                | "k8s_scale"
+                | "k8s_top_pods"
                 | "proc_kill"
         ) || STDIN_EXAMPLES.iter().any(|(builtin, _)| *builtin == name)
             || PROJECTS

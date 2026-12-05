@@ -48,14 +48,6 @@ iperf3_client.port: supplied omitted
 iperf3_server.options: supplied omitted
 journalctl.count: supplied omitted
 journalctl.unit: supplied omitted
-k8s_apply.namespace: supplied omitted
-k8s_delete.namespace: supplied omitted
-k8s_exec.namespace: supplied omitted
-k8s_rollout_restart.namespace: supplied omitted
-k8s_rollout_status.namespace: supplied omitted
-k8s_scale.namespace: supplied omitted
-k8s_secrets.namespace: supplied omitted
-k8s_top_pods.namespace: supplied omitted
 lazygit_open.path: supplied omitted
 logrotate_run.force: supplied omitted
 marketplace_install.version: supplied omitted

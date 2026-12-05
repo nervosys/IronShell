@@ -7,6 +7,7 @@
 //! In-process calls are made only for refusals whose body returns before any
 //! process is spawned; the tests say so where they are made.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,8 @@ use serde_json::{json, Value as Json};
 
 #[path = "fixtures/helm_examples.rs"]
 mod helm_examples;
+#[path = "fixtures/k8s_lifecycle_examples.rs"]
+mod k8s_lifecycle_examples;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -159,6 +162,27 @@ fn run_ish_configured(
     }
 }
 
+fn run_namespace_example(
+    fixture: &Fixture,
+    builtin: &str,
+    index: usize,
+    configure: impl FnOnce(&mut Command),
+) {
+    let examples: Vec<_> = signature_of(builtin)
+        .unwrap()
+        .examples
+        .iter()
+        .filter(|(_, expected)| !expected.starts_with("E_"))
+        .collect();
+    assert_eq!(examples.len(), 2, "{builtin} namespace examples");
+    let &(code, expected) = examples[index];
+    let run = run_ish_configured(fixture, None, &["--deterministic", "-c", code], configure);
+    assert!(run.success, "{builtin}: {code}\n{}", run.output);
+    let actual: Json = serde_json::from_str(&run.output).unwrap();
+    let expected = serde_json::from_str(expected).unwrap_or_else(|_| json!(expected));
+    assert_eq!(actual, expected, "{builtin}: {code}");
+}
+
 const EXAMPLE_GROUPS: &[(&str, &str, &[(&str, &str)])] = &[
     (
         "/api/v1",
@@ -257,6 +281,7 @@ fn example_api_json(path: &str, describe: bool) -> Option<Json> {
 struct ApiRequest {
     method: String,
     target: String,
+    headers: BTreeMap<String, String>,
     body: Vec<u8>,
 }
 
@@ -277,7 +302,7 @@ fn read_api_request(stream: &mut TcpStream) -> ApiRequest {
         .next()
         .expect("Kubernetes HTTP request target")
         .to_owned();
-    let mut content_length = 0;
+    let mut headers = BTreeMap::new();
     let mut line = String::new();
     loop {
         line.clear();
@@ -285,13 +310,12 @@ fn read_api_request(stream: &mut TcpStream) -> ApiRequest {
         if line == "\r\n" {
             break;
         }
-        if let Some((_, length)) = line
-            .split_once(':')
-            .filter(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
-        {
-            content_length = length.trim().parse::<usize>().expect("HTTP content length");
-        }
+        let (name, value) = line.split_once(':').expect("Kubernetes HTTP header");
+        headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
     }
+    let content_length = headers
+        .get("content-length")
+        .map_or(0, |length| length.parse().expect("HTTP content length"));
     assert!(
         content_length <= 1024 * 1024,
         "oversized Kubernetes fixture request"
@@ -301,6 +325,7 @@ fn read_api_request(stream: &mut TcpStream) -> ApiRequest {
     ApiRequest {
         method,
         target,
+        headers,
         body,
     }
 }
