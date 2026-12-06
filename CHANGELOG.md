@@ -24,6 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `gh_repo_cmd`, `nc_listen`, `nmap_scan`, `mcp_detect`, `ai_local_generate`,
   `cloud_deploy` and `cloud_instance_create`. The `gh` examples run the real
   CLI against a loopback GraphQL endpoint (`tests/forge_examples.rs`).
+- Worked examples for the optional arguments of `journalctl` (read from the
+  machine's own log, checked by type on every OS), `rga_search`,
+  `marketplace_search` (the local catalogue, with the registry unreachable) and
+  `gui_find_image` (two PNGs the fixture draws).
 
 ## [14.0.6] - 2026-12-03
 

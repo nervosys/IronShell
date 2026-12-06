@@ -884,6 +884,10 @@ contains(report, "Ship, carefully from staging revision 2")"#, "true"),
         examples: &[
             (r#"(try { journalctl(0) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { journalctl(5, "-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# The newest entry of this machine's system log. On Windows that is the System event log.
+journalctl() | take(1)"#, r#"[{id: 7036, level: "Information", message: "The Windows Update service entered the running state.", provider: "Service Control Manager", time: "2026-12-05T20:04:56.1763341-08:00"}]"#),
+            (r#"# Up to three entries from one source: an event provider on Windows, a systemd unit on Linux.
+journalctl(3, "Service Control Manager") | map(fn(e) => e.id)"#, "[7036, 7034, 7031]"),
         ],
     },
     Signature {
@@ -4068,7 +4072,11 @@ run.success && file.read("main.py") == "VALUE = 1\n" && file.read("other.py") ==
         name: "gui_find_image", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[req("haystack", Ty::Str, "path to a PNG, JPEG, GIF or WebP image to search"), req("needle", Ty::Str, "path to the image to find; must fit inside the haystack in both dimensions"), opt("options", Ty::Record, "tolerance: Int 0..=255, default 0, the largest absolute per-channel RGBA8 difference that still matches; all: Bool, default false; limit: Int 1..=1000, default 100, the cap on matches when all is true")], returns: "Record | Null | Array",
         doc: "Find the needle image inside the haystack image by exact template matching over decoded RGBA8 pixels, with no screen capture and no effects beyond reading the two files. A pixel matches when each of its four channels differs from the haystack pixel under it by at most tolerance. Positions are the needle's top-left corner in haystack coordinates, scanned row by row, left to right. With all false (the default), return the first match as Record {x, y, width, height} with Int fields, or Null when nothing matches. With all true, return an Array of such Records in row-major order, including overlapping matches, capped at limit; an empty Array means no match. Both paths go through the usual read guards and must be regular files; a missing file is E_NOT_FOUND, an unreadable one E_IO or E_POLICY_DENY, and a file that does not decode as an image is E_BAD_ARG. Refused before any pixel is decoded: an image above 40000000 pixels (E_BUDGET_EXCEEDED, from the header), a needle larger than the haystack in either dimension (E_BAD_ARG), and a search whose worst case exceeds 40000000000 pixel comparisons (E_BUDGET_EXCEEDED). Unknown option keys, wrong option types and out-of-range values are E_BAD_ARG, as are pipeline input and surplus arguments.",
-        examples: &[(r#"(try { gui_find_image("a.png") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_find_image("a.png", "b.png", {bogus: 1}) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[(r#"(try { gui_find_image("a.png") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_find_image("a.png", "b.png", {bogus: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a folder whose screen.png holds the 2x2 button.png exactly once, at 3, 1.
+gui_find_image("screen.png", "button.png")"#, r#"{"height": 2, "width": 2, "x": 3, "y": 1}"#),
+            (r#"# Also accept a copy whose colours differ by up to 8 per channel, and list every match.
+gui_find_image("screen.png", "button.png", {tolerance: 8, all: true}) | map(fn(m) => [m.x, m.y])"#, "[[3, 1], [0, 2]]")],
     },
     Signature {
         name: "rl_agent", category: None, subject_required: false, aliases: &[], subject: None,
@@ -5772,6 +5780,10 @@ install.success && file_exists("node_modules/example-extra/package.json").exists
         examples: &[
             (r#"(try { rga_search(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { rga_search("x", "-y") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r##"# In a project whose sample/notes.md reads "# Workshop notes", search the working directory.
+rga_search("Workshop") | where(fn(r) => r.type == "match") | map(fn(r) => trim(r.data.lines.text))"##, r##"["# Workshop notes"]"##),
+            (r#"# Count the matching lines under sample only; notes.txt at the top is left out.
+rga_search("notes", "sample") | where(fn(r) => r.type == "match") | len"#, "2"),
         ],
     },
     Signature {
@@ -6457,6 +6469,12 @@ server.port > 0 && stopped.status == "stopped""#, "true"),
         examples: &[
             (r#"try { marketplace_search(42) } catch e { e.error.code }"#, r#"E_BAD_ARG"#),
             (r#"try { marketplace_search({bogus: "x"}) } catch e { e.error.code }"#, r#"E_BAD_ARG"#),
+            (r#"# With the registry unreachable, list every package in the local catalogue.
+marketplace_publish({name: "example-lint-rules", version: "1.0.0", description: "Lint rules for the examples"})
+marketplace_search() | map(fn(p) => {name: p.name, source: p.source})"#, r#"[{"name": "example-lint-rules", "source": "local_cache"}]"#),
+            (r#"# Match text in a package's name, description or keywords.
+marketplace_publish({name: "example-lint-rules", version: "1.0.0", description: "Lint rules for the examples"})
+marketplace_search("lint rules") | map(fn(p) => p.name)"#, r#"["example-lint-rules"]"#),
         ],
     },
     Signature {

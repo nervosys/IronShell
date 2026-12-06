@@ -274,6 +274,16 @@ const SYSTEM_WORKSPACES: &[Project] = &[
     // The cluster registry is process-wide, so `cluster_create()` holds the
     // name "default" only once per process: each example needs its own.
     Project {
+        name: "image-match",
+        builtins: &["gui_find_image"],
+        files: &[],
+    },
+    Project {
+        name: "marketplace",
+        builtins: &["marketplace_search"],
+        files: &[],
+    },
+    Project {
         name: "cluster",
         builtins: &["cluster_create"],
         files: &[],
@@ -483,7 +493,13 @@ const PACKAGE_WORKSPACES: &[Project] = &[
 
 const DISCOVERY_WORKSPACES: &[Project] = &[Project {
     name: "file-discovery",
-    builtins: &["fd_find", "eza_list", "tokei_count", "zoxide_add"],
+    builtins: &[
+        "fd_find",
+        "eza_list",
+        "tokei_count",
+        "zoxide_add",
+        "rga_search",
+    ],
     files: &[
         ("notes.txt", "Project notes\n"),
         ("main.rs", "fn main() {}\n"),
@@ -943,6 +959,27 @@ fn tcp_example_client(shell: &mut Command, payload: &'static [u8]) -> JoinHandle
     })
 }
 
+/// `screen.png`, 6x4 and white, holding the 2x2 `button.png` exactly at 3, 1
+/// and as a copy whose every channel is 5 off at 0, 2.
+fn write_find_image_fixture(dir: &Path) {
+    let button = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [0, 0, 0]];
+    let near = |c: u8| if c == 255 { 250 } else { 5 };
+    let mut screen = image::RgbaImage::from_pixel(6, 4, image::Rgba([255, 255, 255, 255]));
+    let mut needle = image::RgbaImage::new(2, 2);
+    for (i, [r, g, b]) in button.into_iter().enumerate() {
+        let (x, y) = ((i % 2) as u32, (i / 2) as u32);
+        needle.put_pixel(x, y, image::Rgba([r, g, b, 255]));
+        screen.put_pixel(3 + x, 1 + y, image::Rgba([r, g, b, 255]));
+        screen.put_pixel(x, 2 + y, image::Rgba([near(r), near(g), near(b), 255]));
+    }
+    screen
+        .save(dir.join("screen.png"))
+        .expect("write screen.png");
+    needle
+        .save(dir.join("button.png"))
+        .expect("write button.png");
+}
+
 /// IronGate on loopback for `ai_local_generate`: it answers the health probe,
 /// then one chat completion whose `max_tokens` must be `max_tokens`.
 fn gate_example_peer(shell: &mut Command, max_tokens: u64) -> JoinHandle<()> {
@@ -1239,11 +1276,41 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                             .env("USERPROFILE", &cwd)
                             .env("XDG_CONFIG_HOME", cwd.join("config"));
                     }
+                    "image-match" => write_find_image_fixture(&cwd),
+                    "marketplace" => {
+                        // Every proxy names a closed loopback port, so the
+                        // registry is unreachable and the local catalogue answers.
+                        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+                        let proxy = format!("http://{}", closed.local_addr().unwrap());
+                        drop(closed);
+                        for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+                            shell
+                                .env(name, &proxy)
+                                .env(name.to_ascii_lowercase(), &proxy);
+                        }
+                        shell
+                            .env_remove("NO_PROXY")
+                            .env_remove("no_proxy")
+                            .env_remove("IRONSHELL_REGISTRY_TOKEN")
+                            .env_remove("IRONSHELL_TOKEN")
+                            .env("LOCALAPPDATA", cwd.join("app-data"))
+                            .env("XDG_CACHE_HOME", cwd.join("cache"));
+                    }
                     "file-discovery" => {
                         remove_env_prefixes(&mut shell, &["_ZO_", "EZA_"]);
+                        // rga 0.10 finds no home directory at all when
+                        // USERPROFILE is not the account's own profile, and
+                        // panics before searching. Plain text is searched
+                        // without its cache, so it keeps the real profile.
+                        if *builtin != "rga_search" {
+                            shell.env("USERPROFILE", &cwd);
+                        } else {
+                            // The audit entry records the pattern, so a log in
+                            // the searched folder would be a match of its own.
+                            shell.env("IRONSHELL_AUDIT_LOG", cwd.with_extension("audit.jsonl"));
+                        }
                         shell
                             .env("HOME", &cwd)
-                            .env("USERPROFILE", &cwd)
                             .env("APPDATA", cwd.join("app-data"))
                             .env("LOCALAPPDATA", cwd.join("app-data"))
                             .env("XDG_CONFIG_HOME", cwd.join("config"))
