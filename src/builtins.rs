@@ -72327,6 +72327,13 @@ pub(crate) fn run_bounded(
                 // Automation mode drops the interactive "run terraform apply" hints.
                 cmd.env("TF_IN_AUTOMATION", "1");
             }
+            if program == "glab" && std::env::var_os("GLAB_SEND_TELEMETRY").is_none() {
+                // glab posts a usage event (the project path, the command and
+                // the coding agent running it) to the GitLab host on every
+                // command unless told not to. The shell does not send it on the
+                // user's behalf; an operator who wants it sets the variable.
+                cmd.env("GLAB_SEND_TELEMETRY", "false");
+            }
         },
         None,
         std::time::Duration::from_secs(deadline_secs),

@@ -4891,7 +4891,7 @@ rmdir(d)
         subject: None,
         params: &[opt("subcommand", Ty::Str, "close, create, diff, list, note, reopen, update or view; default list"), opt_rest("flags", Ty::Str, "flags and values for glab mr, passed through; --editor, --web and --browser are refused")],
         returns: "Record",
-        doc: "glab mr <subcommand>. Read subcommands return {subcmd, exit_code, success, stdout, stderr}; create, note, update, close and reopen change a remote and are approval-gated in agent mode. merge and approve are not offered. A nonzero exit is E_TOOL_FAILED. Takes no pipeline input.",
+        doc: "glab mr <subcommand>. Read subcommands return {subcmd, exit_code, success, stdout, stderr}; create, note, update, close and reopen change a remote and are approval-gated in agent mode. merge and approve are not offered. A nonzero exit is E_TOOL_FAILED. Takes no pipeline input. glab's usage telemetry is turned off (GLAB_SEND_TELEMETRY=false) unless the variable is set in the shell's own environment.",
         examples: &[
             (r#"(try { glab_mr("merge") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { glab_mr("list", "--web") } catch e { e.error.code })"#, "E_BAD_ARG"),
@@ -4909,7 +4909,7 @@ from_json(glab_mr("view", "7", "--output", "json").stdout).state"#, "merged"),
         subject: None,
         params: &[opt("subcommand", Ty::Str, "close, create, list, note, reopen, update or view; default list"), opt_rest("flags", Ty::Str, "flags and values for glab issue, passed through; --editor, --web and --browser are refused")],
         returns: "Record",
-        doc: "glab issue <subcommand>. Read subcommands return {subcmd, exit_code, success, stdout, stderr}; create, note, update, close and reopen change a remote and are approval-gated in agent mode. delete is not offered. A nonzero exit is E_TOOL_FAILED. Takes no pipeline input.",
+        doc: "glab issue <subcommand>. Read subcommands return {subcmd, exit_code, success, stdout, stderr}; create, note, update, close and reopen change a remote and are approval-gated in agent mode. delete is not offered. A nonzero exit is E_TOOL_FAILED. Takes no pipeline input. glab's usage telemetry is turned off (GLAB_SEND_TELEMETRY=false) unless the variable is set in the shell's own environment.",
         examples: &[
             (r#"(try { glab_issue("delete") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { glab_issue("list", "--browser") } catch e { e.error.code })"#, "E_BAD_ARG"),

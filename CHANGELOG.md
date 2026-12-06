@@ -42,7 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   against a loopback registry that answers as the lambda does.
 - Worked examples for the optional arguments of `glab_issue` and `glab_mr`. They
   run the real `glab` against a loopback GitLab REST endpoint
-  (`tests/forge_gitlab_examples.rs`), with telemetry off.
+  (`tests/forge_gitlab_examples.rs`).
+- `glab_issue` and `glab_mr` no longer let `glab` send its usage telemetry.
+  By default glab posts an event for every command to the GitLab host it talks
+  to, holding the project path, the command and the name of the coding agent
+  that ran it. The builtins now start glab with `GLAB_SEND_TELEMETRY=false`,
+  unless that variable is already set in the shell's own environment (an agent
+  cannot set it). The GitLab example test no longer turns telemetry off itself,
+  and it fails if glab sends the event.
 
 ## [14.0.6] - 2026-12-03
 

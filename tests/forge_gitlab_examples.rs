@@ -2,11 +2,13 @@
 //! against a REST endpoint on loopback.
 //!
 //! `glab` is pointed at the host `127.0.0.1:PORT` (`GITLAB_HOST`), with a config
-//! that sets that host's `api_protocol` to http and turns telemetry off, so every
-//! request goes to the listener and nothing leaves the machine. The listener
-//! checks each request: an example that omits the subcommand or the flags must
-//! send glab's defaults (open items, 30 a page), and one that supplies them must
-//! send them. A usage-telemetry post fails the test.
+//! that sets that host's `api_protocol` to http, so every request goes to the
+//! listener and nothing leaves the machine. The listener checks each request: an
+//! example that omits the subcommand or the flags must send glab's defaults (open
+//! items, 30 a page), and one that supplies them must send them.
+//!
+//! Neither the config nor the environment turns glab's usage telemetry off: the
+//! builtins do that themselves, and a usage-telemetry post fails the test.
 //!
 //! The examples run in a fresh Git clone whose `origin` names
 //! `127.0.0.1:PORT/octo/example`, which is how `glab` finds the project when no
@@ -50,7 +52,7 @@ impl Fixture {
         std::fs::write(
             root.join("glab-config").join("config.yml"),
             format!(
-                "check_update: false\ntelemetry: false\nhosts:\n  {host}:\n    token: {TOKEN}\n    \
+                "check_update: false\nhosts:\n  {host}:\n    token: {TOKEN}\n    \
                  api_host: {host}\n    api_protocol: http\n    git_protocol: http\n"
             ),
         )
@@ -204,7 +206,7 @@ fn serve(mut stream: TcpStream, log: &Mutex<Vec<Sent>>) {
     assert_ne!(
         target.split('?').next(),
         Some("/api/v4/usage_data/track_event"),
-        "glab sent usage telemetry although the config turns it off"
+        "glab sent usage telemetry, which the glab builtins turn off"
     );
     assert_eq!(method, "GET", "the examples only read: {target}");
     assert_eq!(token.as_deref(), Some(TOKEN), "{target}");
@@ -247,7 +249,6 @@ fn run_example(fixture: &Fixture, host: &str, code: &str) -> Run {
         .env("GITLAB_HOST", host)
         .env("GLAB_NO_PROMPT", "1")
         .env("GLAB_CHECK_UPDATE", "false")
-        .env("GLAB_SEND_TELEMETRY", "false")
         .env("NO_COLOR", "1")
         .env("IRONSHELL_WORKSPACE", fixture.clone())
         .env("IRONSHELL_SESSION_DIR", fixture.0.join("session"))
