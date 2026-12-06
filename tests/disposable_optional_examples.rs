@@ -5,9 +5,12 @@
 //! `tests/fixtures/optional_example_projects.rs` lists every builtin here),
 //! because each one captures packets, profiles a program, opens a network test,
 //! logs in over ssh, creates accounts, services or mounts, installs packages,
-//! builds and runs containers or debugs a program. They need podman, buildah,
-//! nftables, gdb, mtr-tiny and busybox-static installed in the distro besides
-//! what it carries (tcpdump, perf, iperf3, sudo, sshd).
+//! builds and runs containers, debugs a program, installs a tool version, runs a
+//! workflow, scans for vulnerabilities or opens a terminal UI. They need podman,
+//! buildah, nftables, gdb, mtr-tiny and busybox-static installed in the distro
+//! with apt, and lazygit, trivy, act and asdf from their GitHub releases in
+//! /usr/local/bin, besides what it carries (tcpdump, perf, iperf3, sudo, sshd).
+//! trivy downloads its vulnerability database on first use.
 //! The tests below are `#[ignore]`d and call `disposable::require` first, so they
 //! run only through `scripts/disposable_linux_tests.sh`. Each one builds what its
 //! examples assume (the traffic, the server, the account, the disk image), runs
@@ -56,6 +59,11 @@ const BUILTINS: &[(&str, usize)] = &[
     ("buildah_build", 2),
     ("gdb_run", 2),
     ("mtr_trace", 2),
+    ("asdf_install", 2),
+    ("asdf_list", 2),
+    ("act_run", 2),
+    ("trivy_scan", 2),
+    ("lazygit_open", 2),
 ];
 
 fn worked_examples(builtin: &str) -> Vec<(&'static str, &'static str)> {
@@ -753,4 +761,175 @@ fn route_examples() {
     disposable::require();
     let _scratch = Scratch::new("mtr");
     check(&["mtr_trace"]);
+}
+
+/// Commit everything in the working directory to a new Git repository.
+fn commit_work(message: &str) {
+    sh(&format!(
+        "git init -q && git add -A && git -c user.name=Example \
+         -c user.email=example@example.invalid commit -qm '{message}'"
+    ));
+}
+
+#[test]
+#[ignore = "disposable environment only: scripts/disposable_linux_tests.sh"]
+fn version_manager_examples() {
+    disposable::require();
+    let scratch = Scratch::new("asdf");
+    // asdf keeps its plugins and installs here, inside the scratch directory.
+    std::env::set_var("ASDF_DATA_DIR", scratch.0.join("asdf-data"));
+    // A plugin of its own, in a local Git repository: it lists 1.0.0 and 1.1.0
+    // and installs a script that prints its version. Nothing is downloaded.
+    let plugin = scratch.0.join("example-tool-plugin");
+    std::fs::create_dir_all(plugin.join("bin")).unwrap();
+    std::fs::write(
+        plugin.join("bin/list-all"),
+        "#!/bin/sh\necho \"1.0.0 1.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("bin/install"),
+        "#!/bin/sh\nmkdir -p \"$ASDF_INSTALL_PATH/bin\"\n\
+         printf '#!/bin/sh\\necho \"example-tool %s\"\\n' \"$ASDF_INSTALL_VERSION\" \
+         > \"$ASDF_INSTALL_PATH/bin/example-tool\"\n\
+         chmod +x \"$ASDF_INSTALL_PATH/bin/example-tool\"\n",
+    )
+    .unwrap();
+    sh(&format!(
+        "chmod +x {p}/bin/list-all {p}/bin/install && cd {p} && \
+         git init -q && git add -A && git -c user.name=Example \
+         -c user.email=example@example.invalid commit -qm plugin && \
+         asdf plugin add example-tool {p}",
+        p = plugin.display()
+    ));
+    check(&["asdf_install", "asdf_list"]);
+    std::env::remove_var("ASDF_DATA_DIR");
+}
+
+#[test]
+#[ignore = "disposable environment only: scripts/disposable_linux_tests.sh"]
+fn workflow_examples() {
+    disposable::require();
+    let scratch = Scratch::new("act");
+    let work = scratch.work();
+    std::fs::create_dir_all(work.join(".github/workflows")).unwrap();
+    std::fs::write(
+        work.join(".github/workflows/ci.yml"),
+        "on: [push, workflow_dispatch]\njobs:\n  report:\n    runs-on: ubuntu-latest\n    \
+         steps:\n      - run: echo \"event=$GITHUB_EVENT_NAME\"\n",
+    )
+    .unwrap();
+    commit_work("ci");
+    // act's own config maps ubuntu-latest to this machine, so the job runs
+    // without Docker; with no config file act would ask which image to use.
+    let config = scratch.0.join("config");
+    std::fs::create_dir_all(config.join("act")).unwrap();
+    std::fs::write(config.join("act/actrc"), "-P ubuntu-latest=-self-hosted\n").unwrap();
+    std::env::set_var("XDG_CONFIG_HOME", &config);
+    check(&["act_run"]);
+    std::env::remove_var("XDG_CONFIG_HOME");
+}
+
+#[test]
+#[ignore = "disposable environment only: scripts/disposable_linux_tests.sh"]
+fn scan_examples() {
+    disposable::require();
+    let scratch = Scratch::new("trivy");
+    let work = scratch.work();
+    std::fs::create_dir_all(work.join("service")).unwrap();
+    std::fs::write(work.join("requirements.txt"), "django==1.11.0\n").unwrap();
+    std::fs::write(work.join("service/requirements.txt"), "flask==0.12\n").unwrap();
+    check(&["trivy_scan"]);
+}
+
+/// Set in the copy of this test that runs one lazygit example inside a pseudo
+/// terminal: the index of the example.
+const TERMINAL_CASE: &str = "IRONSHELL_DISPOSABLE_TERMINAL_CASE";
+
+/// The answer a VT220 gives to the primary device-attributes query (ESC [ c).
+/// lazygit asks it at start and draws nothing until it is answered.
+const DEVICE_ATTRIBUTES: &[u8] = b"\x1b[?62;22c";
+
+#[test]
+#[ignore = "disposable environment only: scripts/disposable_linux_tests.sh"]
+fn terminal_examples() {
+    disposable::require();
+    let examples = worked_examples("lazygit_open");
+    if let Ok(case) = std::env::var(TERMINAL_CASE) {
+        // Inside the pseudo terminal: run the one example in this process.
+        let (code, want) = examples[case.parse::<usize>().unwrap()];
+        let stmts = iron_shell::parser::parse_program(code).unwrap();
+        let got = iron_shell::eval::eval_program(&stmts, &mut Env::new())
+            .unwrap_or_else(|e| panic!("lazygit_open: {code}: {e}"));
+        assert!(
+            claimed(&got, want),
+            "lazygit_open: {code}\n    claims {want}, gives {}",
+            got.to_json()
+        );
+        println!("terminal-example-ok");
+        return;
+    }
+    let scratch = Scratch::new("lazygit");
+    let work = scratch.work();
+    std::fs::write(work.join("README.md"), "# example\n").unwrap();
+    commit_work("readme");
+    // A second repository inside the first, for the example that names a path.
+    let lib = work.join("vendor/lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(lib.join("lib.go"), "package lib\n").unwrap();
+    sh(&format!(
+        "cd {} && git init -q && git add -A && git -c user.name=Example \
+         -c user.email=example@example.invalid commit -qm lib",
+        lib.display()
+    ));
+    let config = scratch.0.join("lazygit.yml");
+    std::fs::write(&config, "disableStartupPopups: true\n").unwrap();
+    let exe = std::env::current_exe().unwrap();
+    for case in 0..examples.len() {
+        let typescript = scratch.0.join(format!("typescript-{case}"));
+        let command = format!(
+            "stty rows 40 cols 120; {} --ignored --exact terminal_examples --nocapture",
+            exe.display()
+        );
+        let mut child = Command::new("script")
+            .args(["-q", "-e", "-c", &command])
+            .arg(&typescript)
+            .env(TERMINAL_CASE, case.to_string())
+            .env("LG_CONFIG_FILE", &config)
+            .env("TERM", "xterm-256color")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start script");
+        let mut keys = child.stdin.take().unwrap();
+        // The keys wait in the terminal until lazygit reads them: the answer
+        // to its query, then q until it has quit.
+        use std::io::Write;
+        std::thread::sleep(Duration::from_secs(2));
+        let _ = keys.write_all(DEVICE_ATTRIBUTES);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                break child.wait().unwrap();
+            }
+            let _ = keys.write_all(b"q");
+        };
+        drop(keys);
+        let screen =
+            String::from_utf8_lossy(&std::fs::read(&typescript).unwrap_or_default()).into_owned();
+        assert!(
+            status.success() && screen.contains("terminal-example-ok"),
+            "lazygit_open example {case} ({status}):\n{}",
+            screen
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .collect::<String>()
+        );
+    }
 }

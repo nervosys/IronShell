@@ -674,6 +674,11 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 | "buildah_build"
                 | "gdb_run"
                 | "mtr_trace"
+                | "asdf_install"
+                | "asdf_list"
+                | "act_run"
+                | "trivy_scan"
+                | "lazygit_open"
         ) || STDIN_EXAMPLES.iter().any(|(builtin, _)| *builtin == name)
             || PROJECTS
                 .iter()

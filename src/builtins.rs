@@ -87330,7 +87330,88 @@ fn bi_asdf_list(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         Keep::Head(TOOL_MAX_TEXT),
         TOOL_DEADLINE_SECS,
     )?;
-    Ok(Value::Array(devtool_lines(&tool_text("asdf_list", run)?)))
+    Ok(Value::Array(asdf_listing(
+        &tool_text("asdf_list", run)?,
+        plugin.is_none(),
+    )))
+}
+
+/// One installed version from a line of `asdf list`: its text without the
+/// indentation and the `*` asdf puts before the current version, or `None` for
+/// asdf's "No versions installed" line.
+fn asdf_version(line: &str) -> Option<Value> {
+    let version = line.trim().trim_start_matches('*').trim();
+    (!version.is_empty() && !version.eq_ignore_ascii_case("no versions installed"))
+        .then(|| Value::Str(version.to_string()))
+}
+
+/// `asdf list [plugin]` as values. With a plugin, asdf prints its versions,
+/// indented: an Array of Strings. Without one it prints each plugin's name at
+/// the margin and its versions indented under it: one `{plugin, versions}`
+/// Record per plugin, so a plugin's name is never read as one of its versions.
+fn asdf_listing(text: &str, every_plugin: bool) -> Vec<Value> {
+    if !every_plugin {
+        return text.lines().filter_map(asdf_version).collect();
+    }
+    let mut plugins: Vec<(String, Vec<Value>)> = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        if !line.starts_with(char::is_whitespace) {
+            plugins.push((line.trim().to_string(), Vec::new()));
+        } else if let (Some((_, versions)), Some(version)) =
+            (plugins.last_mut(), asdf_version(line))
+        {
+            versions.push(version);
+        }
+    }
+    plugins
+        .into_iter()
+        .map(|(plugin, versions)| {
+            let mut rec = BTreeMap::new();
+            rec.insert("plugin".to_string(), Value::Str(plugin));
+            rec.insert("versions".to_string(), Value::Array(versions));
+            Value::Record(rec)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod asdf_listing_tests {
+    use super::*;
+
+    fn strings(values: &[Value]) -> Vec<String> {
+        values
+            .iter()
+            .map(|v| match v {
+                Value::Str(s) => s.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_plugin_lists_its_versions_without_the_current_mark() {
+        let text = "  1.0.0\n *1.1.0\n";
+        assert_eq!(strings(&asdf_listing(text, false)), ["1.0.0", "1.1.0"]);
+        assert!(asdf_listing("  No versions installed\n", false).is_empty());
+    }
+
+    #[test]
+    fn every_plugin_is_a_record_of_its_versions() {
+        let text = "nodejs\n  20.1.0\n *22.3.0\npython\n  No versions installed\n";
+        let got = asdf_listing(text, true);
+        assert_eq!(got.len(), 2);
+        let field = |row: &Value, key: &str| match row {
+            Value::Record(r) => r[key].clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(field(&got[0], "plugin"), Value::Str("nodejs".into()));
+        let Value::Array(versions) = field(&got[0], "versions") else {
+            panic!("versions")
+        };
+        assert_eq!(strings(&versions), ["20.1.0", "22.3.0"]);
+        assert_eq!(field(&got[1], "plugin"), Value::Str("python".into()));
+        assert_eq!(field(&got[1], "versions"), Value::Array(Vec::new()));
+    }
 }
 
 /// asdf install — Install one version of a plugin's tool.

@@ -77,6 +77,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `mtr_trace`, run in the disposable distro by the same test against real
   podman 5.4, buildah 1.39, gdb 16 and mtr. The images are a static busybox in
   an empty image, built in the test, so no registry is reached.
+- Worked examples for the optional arguments of `asdf_install`, `asdf_list`,
+  `act_run`, `trivy_scan` and `lazygit_open`, run in the disposable distro
+  against asdf 0.20, act 0.2.99, trivy 0.77 and lazygit 0.67 (installed from
+  their checksummed GitHub releases). asdf uses a local plugin, act runs its job
+  on the machine through its config file, and lazygit runs in a pseudo terminal.
+- `asdf_list()` with no plugin returns one `{plugin, versions}` Record per
+  plugin. It used to return every line of asdf's output, so a plugin's name was
+  listed among the versions. With or without a plugin, the `*` asdf puts before
+  the current version and its "No versions installed" line are dropped.
+- `act_run`'s docs say that act asks which image to use when it has no config
+  file, which fails with stdin closed, and how to run jobs without Docker.
+  `lazygit_open`'s docs say the path must be a repository's top directory.
 
 ## [14.0.6] - 2026-12-03
 

@@ -3283,6 +3283,11 @@ contains(output, "local_staging channel=review candidate retries=3 preview=yes")
         examples: &[
             (r#"(try { trivy_scan("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { trivy_scan("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a workspace whose requirements.txt and service/requirements.txt pin old Django and Flask releases.
+trivy_scan().Results | map(fn(r) => r.Target)"#, r#"["requirements.txt", "service/requirements.txt"]"#),
+            (r#"# Scan one directory; targets are named relative to it.
+let report = trivy_scan("service")
+{targets: report.Results | map(fn(r) => r.Target), found: len(report.Results[0].Vulnerabilities) > 0}"#, r#"{"found": true, "targets": ["requirements.txt"]}"#),
         ],
     },
     Signature {
@@ -9237,11 +9242,15 @@ approval.success && (contains(status, "Found RC allowed true") || contains(statu
         subject: None,
         params: &[opt("plugin", Ty::Str, "a plugin's name; omitted lists every plugin's installed versions")],
         returns: "Array",
-        doc: "asdf list [plugin]: installed versions as an Array of Strings. An unknown plugin or any other failure is E_TOOL_FAILED, never a string. Takes no pipeline input.",
+        doc: "asdf list [plugin]. With a plugin, its installed versions as an Array of Strings, without the * asdf marks the current version with (none installed is []). Without one, an Array of {plugin, versions} Records, one per plugin, versions as above. An unknown plugin or any other failure is E_TOOL_FAILED, never a string. Takes no pipeline input.",
         examples: &[
             (r#"(try { asdf_list("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { asdf_list("nodejs", "x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { "x" | asdf_list() } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# With versions 1.0.0 and 1.1.0 of the example-tool plugin installed, list every plugin's versions.
+asdf_list()"#, r#"[{"plugin": "example-tool", "versions": ["1.0.0", "1.1.0"]}]"#),
+            (r#"# List one plugin's versions.
+asdf_list("example-tool")"#, r#"["1.0.0", "1.1.0"]"#),
         ],
     },
     Signature {
@@ -9261,6 +9270,12 @@ approval.success && (contains(status, "Found RC allowed true") || contains(statu
             (r#"(try { asdf_install() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { asdf_install("nodejs", "-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { "x" | asdf_install("nodejs") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Install the newest version the example-tool plugin lists (it lists 1.0.0 and 1.1.0).
+let install = asdf_install("example-tool")
+{installed: asdf_list("example-tool"), version: install.version}"#, r#"{"installed": ["1.1.0"], "version": "latest"}"#),
+            (r#"# Install the version you name.
+asdf_install("example-tool", "1.0.0")
+asdf_list("example-tool") | where(fn(v) => v == "1.0.0")"#, r#"["1.0.0"]"#),
         ],
     },
     Signature {
@@ -11470,10 +11485,15 @@ removed.applied && len(acl_get("owned.txt").entries | where(fn(e) => !e.inherite
         subject: None,
         params: &[opt("event", Ty::Str, "the event whose workflows run, such as push; default push")],
         returns: "Record",
-        doc: "act: runs GitHub Actions workflows locally, in Docker containers, for an event. Returns {event, exit_code, success, stdout, stderr} when an event is named, else the same without event. A nonzero exit is E_TOOL_FAILED. Runs with a 15 minute deadline. Takes no pipeline input.",
+        doc: "act: runs GitHub Actions workflows locally, in Docker containers, for an event. Returns {event, exit_code, success, stdout, stderr} when an event is named, else the same without event. A nonzero exit is E_TOOL_FAILED. On a machine where act has no config file (~/.config/act/actrc) act first asks which default image to use; stdin is closed here, so that ends in E_TOOL_FAILED (EOF): write the file first, with the -P platform lines act should use (an empty file still asks). -P ubuntu-latest=-self-hosted there runs ubuntu-latest jobs on this machine without Docker. Runs with a 15 minute deadline. Takes no pipeline input.",
         examples: &[
             (r#"(try { act_run("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { act_run("push", "x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a repository whose workflow prints event=$GITHUB_EVENT_NAME and with act's config (~/.config/act/actrc) holding -P ubuntu-latest=-self-hosted, which runs the jobs on this machine.
+contains(act_run().stdout, "event=push")"#, r#"true"#),
+            (r#"# Run the workflows for another event.
+let run = act_run("workflow_dispatch")
+{event: run.event, ran: contains(run.stdout, "event=workflow_dispatch")}"#, r#"{"event": "workflow_dispatch", "ran": true}"#),
         ],
     },
     Signature {
@@ -16215,10 +16235,14 @@ input_read_char(50) == null"#, "true"),
         name: "lazygit_open", category: None, subject_required: false, aliases: &["lazygit"], subject: None,
         params: &[opt("path", Ty::Str, "the repository directory to open; default \".\"; must be an existing directory and not start with -")],
         returns: "Record",
-        doc: "Run `lazygit -p <path>` with the terminal inherited and wait for it to exit, answering {path, exit_code: 0}. Needs stdin and stdout to be terminals: otherwise the call refuses with E_NO_UI and runs nothing. The path is checked first: an option-like path is refused with E_BAD_ARG, a missing path with E_NOT_FOUND and a non-directory with E_BAD_ARG. A missing lazygit is E_TOOL_MISSING; a nonzero exit is E_TOOL_FAILED. Refuses pipeline input and surplus arguments with E_BAD_ARG.",
+        doc: "Run `lazygit -p <path>` with the terminal inherited and wait for it to exit, answering {path, exit_code: 0}. The path must be the top directory of a Git repository: lazygit rejects a directory inside one (E_TOOL_FAILED). Needs stdin and stdout to be terminals: otherwise the call refuses with E_NO_UI and runs nothing. The path is checked first: an option-like path is refused with E_BAD_ARG, a missing path with E_NOT_FOUND and a non-directory with E_BAD_ARG. A missing lazygit is E_TOOL_MISSING; a nonzero exit is E_TOOL_FAILED. Refuses pipeline input and surplus arguments with E_BAD_ARG.",
         examples: &[
             (r#"(try { "x" | lazygit_open() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { lazygit_open("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# At a terminal, in a Git repository, press q to quit lazygit.
+lazygit_open()"#, r#"{"exit_code": 0, "path": "."}"#),
+            (r#"# At a terminal, open another repository, here one in vendor/lib, and press q.
+lazygit_open("vendor/lib")"#, r#"{"exit_code": 0, "path": "vendor/lib"}"#),
         ],
     },
     Signature {
