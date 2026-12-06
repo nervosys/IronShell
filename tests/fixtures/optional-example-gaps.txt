@@ -3,9 +3,7 @@
 act_run.event: supplied omitted
 asdf_install.version: supplied omitted
 asdf_list.plugin: supplied omitted
-buildah_build.context: supplied omitted
 clipboard_set.text: supplied omitted
-gdb_run.commands: supplied omitted
 gui_dialog_file_open.title: supplied omitted
 gui_dialog_file_save.title: supplied omitted
 gui_dialog_folder.title: supplied omitted
@@ -20,11 +18,4 @@ gui_notify.title: supplied omitted
 gui_screenshot.path: supplied omitted
 gui_screenshot_window.path: supplied omitted
 lazygit_open.path: supplied omitted
-mtr_trace.cycles: supplied omitted
-podman_build.path: supplied omitted
-podman_logs.tail: supplied omitted
-podman_ps.all: supplied omitted
-podman_rm.force: supplied omitted
-podman_run.command: supplied omitted
-podman_run.flags: supplied omitted
 trivy_scan.path: supplied omitted

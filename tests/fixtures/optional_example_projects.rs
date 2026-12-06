@@ -666,6 +666,14 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 | "pkg_remove"
                 | "pkg_add_source"
                 | "pkg_upgrade"
+                | "podman_build"
+                | "podman_run"
+                | "podman_ps"
+                | "podman_logs"
+                | "podman_rm"
+                | "buildah_build"
+                | "gdb_run"
+                | "mtr_trace"
         ) || STDIN_EXAMPLES.iter().any(|(builtin, _)| *builtin == name)
             || PROJECTS
                 .iter()

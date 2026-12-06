@@ -72,6 +72,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ironshell-<name>.service` (Windows returns the service, `ironshell-<name>`).
 - `scripts/disposable_linux_tests.sh` finds test binaries the build script
   moves to `build/iron-shell/<hash>/out/`; it found none there before.
+- Worked examples for the optional arguments of `podman_build`, `podman_run`,
+  `podman_ps`, `podman_logs`, `podman_rm`, `buildah_build`, `gdb_run` and
+  `mtr_trace`, run in the disposable distro by the same test against real
+  podman 5.4, buildah 1.39, gdb 16 and mtr. The images are a static busybox in
+  an empty image, built in the test, so no registry is reached.
 
 ## [14.0.6] - 2026-12-03
 

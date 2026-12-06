@@ -4,7 +4,10 @@
 //! The ordinary declaration tests skip these examples (`uses_fixture` in
 //! `tests/fixtures/optional_example_projects.rs` lists every builtin here),
 //! because each one captures packets, profiles a program, opens a network test,
-//! logs in over ssh, creates accounts, services or mounts, or installs packages.
+//! logs in over ssh, creates accounts, services or mounts, installs packages,
+//! builds and runs containers or debugs a program. They need podman, buildah,
+//! nftables, gdb, mtr-tiny and busybox-static installed in the distro besides
+//! what it carries (tcpdump, perf, iperf3, sudo, sshd).
 //! The tests below are `#[ignore]`d and call `disposable::require` first, so they
 //! run only through `scripts/disposable_linux_tests.sh`. Each one builds what its
 //! examples assume (the traffic, the server, the account, the disk image), runs
@@ -45,6 +48,14 @@ const BUILTINS: &[(&str, usize)] = &[
     ("pkg_remove", 2),
     ("pkg_add_source", 2),
     ("pkg_upgrade", 2),
+    ("podman_build", 2),
+    ("podman_run", 2),
+    ("podman_ps", 2),
+    ("podman_logs", 2),
+    ("podman_rm", 2),
+    ("buildah_build", 2),
+    ("gdb_run", 2),
+    ("mtr_trace", 2),
 ];
 
 fn worked_examples(builtin: &str) -> Vec<(&'static str, &'static str)> {
@@ -605,4 +616,141 @@ fn package_examples() {
     drop(Packages);
     let _packages = Packages;
     check(&["pkg_install", "pkg_remove", "pkg_add_source", "pkg_upgrade"]);
+}
+
+/// The images the container examples build or run, all local: each is a static
+/// busybox copied into an empty image, so no registry is reached.
+const IMAGES: &[&str] = &[
+    "localhost/example-tools:1",
+    "localhost/example-tools:2",
+    "localhost/example-notes:1",
+    "localhost/example-notes:2",
+];
+
+const CONTAINERFILE: &str =
+    "FROM scratch\nCOPY busybox /bin/busybox\nCMD [\"/bin/busybox\", \"echo\", \"ready\"]\n";
+
+fn podman(args: &[&str]) {
+    let out = Command::new("podman")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("podman {args:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "podman {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Remove every container. The disposable distro runs none but these.
+fn remove_containers() {
+    sh_quiet("podman rm -af -t 0");
+}
+
+/// The container examples' world: a Containerfile in the working directory and
+/// in `tools/`, and the containers each builtin's examples name.
+struct Containers;
+
+impl Containers {
+    fn new(work: &Path) -> Self {
+        Self::remove();
+        for dir in [work.to_path_buf(), work.join("tools")] {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("Containerfile"), CONTAINERFILE).unwrap();
+            std::fs::copy("/usr/bin/busybox", dir.join("busybox")).unwrap();
+        }
+        Containers
+    }
+
+    fn remove() {
+        remove_containers();
+        sh_quiet(&format!("podman rmi -f {}", IMAGES.join(" ")));
+    }
+}
+
+impl Drop for Containers {
+    fn drop(&mut self) {
+        Self::remove();
+    }
+}
+
+#[test]
+#[ignore = "disposable environment only: scripts/disposable_linux_tests.sh"]
+fn container_examples() {
+    disposable::require();
+    let scratch = Scratch::new("containers");
+    let _containers = Containers::new(&scratch.work());
+    check(&["podman_build", "buildah_build"]);
+    let image = IMAGES[0];
+    podman(&["build", "-q", "-t", image, "."]);
+    check(&["podman_run"]);
+
+    remove_containers();
+    let sleep = ["/bin/busybox", "sleep", "600"];
+    podman(&[&["run", "-d", "--name", "example-web", image][..], &sleep].concat());
+    podman(&[
+        "run",
+        "--name",
+        "example-job",
+        image,
+        "/bin/busybox",
+        "true",
+    ]);
+    check(&["podman_ps"]);
+
+    remove_containers();
+    podman(&[
+        "run",
+        "--name",
+        "example-logs",
+        image,
+        "/bin/busybox",
+        "sh",
+        "-c",
+        "echo preparing; echo ready",
+    ]);
+    check(&["podman_logs"]);
+
+    remove_containers();
+    podman(&[
+        "run",
+        "--name",
+        "example-stopped",
+        image,
+        "/bin/busybox",
+        "true",
+    ]);
+    podman(
+        &[
+            &[
+                "run",
+                "-d",
+                "--stop-timeout",
+                "1",
+                "--name",
+                "example-running",
+                image,
+            ][..],
+            &sleep,
+        ]
+        .concat(),
+    );
+    check(&["podman_rm"]);
+}
+
+#[test]
+#[ignore = "disposable environment only: scripts/disposable_linux_tests.sh"]
+fn debugger_examples() {
+    disposable::require();
+    let _scratch = Scratch::new("gdb");
+    check(&["gdb_run"]);
+}
+
+#[test]
+#[ignore = "disposable environment only: scripts/disposable_linux_tests.sh"]
+fn route_examples() {
+    disposable::require();
+    let _scratch = Scratch::new("mtr");
+    check(&["mtr_trace"]);
 }

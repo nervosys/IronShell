@@ -6096,6 +6096,12 @@ net_traceroute("127.0.0.1", 1)[0].ip"#, "127.0.0.1"),
         examples: &[
             (r#"(try { mtr_trace("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { mtr_trace("x", 0) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Trace the route to localhost with the default 5 probe cycles; Snt is the probes each hop was sent.
+let hop = mtr_trace("localhost").report | lines | last
+(hop | words)[3]"#, r#"5"#),
+            (r#"# Send 2 probes per hop instead.
+let hop = mtr_trace("localhost", 2).report | lines | last
+(hop | words)[3]"#, r#"2"#),
         ],
     },
     Signature {
@@ -13168,6 +13174,10 @@ trim(cat("summary-2222.txt"))"#, r#"builds: 12 passed"#),
             (r#"(try { gdb_run("prog", "") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { gdb_run() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { "x" | gdb_run("prog") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Run a program under gdb with the default commands: run, bt, quit.
+contains(gdb_run("/usr/bin/true").output, "exited normally")"#, r#"true"#),
+            (r#"# Run your own commands instead, one per line.
+trim(gdb_run("/usr/bin/true", "print 6 * 7").output)"#, r#"$1 = 42"#),
         ],
     },
     Signature {
@@ -14895,6 +14905,10 @@ docker_run("example-greeting:local", ["echo", "ready"], {rm: true})"#, "ready"),
         examples: &[
             (r#"(try { podman_build("-t") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { podman_build("app:1", "-ctx") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a workspace whose Containerfile copies a static busybox into an empty image (FROM scratch).
+podman_build("localhost/example-tools:1") | contains("Successfully tagged localhost/example-tools:1")"#, r#"true"#),
+            (r#"# Build from the Containerfile and files in the tools directory.
+podman_build("localhost/example-tools:2", "tools") | contains("Successfully tagged localhost/example-tools:2")"#, r#"true"#),
         ],
     },
     Signature {
@@ -14936,6 +14950,11 @@ docker_run("example-greeting:local", ["echo", "ready"], {rm: true})"#, "ready"),
         examples: &[
             (r#"(try { "x" | podman_logs("web") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { podman_logs("web", 0) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Read the default log tail of a container that printed preparing, then ready.
+let logs = podman_logs("example-logs")
+contains(logs, "preparing") && contains(logs, "ready")"#, r#"true"#),
+            (r#"# Read just its final line.
+trim(podman_logs("example-logs", 1))"#, r#"ready"#),
         ],
     },
     Signature {
@@ -14950,6 +14969,10 @@ docker_run("example-greeting:local", ["echo", "ready"], {rm: true})"#, "ready"),
         examples: &[
             (r#"(try { "x" | podman_ps() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { podman_ps("yes") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# With one running container, example-web, and one that has exited, example-job.
+podman_ps() | map(fn(c) => c.Names[0])"#, r#"["example-web"]"#),
+            (r#"# Include the containers that have stopped.
+podman_ps(true) | map(fn(c) => c.Names[0]) | sort"#, r#"["example-job", "example-web"]"#),
         ],
     },
     Signature {
@@ -14978,6 +15001,12 @@ docker_run("example-greeting:local", ["echo", "ready"], {rm: true})"#, "ready"),
         examples: &[
             (r#"(try { "x" | podman_rm("web") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { podman_rm("-x", true) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Remove a stopped container; example-running is left.
+podman_rm("example-stopped")
+podman_ps(true) | map(fn(c) => c.Names[0])"#, r#"["example-running"]"#),
+            (r#"# Force-remove a running container.
+podman_rm("example-running", true)
+podman_ps(true) | map(fn(c) => c.Names[0])"#, r#"[]"#),
         ],
     },
     Signature {
@@ -14992,6 +15021,10 @@ docker_run("example-greeting:local", ["echo", "ready"], {rm: true})"#, "ready"),
         examples: &[
             (r#"(try { podman_run("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { podman_run("alpine", "echo hi") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# With a local image whose default command prints ready.
+podman_run("localhost/example-tools:1")"#, r#"ready"#),
+            (r#"# Run an explicit argv and remove the container when it exits.
+podman_run("localhost/example-tools:1", ["/bin/busybox", "echo", "hello"], {rm: true})"#, r#"hello"#),
         ],
     },
     Signature {
@@ -15247,6 +15280,11 @@ docker_run("example-greeting:local", ["echo", "ready"], {rm: true})"#, "ready"),
         examples: &[
             (r#"(try { buildah_build("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { buildah_build("app:1", "https://example.invalid/x.git") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Build from the Containerfile in the workspace directory.
+let build = buildah_build("localhost/example-notes:1")
+{success: build.success, tag: build.tag}"#, r#"{"success": true, "tag": "localhost/example-notes:1"}"#),
+            (r#"# Build from the tools directory instead.
+buildah_build("localhost/example-notes:2", "tools").success"#, r#"true"#),
         ],
     },
     Signature {
