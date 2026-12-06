@@ -1040,6 +1040,10 @@ run.forced && contains(cat("logs/app.log.1"), "service ready")"#, "true"),
         examples: &[
             (r#"(try { fs_mount("relative", "relative") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { fs_mount("relative", "relative", {readonly: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Mount an ext4 disk image read-write; a regular file mounts through a loop device.
+fs_mount("/srv/disks/data.img", "/mnt/example-data")"#, r#"{"fstype": "ext4", "readonly": false, "source": "/srv/disks/data.img", "target": "/mnt/example-data"}"#),
+            (r#"# Mount another image read-only.
+fs_mount("/srv/disks/archive.img", "/mnt/example-archive", {readonly: true}).readonly"#, r#"true"#),
         ],
     },
     Signature {
@@ -1051,6 +1055,12 @@ run.forced && contains(cat("logs/app.log.1"), "service ready")"#, "true"),
         examples: &[
             (r#"(try { fs_unmount("relative") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { fs_unmount("relative", {lazy: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Unmount a filesystem that nothing is using.
+fs_mount("/srv/disks/scratch.img", "/mnt/example-scratch")
+fs_unmount("/mnt/example-scratch")"#, r#"{"target": "/mnt/example-scratch", "unmounted": true}"#),
+            (r#"# Detach it now and let the kernel finish once it is no longer busy (umount -l).
+fs_mount("/srv/disks/scratch.img", "/mnt/example-scratch")
+fs_unmount("/mnt/example-scratch", {lazy: true})"#, r#"{"target": "/mnt/example-scratch", "unmounted": true}"#),
         ],
     },
     Signature {
@@ -5622,6 +5632,10 @@ install.success && file_exists("node_modules/example-extra/package.json").exists
         examples: &[
             (r#"(try { pkg_install([]) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { pkg_install(["-y"], {no_recommends: false}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Install a package without its recommended packages.
+pkg_install(["hello"]).installed | map(fn(p) => p.name)"#, r#"["hello"]"#),
+            (r#"# Install a package with its recommended packages.
+pkg_install(["figlet"], {no_recommends: false}).installed | map(fn(p) => p.name)"#, r#"["figlet"]"#),
         ],
     },
     Signature {
@@ -5632,6 +5646,12 @@ install.success && file_exists("node_modules/example-extra/package.json").exists
         examples: &[
             (r#"(try { pkg_remove([]) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { pkg_remove(["-y"], {purge: true}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Remove a package and keep its configuration files.
+pkg_install(["hello"])
+pkg_remove(["hello"])"#, r#"{"removed": ["hello"]}"#),
+            (r#"# Remove a package and its configuration files (apt-get purge).
+pkg_install(["figlet"])
+pkg_remove(["figlet"], {purge: true})"#, r#"{"removed": ["figlet"]}"#),
         ],
     },
     Signature {
@@ -5649,6 +5669,10 @@ install.success && file_exists("node_modules/example-extra/package.json").exists
         examples: &[
             (r#"(try { pkg_upgrade("x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { pkg_upgrade({dist: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Upgrade the installed packages (apt-get upgrade); upgraded counts them.
+typeof(pkg_upgrade().upgraded)"#, r#"Int"#),
+            (r#"# Upgrade with apt-get dist-upgrade, which may add or remove packages to do it.
+typeof(pkg_upgrade({dist: true}).upgraded)"#, r#"Int"#),
         ],
     },
     Signature {
@@ -5673,6 +5697,10 @@ install.success && file_exists("node_modules/example-extra/package.json").exists
         examples: &[
             (r#"(try { pkg_add_source("Bad Name", "deb https://deb.debian.org/debian trixie main") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { pkg_add_source("x", "deb http://example.com/debian trixie main", {update: true}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Add an apt source; apt-get update is left for later.
+pkg_add_source("example-backports", "deb https://deb.debian.org/debian trixie-backports main")"#, r#"{"path": "/etc/apt/sources.list.d/ironshell-example-backports.list", "updated": false}"#),
+            (r#"# Add a source and run apt-get update at once; a failed update removes the file again.
+pkg_add_source("example-updates", "deb https://deb.debian.org/debian trixie-updates main", {update: true}).updated"#, r#"true"#),
         ],
     },
     Signature {
@@ -11201,13 +11229,33 @@ rbac_register("terminal-registration-example").user"#, "terminal-registration-ex
         name: "user_add", category: None, subject_required: false, aliases: &["useradd"],
         subject: None, params: &[req("name", Ty::Str, "new user name matching ^[a-z_][a-z0-9_-]{0,31}$"), opt("options", Ty::Record, "{home: Bool, create the home directory, default true; shell: String, absolute path to an existing file; groups: Array<String>, existing groups with gid >= 1000; system: Bool, create a system account, default false; comment: String, no ':' or control characters}")], returns: "Record",
         doc: "Create a local account with useradd. Linux and Windows in 14.0.0; other platforms refuse with E_UNIMPLEMENTED and change nothing. Returns {name, uid, gid, home, shell, created_home}. Every input is validated before any effect: the name, the options record, pipeline input (refused) and an active filesystem transaction (refused, because its journal cannot undo account changes). Refusals: an existing user is E_BAD_STATE; a missing group is E_NOT_FOUND; a supplementary group below gid 1000 is E_POLICY_DENY, since such groups (sudo, wheel, docker, root) grant privileges and this builtin never adds a user to one; a shell that is not an existing file is E_BAD_ARG. The tool runs with argv only, never through a shell. It does not set a password (use user_passwd), and it does not configure sudo, SSH keys or account expiry. On Windows the account is created disabled with no password, so it cannot log on until user_passwd sets a password and user_unlock enables it; it returns {name, sid, comment, locked} instead. home, shell, system and groups are E_BAD_ARG there, since Windows creates no profile with the account, has no login shell or system-account class, and assigns identifiers itself.",
-        examples: &[(r#"(try { user_add("Bad Name") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { user_add("Bad Name", {home: false}) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { useradd("Bad Name") } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"(try { user_add("Bad Name") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { user_add("Bad Name", {home: false}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { useradd("Bad Name") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Create an account with a home directory and the system's default shell.
+let account = user_add("example-ci")
+{created_home: account.created_home, home: account.home, shell: account.shell}"#, r#"{"created_home": true, "home": "/home/example-ci", "shell": "/bin/sh"}"#),
+            (r#"# A service account with no home directory and no login shell.
+let account = user_add("example-svc", {home: false, shell: "/usr/sbin/nologin", comment: "Example service"})
+{created_home: account.created_home, shell: account.shell}"#, r#"{"created_home": false, "shell": "/usr/sbin/nologin"}"#),
+        ],
     },
     Signature {
         name: "user_del", category: None, subject_required: false, aliases: &["userdel"],
         subject: None, params: &[req("name", Ty::Str, "existing user name with uid >= 1000"), opt("options", Ty::Record, "{remove_home: Bool, remove the home directory with userdel -r, default false}")], returns: "Record",
         doc: "Delete a local account with userdel. Linux and Windows in 14.0.0; other platforms refuse with E_UNIMPLEMENTED and change nothing. Returns {name, removed_home}. Refusals: an account with uid below 1000 and the account running this process are E_POLICY_DENY; a missing user is E_NOT_FOUND; remove_home for a home with fewer than two path components (such as / or /home) is E_POLICY_DENY; an active filesystem transaction is E_POLICY_DENY. A user who is logged in or running processes makes userdel fail with E_TOOL_FAILED. The tool runs with argv only. It does not remove groups the user owned. On Windows it returns {name, removed_home: false}, and remove_home is E_BAD_ARG because Windows leaves the profile folder in place.",
-        examples: &[(r#"(try { user_del("Bad Name") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { user_del("Bad Name", {remove_home: true}) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { userdel("Bad Name") } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"(try { user_del("Bad Name") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { user_del("Bad Name", {remove_home: true}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { userdel("Bad Name") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Delete an account and keep its home directory.
+user_add("example-old")
+user_del("example-old")"#, r#"{"name": "example-old", "removed_home": false}"#),
+            (r#"# Delete an account and its home directory.
+user_add("example-temp")
+user_del("example-temp", {remove_home: true})"#, r#"{"name": "example-temp", "removed_home": true}"#),
+        ],
     },
     Signature {
         name: "user_mod", category: None, subject_required: false, aliases: &[],
@@ -11300,7 +11348,15 @@ file_exists("test-env/pyvenv.cfg").exists"#, r#"true"#),
         name: "group_add", category: None, subject_required: false, aliases: &[],
         subject: None, params: &[req("name", Ty::Str, "new group name matching ^[a-z_][a-z0-9_-]{0,31}$"), opt("options", Ty::Record, "{gid: Int, 1000 to 60000; system: Bool, take a system gid below 1000 with groupadd -r; gid and system together are refused}")], returns: "Record",
         doc: "Create a local group with groupadd. Linux and Windows in 14.0.0; other platforms refuse with E_UNIMPLEMENTED and change nothing. Returns {name, gid}. Refusals: an existing group is E_BAD_STATE; a gid outside 1000 to 60000, or gid with system, is E_BAD_ARG; an active filesystem transaction is E_POLICY_DENY. The tool runs with argv only. A system group created with system is below 1000 and is therefore never changed by group_mod or group_del. On Windows it returns {name, sid}; gid and system are E_BAD_ARG, since Windows assigns the identifier.",
-        examples: &[(r#"(try { group_add("Bad Name") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { group_add("Bad Name", {gid: 5000}) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[
+            (r#"(try { group_add("Bad Name") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { group_add("Bad Name", {gid: 5000}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Create a group; it takes the next free gid from 1000 up.
+let group = group_add("example-builders")
+{name: group.name, regular: group.gid >= 1000}"#, r#"{"name": "example-builders", "regular": true}"#),
+            (r#"# Create a group with the gid you choose.
+group_add("example-release", {gid: 4321})"#, r#"{"gid": 4321, "name": "example-release"}"#),
+        ],
     },
     Signature {
         name: "group_del", category: None, subject_required: false, aliases: &[],
@@ -11365,6 +11421,11 @@ file_exists("test-env/pyvenv.cfg").exists"#, r#"true"#),
         examples: &[
             (r#"(try { sudo_exec([]) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { sudo_exec([], {timeout_ms: 5}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Where this account may run sudo without a password, run one command as root.
+trim(sudo_exec(["id", "-un"]).stdout)"#, r#"root"#),
+            (r#"# Stop a command that runs longer than half a second.
+let run = sudo_exec(["sleep", "5"], {timeout_ms: 500})
+{exit_code: run.exit_code, timed_out: run.timed_out}"#, r#"{"exit_code": null, "timed_out": true}"#),
         ],
     },
     Signature {
@@ -12792,6 +12853,13 @@ rmdir(work_dir)
             (r#"(try { ssh_exec("-oProxyCommand=id", "true") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { ssh_exec("user@host", "") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { ssh_exec("user@host", "true", 0) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Run a command as deploy on build-host, on the default port, 22.
+# The last field of SSH_CONNECTION is the port the server answered on.
+let conn = trim(ssh_exec("deploy@build-host", "echo $SSH_CONNECTION").stdout)
+split(conn, " ")[3]"#, r#"22"#),
+            (r#"# The same on a server that listens on port 2222.
+let conn = trim(ssh_exec("deploy@build-host", "echo $SSH_CONNECTION", 2222).stdout)
+split(conn, " ")[3]"#, r#"2222"#),
         ],
     },
     Signature {
@@ -12853,10 +12921,16 @@ created"#, "true"),
             opt("key_file", Ty::Str, "an OpenSSH public key file; default ~/.ssh/id_ed25519.pub"),
         ],
         returns: "Record",
-        doc: "Install a public key in the remote account's authorized_keys, with ssh-copy-id (or a manual, de-duplicated append on Windows). The key file must hold one OpenSSH public-key line; anything else is refused without its content being shown. Writes to the remote host. Returns {success, method, host}.",
+        doc: "Install a public key in the remote account's authorized_keys, with ssh-copy-id when the private key is beside it (the same name without .pub), and otherwise, and always on Windows, with a de-duplicated append over ssh. The key file must hold one OpenSSH public-key line; anything else is refused without its content being shown. Writes to the remote host. Returns {success, method: \"ssh-copy-id\" or \"manual\", host}.",
         examples: &[
             (r#"(try { ssh_copy_id("-oProxyCommand=id") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { ssh_copy_id("user@host", "-oX") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Install ~/.ssh/id_ed25519.pub (comment ci@example) for deploy on build-host.
+ssh_copy_id("deploy@build-host")
+trim(ssh_exec("deploy@build-host", "grep -c ci@example .ssh/authorized_keys").stdout)"#, r#"1"#),
+            (r#"# Install another public key.
+ssh_copy_id("deploy@build-host", "release_key.pub")
+trim(ssh_exec("deploy@build-host", "grep -c release@example .ssh/authorized_keys").stdout)"#, r#"1"#),
         ],
     },
     Signature {
@@ -12876,6 +12950,12 @@ created"#, "true"),
             (r#"(try { scp_upload("notes.txt", "-oProxyCommand=id:/tmp/x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { scp_upload("notes.txt", "host:/tmp/a;rm -rf x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { scp_upload("notes.txt", "host:/tmp/a", 0) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Copy notes.txt to deploy's home on build-host over port 22, then read it there.
+scp_upload("notes.txt", "deploy@build-host:notes.txt")
+trim(ssh_exec("deploy@build-host", "cat notes.txt").stdout)"#, r#"release notes draft"#),
+            (r#"# The same to a server that listens on port 2222.
+scp_upload("notes.txt", "deploy@build-host:notes-2222.txt", 2222)
+trim(ssh_exec("deploy@build-host", "cat notes-2222.txt", 2222).stdout)"#, r#"release notes draft"#),
         ],
     },
     Signature {
@@ -12895,6 +12975,12 @@ created"#, "true"),
             (r#"(try { scp_download("host:/tmp/*.txt", "x.txt") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { scp_download("-oProxyCommand=id:/x", "x.txt") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { scp_download("host:/x", "x.txt", 0) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Copy a report from build-host over the default port, 22.
+scp_download("deploy@build-host:/srv/reports/summary.txt", "summary.txt")
+trim(cat("summary.txt"))"#, r#"builds: 12 passed"#),
+            (r#"# The same from a server that listens on port 2222.
+scp_download("deploy@build-host:/srv/reports/summary.txt", "summary-2222.txt", 2222)
+trim(cat("summary-2222.txt"))"#, r#"builds: 12 passed"#),
         ],
     },
     // 1b: the monitor_* network and session readers. Machine-dependent: each
@@ -13892,17 +13978,22 @@ let received = nc_listen(int(env("IRONSHELL_EXAMPLE_TCP_PORT", "9090")), {timeou
         name: "svc_create", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[req("name", Ty::Str, "unit name matching ^[a-z0-9][a-z0-9_-]{0,63}$; the unit is ironshell-<name>.service"), req("command", Ty::Array, "argv: absolute existing executable first, then String arguments without newline, carriage return or '%'"), opt("options", Ty::Record, "optional {description: String single line, user: existing account name, restart: \"no\"|\"on-failure\"|\"always\" default \"no\", enable: Bool default false, start: Bool default false}")],
         returns: "Record",
-        doc: "Linux and Windows. On Linux, writes /etc/systemd/system/ironshell-<name>.service (0644, never overwriting an existing unit) whose first line is an IronShell marker, then runs systemctl daemon-reload and, when asked, enable and start. Returns {name: \"ironshell-<name>\", unit_path: String, enabled: Bool, started: Bool}. ExecStart quotes each argument in systemd syntax, so arguments with spaces or quotes are passed intact. If any later step fails, the unit is stopped and disabled as needed, the file is removed and the manager reloaded, so no half-created service remains. Needs root (or write access to /etc/systemd/system). On Windows it creates the service ironshell-<name> in the Service Control Manager with argv[0] as its program: an absolute existing .exe, given alone, since a service takes no arguments in this release, so any further argv element is E_BAD_ARG. enable selects start type auto (otherwise demand); the description is stored after an IronShell marker; restart \"on-failure\" sets three restarts 60 s apart, and \"always\" sets three restarts 1 s apart (Linux sets no RestartSec, so systemd\'s default applies there; the same 1 s is used here). Both set the failure actions with the non-crash flag, so a non-zero exit restarts too, and the failure count resets after 86400 s. On Windows \"always\" means restart on any failure, not after a clean exit: the Service Control Manager never restarts a service that stops with exit code 0, so this is as close to Linux\'s Restart=always as the manager allows. If the failure actions cannot be set, the new service is stopped and deleted and the error is returned; user must be an account the machine knows. start runs StartServiceW, and if any step fails the new service is stopped and deleted. On Windows unit_path is the service's registry key, HKLM\\SYSTEM\\CurrentControlSet\\Services\\ironshell-<name>. Needs an administrator. Refused inside a transaction. macOS refuses with E_UNIMPLEMENTED and changes nothing.",
+        doc: "Linux and Windows. On Linux, writes /etc/systemd/system/ironshell-<name>.service (0644, never overwriting an existing unit) whose first line is an IronShell marker, then runs systemctl daemon-reload and, when asked, enable and start. Returns {name: \"ironshell-<name>.service\" (the unit; on Windows the service, \"ironshell-<name>\"), unit_path: String, enabled: Bool, started: Bool}. ExecStart quotes each argument in systemd syntax, so arguments with spaces or quotes are passed intact. If any later step fails, the unit is stopped and disabled as needed, the file is removed and the manager reloaded, so no half-created service remains. Needs root (or write access to /etc/systemd/system). On Windows it creates the service ironshell-<name> in the Service Control Manager with argv[0] as its program: an absolute existing .exe, given alone, since a service takes no arguments in this release, so any further argv element is E_BAD_ARG. enable selects start type auto (otherwise demand); the description is stored after an IronShell marker; restart \"on-failure\" sets three restarts 60 s apart, and \"always\" sets three restarts 1 s apart (Linux sets no RestartSec, so systemd\'s default applies there; the same 1 s is used here). Both set the failure actions with the non-crash flag, so a non-zero exit restarts too, and the failure count resets after 86400 s. On Windows \"always\" means restart on any failure, not after a clean exit: the Service Control Manager never restarts a service that stops with exit code 0, so this is as close to Linux\'s Restart=always as the manager allows. If the failure actions cannot be set, the new service is stopped and deleted and the error is returned; user must be an account the machine knows. start runs StartServiceW, and if any step fails the new service is stopped and deleted. On Windows unit_path is the service's registry key, HKLM\\SYSTEM\\CurrentControlSet\\Services\\ironshell-<name>. Needs an administrator. Refused inside a transaction. macOS refuses with E_UNIMPLEMENTED and changes nothing.",
         examples: &[
             (r#"(try { svc_create("Bad Name", ["/usr/bin/true"]) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { svc_create("Bad Name", ["/usr/bin/true"], {start: true}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Write a unit and reload systemd; the service is neither enabled nor started.
+svc_create("example-ticker", ["/usr/bin/sleep", "600"])"#, r#"{"enabled": false, "name": "ironshell-example-ticker.service", "started": false, "unit_path": "/etc/systemd/system/ironshell-example-ticker.service"}"#),
+            (r#"# Describe the service, restart it on failure and start it now.
+let service = svc_create("example-worker", ["/usr/bin/sleep", "600"], {description: "Example worker", restart: "on-failure", start: true})
+{enabled: service.enabled, started: service.started}"#, r#"{"enabled": false, "started": true}"#),
         ],
     },
     Signature {
         name: "svc_delete", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[req("name", Ty::Str, "unit name matching ^[a-z0-9][a-z0-9_-]{0,63}$; removes ironshell-<name>.service")],
         returns: "Record",
-        doc: "Linux and Windows. On Linux, removes /etc/systemd/system/ironshell-<name>.service only when the file carries the IronShell marker line; on Windows, removes the service ironshell-<name> only when its description carries the marker svc_create writes; a unit without it is refused with E_POLICY_DENY and left alone, and a missing unit is E_NOT_FOUND. Stops the unit if running, disables it if enabled, removes the file and runs systemctl daemon-reload. Returns {name: \"ironshell-<name>\", stopped: Bool (was running), disabled: Bool (was enabled), removed: true}. On Windows it waits up to 30 s for a running service to stop, and disabled means the service was not demand-start or disabled. Refused inside a transaction. macOS refuses with E_UNIMPLEMENTED and changes nothing.",
+        doc: "Linux and Windows. On Linux, removes /etc/systemd/system/ironshell-<name>.service only when the file carries the IronShell marker line; on Windows, removes the service ironshell-<name> only when its description carries the marker svc_create writes; a unit without it is refused with E_POLICY_DENY and left alone, and a missing unit is E_NOT_FOUND. Stops the unit if running, disables it if enabled, removes the file and runs systemctl daemon-reload. Returns {name: \"ironshell-<name>.service\" (on Windows \"ironshell-<name>\"), stopped: Bool (was running), disabled: Bool (was enabled), removed: true}. On Windows it waits up to 30 s for a running service to stop, and disabled means the service was not demand-start or disabled. Refused inside a transaction. macOS refuses with E_UNIMPLEMENTED and changes nothing.",
         examples: &[(r#"(try { svc_delete("Bad Name") } catch e { e.error.code })"#, "E_BAD_ARG")],
     },
     Signature {
@@ -13913,6 +14004,12 @@ let received = nc_listen(int(env("IRONSHELL_EXAMPLE_TCP_PORT", "9090")), {timeou
         examples: &[
             (r#"(try { [1] | iperf3_server() } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { iperf3_server({port: 80}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Serve one test on 127.0.0.1:5201 while a client sends 1 MiB (iperf3 -c 127.0.0.1 -n 1M).
+let result = iperf3_server()
+{received_bytes: result.received_bytes, timed_out: result.timed_out}"#, r#"{"received_bytes": 1048576, "timed_out": false}"#),
+            (r#"# Serve on port 5202 and wait at most 20 seconds for the client.
+let result = iperf3_server({port: 5202, timeout_ms: 20000})
+{received_bytes: result.received_bytes, timed_out: result.timed_out}"#, r#"{"received_bytes": 1048576, "timed_out": false}"#),
         ],
     },
     Signature {
@@ -13922,6 +14019,11 @@ let received = nc_listen(int(env("IRONSHELL_EXAMPLE_TCP_PORT", "9090")), {timeou
         examples: &[
             (r#"(try { iperf3_client("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { iperf3_client("x", 0) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Test against an iperf3 server on localhost's default port, 5201.
+let report = iperf3_client("localhost")
+{port: report.start.connecting_to.port, sent: report.end.sum_sent.bytes > 0}"#, r#"{"port": 5201, "sent": true}"#),
+            (r#"# Test against a server that listens on port 5202.
+iperf3_client("localhost", 5202).start.connecting_to.port"#, r#"5202"#),
         ],
     },
     Signature {
@@ -13988,6 +14090,12 @@ run.timed_out && run.duration_ms < 30000 && contains(run.stdout, "report updated
         examples: &[
             (r#"(try { monitor_tcpdump("-i") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { monitor_tcpdump("lo", 0) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# While this machine sends traffic, capture 10 packets on any interface, for at most 10 seconds.
+let cap = monitor_tcpdump()
+{interface: cap.interface, count: cap.count, captured: cap.captured, lines: len(cap.packets)}"#, r#"{"captured": 10, "count": 10, "interface": "any", "lines": 10}"#),
+            (r#"# Capture 3 packets on the loopback interface, giving up after 5 seconds.
+let cap = monitor_tcpdump("lo", 3, 5)
+{interface: cap.interface, captured: cap.captured, timed_out: cap.timed_out}"#, r#"{"captured": 3, "interface": "lo", "timed_out": false}"#),
         ],
     },
     Signature {
@@ -14001,10 +14109,14 @@ run.timed_out && run.duration_ms < 30000 && contains(run.stdout, "report updated
             opt("events", Ty::Str, "comma-separated perf events; defaults to cycles,instructions,cache-misses"),
         ],
         returns: "Record",
-        doc: "Linux and Windows. Runs argv under perf stat -e events (no shell) on Linux and returns {command, events, counters: [{value, name}], raw_output}; on Windows it runs argv itself (no shell, no events argument) and returns {command, counters: [{name, value}], raw_output}, with task_clock_ms, user_ms, system_ms, elapsed_ms, peak_rss_bytes and page_faults from GetProcessTimes and GetProcessMemoryInfo, and hardware counters are not read there. A command string is E_BAD_ARG. A run past 120s is killed with its group and is E_BUDGET_EXCEEDED; a failing perf or command is E_TOOL_FAILED with its stderr. Other platforms refuse with E_UNIMPLEMENTED and run nothing.",
+        doc: "Linux and Windows. Runs argv under perf stat -x';' -e events (no shell) on Linux and returns {command, events, counters: [{value, unit, name}], raw_output}: one counter per event, value as perf writes it (a number, <not supported> or <not counted>), unit as perf gives it (msec for task-clock, often empty), and raw_output the -x report; on Windows it runs argv itself (no shell, no events argument) and returns {command, counters: [{name, value}], raw_output}, with task_clock_ms, user_ms, system_ms, elapsed_ms, peak_rss_bytes and page_faults from GetProcessTimes and GetProcessMemoryInfo, and hardware counters are not read there. A command string is E_BAD_ARG. A run past 120s is killed with its group and is E_BUDGET_EXCEEDED; a failing perf or command is E_TOOL_FAILED with its stderr. Other platforms refuse with E_UNIMPLEMENTED and run nothing.",
         examples: &[
             (r#"(try { monitor_perf_stat("sleep 1") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { monitor_perf_stat(["/usr/bin/true"], "-e") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Count the default events: cycles, instructions and cache misses.
+monitor_perf_stat(["/usr/bin/true"]).counters | map(fn(c) => c.name)"#, r#"["cycles", "instructions", "cache-misses"]"#),
+            (r#"# Count only the events you name.
+monitor_perf_stat(["/usr/bin/true"], "task-clock,context-switches").counters | map(fn(c) => c.name)"#, r#"["task-clock", "context-switches"]"#),
         ],
     },
     Signature {
@@ -14022,6 +14134,11 @@ run.timed_out && run.duration_ms < 30000 && contains(run.stdout, "report updated
         examples: &[
             (r#"(try { monitor_perf_record("sleep 1") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { monitor_perf_record(["/usr/bin/true"], "-o") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Profile a program; the profile goes to perf.data in the working directory.
+let profile = monitor_perf_record(["/usr/bin/true"])
+{output_file: profile.output_file, written: profile.bytes > 0}"#, r#"{"output_file": "perf.data", "written": true}"#),
+            (r#"# Write the profile to a file you name.
+monitor_perf_record(["/usr/bin/true"], "true.perf").output_file"#, r#"true.perf"#),
         ],
     },
     Signature {

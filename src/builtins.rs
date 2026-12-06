@@ -77508,8 +77508,15 @@ fn bi_ssh_copy_id(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             &key_file,
         ));
     };
-    if cfg!(target_os = "windows") {
-        // ssh-copy-id may not be installed here, so the key is appended by hand.
+    // ssh-copy-id logs in with the private key beside the .pub to see whether it
+    // is installed already, and refuses a public key that has none ("failed to
+    // open ID file"). A key whose private half is not here (a colleague's, a
+    // deploy key) is appended by hand, as on Windows, where ssh-copy-id may not
+    // be installed at all.
+    let private_beside = key_file
+        .strip_suffix(".pub")
+        .is_some_and(|private| std::path::Path::new(private).is_file());
+    if cfg!(target_os = "windows") || !private_beside {
         let remote = format!(
             "mkdir -p ~/.ssh && (grep -qxF '{key}' ~/.ssh/authorized_keys 2>/dev/null || echo '{key}' >> ~/.ssh/authorized_keys) && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys"
         );
@@ -79530,6 +79537,74 @@ fn win_process_stats(child: &std::process::Child) -> std::io::Result<WinProcStat
     })
 }
 
+/// The field separator `perf stat -x` is given. With it perf writes one line per
+/// counter, `value;unit;event;...`, and no summary.
+const PERF_STAT_SEPARATOR: &str = ";";
+
+/// The counters of a `perf stat -x;` report, as `{value, unit, name}`. `value` is
+/// perf's text (a number, or `<not supported>` / `<not counted>`) and `unit` is
+/// perf's (`msec` for task-clock, often empty). A line of any other shape, such
+/// as the measured program's own stderr, is not a counter and is skipped.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn perf_stat_counters(report: &str) -> Vec<Value> {
+    report
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.trim_end_matches('\r').split(PERF_STAT_SEPARATOR);
+            let value = fields.next()?.trim();
+            let unit = fields.next()?.trim();
+            let name = fields.next()?.trim();
+            let counted = (value.starts_with("<not ") && value.ends_with('>'))
+                || value.parse::<f64>().is_ok();
+            if !counted || name.is_empty() {
+                return None;
+            }
+            let mut counter = BTreeMap::new();
+            counter.insert("value".to_string(), Value::Str(value.to_string()));
+            counter.insert("unit".to_string(), Value::Str(unit.to_string()));
+            counter.insert("name".to_string(), Value::Str(name.to_string()));
+            Some(Value::Record(counter))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod perf_stat_report_tests {
+    use super::*;
+
+    #[test]
+    fn a_report_gives_its_counters_and_nothing_else() {
+        // perf 6.x, `perf stat -x; -e task-clock,cycles,branches -- prog`, with
+        // the program's own stderr line first.
+        let report = "warning: prog wrote this\n\
+                      0.52;msec;task-clock;520000;100.00;0.578;CPUs utilized\n\
+                      1234567;;cycles;520000;100.00;;\n\
+                      <not supported>;;branches;0;100.00;;\n";
+        let got: Vec<(String, String, String)> = perf_stat_counters(report)
+            .into_iter()
+            .map(|c| match c {
+                Value::Record(r) => {
+                    let text = |k: &str| match &r[k] {
+                        Value::Str(s) => s.clone(),
+                        other => panic!("{k}: {other:?}"),
+                    };
+                    (text("name"), text("unit"), text("value"))
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let want = [
+            ("task-clock", "msec", "0.52"),
+            ("cycles", "", "1234567"),
+            ("branches", "", "<not supported>"),
+        ];
+        assert_eq!(
+            got,
+            want.map(|(n, u, v)| (n.to_string(), u.to_string(), v.to_string()))
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1027: bi_perf_stat — Performance counters (Linux and Windows)
 // ---------------------------------------------------------------------------
@@ -79560,6 +79635,8 @@ fn bi_perf_stat(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         let limit = std::time::Duration::from_secs(120);
         let mut pargs = vec![
             "stat".to_string(),
+            "-x".to_string(),
+            PERF_STAT_SEPARATOR.to_string(),
             "-e".to_string(),
             events.clone(),
             "--".to_string(),
@@ -79567,35 +79644,8 @@ fn bi_perf_stat(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         pargs.extend(argv.iter().cloned());
         let run = linux_diagnostics::run_bounded("perf_stat", "perf", "perf", &pargs, limit)?;
         linux_diagnostics::require_success("perf_stat", "perf stat", &run, limit)?;
-        // perf stat writes its report to stderr.
-        let mut counters = Vec::new();
-        for line in run.stderr.lines() {
-            let line = line.trim();
-            if line.is_empty()
-                || line.starts_with('#')
-                || line.starts_with("Performance counter stats")
-            {
-                continue;
-            }
-            // "value  event  # comment", or "<not supported> event".
-            let body = line.split('#').next().unwrap_or("").trim();
-            let (value, name) = if let Some(rest) = body.strip_prefix("<not") {
-                let (what, name) = rest.split_once('>').unwrap_or(("", rest));
-                (format!("<not{what}>"), name.trim().to_string())
-            } else {
-                match body.split_once(char::is_whitespace) {
-                    Some((v, n)) => (v.to_string(), n.trim().to_string()),
-                    None => continue,
-                }
-            };
-            if name.is_empty() {
-                continue;
-            }
-            let mut counter = BTreeMap::new();
-            counter.insert("value".to_string(), Value::Str(value));
-            counter.insert("name".to_string(), Value::Str(name));
-            counters.push(Value::Record(counter));
-        }
+        // perf stat writes its report to stderr, one counter a line.
+        let counters = perf_stat_counters(&run.stderr);
         if counters.is_empty() {
             return Err(crate::safety::tool_failed(
                 "perf_stat",

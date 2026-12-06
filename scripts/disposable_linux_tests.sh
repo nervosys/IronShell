@@ -32,8 +32,9 @@ for t in "$@"; do tests+=(--test "$t"); done
 # Build as the developer; print each test executable's path.
 exes=$(MSYS_NO_PATHCONV=1 wsl.exe -d "$build" bash -lc "cd '$src' && CARGO_TARGET_DIR='$target' CARGO_INCREMENTAL=0 cargo test --jobs 6 --no-run --message-format=json ${tests[*]} 2>/dev/null | grep -o '\"executable\":\"[^\"]*\"' | cut -d'\"' -f4" | tr -d '\r')
 # The JSON also names the binaries the tests depend on (ae, aimodel); keep only
-# the requested test executables, deps/<test>-<hash>.
-wanted=$(echo "$exes" | grep -E "/deps/($(IFS='|'; echo "$*"))-[0-9a-f]+$" || true)
+# the requested test executables, <test>-<hash> in deps/ or, where the build
+# script moves them, in build/iron-shell/<hash>/out/.
+wanted=$(echo "$exes" | grep -E "/(deps|out)/($(IFS='|'; echo "$*"))-[0-9a-f]+$" || true)
 if [ -z "$wanted" ]; then
     # Say what came back instead: a failed build, or WSL itself failing.
     echo "build produced no test executables; output was:" >&2

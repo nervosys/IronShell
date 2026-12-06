@@ -50,6 +50,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unless that variable is already set in the shell's own environment (an agent
   cannot set it). The GitLab example test no longer turns telemetry off itself,
   and it fails if glab sends the event.
+- Worked examples for the optional arguments of `monitor_tcpdump`,
+  `monitor_perf_record`, `monitor_perf_stat`, `iperf3_client`, `iperf3_server`,
+  `sudo_exec`, `ssh_exec`, `scp_download`, `scp_upload`, `ssh_copy_id`,
+  `group_add`, `user_add`, `user_del`, `svc_create`, `fs_mount`, `fs_unmount`,
+  `pkg_install`, `pkg_remove`, `pkg_add_source` and `pkg_upgrade`. They change
+  the machine, so `tests/disposable_optional_examples.rs` runs them as root in
+  the disposable distro (`scripts/disposable_linux_tests.sh`), against loopback
+  traffic, iperf3 peers, two sshd ports, loop-mounted disk images and the Debian
+  mirror, and removes what it made; the ordinary declaration tests skip them.
+- **Fixed:** `monitor_perf_stat` on Linux listed perf's closing `seconds time
+  elapsed`, `seconds user` and `seconds sys` lines as counters, and named the
+  task-clock counter `msec task-clock`. It now reads perf's machine-readable
+  report (`perf stat -x';'`), one counter per event, and each counter gains a
+  `unit` field (`msec` for task-clock, often empty).
+- **Fixed:** `ssh_copy_id` on Linux and macOS failed for a public key whose
+  private key is not beside it (ssh-copy-id: "failed to open ID file"). Such a
+  key is now appended over ssh, de-duplicated, as on Windows (`method:
+  "manual"`).
+- `svc_create` and `svc_delete` document the `name` Linux returns: the unit,
+  `ironshell-<name>.service` (Windows returns the service, `ironshell-<name>`).
+- `scripts/disposable_linux_tests.sh` finds test binaries the build script
+  moves to `build/iron-shell/<hash>/out/`; it found none there before.
 
 ## [14.0.6] - 2026-12-03
 

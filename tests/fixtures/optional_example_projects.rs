@@ -644,6 +644,28 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 | "nodemon_run"
                 | "proc_kill"
                 | "watchexec_run"
+                // Run as root in the disposable distro by
+                // tests/disposable_optional_examples.rs: they change the machine.
+                | "monitor_tcpdump"
+                | "monitor_perf_record"
+                | "monitor_perf_stat"
+                | "iperf3_client"
+                | "iperf3_server"
+                | "sudo_exec"
+                | "ssh_exec"
+                | "scp_download"
+                | "scp_upload"
+                | "ssh_copy_id"
+                | "group_add"
+                | "user_add"
+                | "user_del"
+                | "svc_create"
+                | "fs_mount"
+                | "fs_unmount"
+                | "pkg_install"
+                | "pkg_remove"
+                | "pkg_add_source"
+                | "pkg_upgrade"
         ) || STDIN_EXAMPLES.iter().any(|(builtin, _)| *builtin == name)
             || PROJECTS
                 .iter()
