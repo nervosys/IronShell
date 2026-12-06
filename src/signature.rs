@@ -4895,6 +4895,10 @@ rmdir(d)
         examples: &[
             (r#"(try { glab_mr("merge") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { glab_mr("list", "--web") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a clone of a GitLab project, list its open merge requests.
+contains(glab_mr().stdout, "Retry uploads after a timeout")"#, "true"),
+            (r#"# Read one merge request's state as JSON.
+from_json(glab_mr("view", "7", "--output", "json").stdout).state"#, "merged"),
         ],
     },
     Signature {
@@ -4909,6 +4913,12 @@ rmdir(d)
         examples: &[
             (r#"(try { glab_issue("delete") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { glab_issue("list", "--browser") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a clone of a GitLab project, list its open issues.
+let listing = glab_issue()
+listing.subcmd == "list" && contains(listing.stdout, "Login times out after an hour")"#, "true"),
+            (r#"# Read the title of the most recently created closed issue as JSON.
+let closed = glab_issue("list", "--closed", "--per-page", "1", "--output", "json")
+from_json(closed.stdout)[0].title"#, "Release notes miss the Windows installer"),
         ],
     },
     Signature {

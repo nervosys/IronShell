@@ -616,6 +616,8 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 | "gh_issue"
                 | "gh_pr"
                 | "gh_repo_cmd"
+                | "glab_issue"
+                | "glab_mr"
                 | "helm_list"
                 | "helm_install"
                 | "helm_upgrade"
