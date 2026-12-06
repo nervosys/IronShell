@@ -279,6 +279,11 @@ const SYSTEM_WORKSPACES: &[Project] = &[
         files: &[],
     },
     Project {
+        name: "package-registry",
+        builtins: &["marketplace_install"],
+        files: &[],
+    },
+    Project {
         name: "marketplace",
         builtins: &["marketplace_search"],
         files: &[],
@@ -1063,6 +1068,114 @@ fn gate_example_peer(shell: &mut Command, max_tokens: u64) -> JoinHandle<()> {
     })
 }
 
+/// A package registry on loopback that answers as `infra/aws/lambda` does:
+/// the package's detail lists every version with its digest (in text order,
+/// so 1.9.0 before 1.10.0), and a version's `/download` is a JSON
+/// `download_url` that the archive is then fetched from. It serves the three
+/// requests of one install of `version` and checks each.
+fn registry_example_peer(shell: &mut Command, cwd: &Path, version: &str) -> JoinHandle<()> {
+    use sha2::Digest;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("open the registry fixture");
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    shell
+        .env("IRONSHELL_REGISTRY_URL", &endpoint)
+        .env("IRONSHELL_CACHE_HOME", cwd.join("cache"))
+        .env_remove("IRONSHELL_REGISTRY_TOKEN")
+        .env_remove("IRONSHELL_TOKEN")
+        .env_remove("IRONSHELL_NET_ALLOW")
+        .env_remove("IRONSHELL_POLICY");
+    for proxy in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        shell
+            .env_remove(proxy)
+            .env_remove(proxy.to_ascii_lowercase());
+    }
+    let archive = |v: &str| {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        let body = format!("print(\"lint rules {v}\")\n");
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "main.ish", body.as_bytes())
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap()
+    };
+    let versions = ["1.9.0", "1.10.0"].map(|v| {
+        let bytes = archive(v);
+        let digest = format!("{:x}", sha2::Sha256::digest(&bytes));
+        (v, bytes, digest)
+    });
+    let detail = serde_json::json!({
+        "registry": "ironshell",
+        "name": "example-lint-rules",
+        "description": "Lint rules for the examples",
+        "authors": ["octo"],
+        "keywords": ["lint"],
+        "downloads": 3,
+        "created_at": "2026-11-01T00:00:00Z",
+        "updated_at": "2026-12-01T00:00:00Z",
+        "versions": versions.iter().map(|(v, bytes, digest)| serde_json::json!({
+            "version": v,
+            "checksum": digest,
+            "size": bytes.len(),
+            "created_at": "2026-12-01T00:00:00Z",
+            "download_url": null,
+        })).collect::<Vec<_>>(),
+    })
+    .to_string();
+    let (_, archive, _) = versions
+        .into_iter()
+        .find(|(v, _, _)| *v == version)
+        .unwrap();
+    let version = version.to_string();
+    thread::spawn(move || {
+        let api = "/ironshell/api/v1/packages/example-lint-rules";
+        let blob = format!("/blobs/example-lint-rules-{version}.tar.gz");
+        let link = serde_json::json!({"download_url": format!("{endpoint}{blob}")}).to_string();
+        let answers: [(String, &str, Vec<u8>); 3] = [
+            (api.to_string(), "application/json", detail.into_bytes()),
+            (
+                format!("{api}/{version}/download"),
+                "application/json",
+                link.into_bytes(),
+            ),
+            (blob, "application/gzip", archive),
+        ];
+        for (path, content_type, body) in answers {
+            let mut stream = accept_example_peer(listener.try_clone().unwrap());
+            let timeout = Some(Duration::from_secs(5));
+            stream.set_read_timeout(timeout).unwrap();
+            stream.set_write_timeout(timeout).unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"), "registry request");
+            loop {
+                let mut header = String::new();
+                assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+                assert!(
+                    !header.to_ascii_lowercase().starts_with("authorization:"),
+                    "no credential is sent to the registry: {header}"
+                );
+                if header == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    })
+}
+
 fn model_example_peer(shell: &mut Command, agent_reply: bool) -> JoinHandle<()> {
     let listener = TcpListener::bind("127.0.0.1:0").expect("open the model fixture on loopback");
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -1343,6 +1456,14 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                     "net_connect" => Some(tcp_example_peer(&mut shell, true)),
                     "net_listen" => Some(tcp_example_peer(&mut shell, false)),
                     "nc_listen" => Some(tcp_example_client(&mut shell, b"hello")),
+                    "marketplace_install" => {
+                        let version = if code.contains(r#""1.9.0""#) {
+                            "1.9.0"
+                        } else {
+                            "1.10.0"
+                        };
+                        Some(registry_example_peer(&mut shell, &cwd, version))
+                    }
                     "ai_local_generate" => {
                         let max_tokens = if code.contains("{max_tokens: 16}") {
                             16

@@ -29,7 +29,6 @@ gui_screenshot_window.path: supplied omitted
 iperf3_client.port: supplied omitted
 iperf3_server.options: supplied omitted
 lazygit_open.path: supplied omitted
-marketplace_install.version: supplied omitted
 monitor_perf_record.output: supplied omitted
 monitor_perf_stat.events: supplied omitted
 monitor_tcpdump.count: supplied omitted

@@ -142,10 +142,8 @@ pub struct PackageRegistry {
 
 impl Default for PackageRegistry {
     fn default() -> Self {
-        let cache_dir = dirs::cache_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("ironshell")
-            .join("packages");
+        // The shell's cache directory, which IRONSHELL_CACHE_HOME moves.
+        let cache_dir = crate::config::ShellConfig::cache_dir().join("packages");
 
         Self {
             url: "https://packages.nervosys.ai".to_string(),
@@ -236,15 +234,27 @@ impl PackageRegistry {
 
 // ===================== Registry HTTP Client =====================
 
-/// Response types from the packages.nervosys.ai registry API
+/// Response types from the packages.nervosys.ai registry API.
+///
+/// The registry (`infra/aws/lambda`) answers in three shapes, all read into this
+/// one: a search or list item names its newest version `latest_version`; a
+/// package's detail has no top-level version and lists every version, each with
+/// its digest, in `versions`; a version's own record has `version` and
+/// `checksum`. Authors come as `authors`. [`RegistryPackage::settle`] fills
+/// `version`, `checksum` and `author` from the others.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistryPackage {
     pub name: String,
+    #[serde(default, alias = "latest_version")]
     pub version: String,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub author: String,
+    #[serde(default)]
+    pub authors: Vec<String>,
+    #[serde(default)]
+    pub versions: Vec<RegistryVersion>,
     #[serde(default)]
     pub license: Option<String>,
     #[serde(default)]
@@ -259,6 +269,60 @@ pub struct RegistryPackage {
     pub category: Option<String>,
     #[serde(default)]
     pub checksum: Option<String>,
+}
+
+/// One entry of a package detail's `versions`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryVersion {
+    pub version: String,
+    #[serde(default)]
+    pub checksum: Option<String>,
+}
+
+impl RegistryPackage {
+    /// Fill `version` (the newest of `versions` by semver precedence when the
+    /// record has none; the registry lists them in text order, where 1.9.0
+    /// follows 1.10.0), `checksum` (that version's digest) and `author`.
+    pub fn settle(mut self) -> Self {
+        if self.version.is_empty() {
+            let newest = self
+                .versions
+                .iter()
+                .map(|v| v.version.as_str())
+                .max_by(
+                    |a, b| match (semver::Version::parse(a), semver::Version::parse(b)) {
+                        (Ok(x), Ok(y)) => x.cmp(&y),
+                        (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+                        (Err(_), Ok(_)) => std::cmp::Ordering::Less,
+                        (Err(_), Err(_)) => a.cmp(b),
+                    },
+                );
+            if let Some(v) = newest {
+                self.version = v.to_string();
+            }
+        }
+        if self.checksum.is_none() {
+            self.checksum = self.checksum_of(&self.version.clone()).map(str::to_string);
+        }
+        if self.author.is_empty() {
+            self.author = self.authors.join(", ");
+        }
+        self
+    }
+
+    /// The digest the registry published for `version`: the record's own when
+    /// it is that version's record, else the matching entry of `versions`.
+    pub fn checksum_of(&self, version: &str) -> Option<&str> {
+        if version == self.version {
+            if let Some(c) = self.checksum.as_deref() {
+                return Some(c);
+            }
+        }
+        self.versions
+            .iter()
+            .find(|v| v.version == version)
+            .and_then(|v| v.checksum.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,15 +352,85 @@ pub struct RegistryClient {
     pub cache_dir: PathBuf,
 }
 
+/// The registry the marketplace builtins use when [`REGISTRY_URL_ENV`] is unset.
+pub const DEFAULT_REGISTRY_URL: &str = "https://packages.nervosys.ai";
+
+/// The variable an operator sets to use another registry, such as a mirror or
+/// a local test server. An agent cannot set it (`set_env` refuses every
+/// `IRONSHELL_*` name), and the registry token is sent to whatever it names.
+pub const REGISTRY_URL_ENV: &str = "IRONSHELL_REGISTRY_URL";
+
+/// The registry base URL: [`REGISTRY_URL_ENV`] when set, else the default.
+/// It must be `https`, or `http` to a loopback host (`localhost`, `127.0.0.0/8`,
+/// `::1`), with no user, password, query or fragment; anything else is
+/// E_BAD_ARG naming the variable, before any request. A trailing `/` is dropped.
+pub fn registry_url(builtin: &str) -> Result<String> {
+    match std::env::var(REGISTRY_URL_ENV) {
+        Ok(raw) if !raw.is_empty() => checked_registry_url(builtin, &raw),
+        _ => Ok(DEFAULT_REGISTRY_URL.to_string()),
+    }
+}
+
+/// The check [`registry_url`] applies to a value of [`REGISTRY_URL_ENV`].
+fn checked_registry_url(builtin: &str, raw: &str) -> Result<String> {
+    let url = url::Url::parse(raw).ok();
+    // A URL that carries a user or password is not echoed back.
+    let shown = match &url {
+        Some(u) if !u.username().is_empty() || u.password().is_some() => {
+            format!("{REGISTRY_URL_ENV} holding a URL with a user or password")
+        }
+        _ => format!("{REGISTRY_URL_ENV}={raw:?}"),
+    };
+    let bad = || {
+        crate::safety::bad_arg_with_hint(
+            builtin,
+            &format!(
+                "{REGISTRY_URL_ENV} as an https URL, or http to a loopback host, with no user, password, query or fragment, or unset"
+            ),
+            &shown,
+            &format!("whoever starts the shell sets it; remove it to use {DEFAULT_REGISTRY_URL}"),
+        )
+    };
+    let url = url.ok_or_else(bad)?;
+    let loopback = match url.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    let scheme_ok = match url.scheme() {
+        "https" => url.host().is_some(),
+        "http" => loopback,
+        _ => false,
+    };
+    if !scheme_ok
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(bad());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+impl RegistryClient {
+    /// The client for the configured registry ([`registry_url`]).
+    pub fn configured(builtin: &str) -> Result<Self> {
+        Ok(Self {
+            base_url: registry_url(builtin)?,
+            ..Self::default()
+        })
+    }
+}
+
 impl Default for RegistryClient {
     fn default() -> Self {
-        let cache_dir = dirs::cache_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("ironshell")
-            .join("packages");
+        // The shell's cache directory, which IRONSHELL_CACHE_HOME moves.
+        let cache_dir = crate::config::ShellConfig::cache_dir().join("packages");
 
         Self {
-            base_url: "https://packages.nervosys.ai".to_string(),
+            base_url: DEFAULT_REGISTRY_URL.to_string(),
             registry: "ironshell".to_string(),
             cache_dir,
         }
@@ -408,7 +542,11 @@ impl RegistryClient {
             let body: RegistrySearchResponse =
                 serde_json::from_slice(&read_body_limited(resp, MAX_JSON_BYTES)?)
                     .context("failed to parse registry search response")?;
-            Ok(body.packages)
+            Ok(body
+                .packages
+                .into_iter()
+                .map(RegistryPackage::settle)
+                .collect())
         } else if resp.status().as_u16() == 404 {
             Ok(vec![])
         } else {
@@ -439,7 +577,11 @@ impl RegistryClient {
             let body: RegistryListResponse =
                 serde_json::from_slice(&read_body_limited(resp, MAX_JSON_BYTES)?)
                     .context("failed to parse registry list response")?;
-            Ok(body.packages)
+            Ok(body
+                .packages
+                .into_iter()
+                .map(RegistryPackage::settle)
+                .collect())
         } else {
             Err(registry_refused(format!(
                 "registry list failed: HTTP {}",
@@ -468,6 +610,12 @@ impl RegistryClient {
             let pkg: RegistryPackage =
                 serde_json::from_slice(&read_body_limited(resp, MAX_JSON_BYTES)?)
                     .context("failed to parse registry package response")?;
+            let pkg = pkg.settle();
+            if pkg.version.is_empty() {
+                return Err(registry_refused(format!(
+                    "the registry's record of {name} names no version"
+                )));
+            }
             Ok(pkg)
         } else if resp.status().as_u16() == 404 {
             Err(registry_absent(name))
@@ -544,7 +692,39 @@ impl RegistryClient {
             )));
         }
 
-        let bytes = read_body_limited(resp, MAX_ARCHIVE_BYTES)?;
+        let json_answer = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|t| t.starts_with("application/json"));
+        let mut bytes = read_body_limited(resp, MAX_ARCHIVE_BYTES)?;
+        // The registry answers with `{"download_url": ...}`, a presigned link
+        // to the archive, rather than the archive itself.
+        if json_answer {
+            let link = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("download_url")?.as_str().map(str::to_string))
+                .ok_or_else(|| {
+                    registry_refused(format!(
+                        "download of {name}@{version} answered JSON without a download_url"
+                    ))
+                })?;
+            let link = self.checked_download_link(&link)?;
+            let resp = client
+                .get(link)
+                .header("User-Agent", "IronShell/1.5.0")
+                .send()
+                .context("failed to download package archive")?;
+            if !resp.status().is_success() {
+                return Err(registry_refused(format!(
+                    "download failed for {}@{}: HTTP {}",
+                    name,
+                    version,
+                    resp.status()
+                )));
+            }
+            bytes = read_body_limited(resp, MAX_ARCHIVE_BYTES)?;
+        }
 
         // Verify before anything is written or unpacked.
         if !sha256_matches(&bytes, expected)? {
@@ -567,6 +747,32 @@ impl RegistryClient {
         self.extract_tarball(&tarball_path, &pkg_dir)?;
 
         Ok(pkg_dir)
+    }
+
+    /// A `download_url` the registry gave: https, or the registry's own scheme,
+    /// host and port (a loopback test registry speaks http), with no user or
+    /// password. The archive it names is still checked against the digest.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn checked_download_link(&self, link: &str) -> Result<url::Url> {
+        let refused = || {
+            crate::safety::policy_deny(
+                BUILTIN,
+                format!("the registry gave a download link that is not https: {link:?}"),
+                "a package archive is fetched over https, or from the registry itself; nothing was downloaded",
+            )
+        };
+        let url = url::Url::parse(link).map_err(|_| refused())?;
+        let base = url::Url::parse(&self.base_url).map_err(|_| refused())?;
+        let same_origin = url.scheme() == base.scheme()
+            && url.host_str() == base.host_str()
+            && url.port_or_known_default() == base.port_or_known_default();
+        if (url.scheme() != "https" && !same_origin)
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(refused());
+        }
+        Ok(url)
     }
 
     /// Extract a .tar.gz archive into a directory.
@@ -954,5 +1160,66 @@ mod tests {
         assert_eq!(manifest.package.name, "my-package");
         assert_eq!(manifest.package.version, "1.0.0");
         assert!(manifest.dependencies.contains_key("utils"));
+    }
+
+    #[test]
+    fn a_registry_url_is_https_or_loopback_http() {
+        let ok = |raw: &str| checked_registry_url("t", raw).unwrap();
+        assert_eq!(ok("https://mirror.example/"), "https://mirror.example");
+        assert_eq!(
+            ok("https://mirror.example/pkgs/"),
+            "https://mirror.example/pkgs"
+        );
+        assert_eq!(ok("http://127.0.0.1:8080"), "http://127.0.0.1:8080");
+        assert_eq!(ok("http://localhost:9"), "http://localhost:9");
+        assert_eq!(ok("http://[::1]:9/"), "http://[::1]:9");
+        for raw in [
+            "http://mirror.example",
+            "http://10.0.0.1",
+            "ftp://mirror.example",
+            "file:///etc",
+            "https://user:pw@mirror.example",
+            "https://mirror.example?x=1",
+            "https://mirror.example#x",
+            "mirror.example",
+        ] {
+            let e = checked_registry_url("t", raw).unwrap_err().to_string();
+            assert!(
+                e.contains("E_BAD_ARG") || e.contains(REGISTRY_URL_ENV),
+                "{raw}: {e}"
+            );
+            assert!(e.contains(REGISTRY_URL_ENV), "{raw}: {e}");
+            assert!(!e.contains("user:pw"), "credentials echoed: {e}");
+        }
+    }
+
+    /// The three shapes `infra/aws/lambda` answers in, read as one record.
+    #[test]
+    fn registry_answers_settle_to_a_version_and_its_digest() {
+        let detail: RegistryPackage = serde_json::from_str(
+            r#"{"registry": "ironshell", "name": "p", "description": "d", "authors": ["a", "b"],
+                "versions": [{"version": "1.9.0", "checksum": "c9"}, {"version": "1.10.0", "checksum": "c10"}],
+                "downloads": 3, "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        let detail = detail.settle();
+        assert_eq!(detail.version, "1.10.0", "semver, not text order");
+        assert_eq!(detail.checksum.as_deref(), Some("c10"));
+        assert_eq!(detail.checksum_of("1.9.0"), Some("c9"));
+        assert_eq!(detail.checksum_of("2.0.0"), None);
+        assert_eq!(detail.author, "a, b");
+
+        let item: RegistryPackage = serde_json::from_str(
+            r#"{"name": "p", "description": "d", "latest_version": "2.0.0", "downloads": 1,
+                "updated_at": "2026-12-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(item.settle().version, "2.0.0");
+
+        let one: RegistryPackage = serde_json::from_str(
+            r#"{"name": "p", "version": "1.0.0", "checksum": "c1", "authors": []}"#,
+        )
+        .unwrap();
+        assert_eq!(one.checksum_of("1.0.0"), Some("c1"));
     }
 }

@@ -28,6 +28,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   machine's own log, checked by type on every OS), `rga_search`,
   `marketplace_search` (the local catalogue, with the registry unreachable) and
   `gui_find_image` (two PNGs the fixture draws).
+- The marketplace client now speaks the registry's own protocol
+  (`infra/aws/lambda`). Before, it could not read a package's detail (no
+  top-level `version`) or a search result (`latest_version`), hashed the
+  `{download_url}` answer of a download as if it were the archive, and checked
+  an older version's archive against the newest version's digest, so
+  `marketplace_install` never succeeded. The newest version is chosen by semver
+  precedence; a download link must be https or the registry's own origin.
+- `IRONSHELL_REGISTRY_URL` names another registry (https, or http to a loopback
+  host; anything else is E_BAD_ARG, and an agent cannot set it). The package
+  cache follows `IRONSHELL_CACHE_HOME` like the rest of the shell's cache.
+- Worked examples for `marketplace_install` with and without a version, run
+  against a loopback registry that answers as the lambda does.
 
 ## [14.0.6] - 2026-12-03
 

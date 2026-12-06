@@ -81731,8 +81731,6 @@ fn bi_workspace_list(_args: Vec<Value>, _input: Option<Value>) -> Result<Value> 
 
 // ===================== Marketplace Builtins =====================
 
-const MARKETPLACE_REGISTRY: &str = "https://packages.nervosys.ai";
-
 /// A package name or version. Both are written into cache paths and registry
 /// URLs, so anything that could leave the cache directory or read as an option
 /// (a `/`, a `..`, a leading `-`) is refused here, before any request.
@@ -81928,7 +81926,7 @@ fn bi_marketplace_publish(args: Vec<Value>, _input: Option<Value>) -> Result<Val
                 },
                 dependencies: std::collections::HashMap::new(),
             };
-            crate::packages::RegistryClient::default()
+            crate::packages::RegistryClient::configured("marketplace_publish")?
                 .publish(tarball, &manifest)
                 .map_err(|e| registry_failure("marketplace_publish", &e))?;
             "registry"
@@ -82042,9 +82040,8 @@ fn bi_marketplace_search(args: Vec<Value>, _input: Option<Value>) -> Result<Valu
         }
     };
 
-    guard_network("marketplace_search", MARKETPLACE_REGISTRY)?;
-
-    let client = crate::packages::RegistryClient::default();
+    let client = crate::packages::RegistryClient::configured("marketplace_search")?;
+    guard_network("marketplace_search", &client.base_url)?;
     let registry_error = match client.search(&query, category.as_deref()) {
         Ok(remote_pkgs) if !remote_pkgs.is_empty() => {
             let results: Vec<Value> = remote_pkgs
@@ -82146,7 +82143,7 @@ fn bi_marketplace_install(args: Vec<Value>, _input: Option<Value>) -> Result<Val
     // Not metered against IRONSHELL_MAX_NET: this builtin is gated as `Exec` at
     // dispatch, and calling `guard_network` here would need it listed as
     // self-guarding, which skips that approval. See the report.
-    let client = crate::packages::RegistryClient::default();
+    let client = crate::packages::RegistryClient::configured("marketplace_install")?;
     let pkg_info = match client.get_package(&name) {
         Ok(p) => p,
         Err(e) if registry_says_absent(&e) => {
@@ -82165,7 +82162,7 @@ fn bi_marketplace_install(args: Vec<Value>, _input: Option<Value>) -> Result<Val
         None => package_token("marketplace_install", "version", &pkg_info.version)?,
     };
     let install_path = client
-        .download_package(&name, &ver, pkg_info.checksum.as_deref())
+        .download_package(&name, &ver, pkg_info.checksum_of(&ver))
         .map_err(|e| registry_failure("marketplace_install", &e))?;
 
     // Update the local catalogue. A poisoned lock used to skip this and still
@@ -82298,8 +82295,8 @@ fn bi_marketplace_info(args: Vec<Value>, _input: Option<Value>) -> Result<Value>
         str_arg("marketplace_info", args.first(), "a package name string")?,
     )?;
 
-    guard_network("marketplace_info", MARKETPLACE_REGISTRY)?;
-    let client = crate::packages::RegistryClient::default();
+    let client = crate::packages::RegistryClient::configured("marketplace_info")?;
+    guard_network("marketplace_info", &client.base_url)?;
     let registry_error = match client.get_package(&name) {
         Ok(pkg) => {
             return Ok(with_source(
@@ -82421,10 +82418,10 @@ fn bi_marketplace_update(args: Vec<Value>, _input: Option<Value>) -> Result<Valu
         }
     };
 
-    let client = crate::packages::RegistryClient::default();
+    let client = crate::packages::RegistryClient::configured("marketplace_update")?;
     let mut out: Vec<Value> = Vec::with_capacity(targets.len());
     for (name, local_version) in &targets {
-        guard_network("marketplace_update", MARKETPLACE_REGISTRY)?;
+        guard_network("marketplace_update", &client.base_url)?;
         let mut rec = BTreeMap::new();
         rec.insert("name".to_string(), Value::Str(name.clone()));
         rec.insert("version".to_string(), Value::Str(local_version.clone()));

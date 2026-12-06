@@ -6502,10 +6502,15 @@ marketplace_search("lint rules") | map(fn(p) => p.name)"#, r#"["example-lint-rul
             opt("version", Ty::Str, "the version; the registry's latest when absent"),
         ],
         returns: "Record",
-        doc: "Download a package's archive from the registry into the package cache and unpack it. Nothing is run. Links inside the archive are refused. A package the registry does not hold is E_NOT_FOUND; there is no fallback to the local catalogue, which holds records and no archives. Network-guarded.",
+        doc: "Download a package's archive from the registry into the package cache and unpack it, and answer {name, version, status: installed, source: registry, path, installed_at}. Nothing is run. Without a version, the newest by semver precedence is installed. The archive must match the SHA-256 digest the registry lists for that version, or nothing is written (E_POLICY_DENY); a version with no listed digest is refused the same way. The registry may answer the download with a JSON download_url, which must be https or the registry's own origin. Links inside the archive are refused. A package the registry does not hold is E_NOT_FOUND; there is no fallback to the local catalogue, which holds records and no archives. The registry is IRONSHELL_REGISTRY_URL when set (https, or http to a loopback host; anything else is E_BAD_ARG), else https://packages.nervosys.ai; the cache is the packages folder of IRONSHELL_CACHE_HOME when set, else of the user's cache directory.",
         examples: &[
             (r#"try { marketplace_install("") } catch e { e.error.code }"#, r#"E_BAD_ARG"#),
             (r#"try { marketplace_install("example-tool", "../escape") } catch e { e.error.code }"#, r#"E_BAD_ARG"#),
+            (r#"# The registry lists versions 1.9.0 and 1.10.0; with none named, the newest is installed.
+let r = marketplace_install("example-lint-rules")
+{version: r.version, status: r.status, files: ls(r.path) | map(fn(f) => f.name) | sort}"#, r#"{"files": ["example-lint-rules-1.10.0.tar.gz", "main.ish"], "status": "installed", "version": "1.10.0"}"#),
+            (r#"# Install an older version, checked against that version's own digest.
+marketplace_install("example-lint-rules", "1.9.0").version"#, "1.9.0"),
         ],
     },
     Signature {
