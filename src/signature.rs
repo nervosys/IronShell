@@ -1440,11 +1440,16 @@ terraform_validate("infra").valid"#, r#"true"#),
     Signature {
         name: "ai_local_generate", category: Some("AI"), subject_required: false, aliases: &["ai-local-generate"],
         subject: None, params: &[req("handle", Ty::Str, "model handle, such as candle:llama or a model name for IronGate"), req("prompt", Ty::Any, "String prompt text, or a nonempty Array of {role, content} messages with role system, user, assistant or tool"), opt("params", Ty::Record, "optional {max_tokens?, temperature?, top_p?, repetition_penalty?, seed?}")], returns: "Record",
-        doc: "Generate text with a loaded local model, or through IronGate when no in-process backend serves the handle. A String prompt is sent as is. A messages Array is formatted by the model's own chat template, which the model's GGUF or tokenizer_config.json must carry; a model without one refuses messages, and IronGate takes only a String. params may set max_tokens (1 or more), temperature (0 or more), top_p (0 to 1), repetition_penalty (above 0) and seed (0 or more); other keys and wrong types are refused. The reply names the backend that answered. Takes no pipeline input.",
+        doc: "Generate text with a loaded local model, or through IronGate when no in-process backend serves the handle. A String prompt is sent as is. A messages Array is formatted by the model's own chat template, which the model's GGUF or tokenizer_config.json must carry; a model without one refuses messages, and IronGate takes only a String. params may set max_tokens (1 or more), temperature (0 or more), top_p (0 to 1), repetition_penalty (above 0) and seed (0 or more); other keys and wrong types are refused. Through IronGate only max_tokens is sent; the others apply to an in-process backend. The reply names the backend that answered. Takes no pipeline input.",
         examples: &[
             (r#"(try { ai_local_generate(1, "x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { ai_local_generate("candle:x", "hi", {max_tokens: 0}) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { ai_local_generate("candle:x", [{role: "bot", content: "hi"}]) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# With IronGate at IRONGATE_URL, ask its auto model with the default limit of 2048 tokens.
+let reply = ai_local_generate("auto", "Reply with the word ready.")
+{text: reply.text, backend: reply.backend}"#, r#"{"backend": "ironworks-local", "text": "ready"}"#),
+            (r#"# Cap the same reply at 16 tokens.
+ai_local_generate("auto", "Reply with the word ready.", {max_tokens: 16}).text"#, "ready"),
         ],
     },
     Signature {
@@ -6105,6 +6110,12 @@ net_scan("127.0.0.1", port, port, 1000)[0].state"#, "open"),
         examples: &[
             (r#"(try { nmap_scan("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { nmap_scan("x", {ports: "0"}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# Scan this machine's 1000 most common ports with nmap's defaults.
+let scan = nmap_scan("127.0.0.1")
+scan.host == "127.0.0.1" && all(scan.ports, fn(p) => p.state != null)"#, "true"),
+            (r#"# With a local server listening, check its port with a TCP connect scan.
+let port = env("IRONSHELL_EXAMPLE_TCP_PORT", "9090")
+nmap_scan("127.0.0.1", {ports: port, flags: "-sT -Pn -n"}).ports[0].state"#, "open"),
         ],
     },
     Signature {
@@ -7575,7 +7586,7 @@ platform_compatible(platform_db_load("build-host"), snapshot)"#, "true"),
         returns: "Record",
         doc: "Re-apply the last n steps that session_undo() put back, most recently undone first. A file that changed (or was removed) after its undo is not overwritten: that is E_BAD_STATE naming the file, unless the first step is not the one refused, in which case the refused step is listed as skipped and the redo stops; {force: true} re-applies it anyway. Returns reapplied, removed, skipped, failed, steps and complete, where complete is false if any step could not be re-applied. Each re-applied step is first recorded in the journal, so session_undo() reverses it. A step whose re-apply fails stays on the redo stack and stops the redo, so it can be retried. Covers local file contents only. Any new recorded write discards the redo stack (a write that is recorded and then refused still discards it), which is kept per session directory and bounded with the journal to 8 MiB per file and 64 MiB in total.",
         examples: &[
-            (r#"let sample_path = "redo-" + uuid() + ".txt"; file_write(sample_path, "draft"); session_undo(1); session_redo(1, {force: false}); let restored = file.read(sample_path); rm(sample_path); restored"#, r#"draft"#),
+            (r#"let sample_path = "redo-" + uuid() + ".txt"; file_write(sample_path, "draft"); session_undo(1); session_redo(1, {force: false}); let restored = read_text(sample_path); rm(sample_path); restored"#, r#"draft"#),
             (r#"typeof(session_redo())"#, r#"Record"#),
             (r#"typeof(session_redo(2))"#, r#"Record"#),
         ],
@@ -13052,6 +13063,10 @@ created"#, "true"),
         examples: &[
             (r#"(try { gh_pr("merge") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { gh_pr("list", "--web") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a clone of a GitHub repository, list its open pull requests.
+contains(gh_pr().stdout, "Retry uploads after a timeout")"#, "true"),
+            (r#"# Read the state of pull request 7 as JSON.
+from_json(gh_pr("view", "7", "--json", "title,state").stdout).state"#, "MERGED"),
         ],
     },
     Signature {
@@ -13066,6 +13081,12 @@ created"#, "true"),
         examples: &[
             (r#"(try { gh_issue("delete") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { gh_issue("list", "--editor") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# In a clone of a GitHub repository, list its open issues.
+let listing = gh_issue()
+listing.subcmd == "list" && contains(listing.stdout, "Login times out after an hour")"#, "true"),
+            (r#"# Read the title of the most recently created closed issue as JSON.
+let closed = gh_issue("list", "--state", "closed", "--limit", "1", "--json", "number,title")
+from_json(closed.stdout)[0].title"#, "Release notes miss the Windows installer"),
         ],
     },
     Signature {
@@ -13080,6 +13101,10 @@ created"#, "true"),
         examples: &[
             (r#"(try { gh_repo_cmd("create") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { gh_repo("list", "--web") } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# List the repositories the signed-in account owns.
+contains(gh_repo_cmd().stdout, "octo/upload-service")"#, "true"),
+            (r#"# Read a repository's description as JSON.
+from_json(gh_repo_cmd("view", "octo/example", "--json", "name,description").stdout).description"#, "Example upload service"),
         ],
     },
     Signature {
@@ -13402,6 +13427,10 @@ rmdir(work_dir)
         examples: &[
             (r#"(try { cloud_deploy("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { cloud_deploy("app", {bogus: "x"}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# A valid call is checked, then answers E_UNIMPLEMENTED: no provider client is wired in.
+(try { cloud_deploy("app") } catch e { e.error.code })"#, "E_UNIMPLEMENTED"),
+            (r#"# Options are checked the same way before the call answers E_UNIMPLEMENTED.
+(try { cloud_deploy("app", {region: "us-east-1", script: "deploy.sh"}) } catch e { e.error.code })"#, "E_UNIMPLEMENTED"),
         ],
     },
     Signature {
@@ -13416,6 +13445,10 @@ rmdir(work_dir)
         examples: &[
             (r#"(try { cloud_instance_create("-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { cloud_instance_create("web", {bogus: "x"}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# A valid call is checked, then answers E_UNIMPLEMENTED: no provider client is wired in.
+(try { cloud_instance_create("web") } catch e { e.error.code })"#, "E_UNIMPLEMENTED"),
+            (r#"# Options are checked the same way before the call answers E_UNIMPLEMENTED.
+(try { cloud_instance_create("web", {region: "us-east-1", type: "t3.micro"}) } catch e { e.error.code })"#, "E_UNIMPLEMENTED"),
         ],
     },
     Signature {
@@ -13797,7 +13830,12 @@ run.success && file_exists("node_modules/example-extra/package.json").exists"#, 
         name: "nc_listen", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[Param { range: Some((1, 65535)), ..req("port", Ty::Int, "Port 1..65535") }, opt("options", Ty::Record, "optional {host: String literal IP default 127.0.0.1, timeout_ms: Int 1..10000 default 1000, max_bytes: Int 1..1048576 default 65536}")], returns: "Record",
         doc: "Listen on 127.0.0.1 (or options.host) for one TCP connection, accept it before the timeout, read until EOF or max_bytes, then close the connection and listener. Returns {peer: String, data: String (lossy UTF-8), bytes: Int (bytes kept in data), truncated: Bool (true only when more data followed the limit)}. timeout_ms bounds the whole call; a timeout before EOF is E_IO and discards partial data. Network policy guards the bind address and the accepted peer, as net_listen does. Port zero, unknown options and pipeline input are refused.",
-        examples: &[(r#"(try { nc_listen("invalid") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { nc_listen(0) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { nc_listen(8080, {bogus: 1}) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[(r#"(try { nc_listen("invalid") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { nc_listen(0) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { nc_listen(8080, {bogus: 1}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"# With a local client that sends "hello" and closes the connection.
+nc_listen(int(env("IRONSHELL_EXAMPLE_TCP_PORT", "9090"))).data"#, "hello"),
+            (r#"# Wait up to 5 seconds and keep at most 4 bytes of what the client sends.
+let received = nc_listen(int(env("IRONSHELL_EXAMPLE_TCP_PORT", "9090")), {timeout_ms: 5000, max_bytes: 4})
+{data: received.data, truncated: received.truncated}"#, r#"{"data": "hell", "truncated": true}"#)],
     },
     Signature {
         name: "nc_connect", category: None, subject_required: false, aliases: &["nc", "netcat"], subject: None,
@@ -15526,6 +15564,9 @@ run.success && file_exists("node_modules/example-extra/package.json").exists"#, 
         examples: &[
             (r#"(try { mcp_detect(5) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"mcp_detect("http://127.0.0.1:9")"#, "null"),
+            (r#"# The first server mcp_servers() lists, or null when none answers.
+let first = mcp_detect()
+first == null || first.endpoint == mcp_servers()[0].endpoint"#, "true"),
         ],
     },
     Signature {

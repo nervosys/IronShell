@@ -10,6 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Agent discovery omits unavailable hosted fine-tuning, SSO authentication,
   distributed job submission, cloud provider operations, workspace sync and
   REPL broadcast. Existing calls and aliases keep their coded refusals.
+- **Fixed:** `nmap_scan` returned each port without its `state`, `reason` and
+  `service`, and dropped the first port when nmap wrote it on the `<ports>`
+  line (every scan of one port returned `[]`). It now reads nmap's XML by
+  element.
+- **Fixed:** every error of `age_keygen` and `ssh_keygen` showed the tool's
+  name as `[REDACTED]`: the `_KEY` secret-name rule matched `_KEYGEN`.
+- **Fixed:** `du`, `tree` and other walks reported a folder whose ACL denies
+  this user as "a directory, not a file" (E_BAD_ARG). It is now E_OS_DENIED.
+- `ai_local_generate` documents that only `max_tokens` reaches IronGate; the
+  other `params` apply to an in-process backend.
+- Worked examples for the optional arguments of `gh_issue`, `gh_pr`,
+  `gh_repo_cmd`, `nc_listen`, `nmap_scan`, `mcp_detect`, `ai_local_generate`,
+  `cloud_deploy` and `cloud_instance_create`. The `gh` examples run the real
+  CLI against a loopback GraphQL endpoint (`tests/forge_examples.rs`).
 
 ## [14.0.6] - 2026-12-03
 

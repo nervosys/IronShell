@@ -84851,44 +84851,110 @@ fn bi_nmap_scan(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         TOOL_LONG_DEADLINE_SECS,
     )?;
     let xml = tool_text("nmap_scan", run)?;
-    let mut port_rows: Vec<Value> = Vec::new();
-    for line in xml.lines() {
-        let line = line.trim();
-        if line.starts_with("<port ") {
-            let mut rec = BTreeMap::new();
-            if let Some(portid) = extract_xml_attr(line, "portid") {
-                rec.insert(
-                    "port".to_string(),
-                    portid.parse::<i64>().map_or(Value::Null, Value::Int),
-                );
-            }
-            if let Some(proto) = extract_xml_attr(line, "protocol") {
-                rec.insert("protocol".to_string(), Value::Str(proto));
-            }
-            port_rows.push(Value::Record(rec));
-        }
-        if line.starts_with("<state ") {
-            if let Some(Value::Record(rec)) = port_rows.last_mut() {
-                if let Some(state) = extract_xml_attr(line, "state") {
-                    rec.insert("state".to_string(), Value::Str(state));
-                }
-                if let Some(reason) = extract_xml_attr(line, "reason") {
-                    rec.insert("reason".to_string(), Value::Str(reason));
-                }
-            }
-        }
-        if line.starts_with("<service ") {
-            if let Some(Value::Record(rec)) = port_rows.last_mut() {
-                if let Some(name) = extract_xml_attr(line, "name") {
-                    rec.insert("service".to_string(), Value::Str(name));
-                }
-            }
-        }
-    }
     let mut result = BTreeMap::new();
     result.insert("host".to_string(), Value::Str(host));
-    result.insert("ports".to_string(), Value::Array(port_rows));
+    result.insert("ports".to_string(), Value::Array(nmap_xml_ports(&xml)));
     Ok(Value::Record(result))
+}
+
+/// The port rows of nmap's `-oX` output: {port, protocol, state, reason, service}.
+///
+/// Elements are read by tag, not by line. nmap writes a `<port>` with its
+/// `<state>` and `<service>` on one line, and the first `<port>` on the line of
+/// `<ports>` when no `<extraports>` comes before it. A line-based reader kept
+/// only the port number and lost the first port of such a scan.
+fn nmap_xml_ports(xml: &str) -> Vec<Value> {
+    let mut rows: Vec<BTreeMap<String, Value>> = Vec::new();
+    let mut in_port = false;
+    for tag in xml.split('<').skip(1) {
+        let name = tag
+            .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .next()
+            .unwrap_or("");
+        match name {
+            "port" => {
+                let mut rec = BTreeMap::new();
+                if let Some(portid) = extract_xml_attr(tag, "portid") {
+                    rec.insert(
+                        "port".to_string(),
+                        portid.parse::<i64>().map_or(Value::Null, Value::Int),
+                    );
+                }
+                if let Some(proto) = extract_xml_attr(tag, "protocol") {
+                    rec.insert("protocol".to_string(), Value::Str(proto));
+                }
+                rows.push(rec);
+                in_port = !tag.trim_end().ends_with("/>");
+            }
+            "state" if in_port => {
+                if let Some(rec) = rows.last_mut() {
+                    for attr in ["state", "reason"] {
+                        if let Some(value) = extract_xml_attr(tag, attr) {
+                            rec.insert(attr.to_string(), Value::Str(value));
+                        }
+                    }
+                }
+            }
+            "service" if in_port => {
+                if let (Some(rec), Some(service)) = (rows.last_mut(), extract_xml_attr(tag, "name"))
+                {
+                    rec.insert("service".to_string(), Value::Str(service));
+                }
+            }
+            "" if tag.starts_with("/port>") => in_port = false,
+            _ => {}
+        }
+    }
+    rows.into_iter().map(Value::Record).collect()
+}
+
+#[cfg(test)]
+mod nmap_xml_tests {
+    use super::*;
+
+    fn row(port: i64, state: &str, reason: &str, service: Option<&str>) -> Value {
+        let mut rec = BTreeMap::new();
+        rec.insert("port".to_string(), Value::Int(port));
+        rec.insert("protocol".to_string(), Value::Str("tcp".into()));
+        rec.insert("state".to_string(), Value::Str(state.into()));
+        rec.insert("reason".to_string(), Value::Str(reason.into()));
+        if let Some(service) = service {
+            rec.insert("service".to_string(), Value::Str(service.into()));
+        }
+        Value::Record(rec)
+    }
+
+    #[test]
+    fn the_first_port_on_the_ports_line_and_its_state_are_read() {
+        // nmap 7.98, `-oX - -p 50680 -sT -Pn -n 127.0.0.1`.
+        let xml = r#"<host starttime="1" endtime="1"><status state="up" reason="user-set" reason_ttl="0"/>
+<address addr="127.0.0.1" addrtype="ipv4"/>
+<ports><port protocol="tcp" portid="50680"><state state="open" reason="syn-ack" reason_ttl="0"/></port>
+</ports>
+</host>"#;
+        assert_eq!(
+            nmap_xml_ports(xml),
+            vec![row(50680, "open", "syn-ack", None)]
+        );
+    }
+
+    #[test]
+    fn each_port_keeps_its_own_state_and_service() {
+        // nmap 7.98, `-oX - 127.0.0.1`: extraports first, then one line per port.
+        let xml = r#"<ports><extraports state="closed" count="989">
+<extrareasons reason="reset" count="989" proto="tcp" ports="1,3-4"/>
+</extraports>
+<port protocol="tcp" portid="22"><state state="open" reason="syn-ack" reason_ttl="128"/><service name="ssh" method="table" conf="3"/></port>
+<port protocol="tcp" portid="25"><state state="filtered" reason="no-response" reason_ttl="0"/><service name="smtp" method="table" conf="3"/></port>
+</ports>"#;
+        assert_eq!(
+            nmap_xml_ports(xml),
+            vec![
+                row(22, "open", "syn-ack", Some("ssh")),
+                row(25, "filtered", "no-response", Some("smtp")),
+            ]
+        );
+    }
 }
 
 /// nmap — Quick scan of the common ports, open ones only.

@@ -267,6 +267,18 @@ const JAVASCRIPT_FIXTURE_FILES: &[(&str, &str)] = &[
 
 const SYSTEM_WORKSPACES: &[Project] = &[
     Project {
+        name: "gate",
+        builtins: &["ai_local_generate"],
+        files: &[],
+    },
+    // The cluster registry is process-wide, so `cluster_create()` holds the
+    // name "default" only once per process: each example needs its own.
+    Project {
+        name: "cluster",
+        builtins: &["cluster_create"],
+        files: &[],
+    },
+    Project {
         name: "network",
         builtins: &[
             "net_connect",
@@ -274,6 +286,8 @@ const SYSTEM_WORKSPACES: &[Project] = &[
             "net_ping",
             "net_scan",
             "net_traceroute",
+            "nc_listen",
+            "nmap_scan",
         ],
         files: &[],
     },
@@ -578,6 +592,9 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 | "docker_rm"
                 | "docker_run"
                 | "entr_watch"
+                | "gh_issue"
+                | "gh_pr"
+                | "gh_repo_cmd"
                 | "helm_list"
                 | "helm_install"
                 | "helm_upgrade"
@@ -901,6 +918,114 @@ fn tcp_example_peer(shell: &mut Command, peer_sends: bool) -> JoinHandle<()> {
     }
 }
 
+/// A client for an example that listens: it connects once the shell listens on
+/// `IRONSHELL_EXAMPLE_TCP_PORT`, sends `payload` and closes the connection.
+fn tcp_example_client(shell: &mut Command, payload: &'static [u8]) -> JoinHandle<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("reserve a local TCP port");
+    let address = listener.local_addr().unwrap();
+    shell.env("IRONSHELL_EXAMPLE_TCP_PORT", address.port().to_string());
+    drop(listener);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    thread::spawn(move || loop {
+        match TcpStream::connect_timeout(&address, Duration::from_millis(50)) {
+            Ok(mut stream) => {
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                // The listener may close once it has its bytes, before all of
+                // ours are taken: that is the truncated case, not a failure.
+                let _ = stream.write_all(payload);
+                break;
+            }
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            Err(err) => panic!("connect to the example's local listener: {err}"),
+        }
+    })
+}
+
+/// IronGate on loopback for `ai_local_generate`: it answers the health probe,
+/// then one chat completion whose `max_tokens` must be `max_tokens`.
+fn gate_example_peer(shell: &mut Command, max_tokens: u64) -> JoinHandle<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("open the IronGate fixture");
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    shell
+        .env("IRONGATE_URL", format!("{endpoint}/v1"))
+        .env_remove("IRONGATE_API_KEY")
+        .env_remove("IRONGATE_TOKEN")
+        .env_remove("IRONGATE_MODEL")
+        .env_remove("IRONSHELL_NET_ALLOW")
+        .env_remove("IRONSHELL_POLICY");
+    for proxy in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+        shell
+            .env_remove(proxy)
+            .env_remove(proxy.to_ascii_lowercase());
+    }
+    thread::spawn(move || loop {
+        let mut stream = accept_example_peer(listener.try_clone().unwrap());
+        let timeout = Some(Duration::from_secs(3));
+        stream.set_read_timeout(timeout).unwrap();
+        stream.set_write_timeout(timeout).unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let request_line = line.clone();
+        let mut length = 0;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("Content-Length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+        }
+        assert!(length <= 64 * 1024, "IronGate request length");
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        let (headers, response, done) = if request_line.starts_with("GET /health ") {
+            (
+                "",
+                serde_json::json!({"providers": 1, "models": ["auto"]}),
+                false,
+            )
+        } else {
+            assert!(
+                request_line.starts_with("POST /v1/chat/completions "),
+                "{request_line}"
+            );
+            let request: Value = serde_json::from_slice(&body).expect("IronGate request JSON");
+            assert_eq!(request["model"], "auto");
+            assert_eq!(
+                request["messages"],
+                serde_json::json!([{"role": "user", "content": "Reply with the word ready."}])
+            );
+            assert_eq!(
+                request["max_tokens"], max_tokens,
+                "max_tokens sent to IronGate"
+            );
+            let reply = serde_json::json!({
+                "choices": [{"message": {"content": "ready"}}],
+                "usage": {"prompt_tokens": 6, "completion_tokens": 1},
+            });
+            ("x-irongate-target: ironworks-local\r\n", reply, true)
+        };
+        let response = response.to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{response}",
+            response.len()
+        )
+        .unwrap();
+        if done {
+            break;
+        }
+    })
+}
+
 fn model_example_peer(shell: &mut Command, agent_reply: bool) -> JoinHandle<()> {
     let listener = TcpListener::bind("127.0.0.1:0").expect("open the model fixture on loopback");
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -1150,12 +1275,21 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
                 let tcp_peer = match *builtin {
                     "net_connect" => Some(tcp_example_peer(&mut shell, true)),
                     "net_listen" => Some(tcp_example_peer(&mut shell, false)),
+                    "nc_listen" => Some(tcp_example_client(&mut shell, b"hello")),
+                    "ai_local_generate" => {
+                        let max_tokens = if code.contains("{max_tokens: 16}") {
+                            16
+                        } else {
+                            2048
+                        };
+                        Some(gate_example_peer(&mut shell, max_tokens))
+                    }
                     name if project.name == "model" => {
                         Some(model_example_peer(&mut shell, name != "ai"))
                     }
                     _ => None,
                 };
-                let scan_listener = (*builtin == "net_scan").then(|| {
+                let scan_listener = matches!(*builtin, "net_scan" | "nmap_scan").then(|| {
                     let listener = TcpListener::bind("127.0.0.1:0").expect("open a local TCP port");
                     shell.env(
                         "IRONSHELL_EXAMPLE_TCP_PORT",
@@ -1182,10 +1316,12 @@ fn run_examples(projects: &[Project], fresh_workspace: bool) {
 
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 if !out.status.success()
+                    // The JSON error is not always the last line: a redaction
+                    // note can follow it.
                     && stderr
                         .lines()
-                        .last()
-                        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+                        .rev()
+                        .find_map(|line| serde_json::from_str::<Value>(line).ok())
                         .is_some_and(|error| error["error"]["code"] == "E_TOOL_MISSING")
                 {
                     eprintln!("{builtin} example: {stderr}");

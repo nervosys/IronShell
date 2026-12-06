@@ -3037,9 +3037,13 @@ fn fs_error_as(
         // Windows refuses a read or write that opens a directory with access
         // denied. The caller named a directory where a file belongs, which is
         // not a permission problem; a remote-share name is not probed (see
-        // names_a_remote_share).
+        // names_a_remote_share). A directory the OS will not even list is a
+        // permission problem: a walk (`du`, `tree`) meets one in a folder whose
+        // ACL refuses this user, and that is E_OS_DENIED below.
         std::io::ErrorKind::PermissionDenied
-            if !names_a_remote_share(path) && std::path::Path::new(path).is_dir() =>
+            if !names_a_remote_share(path)
+                && std::path::Path::new(path).is_dir()
+                && std::fs::read_dir(path).is_ok() =>
         {
             bad_value_in(
                 builtin,
@@ -11063,9 +11067,11 @@ fn substring_secret_name_exact(name: &str) -> bool {
             .any(|(at, _)| !n[at + 6..].starts_with("AR")),
         // `PRIMARY_KEY`, `FOREIGN_KEY`, `SORT_KEY`, `PARTITION_KEY`: a column of
         // a schema, not a key that opens anything.
+        // `SSH_KEYGEN`, `AGE_KEYGEN`: a program that makes keys, named in every
+        // error of those builtins (`age_keygen: age-keygen is not installed`).
         "_KEY" => n.match_indices("_KEY").any(|(at, _)| {
             let word = n[..at].rsplit('_').next().unwrap_or("");
-            !NOT_A_SECRET_KEY.contains(&word)
+            !NOT_A_SECRET_KEY.contains(&word) && !n[at + 4..].starts_with("GEN")
         }),
         _ => n.contains(needle),
     };
@@ -14741,7 +14747,16 @@ mod tests {
         ] {
             assert!(is_secret_name(yes), "{yes} should be a secret name");
         }
-        for no in ["PATH", "KEYBOARD", "MONKEY", "HOME", "USER", "LANG"] {
+        for no in [
+            "PATH",
+            "KEYBOARD",
+            "MONKEY",
+            "HOME",
+            "USER",
+            "LANG",
+            "age_keygen",
+            "SSH_KEYGEN",
+        ] {
             assert!(!is_secret_name(no), "{no} must not be flagged");
         }
     }

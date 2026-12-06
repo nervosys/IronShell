@@ -1,22 +1,13 @@
 # Optional parameters whose worked examples lack the listed call forms.
 # Remove entries as the examples demonstrate those forms.
 act_run.event: supplied omitted
-ai_local_generate.params: supplied omitted
 asdf_install.version: supplied omitted
 asdf_list.plugin: supplied omitted
 buildah_build.context: supplied omitted
 clipboard_set.text: supplied omitted
-cloud_deploy.options: supplied omitted
-cloud_instance_create.options: supplied omitted
 fs_mount.options: supplied omitted
 fs_unmount.options: supplied omitted
 gdb_run.commands: supplied omitted
-gh_issue.flags: supplied omitted
-gh_issue.subcommand: supplied omitted
-gh_pr.flags: supplied omitted
-gh_pr.subcommand: supplied omitted
-gh_repo_cmd.flags: supplied omitted
-gh_repo_cmd.subcommand: supplied omitted
 glab_issue.flags: supplied omitted
 glab_issue.subcommand: supplied omitted
 glab_mr.flags: supplied omitted
@@ -43,15 +34,12 @@ journalctl.unit: supplied omitted
 lazygit_open.path: supplied omitted
 marketplace_install.version: supplied omitted
 marketplace_search.query: supplied omitted
-mcp_detect.endpoint: omitted
 monitor_perf_record.output: supplied omitted
 monitor_perf_stat.events: supplied omitted
 monitor_tcpdump.count: supplied omitted
 monitor_tcpdump.interface: supplied omitted
 monitor_tcpdump.seconds: supplied omitted
 mtr_trace.cycles: supplied omitted
-nc_listen.options: supplied omitted
-nmap_scan.options: supplied omitted
 pkg_add_source.options: supplied omitted
 pkg_install.options: supplied omitted
 pkg_remove.options: supplied omitted
