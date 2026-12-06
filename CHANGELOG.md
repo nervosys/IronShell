@@ -40,6 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cache follows `IRONSHELL_CACHE_HOME` like the rest of the shell's cache.
 - Worked examples for `marketplace_install` with and without a version, run
   against a loopback registry that answers as the lambda does.
+- Worked examples for the optional arguments of `glab_issue` and `glab_mr`. They
+  run the real `glab` against a loopback GitLab REST endpoint
+  (`tests/forge_gitlab_examples.rs`), with telemetry off.
 
 ## [14.0.6] - 2026-12-03
 
