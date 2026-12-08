@@ -45,7 +45,7 @@ cargo test --test documented_builtin_count -- --nocapture
 
 Listings checked on 2026-12-03.
 
-- **crates.io** — Both Rust crates are at 14.0.6. [iron-shell](https://crates.io/crates/iron-shell/14.0.6) · [iron-shell-lsp](https://crates.io/crates/iron-shell-lsp/14.0.6)
+- **crates.io** — Both Rust crates are at 14.0.6. [iron-shell](https://crates.io/crates/iron-shell/14.0.6) · [ironshell-lsp](https://crates.io/crates/ironshell-lsp/14.0.6) (published as [iron-shell-lsp](https://crates.io/crates/iron-shell-lsp/14.0.6) until 14.0.6)
 - **PyPI** — The Python SDK is at 1.5.2. [ironshell](https://pypi.org/project/ironshell/1.5.2/)
 - **VS Code** — The Marketplace lists `admercs.ironshell` 1.6.1. Open VSX
   lists 1.6.1 under the earlier `admercs.aethershell` identifier. [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=admercs.ironshell) · [Open VSX](https://open-vsx.org/extension/admercs/aethershell)
