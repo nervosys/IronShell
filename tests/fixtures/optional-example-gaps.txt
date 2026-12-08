@@ -1,16 +1,2 @@
 # Optional parameters whose worked examples lack the listed call forms.
 # Remove entries as the examples demonstrate those forms.
-clipboard_set.text: supplied omitted
-gui_dialog_file_open.title: supplied omitted
-gui_dialog_file_save.title: supplied omitted
-gui_dialog_folder.title: supplied omitted
-gui_dialog_input.prompt: supplied omitted
-gui_dialog_input.title: supplied omitted
-gui_dialog_message.title: supplied omitted
-gui_mouse_click.button: supplied omitted
-gui_mouse_double_click.button: supplied omitted
-gui_mouse_scroll.amount: supplied omitted
-gui_notify.message: supplied omitted
-gui_notify.title: supplied omitted
-gui_screenshot.path: supplied omitted
-gui_screenshot_window.path: supplied omitted

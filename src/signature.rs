@@ -16320,14 +16320,17 @@ input_table([{name: "Ada", score: 8}, {name: "Bea", score: 10}], "Choose a revie
         params: &[opt("path", Ty::Str, "the PNG file to write; default screenshot_<unix seconds>.png in the working directory")],
         returns: "String",
         doc: "Capture the whole primary screen to a PNG file and return its path. The path is checked as a write before anything is captured, and must not begin with a dash. Captures the screen's contents, which may include anything shown on it. A failing capture tool is E_TOOL_FAILED and nothing is returned in its place. Pipeline input and surplus arguments are refused with E_BAD_ARG.",
-        examples: &[(r#"(try { screenshot(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_screenshot("a.png", "b.png") } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[(r#"(try { screenshot(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_screenshot("a.png", "b.png") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"path_basename(gui_screenshot("desktop.png"))"#, r#"desktop.png"#), (r#"# With no path the file is screenshot_<unix seconds>.png in the current folder.
+regex_match(path_basename(gui_screenshot()), "^screenshot_[0-9]+[.]png$")"#, r#"true"#)],
     },
     Signature {
         name: "gui_screenshot_window", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[req("title", Ty::Str, "the window's exact title"), opt("path", Ty::Str, "where the PNG is written; default window_<seconds>.png")],
         returns: "String",
         doc: "Capture the window whose title is exactly `title` as a PNG and answer the path it was written to. The path is checked like any other write. Platforms: Linux X11, Windows, and macOS. Linux: xwininfo finds the window and ImageMagick's import captures it; this shell writes the file; no DISPLAY is E_NO_UI, and Wayland is E_UNIMPLEMENTED. Windows: the exact title is matched through user32 and drawn with PrintWindow; a minimized window is E_TOOL_FAILED. macOS: the title is resolved to a window id through CoreGraphics (osascript) and captured with screencapture -l; without Screen Recording permission it is E_OS_DENIED, never a blank PNG. No window with that title is E_NOT_FOUND on every platform; a missing tool is E_TOOL_MISSING. Elsewhere it is E_UNIMPLEMENTED. Use gui_screenshot for the whole screen.",
-        examples: &[(r#"(try { gui_screenshot_window(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_screenshot_window("a", 2) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_screenshot_window("a", "b.png", "c") } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[(r#"(try { gui_screenshot_window(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_screenshot_window("a", 2) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_screenshot_window("a", "b.png", "c") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"# With a window titled Example window open.
+path_basename(gui_screenshot_window("Example window", "window.png"))"#, r#"window.png"#), (r#"# With no path the file is window_<unix seconds>.png in the current folder.
+regex_match(path_basename(gui_screenshot_window("Example window")), "^window_[0-9]+[.]png$")"#, r#"true"#)],
     },
     Signature {
         name: "gui_mouse_move", category: None, subject_required: false, aliases: &[], subject: None,
@@ -16341,14 +16344,18 @@ input_table([{name: "Ada", score: 8}, {name: "Bea", score: 10}], "Choose a revie
         params: &[opt("button", Ty::Any, "\"left\" (default), \"right\" or \"middle\", or 1, 2 or 3 for left, middle, right")],
         returns: "Bool",
         doc: "Click a mouse button where the pointer is. Returns true when the click was sent; a failing tool is E_TOOL_FAILED. An unknown button is E_BAD_ARG. Pipeline input and surplus arguments are refused with E_BAD_ARG. On macOS the input is posted as CoreGraphics events through osascript and needs Accessibility: without it the call is E_OS_DENIED and nothing is sent.",
-        examples: &[(r#"(try { gui_mouse_click("up") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_mouse_click("left", 1) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[(r#"(try { gui_mouse_click("up") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_mouse_click("left", 1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"# With the pointer over a window, click its left button.
+gui_mouse_click()"#, r#"true"#), (r#"# Click the middle button there.
+gui_mouse_click("middle")"#, r#"true"#)],
     },
     Signature {
         name: "gui_mouse_double_click", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[opt("button", Ty::Any, "\"left\" (default), \"right\" or \"middle\", or 1, 2 or 3 for left, middle, right")],
         returns: "Bool",
         doc: "Double-click a mouse button where the pointer is: two clicks 50 ms apart. Returns true when both were sent; a failing tool is E_TOOL_FAILED. An unknown button is E_BAD_ARG. Pipeline input and surplus arguments are refused with E_BAD_ARG.",
-        examples: &[(r#"(try { gui_mouse_double_click("up") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_mouse_double_click("left", 1) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[(r#"(try { gui_mouse_double_click("up") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_mouse_double_click("left", 1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"# With the pointer over a window, double-click the left button.
+gui_mouse_double_click()"#, r#"true"#), (r#"# Double-click the right button there.
+gui_mouse_double_click("right")"#, r#"true"#)],
     },
     Signature {
         name: "gui_mouse_drag", category: None, subject_required: false, aliases: &[], subject: None,
@@ -16362,7 +16369,9 @@ input_table([{name: "Ada", score: 8}, {name: "Bea", score: 10}], "Choose a revie
         params: &[opt_range("amount", Ty::Int, -100, 100, "notches of the wheel: positive scrolls up, negative down (default 3)")],
         returns: "Bool",
         doc: "Turn the mouse wheel by the given number of notches. Returns true when the scroll was sent; a failing tool is E_TOOL_FAILED. Pipeline input and surplus arguments are refused with E_BAD_ARG. On macOS the input is posted as CoreGraphics events through osascript and needs Accessibility: without it the call is E_OS_DENIED and nothing is sent.",
-        examples: &[(r#"(try { gui_mouse_scroll(101) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_mouse_scroll("up") } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[(r#"(try { gui_mouse_scroll(101) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_mouse_scroll("up") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"# With the pointer over a window, turn the wheel 3 notches away from you (the default).
+gui_mouse_scroll()"#, r#"true"#), (r#"# Turn it 5 notches toward you.
+gui_mouse_scroll(-5)"#, r#"true"#)],
     },
     Signature {
         name: "gui_mouse_position", category: None, subject_required: false, aliases: &[], subject: None,
@@ -16418,42 +16427,54 @@ input_table([{name: "Ada", score: 8}, {name: "Bea", score: 10}], "Choose a revie
         params: &[opt("title", Ty::Str, "the notification's title (default Notification)"), opt("message", Ty::Str, "the notification's body (default empty)")],
         returns: "Bool",
         doc: "Show a desktop notification. Returns true when it was shown; a failing tool is E_TOOL_FAILED. A title or message that is not a String is E_BAD_ARG, as is an empty title. Pipeline input and surplus arguments are refused with E_BAD_ARG.",
-        examples: &[(r#"(try { gui_notify(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_notify("t", 2) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[(r#"(try { gui_notify(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_notify("t", 2) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"# Shows a notification titled Notification with no body.
+gui_notify()"#, r#"true"#), (r#"gui_notify("Build finished")"#, r#"true"#), (r#"gui_notify("Build finished", "12 tests passed")"#, r#"true"#)],
     },
     Signature {
         name: "gui_dialog_message", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[req("message", Ty::Str, "the text to show"), opt("title", Ty::Str, "the dialog's title (default Message)")],
         returns: "Bool",
-        doc: "Show a message dialog and wait until the user closes it. Returns true when it was acknowledged and false when the user dismissed it with Escape or the close button. A failing tool is E_TOOL_FAILED. Refused with E_NO_UI in agent mode. Arguments are checked before that, and pipeline input and surplus arguments are refused with E_BAD_ARG.",
-        examples: &[(r#"(try { gui_dialog_message(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_dialog_message("m", 2) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        doc: "Show a message dialog and wait until the user closes it. Returns true when it was acknowledged and, on Linux and macOS, false when the user dismissed it with Escape or the close button. On Windows the dialog has only an OK button, so closing it in any way returns true. A failing tool is E_TOOL_FAILED. Refused with E_NO_UI in agent mode. Arguments are checked before that, and pipeline input and surplus arguments are refused with E_BAD_ARG.",
+        examples: &[(r#"(try { gui_dialog_message(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_dialog_message("m", 2) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"# Press Enter to close the dialog titled Message.
+gui_dialog_message("Backup finished")"#, r#"true"#), (r#"# The dialog is titled Backup; press Enter.
+gui_dialog_message("Backup finished", "Backup")"#, r#"true"#)],
     },
     Signature {
         name: "gui_dialog_input", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[opt("prompt", Ty::Str, "the question shown (default Enter value:)"), opt("title", Ty::Str, "the dialog's title (default Input)")],
         returns: "String | Null",
         doc: "Ask the user for text in a dialog and return the answer. Null when the user cancels, and on Windows also when the answer is empty. A failing tool is E_TOOL_FAILED. Refused with E_NO_UI in agent mode. Arguments are checked before that, and pipeline input and surplus arguments are refused with E_BAD_ARG.",
-        examples: &[(r#"(try { gui_dialog_input(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_dialog_input("p", 2) } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[(r#"(try { gui_dialog_input(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_dialog_input("p", 2) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"# In the Input dialog, type v1.4 and press Enter.
+gui_dialog_input()"#, r#"v1.4"#), (r#"# The dialog asks Release name?; type v1.4 and press Enter.
+gui_dialog_input("Release name?")"#, r#"v1.4"#), (r#"# The dialog asks Release name? and is titled Release; type v1.4 and press Enter.
+gui_dialog_input("Release name?", "Release")"#, r#"v1.4"#)],
     },
     Signature {
         name: "gui_dialog_file_open", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[opt("title", Ty::Str, "the dialog's title (default Open File)")],
         returns: "String | Null",
         doc: "Show an open-file dialog and return the chosen path, or Null when the user cancels. A failing tool is E_TOOL_FAILED. Refused with E_NO_UI in agent mode. Arguments are checked before that, and pipeline input and surplus arguments are refused with E_BAD_ARG.",
-        examples: &[(r#"(try { gui_dialog_file_open(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_dialog_file_open("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[(r#"(try { gui_dialog_file_open(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_dialog_file_open("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"# In the Open File dialog, type the full path of report.csv, a file in the current folder, and press Enter.
+path_basename(gui_dialog_file_open())"#, r#"report.csv"#), (r#"# The dialog is titled Choose a report; type the same path and press Enter.
+path_basename(gui_dialog_file_open("Choose a report"))"#, r#"report.csv"#)],
     },
     Signature {
         name: "gui_dialog_file_save", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[opt("title", Ty::Str, "the dialog's title (default Save File)")],
         returns: "String | Null",
         doc: "Show a save-file dialog and return the chosen path, or Null when the user cancels. Choosing a path does not write to it. A failing tool is E_TOOL_FAILED. Refused with E_NO_UI in agent mode. Arguments are checked before that, and pipeline input and surplus arguments are refused with E_BAD_ARG.",
-        examples: &[(r#"(try { gui_dialog_file_save(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_dialog_file_save("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[(r#"(try { gui_dialog_file_save(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_dialog_file_save("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"# In the Save File dialog, type the full path of summary.csv in the current folder, which does not exist yet, and press Enter.
+path_basename(gui_dialog_file_save())"#, r#"summary.csv"#), (r#"# The dialog is titled Save the summary as; type the same path and press Enter. Nothing is written.
+path_basename(gui_dialog_file_save("Save the summary as"))"#, r#"summary.csv"#)],
     },
     Signature {
         name: "gui_dialog_folder", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[opt("title", Ty::Str, "the dialog's title (default Select Folder)")],
         returns: "String | Null",
         doc: "Show a folder picker and return the chosen folder, or Null when the user cancels. A failing tool is E_TOOL_FAILED. Refused with E_NO_UI in agent mode. Arguments are checked before that, and pipeline input and surplus arguments are refused with E_BAD_ARG.",
-        examples: &[(r#"(try { gui_dialog_folder(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_dialog_folder("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[(r#"(try { gui_dialog_folder(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { gui_dialog_folder("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"# In the folder picker, press Enter to take the folder it selects first, the Desktop.
+path_basename(gui_dialog_folder())"#, r#"Desktop"#), (r#"# The picker shows Pick where to export above its folders; press Enter.
+path_basename(gui_dialog_folder("Pick where to export"))"#, r#"Desktop"#)],
     },
     Signature {
         name: "gui_wait", category: None, subject_required: false, aliases: &[], subject: None,
@@ -16486,7 +16507,10 @@ input_table([{name: "Ada", score: 8}, {name: "Bea", score: 10}], "Choose a revie
         params: &[opt("text", Ty::Str, "the text to copy; with no argument, the piped String is copied")],
         returns: "Bool",
         doc: "Replace the clipboard's text. Returns true when it was set; a failing tool is E_TOOL_FAILED. Text over 8 MiB is E_BUDGET_EXCEEDED. Empty text clears it. The text is given once, either as the argument or piped in: a call with neither, both, or a piped value that is not a String is E_BAD_ARG, and nothing is copied.",
-        examples: &[(r#"(try { clipboard_set(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { clipboard_set("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG")],
+        examples: &[(r#"(try { clipboard_set(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { clipboard_set("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"clipboard_set("deploy at 5pm")
+clipboard_get()"#, r#"deploy at 5pm"#), (r#"# Copy the piped text.
+"release notes" | clipboard_set()
+clipboard_get()"#, r#"release notes"#)],
     },
     Signature {
         name: "clipboard_clear", category: None, subject_required: false, aliases: &[], subject: None,

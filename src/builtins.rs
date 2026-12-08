@@ -50892,24 +50892,7 @@ fn bi_gui_mouse_click(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let button = gui_button(NAME, &args, 0)?;
     #[cfg(target_os = "windows")]
     {
-        let (down, up) = gui_mouse_codes(button);
-        let script = crate::ps_script!(
-            r#"
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class MouseClick {{
-    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
-}}
-"@
-[MouseClick]::mouse_event({}, 0, 0, 0, [UIntPtr]::Zero)
-[MouseClick]::mouse_event({}, 0, 0, 0, [UIntPtr]::Zero)
-"#,
-            down,
-            up
-        );
-        let output = gui_powershell(NAME, &script)?;
-        gui_action(NAME, "powershell", &output)
+        gui_windows_clicks(NAME, button, 1)
     }
     #[cfg(target_os = "linux")]
     {
@@ -50942,10 +50925,49 @@ fn bi_gui_mouse_double_click(args: Vec<Value>, input: Option<Value>) -> Result<V
     refuse_piped_input("gui_mouse_double_click", &input)?;
     // Each click validates the button again, so a bad button is refused before
     // the first click is sent.
-    gui_button("gui_mouse_double_click", &args, 0)?;
-    bi_gui_mouse_click(args.clone(), None)?;
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    bi_gui_mouse_click(args, None)
+    let button = gui_button("gui_mouse_double_click", &args, 0)?;
+    // On Windows both clicks go in one script: each PowerShell start takes
+    // longer than the double-click time (500 ms by default), so two calls of
+    // gui_mouse_click arrived as two single clicks.
+    #[cfg(target_os = "windows")]
+    {
+        gui_windows_clicks("gui_mouse_double_click", button, 2)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = button;
+        bi_gui_mouse_click(args.clone(), None)?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        bi_gui_mouse_click(args, None)
+    }
+}
+
+/// Press and release `button` `count` times at the pointer, in one
+/// PowerShell run, so a count of 2 arrives within the double-click time.
+#[cfg(target_os = "windows")]
+fn gui_windows_clicks(name: &str, button: &str, count: u32) -> Result<Value> {
+    let (down, up) = gui_mouse_codes(button);
+    let script = crate::ps_script!(
+        r#"
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class MouseClick {{
+    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, uint dwData, UIntPtr dwExtraInfo);
+}}
+"@
+for ($i = 0; $i -lt {}; $i++) {{
+    if ($i -gt 0) {{ Start-Sleep -Milliseconds 50 }}
+    [MouseClick]::mouse_event({}, 0, 0, 0, [UIntPtr]::Zero)
+    [MouseClick]::mouse_event({}, 0, 0, 0, [UIntPtr]::Zero)
+}}
+"#,
+        count,
+        down,
+        up
+    );
+    let output = gui_powershell(name, &script)?;
+    gui_action(name, "powershell", &output)
 }
 
 #[allow(unused_variables)]
@@ -51683,14 +51705,17 @@ fn bi_gui_notify(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     };
     #[cfg(target_os = "windows")]
     {
+        // `.Item(n)`, not `$text[n]`: indexing makes Windows PowerShell 5.1
+        // enumerate the WinRT node list, which throws "Collection was
+        // modified", so no notification was ever shown.
         let script = crate::ps_script!(
             r#"
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 $template = [Windows.UI.Notifications.ToastTemplateType]::ToastText02
 $xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent($template)
 $text = $xml.GetElementsByTagName("text")
-$text[0].AppendChild($xml.CreateTextNode({})) | Out-Null
-$text[1].AppendChild($xml.CreateTextNode({})) | Out-Null
+$text.Item(0).AppendChild($xml.CreateTextNode({})) | Out-Null
+$text.Item(1).AppendChild($xml.CreateTextNode({})) | Out-Null
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("IronShell").Show($toast)
 "#,

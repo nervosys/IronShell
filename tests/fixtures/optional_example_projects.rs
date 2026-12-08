@@ -679,6 +679,21 @@ pub(super) fn uses_fixture(name: &str, expected: &str) -> bool {
                 | "act_run"
                 | "trivy_scan"
                 | "lazygit_open"
+                // Run in Windows Sandbox by tests/sandbox_gui_examples.rs: they
+                // show dialogs, move and click the mouse, capture the screen or
+                // replace the clipboard.
+                | "clipboard_set"
+                | "gui_dialog_file_open"
+                | "gui_dialog_file_save"
+                | "gui_dialog_folder"
+                | "gui_dialog_input"
+                | "gui_dialog_message"
+                | "gui_mouse_click"
+                | "gui_mouse_double_click"
+                | "gui_mouse_scroll"
+                | "gui_notify"
+                | "gui_screenshot"
+                | "gui_screenshot_window"
         ) || STDIN_EXAMPLES.iter().any(|(builtin, _)| *builtin == name)
             || PROJECTS
                 .iter()

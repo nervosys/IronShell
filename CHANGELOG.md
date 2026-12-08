@@ -97,6 +97,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `act_run`'s docs say that act asks which image to use when it has no config
   file, which fails with stdin closed, and how to run jobs without Docker.
   `lazygit_open`'s docs say the path must be a repository's top directory.
+- Worked examples for the optional arguments of the desktop builtins
+  (`gui_dialog_file_open`, `gui_dialog_file_save`, `gui_dialog_folder`,
+  `gui_dialog_input`, `gui_dialog_message`, `gui_mouse_click`,
+  `gui_mouse_double_click`, `gui_mouse_scroll`, `gui_notify`, `gui_screenshot`,
+  `gui_screenshot_window`) and `clipboard_set`. They run in Windows Sandbox,
+  never on the user's desktop: `scripts/windows_sandbox_gui_tests.ps1` builds
+  `tests/sandbox_gui_examples.rs`, starts a sandbox with networking and
+  clipboard sharing off, and runs it at logon (`-Tests` picks some of them). The
+  test answers each dialog by its title as the example's comment says a person
+  would, and checks the clicks and scrolls a test window received. No optional
+  argument is left without both a supplied and an omitted example.
+- **Fixed:** `gui_notify` never showed a notification on Windows. Indexing the
+  toast template's text nodes made Windows PowerShell 5.1 throw "Collection was
+  modified".
+- **Fixed:** `gui_mouse_double_click` sent two single clicks on Windows: each
+  click started its own PowerShell, which takes longer than the double-click
+  time. Both clicks now go in one script.
+- `gui_dialog_message`'s docs say that on Windows the dialog has only an OK
+  button, so closing it in any way returns true; Escape gives false only on
+  Linux and macOS.
 
 ## [14.0.6] - 2026-12-03
 
