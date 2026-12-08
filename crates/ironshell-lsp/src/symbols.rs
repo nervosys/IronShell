@@ -16,7 +16,7 @@ pub fn get_document_symbols(store: &DocumentStore, uri: &Url) -> Vec<DocumentSym
 
     if let Some(ref ast) = doc.ast {
         for stmt in ast {
-            if let iron_shell::ast::Stmt::Let {
+            if let ironshell::ast::Stmt::Let {
                 name,
                 value,
                 is_mut,
@@ -51,14 +51,14 @@ pub fn get_document_symbols(store: &DocumentStore, uri: &Url) -> Vec<DocumentSym
     symbols
 }
 
-fn classify_value_kind(expr: &iron_shell::ast::Expr) -> SymbolKind {
+fn classify_value_kind(expr: &ironshell::ast::Expr) -> SymbolKind {
     match expr {
-        iron_shell::ast::Expr::Lambda { .. } => SymbolKind::FUNCTION,
-        iron_shell::ast::Expr::Array(_) => SymbolKind::ARRAY,
-        iron_shell::ast::Expr::Record(_) => SymbolKind::STRUCT,
-        iron_shell::ast::Expr::LitStr(_) => SymbolKind::STRING,
-        iron_shell::ast::Expr::LitInt(_) | iron_shell::ast::Expr::LitFloat(_) => SymbolKind::NUMBER,
-        iron_shell::ast::Expr::LitBool(_) => SymbolKind::BOOLEAN,
+        ironshell::ast::Expr::Lambda { .. } => SymbolKind::FUNCTION,
+        ironshell::ast::Expr::Array(_) => SymbolKind::ARRAY,
+        ironshell::ast::Expr::Record(_) => SymbolKind::STRUCT,
+        ironshell::ast::Expr::LitStr(_) => SymbolKind::STRING,
+        ironshell::ast::Expr::LitInt(_) | ironshell::ast::Expr::LitFloat(_) => SymbolKind::NUMBER,
+        ironshell::ast::Expr::LitBool(_) => SymbolKind::BOOLEAN,
         _ => SymbolKind::VARIABLE,
     }
 }

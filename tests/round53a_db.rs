@@ -1,11 +1,11 @@
 //! Round 53a: the db module's members and the db builtins' help.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    match iron_shell::eval::eval_program(&stmts, &mut env) {
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    match ironshell::eval::eval_program(&stmts, &mut env) {
         Ok(v) => v,
         Err(_) => panic!("the program failed"),
     }
@@ -24,12 +24,12 @@ fn db_exposes_the_import_and_export_builtins_as_members() {
 
 #[test]
 fn db_sqlite_query_has_its_own_signature_and_names_itself_in_errors() {
-    let sig = iron_shell::signature::signature_of("db_sqlite_query").expect("declared");
+    let sig = ironshell::signature::signature_of("db_sqlite_query").expect("declared");
     assert_eq!(sig.name, "db_sqlite_query");
-    let alias = iron_shell::signature::signature_of("sqlite_query").expect("declared");
+    let alias = ironshell::signature::signature_of("sqlite_query").expect("declared");
     assert_eq!(alias.name, "db_sqlite_query");
     assert_eq!(
-        iron_shell::signature::signature_of("sql")
+        ironshell::signature::signature_of("sql")
             .expect("declared")
             .name,
         "sql"
@@ -45,7 +45,7 @@ fn db_sqlite_query_has_its_own_signature_and_names_itself_in_errors() {
 
 #[test]
 fn the_csv_import_doc_says_what_an_empty_cell_becomes() {
-    let sig = iron_shell::signature::signature_of("db_csv_to_sqlite").expect("declared");
+    let sig = ironshell::signature::signature_of("db_csv_to_sqlite").expect("declared");
     assert!(sig.doc.contains("NULL in a numeric column"), "{}", sig.doc);
     assert!(sig.doc.contains("text column"), "{}", sig.doc);
     assert!(!sig.doc.contains("An empty cell is NULL."), "{}", sig.doc);
@@ -73,6 +73,6 @@ fn db_json_to_sqlite_refuses_json_text_without_echoing_it() {
 
 #[test]
 fn the_json_import_doc_says_it_takes_a_path() {
-    let sig = iron_shell::signature::signature_of("db_json_to_sqlite").expect("declared");
+    let sig = ironshell::signature::signature_of("db_json_to_sqlite").expect("declared");
     assert!(sig.doc.contains("not JSON text"), "{}", sig.doc);
 }

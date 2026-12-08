@@ -12,9 +12,9 @@
 //! were removed, the download would connect to this machine rather than to a
 //! link-local address that might route somewhere.
 
-use iron_shell::ai_api::downloader::{DownloadRequest, ModelDownloader};
-use iron_shell::ai_api::models::ModelSource;
-use iron_shell::ai_api::storage::{ModelStorage, StorageConfig};
+use ironshell::ai_api::downloader::{DownloadRequest, ModelDownloader};
+use ironshell::ai_api::models::ModelSource;
+use ironshell::ai_api::storage::{ModelStorage, StorageConfig};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;

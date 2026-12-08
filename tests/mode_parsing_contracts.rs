@@ -6,7 +6,7 @@
 //! `safety::current_mode`, and the switches go through `safety::truthy_env`,
 //! which trim and ignore case.
 
-use iron_shell::safety::{current_mode, truthy_env, Mode};
+use ironshell::safety::{current_mode, truthy_env, Mode};
 use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());

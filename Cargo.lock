@@ -2693,28 +2693,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "iron-shell-lsp"
-version = "14.0.6"
-dependencies = [
- "anyhow",
- "async-trait",
- "dashmap",
- "futures",
- "iron-shell",
- "lsp-types",
- "regex",
- "ropey",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "tower-lsp",
- "tracing",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
 name = "ironcrypto"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2749,6 +2727,28 @@ dependencies = [
  "ic-hash",
  "ic-pkix",
  "ic-sig",
+]
+
+[[package]]
+name = "ironshell-lsp"
+version = "14.0.6"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "dashmap",
+ "futures",
+ "iron-shell",
+ "lsp-types",
+ "regex",
+ "ropey",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tower-lsp",
+ "tracing",
+ "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

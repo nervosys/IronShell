@@ -1,6 +1,6 @@
 //! Round 48a: schema, naming, CSV, help and `ish -b` fixes.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use serde_json::{json, Value as Json};
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 fn text(src: &str) -> String {
@@ -77,7 +77,7 @@ fn item1_required_params_are_not_optional_in_the_schema() {
         ("semantic_cache", vec!["query", "response"]),
         ("trace", vec!["label_or_value"]),
     ] {
-        let sig = iron_shell::signature::signature_of(name).expect(name);
+        let sig = ironshell::signature::signature_of(name).expect(name);
         for want in required {
             let p = sig.params.iter().find(|p| p.name == want).expect(want);
             assert!(p.required, "{name}.{want} should be required");
@@ -260,11 +260,11 @@ fn item11_sort_and_platform_normalize_path_docs() {
 #[test]
 fn item12_input_read_line_is_classed_like_the_other_interactive_reads() {
     assert_eq!(
-        format!("{:?}", iron_shell::safety::effect_of("input_read_line")),
-        format!("{:?}", iron_shell::safety::effect_of("input_read_password"))
+        format!("{:?}", ironshell::safety::effect_of("input_read_line")),
+        format!("{:?}", ironshell::safety::effect_of("input_read_password"))
     );
     assert_eq!(
-        format!("{:?}", iron_shell::safety::effect_of("input_read_line")),
+        format!("{:?}", ironshell::safety::effect_of("input_read_line")),
         "Exec"
     );
 }

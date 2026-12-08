@@ -3,7 +3,7 @@
 //! module lists the editing builtins it calls (`file.delete_lines`) even though
 //! their catalogue entry is named by the alias.
 
-use iron_shell::agent_api::{generate_schema_filtered, ontology_describe_json};
+use ironshell::agent_api::{generate_schema_filtered, ontology_describe_json};
 
 #[test]
 fn a_bare_session_verb_is_described_by_its_builtin() {

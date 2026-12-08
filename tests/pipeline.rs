@@ -1,7 +1,7 @@
-use iron_shell::env::Env;
-use iron_shell::eval::eval_program;
-use iron_shell::parser::parse_program;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::eval::eval_program;
+use ironshell::parser::parse_program;
+use ironshell::value::Value;
 
 #[test]
 fn test_map_reduce_print_pipelines() {

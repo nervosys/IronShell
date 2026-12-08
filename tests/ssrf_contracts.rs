@@ -9,8 +9,8 @@
 //! and nothing else; each one asserts that the listener saw no connection.
 //! Nothing here resolves a name except `.invalid`, which cannot resolve.
 
-use iron_shell::safety::guard_redirect;
-use iron_shell::security::{check_http_url, validate_http_url};
+use ironshell::safety::guard_redirect;
+use ironshell::security::{check_http_url, validate_http_url};
 use std::io::{ErrorKind, Read};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -71,7 +71,7 @@ fn unroutable_and_metadata_hosts_in_every_spelling_are_refused() {
 /// below and tests/round66b_release.rs).
 #[test]
 fn internal_hosts_in_every_spelling_are_allowed_in_human_mode_only() {
-    use iron_shell::security::{reach_of_url, Reach};
+    use ironshell::security::{reach_of_url, Reach};
     isolate();
     let internal = [
         "http://[::ffff:127.0.0.1]/",
@@ -93,7 +93,7 @@ fn internal_hosts_in_every_spelling_are_allowed_in_human_mode_only() {
     for url in internal {
         assert_eq!(reach_of_url(url), Reach::Internal, "{url}");
         // Human mode: the literal check passes (nothing is resolved or sent).
-        iron_shell::security::refuse_literal_internal_url("web_fetch", url)
+        ironshell::security::refuse_literal_internal_url("web_fetch", url)
             .unwrap_or_else(|e| panic!("{url} refused in human mode: {e:#}"));
     }
 }

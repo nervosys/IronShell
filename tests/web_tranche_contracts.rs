@@ -8,9 +8,9 @@
 //! `web_open_url` and `web_browser_open` launch the desktop browser, so they are
 //! only ever called here with input that must be refused.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -811,7 +811,7 @@ fn http_examples_send_and_return_what_they_claim() {
         serde_json::from_str(include_str!("fixtures/optional-web-requests.json"))
             .expect("load HTTP example fixtures");
     for (builtin, fixtures) in fixtures {
-        let sig = iron_shell::signature::signature_of(&builtin).expect("example builtin exists");
+        let sig = ironshell::signature::signature_of(&builtin).expect("example builtin exists");
         let examples: Vec<_> = sig
             .examples
             .iter()

@@ -9,8 +9,8 @@
 //! is about the filesystem and the journal. Serialised, since the journal is
 //! process-global.
 
-use iron_shell::journal;
-use iron_shell::value::Value;
+use ironshell::journal;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -46,8 +46,8 @@ impl Drop for Session {
 }
 
 fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
 }
 
 fn patch(search: &str, replace: &str) -> Value {
@@ -65,15 +65,15 @@ fn field(v: &Value, key: &str) -> Value {
 }
 
 /// The refusal a batch gets when one of its patterns is not in the file.
-fn refusal(s: &Session, file: &str, patches: Vec<Value>) -> iron_shell::safety::SafetyError {
-    let mut env = iron_shell::env::Env::new();
-    let err = iron_shell::builtins::call(
+fn refusal(s: &Session, file: &str, patches: Vec<Value>) -> ironshell::safety::SafetyError {
+    let mut env = ironshell::env::Env::new();
+    let err = ironshell::builtins::call(
         "file_patch",
         vec![Value::Str(s.path(file)), Value::Array(patches)],
         &mut env,
     )
     .expect_err("a batch with a pattern the file does not contain is an error");
-    err.downcast_ref::<iron_shell::safety::SafetyError>()
+    err.downcast_ref::<ironshell::safety::SafetyError>()
         .expect("a structured refusal")
         .clone()
 }
@@ -98,13 +98,13 @@ fn patch_input_errors_name_both_supported_shapes() {
         (vec![path_arg.clone(), invalid.clone()], None),
         (vec![path_arg], Some(invalid)),
     ] {
-        let mut env = iron_shell::env::Env::new();
-        let error = iron_shell::builtins::call_with_input("file_patch", args, input, &mut env)
+        let mut env = ironshell::env::Env::new();
+        let error = ironshell::builtins::call_with_input("file_patch", args, input, &mut env)
             .expect_err("a String cannot be applied as a structured patch");
         let error = error
-            .downcast_ref::<iron_shell::safety::SafetyError>()
+            .downcast_ref::<ironshell::safety::SafetyError>()
             .expect("structured error");
-        assert_eq!(error.code, iron_shell::safety::ErrorCode::BadArg);
+        assert_eq!(error.code, ironshell::safety::ErrorCode::BadArg);
         assert!(error.message.contains("a patch record or an array"));
         assert!(error
             .hint
@@ -127,7 +127,7 @@ fn a_batch_with_one_missing_patch_writes_nothing() {
         "a1 b2\n",
         "the first patch must not be written when the second does not apply"
     );
-    assert_eq!(se.code, iron_shell::safety::ErrorCode::NotFound);
+    assert_eq!(se.code, ironshell::safety::ErrorCode::NotFound);
     assert_eq!(se.code.as_str(), "E_NOT_FOUND");
     assert!(se.hint.contains("patch 2 of 2"), "{}", se.hint);
 }

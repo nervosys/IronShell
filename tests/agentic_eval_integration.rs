@@ -3,12 +3,12 @@
 //! library against the actual tokenizer / evaluator / canonical renderer / effect
 //! model. This is the regression test for the `examples/agentic_eval.rs` wiring.
 
-use iron_shell::builtins::{est_token_count, render_canonical};
-use iron_shell::env::Env;
-use iron_shell::eval::eval_program;
-use iron_shell::parser::parse_program;
-use iron_shell::safety::{self, SafetyError};
-use iron_shell::value::Value;
+use ironshell::builtins::{est_token_count, render_canonical};
+use ironshell::env::Env;
+use ironshell::eval::eval_program;
+use ironshell::parser::parse_program;
+use ironshell::safety::{self, SafetyError};
+use ironshell::value::Value;
 
 use agentic_eval::determinism::assess_determinism;
 use agentic_eval::reliability::{assess_reliability, Outcome};
@@ -46,7 +46,7 @@ fn ironshell_token_surface_is_competitive_over_a_session() {
     );
     let cipher = evaluate_with(
         &Program::new("cipher", r#"l.|w~.size>1k"#)
-            .with_standing_context(iron_shell::transpile::agentic::describe_ontology())
+            .with_standing_context(ironshell::transpile::agentic::describe_ontology())
             .with_retries(1),
         count,
     );
@@ -145,7 +145,7 @@ fn agentic_eval_policy_stays_in_sync_with_ironshell() {
     // matches IronShell's real policy — so assert they agree for every
     // (effect, mode) pair. This fails loudly if the two ever drift.
     use agentic_eval::safety as ag;
-    use iron_shell::safety as ae;
+    use ironshell::safety as ae;
 
     // Ensure the default (non-permissive) policy table is in effect.
     std::env::remove_var("IRONSHELL_POLICY");

@@ -1,12 +1,12 @@
 //! Round 52a: numbers, text, dates and hints.
 
-use iron_shell::safety::SafetyError;
-use iron_shell::value::Value;
+use ironshell::safety::SafetyError;
+use ironshell::value::Value;
 
 fn try_run(src: &str) -> anyhow::Result<Value> {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src)?;
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src)?;
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 fn run(src: &str) -> Value {
@@ -68,7 +68,7 @@ fn a2_radix_literals_say_so() {
         ("0b101", "binary", "2"),
         ("0o17", "octal", "8"),
     ] {
-        let err = iron_shell::parser::parse_program(src).expect_err(src);
+        let err = ironshell::parser::parse_program(src).expect_err(src);
         let msg = err.to_string();
         assert!(msg.contains(word), "{src}: {msg}");
         assert!(
@@ -76,7 +76,7 @@ fn a2_radix_literals_say_so() {
             "{src}: {msg}"
         );
     }
-    let err = iron_shell::parser::parse_program("1x").expect_err("1x");
+    let err = ironshell::parser::parse_program("1x").expect_err("1x");
     assert!(err.to_string().contains("valid exponent"));
 }
 
@@ -233,7 +233,7 @@ fn a10_an_index_into_an_empty_array_says_it_is_empty() {
 // A11
 #[test]
 fn a11_the_indexed_assignment_hint_covers_records() {
-    let err = iron_shell::parser::parse_program("mut c = {app: {a: 1}}\nk = \"b\"\nc.app[k] = 2\n")
+    let err = ironshell::parser::parse_program("mut c = {app: {a: 1}}\nk = \"b\"\nc.app[k] = 2\n")
         .expect_err("indexed assignment");
     let text = err.to_string();
     assert!(text.contains("for an Array rebuild it"), "{text}");

@@ -23,7 +23,7 @@
 //! differ between the native and wasm builds. It renders the same JSON, so an
 //! agent cannot tell them apart.
 
-use iron_shell::parser::{parse_program, ParseError};
+use ironshell::parser::{parse_program, ParseError};
 
 /// Environment mutation is process-global, so the two tests that set
 /// IRONSHELL_ALLOW_SH must not overlap. A file-local mutex is the right scope:
@@ -134,12 +134,12 @@ fn a_parse_error_is_retryable_because_rewriting_the_source_can_fix_it() {
 #[cfg(feature = "native")]
 #[test]
 fn the_sh_refusal_is_a_policy_denial_not_an_unknown_failure() {
-    use iron_shell::safety::SafetyError;
+    use ironshell::safety::SafetyError;
 
     let _guard = SH_ENV.lock().unwrap_or_else(|e| e.into_inner());
     std::env::remove_var("IRONSHELL_ALLOW_SH");
 
-    let e = iron_shell::security::validate_sh_allowed()
+    let e = ironshell::security::validate_sh_allowed()
         .expect_err("sh must be refused with IRONSHELL_ALLOW_SH unset");
     let se = e
         .downcast_ref::<SafetyError>()
@@ -167,7 +167,7 @@ fn the_sh_refusal_is_a_policy_denial_not_an_unknown_failure() {
 fn the_sh_gate_still_opens_when_it_is_told_to() {
     let _guard = SH_ENV.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("IRONSHELL_ALLOW_SH", "true");
-    let allowed = iron_shell::security::validate_sh_allowed().is_ok();
+    let allowed = ironshell::security::validate_sh_allowed().is_ok();
     std::env::remove_var("IRONSHELL_ALLOW_SH");
     assert!(allowed, "IRONSHELL_ALLOW_SH=true must still enable sh()");
 }

@@ -15,8 +15,8 @@
 #[path = "support/disposable.rs"]
 mod disposable;
 
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -39,12 +39,12 @@ fn rec(pairs: &[(&str, Value)]) -> Value {
 
 fn call(name: &str, args: Vec<Value>) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    iron_shell::builtins::call(name, args, &mut env)
+    ironshell::builtins::call(name, args, &mut env)
 }
 
 fn call_piped(name: &str, args: Vec<Value>, input: Value) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    iron_shell::builtins::call_with_input(name, args, Some(input), &mut env)
+    ironshell::builtins::call_with_input(name, args, Some(input), &mut env)
 }
 
 /// The coded refusal an error carries: the first `E_` token in its text.
@@ -236,10 +236,10 @@ fn aeacct_transaction_refuses_each_change() {
     struct Rollback;
     impl Drop for Rollback {
         fn drop(&mut self) {
-            let _ = iron_shell::tx::rollback();
+            let _ = ironshell::tx::rollback();
         }
     }
-    iron_shell::tx::begin().expect("begin a transaction");
+    ironshell::tx::begin().expect("begin a transaction");
     let _rollback = Rollback;
     for (name, args) in valid_calls() {
         expect_code(call(name, args), "E_POLICY_DENY");

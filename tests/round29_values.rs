@@ -1,12 +1,12 @@
 //! Round 29: value-level fixes, tested in-process.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::cmp::Ordering;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 fn text(s: &str) -> Value {
@@ -93,7 +93,7 @@ fn match_on_an_int_does_not_take_a_rounded_float_literal() {
 
 #[test]
 fn cmp_int_float_covers_infinities_nan_and_range_edges() {
-    use iron_shell::value::cmp_int_float;
+    use ironshell::value::cmp_int_float;
     assert_eq!(cmp_int_float(i64::MAX, f64::INFINITY), Some(Ordering::Less));
     assert_eq!(
         cmp_int_float(i64::MIN, f64::NEG_INFINITY),
@@ -119,9 +119,9 @@ fn cmp_int_float_covers_infinities_nan_and_range_edges() {
 // ---- `\U` with four to seven hex digits is refused, not kept as text ----
 
 fn try_run(src: &str) -> Result<Value, String> {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).map_err(|e| format!("{e:#}"))?;
-    iron_shell::eval::eval_program(&stmts, &mut env).map_err(|e| format!("{e:#}"))
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).map_err(|e| format!("{e:#}"))?;
+    ironshell::eval::eval_program(&stmts, &mut env).map_err(|e| format!("{e:#}"))
 }
 
 #[test]

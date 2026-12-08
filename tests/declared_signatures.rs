@@ -16,10 +16,10 @@
 //!
 //! One declaration now serves both jobs. These tests assert that it does.
 
-use iron_shell::builtins::{call, call_with_input, is_dispatched};
-use iron_shell::env::Env;
-use iron_shell::signature::{signature_of, Ty, SIGNATURES};
-use iron_shell::value::Value;
+use ironshell::builtins::{call, call_with_input, is_dispatched};
+use ironshell::env::Env;
+use ironshell::signature::{signature_of, Ty, SIGNATURES};
+use ironshell::value::Value;
 
 #[path = "fixtures/optional_example_projects.rs"]
 mod optional_example_projects;
@@ -38,7 +38,7 @@ mod optional_example_projects;
 /// These loops evaluate every example on one thread; on libtest's default
 /// stack, a deep example intermittently overflowed it (exit 0xC00000FD).
 fn on_eval_stack(f: fn()) {
-    iron_shell::safety::with_eval_stack(f);
+    ironshell::safety::with_eval_stack(f);
 }
 
 /// Held while a test evaluates declared examples. The undo journal is one per
@@ -642,7 +642,7 @@ fn the_catalogue_entry_comes_from_the_declaration_not_a_second_one() {
         if sig.name.contains('-') {
             continue;
         }
-        let def = iron_shell::agent_api::ontology_describe_json(sig.name);
+        let def = ironshell::agent_api::ontology_describe_json(sig.name);
         // A name shared with a module answers the module record, with the
         // builtin's own record under `builtin`.
         let def = match def.get("builtin") {
@@ -671,8 +671,8 @@ fn a_refusal_does_not_carry_its_signature_twice() {
     // `ontology_describe`, which `tests/self_healing.rs` asserts.
     // Through the evaluator, because `catch` is what binds a failure to a value.
     let src = r#"diagnose(try { map() } catch e { e })"#;
-    let stmts = iron_shell::parser::parse_program(src).expect("parse");
-    let diag = iron_shell::eval::eval_program(&stmts, &mut env()).expect("eval");
+    let stmts = ironshell::parser::parse_program(src).expect("parse");
+    let diag = ironshell::eval::eval_program(&stmts, &mut env()).expect("eval");
     let Value::Record(r) = &diag else {
         panic!("diagnose returned {diag:?}")
     };
@@ -730,7 +730,7 @@ fn the_corpus_working_set_is_discoverable_with_real_parameters() {
         "contains",
     ];
     for name in WORKING_SET {
-        let def = iron_shell::agent_api::ontology_describe_json(name);
+        let def = ironshell::agent_api::ontology_describe_json(name);
         assert!(
             def.get("error").is_none(),
             "{name} is called by the benchmark corpus but is not in the ontology: {def}"
@@ -775,7 +775,7 @@ fn a_declaration_is_found_by_every_spelling_that_dispatches() {
 #[test]
 fn every_alias_of_a_declared_implementation_is_checked() {
     let mut checked = 0;
-    for names in iron_shell::builtins::alias_groups() {
+    for names in ironshell::builtins::alias_groups() {
         if !names.iter().any(|name| signature_of(name).is_some()) {
             continue;
         }
@@ -786,7 +786,7 @@ fn every_alias_of_a_declared_implementation_is_checked() {
             if !signature.params.last().is_some_and(|param| param.variadic) {
                 let extra = vec![Value::Null; signature.params.len() + 2];
                 assert!(
-                    iron_shell::signature::validate(name, &extra, None).is_err(),
+                    ironshell::signature::validate(name, &extra, None).is_err(),
                     "{name} accepted extra arguments"
                 );
             }
@@ -805,7 +805,7 @@ fn non_vacuity_an_unrelated_name_still_resolves_to_nothing() {
     // would pass without meaning anything.
     assert!(signature_of("definitely_not_a_builtin_94117").is_none());
     assert!(
-        iron_shell::agent_api::ontology_describe_json("definitely_not_a_builtin_94117")
+        ironshell::agent_api::ontology_describe_json("definitely_not_a_builtin_94117")
             .get("error")
             .is_some(),
         "the ontology invented an entry for a name that does not exist"
@@ -858,8 +858,8 @@ fn the_forms_the_benchmark_corpora_use_are_all_accepted() {
     ];
     for (src, want) in cases {
         let stmts =
-            iron_shell::parser::parse_program(src).unwrap_or_else(|e| panic!("parse {src}: {e}"));
-        let got = iron_shell::eval::eval_program(&stmts, &mut env()).unwrap_or_else(|e| {
+            ironshell::parser::parse_program(src).unwrap_or_else(|e| panic!("parse {src}: {e}"));
+        let got = ironshell::eval::eval_program(&stmts, &mut env()).unwrap_or_else(|e| {
             panic!("`{src}` was refused, so a declaration is narrower than the language: {e}")
         });
         let shown = format!("{got}");
@@ -875,9 +875,9 @@ fn non_vacuity_the_corpus_form_check_can_fail() {
     // The test above passes if every call succeeds. This pins that a call the
     // declarations *should* refuse still is refused, so a `validate` that
     // returned Ok unconditionally would not slip through both.
-    let stmts = iron_shell::parser::parse_program("round(1.0, 99)").expect("parse");
+    let stmts = ironshell::parser::parse_program("round(1.0, 99)").expect("parse");
     assert!(
-        iron_shell::eval::eval_program(&stmts, &mut env()).is_err(),
+        ironshell::eval::eval_program(&stmts, &mut env()).is_err(),
         "an out-of-range argument is being accepted; the checks above prove nothing"
     );
 }
@@ -910,7 +910,7 @@ fn every_declaration_accepts_its_own_examples_body() {
     // the body ran.
     for sig in SIGNATURES {
         for (code, expected) in sig.examples {
-            let Ok(stmts) = iron_shell::parser::parse_program(code) else {
+            let Ok(stmts) = ironshell::parser::parse_program(code) else {
                 panic!("{}'s example does not parse: {code}", sig.name);
             };
             if optional_example_projects::uses_fixture(sig.name, expected)
@@ -919,7 +919,7 @@ fn every_declaration_accepts_its_own_examples_body() {
             {
                 continue;
             }
-            if let Err(e) = iron_shell::eval::eval_program(&stmts, &mut env()) {
+            if let Err(e) = ironshell::eval::eval_program(&stmts, &mut env()) {
                 let msg = e.to_string();
                 assert!(
                     !(msg.contains("E_BAD_ARG") && msg.contains(sig.name)),
@@ -983,9 +983,9 @@ fn a_self_contained_example_produces_the_result_it_claims_body() {
             if code.contains("issues.json") {
                 continue; // needs the benchmark corpus; covered by benches/agentic
             }
-            let stmts = iron_shell::parser::parse_program(code)
+            let stmts = ironshell::parser::parse_program(code)
                 .unwrap_or_else(|e| panic!("{}: {code}: {e}", sig.name));
-            let got = iron_shell::eval::eval_program(&stmts, &mut env()).unwrap_or_else(|e| {
+            let got = ironshell::eval::eval_program(&stmts, &mut env()).unwrap_or_else(|e| {
                 panic!(
                     "{}'s example failed to run: {code}
   {e}",
@@ -1150,7 +1150,7 @@ fn a_declared_category_puts_the_builtin_where_an_agent_will_look() {
     // returns a category listing -- so a wrong one does not merely mislabel a
     // builtin, it hides it from the list it belongs in.
     for name in ["zip", "uniq"] {
-        let def = iron_shell::agent_api::ontology_describe_json(name);
+        let def = ironshell::agent_api::ontology_describe_json(name);
         assert_eq!(
             def.get("category").and_then(|v| v.as_str()),
             Some("Array"),
@@ -1160,7 +1160,7 @@ fn a_declared_category_puts_the_builtin_where_an_agent_will_look() {
 
     // And the category listing actually contains them, which is the thing that
     // matters and does not follow from the field alone.
-    let listing = iron_shell::agent_api::ontology_describe_json("Array");
+    let listing = ironshell::agent_api::ontology_describe_json("Array");
     let names: Vec<String> = listing
         .get("builtins")
         .and_then(|v| v.as_array())
@@ -1254,9 +1254,9 @@ fn a_machine_dependent_example_answers_in_its_type_or_says_why_not_body() {
             sig.name
         );
         for (code, expected) in sig.examples {
-            let stmts = iron_shell::parser::parse_program(code)
+            let stmts = ironshell::parser::parse_program(code)
                 .unwrap_or_else(|e| panic!("{name}: {code}: {e}"));
-            match iron_shell::eval::eval_program(&stmts, &mut env()) {
+            match ironshell::eval::eval_program(&stmts, &mut env()) {
                 Ok(v) if expected.starts_with("E_") => {
                     assert_eq!(v, Value::Str((*expected).into()), "{name}: {code}");
                 }

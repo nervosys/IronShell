@@ -12,9 +12,9 @@
 
 #![cfg(windows)]
 
-use iron_shell::builtins::call;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::call;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};

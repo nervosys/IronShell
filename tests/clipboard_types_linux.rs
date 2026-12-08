@@ -6,9 +6,9 @@
 //! Xvfb on display :97, puts text and an image on that display's clipboard with
 //! xclip, and never touches the user's desktop or the Windows clipboard.
 
-use iron_shell::builtins::call_with_input;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::call_with_input;
+use ironshell::env::Env;
+use ironshell::value::Value;
 
 #[cfg(target_os = "linux")]
 #[path = "support/disposable.rs"]

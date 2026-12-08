@@ -1,12 +1,12 @@
 //! Phase 5 (grammar-unification): terse agent-surface forms parsed by the real
 //! grammar rather than a text pre-pass. First slice: `|.field` projection.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn eval_str(src: &str) -> Value {
-    let stmts = iron_shell::parser::parse_program(src).expect("parse");
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("eval")
+    let stmts = ironshell::parser::parse_program(src).expect("parse");
+    let mut env = ironshell::env::Env::new();
+    ironshell::eval::eval_program(&stmts, &mut env).expect("eval")
 }
 
 #[test]

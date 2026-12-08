@@ -1,7 +1,7 @@
 //! Integration tests for AI, agents, and swarms.
 //! Adjust crate name if needed (ironshell → your crate).
 
-use iron_shell::{ai::agents::run_sync, builtins, env::Env, value::Value};
+use ironshell::{ai::agents::run_sync, builtins, env::Env, value::Value};
 
 /// Check if AI provider is configured
 fn ai_available() -> bool {

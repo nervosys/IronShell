@@ -1,11 +1,11 @@
 //! Round 44c: piped forms, declarations that match the run, and error names.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn try_run(src: &str) -> anyhow::Result<Value> {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 fn run(src: &str) -> Value {
@@ -22,7 +22,7 @@ fn pow_takes_its_base_from_the_pipe() {
 #[test]
 fn the_uniq_help_does_not_promise_a_flag_the_call_refuses() {
     assert!(try_run(r#"uniq([1, 1, 2], "-c")"#).is_err());
-    let sig = iron_shell::signature::signature_of("uniq").expect("declared");
+    let sig = ironshell::signature::signature_of("uniq").expect("declared");
     assert!(!sig.doc.contains("accepted and ignored"), "{}", sig.doc);
 }
 
@@ -37,7 +37,7 @@ fn hash_refuses_two_algorithm_names_and_takes_the_algorithm_first() {
 
 #[test]
 fn sort_by_declares_its_key_required_and_a_missing_key_is_refused() {
-    let sig = iron_shell::signature::signature_of("sort_by").expect("declared");
+    let sig = ironshell::signature::signature_of("sort_by").expect("declared");
     assert!(sig.params[0].required, "key must be declared required");
     let err = try_run("[3, 1, 2] | sort_by").expect_err("no key");
     let text = err.to_string();
@@ -86,7 +86,7 @@ fn errors_name_the_builtin_as_called() {
 
 #[test]
 fn the_round_help_states_the_digits_range() {
-    let sig = iron_shell::signature::signature_of("round").expect("declared");
+    let sig = ironshell::signature::signature_of("round").expect("declared");
     assert!(sig.doc.contains("0 to 17"), "{}", sig.doc);
     assert!(
         sig.params[0].doc.contains("0 to 17"),

@@ -13,11 +13,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use iron_shell::builtins::{call, call_with_input, is_dispatched};
-use iron_shell::env::Env;
-use iron_shell::eval::eval_program;
-use iron_shell::parser::parse_program;
-use iron_shell::value::Value;
+use ironshell::builtins::{call, call_with_input, is_dispatched};
+use ironshell::env::Env;
+use ironshell::eval::eval_program;
+use ironshell::parser::parse_program;
+use ironshell::value::Value;
 
 /// An environment whose undo journal is this test process's own; see
 /// `tests/declared_signatures.rs`.

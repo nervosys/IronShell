@@ -20,9 +20,9 @@
 #[path = "support/disposable.rs"]
 mod disposable;
 
-use iron_shell::env::Env;
-use iron_shell::signature::signature_of;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::signature::signature_of;
+use ironshell::value::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -126,9 +126,9 @@ fn wrong_results(builtin: &str) -> Vec<String> {
     assert_eq!(examples.len(), expected, "{builtin}: worked examples");
     let mut wrong = Vec::new();
     for (code, want) in examples {
-        let stmts = iron_shell::parser::parse_program(code)
+        let stmts = ironshell::parser::parse_program(code)
             .unwrap_or_else(|e| panic!("{builtin}: {code}: {e}"));
-        let got = match iron_shell::eval::eval_program(&stmts, &mut Env::new()) {
+        let got = match ironshell::eval::eval_program(&stmts, &mut Env::new()) {
             Ok(value) => value,
             Err(e) => {
                 wrong.push(format!("{builtin}: {code}\n    failed: {e}"));
@@ -858,8 +858,8 @@ fn terminal_examples() {
     if let Ok(case) = std::env::var(TERMINAL_CASE) {
         // Inside the pseudo terminal: run the one example in this process.
         let (code, want) = examples[case.parse::<usize>().unwrap()];
-        let stmts = iron_shell::parser::parse_program(code).unwrap();
-        let got = iron_shell::eval::eval_program(&stmts, &mut Env::new())
+        let stmts = ironshell::parser::parse_program(code).unwrap();
+        let got = ironshell::eval::eval_program(&stmts, &mut Env::new())
             .unwrap_or_else(|e| panic!("lazygit_open: {code}: {e}"));
         assert!(
             claimed(&got, want),

@@ -6,10 +6,10 @@
 //! covered: it needs a live auth backend with a login session, which the
 //! in-process harness here does not set up.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::safety;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::safety;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 

@@ -2,7 +2,7 @@
 //! pipe precedence hint say what to write, assignment errors name the fix, a
 //! long append loop is linear, and string literals decode their escapes.
 
-use iron_shell::{
+use ironshell::{
     env::Env,
     eval::{eval_program, eval_program_statement},
     parser::parse_program,

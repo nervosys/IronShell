@@ -13,8 +13,8 @@
 //! These tests assert the property that matters — an ungated command does not
 //! run — rather than any particular error text.
 
-use iron_shell::safety::{self, Effect};
-use iron_shell::value::Value;
+use ironshell::safety::{self, Effect};
+use ironshell::value::Value;
 
 // `IRONSHELL_*` is process-global and tests run in parallel threads.
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -56,8 +56,8 @@ fn timeout_cannot_run_a_command_unapproved_in_agent_mode() {
     let marker = dir.join("PWNED.txt");
     let _ = std::fs::remove_file(&marker);
 
-    let mut env = iron_shell::env::Env::new();
-    let res = iron_shell::builtins::call(
+    let mut env = ironshell::env::Env::new();
+    let res = ironshell::builtins::call(
         "timeout_cmd",
         vec![
             Value::Int(5),
@@ -83,12 +83,12 @@ fn timeout_cannot_run_a_command_unapproved_in_agent_mode() {
 fn proc_spawn_cannot_launch_a_program_unapproved_in_agent_mode() {
     let _l = lock();
     let dir = agent_workspace("spawn");
-    let mut env = iron_shell::env::Env::new();
+    let mut env = ironshell::env::Env::new();
 
     // A program that exists on both platforms, so a failure here is the gate
     // and not a missing binary.
     let program = if cfg!(windows) { "cmd" } else { "true" };
-    let res = iron_shell::builtins::call(
+    let res = ironshell::builtins::call(
         "proc_spawn",
         vec![Value::Str(program.to_string())],
         &mut env,
@@ -118,8 +118,8 @@ fn human_mode_is_unaffected() {
     let marker = dir.join("ok.txt");
     let _ = std::fs::remove_file(&marker);
 
-    let mut env = iron_shell::env::Env::new();
-    let res = iron_shell::builtins::call(
+    let mut env = ironshell::env::Env::new();
+    let res = ironshell::builtins::call(
         "timeout_cmd",
         vec![
             Value::Int(5),

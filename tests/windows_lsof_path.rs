@@ -7,9 +7,9 @@
 
 #![cfg(windows)]
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

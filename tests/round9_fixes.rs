@@ -4,14 +4,14 @@
 //! entry points the other contract tests use; CLI tests spawn the binary with a
 //! scratch session directory, for the behaviour that lives in `main`.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 fn text(v: Value) -> String {
@@ -76,7 +76,7 @@ fn declared_conversions_render_their_underscore_call_form() {
         ("from-json", "from_json("),
         ("to-json", "to_json("),
     ] {
-        let v = iron_shell::agent_api::ontology_describe_json(name);
+        let v = ironshell::agent_api::ontology_describe_json(name);
         let sig = v["signature"].as_str().unwrap_or_default();
         assert!(sig.contains(call), "{name}: {v}");
         // `->` is the return arrow; only the call itself must be hyphen-free.
@@ -90,7 +90,7 @@ fn powershell_style_builtins_are_catalogued_by_their_callable_name() {
     // `select`, `measure` and `foreach` are callable; their PowerShell
     // spellings are aliases, so the catalogue renders no hyphen for them.
     for name in ["select", "measure", "foreach"] {
-        let v = iron_shell::agent_api::ontology_describe_json(name);
+        let v = ironshell::agent_api::ontology_describe_json(name);
         let sig = v["signature"].as_str().unwrap_or_default();
         assert!(sig.contains(&format!("{name}(")), "{name}: {v}");
         let head = sig.split("->").next().unwrap_or_default();
@@ -102,8 +102,8 @@ fn powershell_style_builtins_are_catalogued_by_their_callable_name() {
 
 #[test]
 fn mapped_date_and_raise_spellings_lead_did_you_mean() {
-    assert_eq!(iron_shell::builtins::did_you_mean("date")[0], "now_iso");
-    assert_eq!(iron_shell::builtins::did_you_mean("raise")[0], "error");
+    assert_eq!(ironshell::builtins::did_you_mean("date")[0], "now_iso");
+    assert_eq!(ironshell::builtins::did_you_mean("raise")[0], "error");
 }
 
 #[test]
@@ -122,7 +122,7 @@ fn an_unknown_bare_name_suggests_the_mapped_spelling_first() {
 
 #[test]
 fn a_missing_module_member_suggests_its_own_members_first() {
-    let got = iron_shell::builtins::module_member_candidates(
+    let got = ironshell::builtins::module_member_candidates(
         "str",
         "padd",
         &["pad_left", "pad_right", "upper"],
@@ -138,7 +138,7 @@ fn a_missing_module_member_suggests_its_own_members_first() {
 #[test]
 fn unrelated_globals_are_not_suggested_for_a_module_member() {
     for field in ["padd", "lpad", "ljust"] {
-        let got = iron_shell::builtins::module_member_candidates("str", field, &["upper"]);
+        let got = ironshell::builtins::module_member_candidates("str", field, &["upper"]);
         for bad in ["pwd", "head", "lnav", "last", "list"] {
             assert!(
                 got.iter().all(|c| c != bad),
@@ -294,7 +294,7 @@ fn set_double_dash_replaces_and_clears_positional_parameters() {
 
 #[test]
 fn ontology_describe_maps_a_hyphenated_name() {
-    let v = iron_shell::agent_api::ontology_describe_json("to-csv");
+    let v = ironshell::agent_api::ontology_describe_json("to-csv");
     assert_eq!(v["builtin"], "to_csv", "{v}");
     assert!(v.get("error").is_none(), "{v}");
 }
@@ -303,7 +303,7 @@ fn ontology_describe_maps_a_hyphenated_name() {
 
 #[test]
 fn ontology_describes_import() {
-    let v = iron_shell::agent_api::ontology_describe_json("import");
+    let v = ironshell::agent_api::ontology_describe_json("import");
     let form = v["form"].as_str().unwrap_or_default();
     assert!(form.contains("import \"lib/x.ish\""), "{v}");
     assert!(form.contains("pub"), "{v}");

@@ -18,7 +18,7 @@ use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use iron_shell::signature::signature_of;
+use ironshell::signature::signature_of;
 use serde_json::{json, Value as Json};
 
 const DEADLINE: Duration = Duration::from_secs(60);

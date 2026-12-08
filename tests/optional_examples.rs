@@ -1,9 +1,9 @@
 //! Check which optional argument forms are shown in worked examples.
 //! This is a source check. The declaration suite runs the examples.
-use iron_shell::ast::{Expr, Stmt, UnOp};
-use iron_shell::modules::builtin_for_member;
-use iron_shell::parser::parse_program;
-use iron_shell::signature::{signature_of, Signature, Ty, SIGNATURES};
+use ironshell::ast::{Expr, Stmt, UnOp};
+use ironshell::modules::builtin_for_member;
+use ironshell::parser::parse_program;
+use ironshell::signature::{signature_of, Signature, Ty, SIGNATURES};
 use std::collections::BTreeSet;
 
 fn visit_statement(stmt: &Stmt, call: &mut impl FnMut(&Expr, &[Expr], bool)) {

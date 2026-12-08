@@ -1,7 +1,7 @@
 //! Comprehensive NANDA (Negotiation And Dynamic Agents) Tests
 //! Tests for proposals, voting, consensus, task allocation, and coordination
 
-use iron_shell::ai::nanda::{
+use ironshell::ai::nanda::{
     NandaCoordinator, NandaProposal, NandaTaskAllocator, NandaVote, NegotiationStatus, Task,
 };
 use serde_json::json;
@@ -170,7 +170,7 @@ fn test_propose_with_deadline() {
         rationale: "Test".to_string(),
     };
 
-    let duration = iron_shell::clock::Duration::seconds(60);
+    let duration = ironshell::clock::Duration::seconds(60);
     let neg_id = coordinator.propose_with_deadline("agent1".to_string(), proposal, duration);
 
     let neg = coordinator.get_negotiation(neg_id).unwrap();
@@ -332,7 +332,7 @@ fn test_add_remove_agent() {
 
 #[test]
 fn test_negotiation_vote_counting() {
-    use iron_shell::ai::nanda::NandaNegotiation;
+    use ironshell::ai::nanda::NandaNegotiation;
 
     let proposal = NandaProposal::TaskAllocation {
         task_id: Uuid::new_v4(),
@@ -361,7 +361,7 @@ fn test_negotiation_vote_counting() {
 
 #[test]
 fn test_negotiation_counter_proposals() {
-    use iron_shell::ai::nanda::NandaNegotiation;
+    use ironshell::ai::nanda::NandaNegotiation;
 
     let proposal = NandaProposal::TaskAllocation {
         task_id: Uuid::new_v4(),
@@ -392,7 +392,7 @@ fn test_negotiation_counter_proposals() {
 
 #[test]
 fn test_negotiation_expiration() {
-    use iron_shell::ai::nanda::NandaNegotiation;
+    use ironshell::ai::nanda::NandaNegotiation;
 
     let proposal = NandaProposal::TaskAllocation {
         task_id: Uuid::new_v4(),
@@ -402,7 +402,7 @@ fn test_negotiation_expiration() {
     };
 
     let neg = NandaNegotiation::new("proposer".to_string(), proposal)
-        .with_deadline(iron_shell::clock::Duration::milliseconds(-1)); // Already expired
+        .with_deadline(ironshell::clock::Duration::milliseconds(-1)); // Already expired
 
     assert!(neg.is_expired());
 }

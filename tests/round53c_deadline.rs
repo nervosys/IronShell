@@ -7,12 +7,12 @@
 //! The deadline is entered already expired, so the first check in each loop
 //! fires; the archives and trees are a few entries.
 
-use iron_shell::{env::Env, eval, parser, safety};
+use ironshell::{env::Env, eval, parser, safety};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-fn run(code: &str) -> anyhow::Result<iron_shell::value::Value> {
+fn run(code: &str) -> anyhow::Result<ironshell::value::Value> {
     let stmts = parser::parse_program(code)?;
     let mut env = Env::default();
     eval::eval_program(&stmts, &mut env)

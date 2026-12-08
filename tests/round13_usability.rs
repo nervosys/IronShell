@@ -5,14 +5,14 @@
 //! - `head(n)` and `tail(n)` take a piped Array as well as a String.
 //! - `group_by` takes a lambda key as well as a field name.
 
-use iron_shell::env::Env;
-use iron_shell::safety::{ErrorCode, SafetyError};
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::safety::{ErrorCode, SafetyError};
+use ironshell::value::Value;
 
 fn run(src: &str) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    let stmts = iron_shell::parser::parse_program(src)?;
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let stmts = ironshell::parser::parse_program(src)?;
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 fn ok(src: &str) -> Value {

@@ -6,11 +6,11 @@
 //! meant for a builtin to call first. The hint now says what the name is and
 //! what to do about it.
 
-use iron_shell::env::Env;
-use iron_shell::safety::{ErrorCode, SafetyError};
-use iron_shell::{eval, parser};
+use ironshell::env::Env;
+use ironshell::safety::{ErrorCode, SafetyError};
+use ironshell::{eval, parser};
 
-fn run(env: &mut Env, src: &str) -> anyhow::Result<iron_shell::value::Value> {
+fn run(env: &mut Env, src: &str) -> anyhow::Result<ironshell::value::Value> {
     let stmts = parser::parse_program(src)?;
     eval::eval_program(&stmts, env)
 }
@@ -23,7 +23,7 @@ fn refusal(e: &anyhow::Error) -> SafetyError {
 
 #[test]
 fn rebinding_a_module_name_says_it_is_a_module() {
-    let mut env = iron_shell::modules::env_with_modules();
+    let mut env = ironshell::modules::env_with_modules();
     let e = run(&mut env, "file = 5").expect_err("a module name cannot be rebound");
     let se = refusal(&e);
     assert_eq!(se.code, ErrorCode::BadState);

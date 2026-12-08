@@ -1,7 +1,7 @@
 //! A table row must never print as an empty or whitespace-only line: a client
 //! that trims lines would lose the row.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 
 fn rec(pairs: &[(&str, Value)]) -> Value {
@@ -13,8 +13,8 @@ fn rec(pairs: &[(&str, Value)]) -> Value {
 }
 
 fn call(name: &str, args: Vec<Value>) -> Value {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env).expect("builtin call")
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env).expect("builtin call")
 }
 
 fn check(arr: &Value) {

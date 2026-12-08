@@ -6,7 +6,7 @@
 //! session directory in a temp folder, so nothing is written under the
 //! repository.
 
-use iron_shell::mcp::McpServer;
+use ironshell::mcp::McpServer;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::process::{Command, Stdio};

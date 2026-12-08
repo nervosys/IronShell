@@ -7,7 +7,7 @@
 //! under a hard bound, so a regression fails the test rather than hanging the
 //! suite.
 
-use iron_shell::os_tools::{run_capped, ToolExecutionResult};
+use ironshell::os_tools::{run_capped, ToolExecutionResult};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;

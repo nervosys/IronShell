@@ -2,16 +2,16 @@
 //! bad TOML, JSON or YAML file, `json_parse` of bad text and `from_toml` all
 //! give E_BAD_VALUE, not retryable, with the line and column in the hint.
 
-use iron_shell::env::Env;
-use iron_shell::safety::SafetyError;
+use ironshell::env::Env;
+use ironshell::safety::SafetyError;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn refusal(src: &str) -> SafetyError {
     let mut env = Env::new();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
     let err =
-        iron_shell::eval::eval_program(&stmts, &mut env).expect_err("the program must be refused");
+        ironshell::eval::eval_program(&stmts, &mut env).expect_err("the program must be refused");
     err.downcast_ref::<SafetyError>()
         .expect("a structured refusal")
         .clone()

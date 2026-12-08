@@ -8,11 +8,11 @@
 
 #![cfg(feature = "native")]
 
-use iron_shell::agent_api::server::{
+use ironshell::agent_api::server::{
     bearer_token, error_for_status, parse_ws_text, start_agent_api_server, stream_eval_events,
     truncate_echo, AgentApiConfig, WsClientMessage, WsServerMessage,
 };
-use iron_shell::agent_api::{
+use ironshell::agent_api::{
     canonical_tool_name, parse_schema_format, process_request, unknown_builtin_refusal,
     AgentRequest,
 };
@@ -93,7 +93,7 @@ async fn serve() -> u16 {
 }
 
 fn client() -> reqwest::Client {
-    iron_shell::tls::install_provider();
+    ironshell::tls::install_provider();
     reqwest::Client::new()
 }
 

@@ -19,8 +19,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::value::Value;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -137,12 +137,12 @@ fn rec(pairs: &[(&str, Value)]) -> Value {
 
 fn call(name: &str, args: Vec<Value>) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    iron_shell::builtins::call(name, args, &mut env)
+    ironshell::builtins::call(name, args, &mut env)
 }
 
 fn call_piped(name: &str, args: Vec<Value>, input: Value) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    iron_shell::builtins::call_with_input(name, args, Some(input), &mut env)
+    ironshell::builtins::call_with_input(name, args, Some(input), &mut env)
 }
 
 /// The coded refusal an error carries: the first `E_` token in its text.
@@ -594,7 +594,7 @@ fn rename_no_replace_leaves_an_existing_destination_and_the_source_intact() {
     let b = sb.root.join("b.txt");
     std::fs::write(&a, "alpha").unwrap();
     std::fs::write(&b, "beta").unwrap();
-    let err = iron_shell::builtins::rename_file_no_replace(&a, &b)
+    let err = ironshell::builtins::rename_file_no_replace(&a, &b)
         .expect_err("an existing destination must refuse");
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(
@@ -616,7 +616,7 @@ fn rename_no_replace_moves_a_file_to_a_free_name() {
     let a = sb.root.join("a.txt");
     let c = sb.root.join("c.txt");
     std::fs::write(&a, "alpha").unwrap();
-    iron_shell::builtins::rename_file_no_replace(&a, &c).expect("rename");
+    ironshell::builtins::rename_file_no_replace(&a, &c).expect("rename");
     assert!(!a.exists(), "source still present");
     assert_eq!(std::fs::read_to_string(&c).unwrap(), "alpha");
 }

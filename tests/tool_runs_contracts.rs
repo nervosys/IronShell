@@ -13,10 +13,10 @@
 #[path = "support/disposable.rs"]
 mod disposable;
 
-use iron_shell::builtins::{call, call_with_input};
-use iron_shell::env::Env;
-use iron_shell::signature::signature_of;
-use iron_shell::value::Value;
+use ironshell::builtins::{call, call_with_input};
+use ironshell::env::Env;
+use ironshell::signature::signature_of;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
@@ -150,7 +150,7 @@ fn watch_examples(builtin: &str, tool: &str) {
             .env("IRONSHELL_AUDIT_LOG", root.join("audit.jsonl"))
             .env_remove("NODE_OPTIONS")
             .env_remove("NODE_PATH");
-        let run = iron_shell::safety::output_with_timeout(command, 50)
+        let run = ironshell::safety::output_with_timeout(command, 50)
             .expect("run watcher example within the fixture deadline");
         let stderr = String::from_utf8_lossy(&run.stderr);
         assert!(run.status.success(), "{builtin}: {code}\n{stderr}");

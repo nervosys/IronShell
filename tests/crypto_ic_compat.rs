@@ -11,8 +11,8 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::value::Value;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -37,7 +37,7 @@ fn configure(fips: bool, legacy_decrypt: bool) -> MutexGuard<'static, ()> {
 
 fn call(name: &str, args: &[&str]) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    iron_shell::builtins::call(
+    ironshell::builtins::call(
         name,
         args.iter().map(|a| Value::Str(a.to_string())).collect(),
         &mut env,

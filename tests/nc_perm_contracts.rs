@@ -1,6 +1,6 @@
 //! Contracts for nc_listen (one-shot TCP listener) and perm_check's execute
 //! mode. Env-mutating tests share one lock; the process env is restored on drop.
-use iron_shell::{
+use ironshell::{
     builtins::{call, call_with_input},
     env::Env,
     value::Value,
@@ -58,7 +58,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        while iron_shell::tx::rollback().is_ok() {}
+        while ironshell::tx::rollback().is_ok() {}
         for (key, value) in &self.vars {
             match value {
                 Some(v) => std::env::set_var(key, v),

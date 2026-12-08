@@ -4,9 +4,9 @@
 //! the caught error record, but never replaces a standard field. It is catchable
 //! with try/catch, and uncaught it is a failure with exit status 1.
 
-use iron_shell::env::Env;
-use iron_shell::safety::{ErrorCode, SafetyError};
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::safety::{ErrorCode, SafetyError};
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -17,8 +17,8 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 
 fn run(src: &str) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    let stmts = iron_shell::parser::parse_program(src)?;
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let stmts = ironshell::parser::parse_program(src)?;
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 fn refusal(src: &str) -> SafetyError {

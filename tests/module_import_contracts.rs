@@ -4,9 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use iron_shell::env::Env;
-use iron_shell::safety::{ErrorCode, SafetyError};
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::safety::{ErrorCode, SafetyError};
+use ironshell::value::Value;
 
 /// Tests in this binary share the process environment (`IRONSHELL_MODE`,
 /// `IRONSHELL_WORKSPACE`) and the process-wide module cache, so they run one at a time.
@@ -36,13 +36,13 @@ fn write(dir: &Path, name: &str, body: &str) -> PathBuf {
 /// Run `code` as a script whose directory is `dir`, the way `ae FILE` does.
 fn run_in(dir: &Path, code: &str, env: &mut Env) -> anyhow::Result<Value> {
     let script = dir.join("main.ish");
-    let _entry = iron_shell::module_loader::enter_entry_file(&script);
-    let stmts = iron_shell::parser::parse_program(code)?;
-    iron_shell::eval::eval_program(&stmts, env)
+    let _entry = ironshell::module_loader::enter_entry_file(&script);
+    let stmts = ironshell::parser::parse_program(code)?;
+    ironshell::eval::eval_program(&stmts, env)
 }
 
 fn fresh_env() -> Env {
-    iron_shell::modules::env_with_modules()
+    ironshell::modules::env_with_modules()
 }
 
 fn code_of(e: &anyhow::Error) -> ErrorCode {
@@ -194,7 +194,7 @@ fn import_cycle_is_a_coded_error_naming_the_cycle() {
 fn import_depth_is_bounded() {
     let _g = lock();
     let dir = scratch("depth");
-    let chain = iron_shell::module_loader::MAX_IMPORT_DEPTH + 8;
+    let chain = ironshell::module_loader::MAX_IMPORT_DEPTH + 8;
     for i in 0..chain {
         let body = if i + 1 < chain {
             format!("import \"m{}.ish\"\npub let v{i} = {i}\n", i + 1)
@@ -213,7 +213,7 @@ fn import_depth_is_bounded() {
 fn oversized_module_is_refused_before_it_is_evaluated() {
     let _g = lock();
     let dir = scratch("oversize");
-    let limit = iron_shell::module_loader::MAX_MODULE_BYTES as usize;
+    let limit = ironshell::module_loader::MAX_MODULE_BYTES as usize;
     let mut body = String::from("# ");
     body.push_str(&"x".repeat(limit));
     body.push('\n');

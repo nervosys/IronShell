@@ -97,7 +97,7 @@ let schema = ToolSchemaGenerator::new(ToolFormat::Google)
 ### Basic Chat
 
 ```rust
-use iron_shell::providers::{
+use ironshell::providers::{
     create_provider, ChatRequest, ModelUri, ProviderConfig, ProviderType
 };
 
@@ -118,7 +118,7 @@ println!("{}", response.text());
 ### With Tools
 
 ```rust
-use iron_shell::providers::{ChatRequest, ToolSchema};
+use ironshell::providers::{ChatRequest, ToolSchema};
 
 let tools = vec![
     ToolSchema::new("read_file", "Read a file")
@@ -138,7 +138,7 @@ if let Some(tool_calls) = response.tool_calls {
 ### Embeddings
 
 ```rust
-use iron_shell::providers::EmbeddingRequest;
+use ironshell::providers::EmbeddingRequest;
 
 let request = EmbeddingRequest {
     model: ModelUri::parse("openai:text-embedding-3-small")?,
@@ -152,7 +152,7 @@ let response = provider.embed(request).await?;
 ### Provider Registry
 
 ```rust
-use iron_shell::providers::ProviderRegistry;
+use ironshell::providers::ProviderRegistry;
 
 let registry = ProviderRegistry::new();
 registry.add_provider(config, weight)?;
@@ -191,7 +191,7 @@ cargo test providers::impls:: --lib
 The bridge module provides compatibility with the existing `ai.rs` module:
 
 ```rust
-use iron_shell::providers::bridge::{
+use ironshell::providers::bridge::{
     complete_with_provider,
     chat_with_provider,
     UniversalBackend,

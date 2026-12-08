@@ -91,21 +91,18 @@ async function startServer(context: vscode.ExtensionContext) {
     // If no path configured, look for the binary
     if (!serverPath) {
         // Try to find in common locations
+        // The server is `ironshell-lsp`; releases up to 14.0.6 installed it
+        // from crates.io as `iron-shell-lsp`, so that name is tried last.
+        const exe = process.platform === 'win32' ? '.exe' : '';
+        const target = path.join(context.extensionPath, '..', '..', 'target');
         const possiblePaths = [
             // Development: built from source
-            path.join(context.extensionPath, '..', '..', 'target', 'release', 'iron-shell-lsp'),
-            path.join(context.extensionPath, '..', '..', 'target', 'debug', 'iron-shell-lsp'),
+            path.join(target, 'release', `ironshell-lsp${exe}`),
+            path.join(target, 'debug', `ironshell-lsp${exe}`),
             // Installed globally
+            'ironshell-lsp',
             'iron-shell-lsp',
         ];
-
-        // On Windows, add .exe
-        if (process.platform === 'win32') {
-            possiblePaths.unshift(
-                path.join(context.extensionPath, '..', '..', 'target', 'release', 'iron-shell-lsp.exe'),
-                path.join(context.extensionPath, '..', '..', 'target', 'debug', 'iron-shell-lsp.exe')
-            );
-        }
 
         for (const p of possiblePaths) {
             try {
@@ -131,10 +128,10 @@ async function startServer(context: vscode.ExtensionContext) {
 
     if (!serverPath) {
         outputChannel.appendLine('Warning: IronShell language server not found');
-        outputChannel.appendLine('Please build the LSP server with: cargo build -p iron-shell-lsp --release');
+        outputChannel.appendLine('Please build the LSP server with: cargo build -p ironshell-lsp --release');
         outputChannel.appendLine('Or set the path in settings: ironshell.lsp.path');
         vscode.window.showWarningMessage(
-            'IronShell language server not found. Build it with "cargo build -p iron-shell-lsp --release"'
+            'IronShell language server not found. Build it with "cargo build -p ironshell-lsp --release"'
         );
         return;
     }

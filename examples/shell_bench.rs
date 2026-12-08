@@ -32,8 +32,8 @@
 //!   cargo run --example shell_bench            (heuristic)
 //!   node benches/agentic/run-shellops.mjs . /tmp/aebench 11   (executed)
 
-use iron_shell::builtins::est_token_count as toks;
-use iron_shell::value::Value;
+use ironshell::builtins::est_token_count as toks;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 
 /// One shell's idiomatic command for a task and the output an agent reads back.
@@ -278,8 +278,8 @@ fn scale_comparison() {
             })
             .collect(),
     );
-    let mut env = iron_shell::env::Env::new();
-    let aecon_out = match iron_shell::builtins::call("aecon", vec![arr], &mut env) {
+    let mut env = ironshell::env::Env::new();
+    let aecon_out = match ironshell::builtins::call("aecon", vec![arr], &mut env) {
         Ok(Value::Str(s)) => s,
         _ => String::new(),
     };

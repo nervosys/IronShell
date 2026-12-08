@@ -1,6 +1,6 @@
 //! Filesystem transactions journal permission, ownership and symlink changes.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -12,8 +12,8 @@ static LOCK: Mutex<()> = Mutex::new(());
 mod disposable;
 
 fn try_call(name: &str, args: Vec<Value>) -> anyhow::Result<Value> {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env)
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env)
 }
 
 fn call(name: &str, args: Vec<Value>) -> Value {
@@ -26,9 +26,9 @@ fn s(p: impl AsRef<Path>) -> Value {
 
 fn reset_tx() {
     std::env::remove_var("IRONSHELL_MODE");
-    let mut env = iron_shell::env::Env::new();
+    let mut env = ironshell::env::Env::new();
     for _ in 0..16 {
-        if iron_shell::builtins::call("tx_rollback", vec![], &mut env).is_err() {
+        if ironshell::builtins::call("tx_rollback", vec![], &mut env).is_err() {
             break;
         }
     }

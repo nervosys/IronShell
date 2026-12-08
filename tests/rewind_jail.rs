@@ -10,11 +10,11 @@
 //! directories, under one lock, because the journal and the mode variables are
 //! process-global.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::journal;
-use iron_shell::safety::{effect_of, Effect};
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::journal;
+use ironshell::safety::{effect_of, Effect};
+use ironshell::value::Value;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 

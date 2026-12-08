@@ -1,6 +1,6 @@
 //! Test immutability enforcement
 
-use iron_shell::{env::Env, eval, parser};
+use ironshell::{env::Env, eval, parser};
 
 #[test]
 fn test_immutable_by_default() {

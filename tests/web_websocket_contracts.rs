@@ -6,9 +6,9 @@
 
 #![cfg(feature = "native")]
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::sync::{Mutex, Once};
@@ -298,7 +298,7 @@ fn websocket_examples_receive_the_messages_they_claim() {
             while ws.read().is_ok() {}
         },
     ];
-    let examples: Vec<_> = iron_shell::signature::signature_of("web_websocket")
+    let examples: Vec<_> = ironshell::signature::signature_of("web_websocket")
         .expect("WebSocket declaration")
         .examples
         .iter()

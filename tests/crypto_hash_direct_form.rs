@@ -112,7 +112,7 @@ fn an_unknown_algorithm_in_either_position_is_still_refused() {
 
 #[test]
 fn the_signature_lists_the_algorithm_before_the_data() {
-    let v = iron_shell::agent_api::ontology_describe_json("crypto_hash");
+    let v = ironshell::agent_api::ontology_describe_json("crypto_hash");
     let names: Vec<String> = v["parameters"]
         .as_array()
         .expect("parameters")

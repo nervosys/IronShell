@@ -4,13 +4,13 @@
 //! `json_schema`, a request that repeats a top-level key is refused, and MCP
 //! `initialize` negotiates the protocol version.
 
-use iron_shell::agent_api::{ontology_describe_json, parse_request, process_request};
-use iron_shell::mcp::{negotiate_protocol_version, McpServer};
+use ironshell::agent_api::{ontology_describe_json, parse_request, process_request};
+use ironshell::mcp::{negotiate_protocol_version, McpServer};
 use serde_json::Value as JsonValue;
 
 /// The OpenAI function parameters the tool `name` is given.
 fn openai_tool_parameters(name: &str) -> JsonValue {
-    let text = iron_shell::agent_api::generate_schema("openai").expect("openai schema");
+    let text = ironshell::agent_api::generate_schema("openai").expect("openai schema");
     let doc: JsonValue = serde_json::from_str(&text).expect("json");
     let tools = doc["tools"].as_array().expect("tools");
     let tool = tools
@@ -117,7 +117,7 @@ fn item4_a_request_that_repeats_a_top_level_key_is_refused() {
     let message = err.error.unwrap_or_default();
     assert!(message.contains("duplicate key \"action\""), "{message}");
 
-    let response = iron_shell::agent_api::process_json_response(text);
+    let response = ironshell::agent_api::process_json_response(text);
     assert!(!response.success, "{response:?}");
     assert_eq!(response.code.as_deref(), Some("E_PARSE"), "{response:?}");
 }

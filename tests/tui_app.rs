@@ -2,8 +2,8 @@
 
 #[cfg(test)]
 mod tui_app_tests {
-    use iron_shell::tui::app::{AgentStatus, App, AppMode, InputMode, MessageRole};
-    use iron_shell::tui::media::{MediaFile, MediaType};
+    use ironshell::tui::app::{AgentStatus, App, AppMode, InputMode, MessageRole};
+    use ironshell::tui::media::{MediaFile, MediaType};
 
     #[test]
     fn test_app_initialization() {

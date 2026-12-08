@@ -1,7 +1,7 @@
 //! Round 19: date_add's weeks, months and years, the sign date_diff answers,
 //! and the hint for a number mixed with an empty String.
 
-use iron_shell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
+use ironshell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
 
 fn eval(src: &str) -> anyhow::Result<Value> {
     let stmts = parse_program(src).expect("parse");
@@ -114,9 +114,9 @@ fn date_diff_answers_b_minus_a_so_a_reversed_pair_is_negative() {
 
 // --- a number and an empty String ---------------------------------------------
 
-fn refused(src: &str) -> iron_shell::safety::SafetyError {
+fn refused(src: &str) -> ironshell::safety::SafetyError {
     let err = eval(src).expect_err("a number and a String must not combine");
-    err.downcast_ref::<iron_shell::safety::SafetyError>()
+    err.downcast_ref::<ironshell::safety::SafetyError>()
         .expect("a structured refusal")
         .clone()
 }

@@ -1,19 +1,19 @@
 //! Round 28: `match` patterns, the messages around them, and the parse hints
 //! for loops, `def` and a pipe inside an argument list.
 
-use iron_shell::safety::SafetyError;
-use iron_shell::value::Value;
+use ironshell::safety::SafetyError;
+use ironshell::value::Value;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
-fn parse_error(src: &str) -> (String, iron_shell::parser::ParseError) {
-    let err = iron_shell::parser::parse_program(src).expect_err("refused");
+fn parse_error(src: &str) -> (String, ironshell::parser::ParseError) {
+    let err = ironshell::parser::parse_program(src).expect_err("refused");
     let pe = err
-        .downcast_ref::<iron_shell::parser::ParseError>()
+        .downcast_ref::<ironshell::parser::ParseError>()
         .unwrap_or_else(|| panic!("not an E_PARSE error: {err}"))
         .clone();
     (err.to_string(), pe)
@@ -21,9 +21,9 @@ fn parse_error(src: &str) -> (String, iron_shell::parser::ParseError) {
 
 /// The structured refusal `src` ends in, when it runs.
 fn refusal(src: &str) -> SafetyError {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    let e = iron_shell::eval::eval_program(&stmts, &mut env).expect_err("refused");
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    let e = ironshell::eval::eval_program(&stmts, &mut env).expect_err("refused");
     e.downcast_ref::<SafetyError>()
         .cloned()
         .unwrap_or_else(|| panic!("structured error expected: {e:#}"))

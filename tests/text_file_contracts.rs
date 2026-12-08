@@ -1,4 +1,4 @@
-use iron_shell::{
+use ironshell::{
     builtins::{call, call_with_input},
     env::Env,
     value::Value,
@@ -52,7 +52,7 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        while iron_shell::tx::rollback().is_ok() {}
+        while ironshell::tx::rollback().is_ok() {}
         for (key, value) in &self.vars {
             match value {
                 Some(v) => std::env::set_var(key, v),
@@ -144,14 +144,14 @@ fn chown_guards_paths_and_codes_a_denied_transaction_change() {
     } else {
         Value::Int(0)
     };
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     if let Some(expected) = refused {
         code(
             call("fs_chown", vec![s("input"), owner.clone()], &mut env),
             expected,
         );
     }
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     let jail = fixture.root.join("jail");
     std::fs::create_dir(&jail).unwrap();
     std::env::set_var("IRONSHELL_WORKSPACE", jail);
@@ -567,11 +567,11 @@ fn structured_edits_code_read_failures_guard_aliases_and_roll_back() {
     std::fs::write(&path, "a\r\nb").unwrap();
     let unrelated = path.clone() + ".ironshell_tmp";
     std::fs::write(&unrelated, "keep").unwrap();
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     call("file_edit", vec![s("input"), edit.clone()], &mut env).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\r\nb\r\n");
     assert_eq!(std::fs::read_to_string(&unrelated).unwrap(), "keep");
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\r\nb");
     let jail = fixture.root.join("jail");
     std::fs::create_dir(&jail).unwrap();
@@ -681,14 +681,14 @@ fn chmod_codes_missing_paths_guards_aliases_and_journals_transaction_changes() {
     let original = std::fs::metadata(&path).unwrap().permissions();
     // Inside a transaction a mode change is journaled, not refused: rollback restores
     // the pre-image (commit 1b55800 replaced the old E_UNIMPLEMENTED refusal).
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     for name in ["fs_chmod", "chmod"] {
         assert_eq!(
             call(name, vec![s("input"), Value::Int(0)], &mut env).unwrap(),
             Value::Bool(true)
         );
     }
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(std::fs::metadata(&path).unwrap().permissions(), original);
     let jail = fixture.root.join("jail");
     std::fs::create_dir(&jail).unwrap();
@@ -711,7 +711,7 @@ fn hard_links_share_binary_content_and_roll_back_new_destinations() {
     let source = fixture.path("source");
     let dest = fixture.path("link");
     std::fs::write(&source, [0, 255, 128]).unwrap();
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     assert_eq!(
         call("fs_link", vec![s("source"), s("link")], &mut env).unwrap(),
         Value::Bool(true)
@@ -720,7 +720,7 @@ fn hard_links_share_binary_content_and_roll_back_new_destinations() {
     // A real hard link shares bytes; an independent copy would fail this.
     std::fs::write(&source, "changed").unwrap();
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), "changed");
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert!(!std::path::Path::new(&dest).exists());
     // Creating a link journals its destination, not arbitrary later source writes.
     assert_eq!(std::fs::read_to_string(&source).unwrap(), "changed");
@@ -761,7 +761,7 @@ fn hard_links_refuse_invalid_calls_and_existing_destinations_without_snapshottin
     assert_eq!(std::fs::read_to_string(&dest).unwrap(), "prior");
     let directory = fixture.root.join("directory");
     std::fs::create_dir(&directory).unwrap();
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     code(
         call(
             "fs_link",
@@ -771,7 +771,7 @@ fn hard_links_refuse_invalid_calls_and_existing_destinations_without_snapshottin
         "E_BAD_ARG",
     );
     std::fs::write(directory.join("later"), "keep").unwrap();
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(
         std::fs::read_to_string(directory.join("later")).unwrap(),
         "keep"
@@ -1063,10 +1063,10 @@ fn delete_lines_codes_read_failures_guards_paths_and_supports_rollback() {
         "E_BUDGET_EXCEEDED",
     );
     std::fs::write(&path, "a\r\nb").unwrap();
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     call("remove_lines", vec![s("input"), Value::Int(1)], &mut env).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "b\n");
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\r\nb");
     let jail = fixture.root.join("jail");
     std::fs::create_dir(&jail).unwrap();
@@ -1233,7 +1233,7 @@ fn file_copy_rolls_back_directory_merges_and_refuses_an_outside_source() {
     std::fs::write(dest.join("existing"), "old").unwrap();
     std::fs::write(dest.join("unrelated"), "keep").unwrap();
     std::env::set_var("IRONSHELL_WORKSPACE", &workspace);
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     let result = diff_record(call("copy_file", vec![s(&source), s("merged")], &mut env).unwrap());
     assert_eq!(result["bytes"], Value::Int(14));
     assert_eq!(
@@ -1241,7 +1241,7 @@ fn file_copy_rolls_back_directory_merges_and_refuses_an_outside_source() {
         "replacement"
     );
     std::fs::write(dest.join("after_copy"), "unrelated later write").unwrap();
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(
         std::fs::read_to_string(dest.join("existing")).unwrap(),
         "old"
@@ -1255,9 +1255,9 @@ fn file_copy_rolls_back_directory_merges_and_refuses_an_outside_source() {
         std::fs::read_to_string(dest.join("unrelated")).unwrap(),
         "keep"
     );
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     call("cp", vec![s(&source), s("new_tree")], &mut env).unwrap();
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert!(!workspace.join("new_tree").exists());
     code(
         call(
@@ -1360,8 +1360,8 @@ fn file_backup_preserves_binary_content_and_supports_both_call_forms() {
         call_with_input(name, vec![s(".save")], Some(s("input")), &mut env).unwrap();
         assert_eq!(std::fs::read(source.clone() + ".save").unwrap(), bytes);
         assert_eq!(
-            iron_shell::safety::effect_of(name),
-            iron_shell::safety::Effect::WriteLocal
+            ironshell::safety::effect_of(name),
+            ironshell::safety::Effect::WriteLocal
         );
     }
 }
@@ -1430,14 +1430,14 @@ fn file_backup_jails_paths_and_rolls_back_new_and_existing_destinations() {
         );
         assert!(!std::path::Path::new(&(outside.clone() + ".bak")).exists());
     }
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     call("file_backup", vec![s("input")], &mut env).unwrap();
     call_with_input("backup_file", vec![s(".save")], Some(s("input")), &mut env).unwrap();
     assert_eq!(
         std::fs::read_to_string(workspace.join("input.bak")).unwrap(),
         "new"
     );
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(
         std::fs::read_to_string(workspace.join("input.bak")).unwrap(),
         "prior"
@@ -1476,11 +1476,11 @@ fn file_backup_codes_read_and_copy_failures_and_bounds_source_size() {
     let source = fixture.path("input");
     std::fs::write(&source, "original").unwrap();
     std::fs::create_dir(source.clone() + ".bak").unwrap();
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     code(call("file_backup", vec![s(&source)], &mut env), "E_BAD_ARG");
     let later = std::path::PathBuf::from(source.clone() + ".bak").join("later");
     std::fs::write(&later, "unrelated").unwrap();
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(std::fs::read_to_string(&later).unwrap(), "unrelated");
     assert_eq!(std::fs::read_to_string(&source).unwrap(), "original");
     assert!(!std::fs::read_dir(&fixture.root).unwrap().any(|e| e
@@ -1578,8 +1578,8 @@ fn bat_reads_literal_plain_files_and_guards_both_aliases() {
             "E_BAD_ARG",
         );
         assert_eq!(
-            iron_shell::safety::effect_of(name),
-            iron_shell::safety::Effect::ReadLocal
+            ironshell::safety::effect_of(name),
+            ironshell::safety::Effect::ReadLocal
         );
     }
 }
@@ -1792,10 +1792,10 @@ fn file_diff_declares_and_guards_both_actual_read_targets() {
     let mut env = Env::default();
     for name in ["file_diff", "diff_files"] {
         assert_eq!(
-            iron_shell::safety::effect_of(name),
-            iron_shell::safety::Effect::ReadLocal
+            ironshell::safety::effect_of(name),
+            ironshell::safety::Effect::ReadLocal
         );
-        assert!(iron_shell::safety::effect_is_declared(name));
+        assert!(ironshell::safety::effect_is_declared(name));
         code(
             call(name, vec![s("a"), s(&outside)], &mut env),
             "E_OUTSIDE_WORKSPACE",
@@ -1964,10 +1964,10 @@ fn sd_is_declared_pure_and_runs_under_strict_agent_policy() {
     let mut env = Env::default();
     for name in ["sd", "sd_replace"] {
         assert_eq!(
-            iron_shell::safety::effect_of(name),
-            iron_shell::safety::Effect::Pure
+            ironshell::safety::effect_of(name),
+            ironshell::safety::Effect::Pure
         );
-        assert!(iron_shell::safety::effect_is_declared(name));
+        assert!(ironshell::safety::effect_is_declared(name));
         assert_eq!(
             call(name, vec![s("a+"), s("x"), s("aaa")], &mut env).unwrap(),
             s("x")
@@ -2090,7 +2090,7 @@ fn sed_file_mode_resolves_paths_and_rolls_back_atomic_edits() {
     std::env::set_var("IRONSHELL_WORKSPACE", &fixture.root);
     std::fs::write(fixture.root.join("input"), "aba").unwrap();
     let mut env = Env::default();
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     let result = call(
         "sed",
         vec![s("a"), s("x"), s("input"), sed_options(false, true)],
@@ -2120,7 +2120,7 @@ fn sed_file_mode_resolves_paths_and_rolls_back_atomic_edits() {
         std::fs::read_to_string(fixture.root.join("input")).unwrap(),
         "xby"
     );
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(
         std::fs::read_to_string(fixture.root.join("input")).unwrap(),
         "aba"
@@ -2633,7 +2633,7 @@ fn tee_snapshots_overwrites_appends_and_new_files_for_rollback() {
     let new = fixture.path("new");
     std::fs::write(&path, "original").unwrap();
     let mut env = Env::default();
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     call("tee", vec![s(&path), s("replacement")], &mut env).unwrap();
     call(
         "tee",
@@ -2642,7 +2642,7 @@ fn tee_snapshots_overwrites_appends_and_new_files_for_rollback() {
     )
     .unwrap();
     call("tee", vec![s(&new), s("created")], &mut env).unwrap();
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
     assert!(!std::path::Path::new(&new).exists());
 }
@@ -2771,7 +2771,7 @@ fn symlink_guards_referred_targets_and_journals_transactions() {
     // rollback removes it and leaves the target alone. The target exists so that
     // Windows, which needs a link kind, can resolve it.
     std::fs::write(fixture.path("target"), "kept").unwrap();
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     let created = call("fs_symlink", vec![s("target"), s(&destination)], &mut env);
     match &created {
         Ok(value) => assert_eq!(value, &Value::Bool(true)),
@@ -2784,7 +2784,7 @@ fn symlink_guards_referred_targets_and_journals_transactions() {
         #[cfg(not(windows))]
         Err(error) => panic!("{error}"),
     }
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert!(std::fs::symlink_metadata(&destination).is_err());
     assert_eq!(
         std::fs::read_to_string(fixture.path("target")).unwrap(),
@@ -2996,12 +2996,12 @@ fn permission_set_guards_and_audits_its_own_name_and_journals_transactions() {
     // Inside a transaction the mode change is journaled, not refused (commit 1b55800):
     // rollback restores the pre-image.
     let original = std::fs::metadata(&path).unwrap().permissions();
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     assert_eq!(
         call("perm_set", vec![s("input"), Value::Int(0o400)], &mut env).unwrap(),
         Value::Bool(true)
     );
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(std::fs::metadata(&path).unwrap().permissions(), original);
     let jail = fixture.root.join("jail");
     std::fs::create_dir(&jail).unwrap();
@@ -3717,12 +3717,12 @@ fn tcp_contracts_policy_and_transactions_gate_actual_peer() {
         Value::Int(listener.local_addr().unwrap().port() as i64),
         Value::Int(50),
     ];
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     code(
         call("net_connect", args.clone(), &mut env),
         "E_UNIMPLEMENTED",
     );
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     std::env::set_var("IRONSHELL_NET_ALLOW", "192.0.2.1");
     code(call("net_connect", args.clone(), &mut env), "E_POLICY_DENY");
     std::env::set_var("IRONSHELL_NET_ALLOW", "127.0.0.1");
@@ -3746,12 +3746,12 @@ fn tcp_contracts_policy_and_transactions_gate_actual_peer() {
     let mut byte = [0];
     assert!(peer.read(&mut byte).is_err());
     std::env::set_var("IRONSHELL_NET_ALLOW", "127.0.0.1");
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     code(
         call("net_send", vec![handle.clone(), s("denied")], &mut env),
         "E_UNIMPLEMENTED",
     );
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     peer.write_all(&[99]).unwrap();
     call("net_recv", vec![handle.clone()], &mut env).unwrap();
     call("net_close", vec![handle], &mut env).unwrap();
@@ -3928,13 +3928,13 @@ fn tcp_waits_respect_short_and_expired_evaluation_deadlines() {
     let handle = call("net_connect", args.clone(), &mut env).unwrap();
     let _peer = listener.accept().unwrap().0;
     {
-        let _deadline = iron_shell::safety::enter_deadline(Duration::from_millis(20));
+        let _deadline = ironshell::safety::enter_deadline(Duration::from_millis(20));
         let started = Instant::now();
         short_deadline(call("net_recv", vec![handle.clone()], &mut env));
         assert!(started.elapsed() < Duration::from_secs(1));
     }
     {
-        let _deadline = iron_shell::safety::enter_deadline(Duration::ZERO);
+        let _deadline = ironshell::safety::enter_deadline(Duration::ZERO);
         code(
             call("net_recv", vec![handle.clone()], &mut env),
             "E_BUDGET_EXCEEDED",
@@ -3950,7 +3950,7 @@ fn tcp_waits_respect_short_and_expired_evaluation_deadlines() {
     let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = reservation.local_addr().unwrap().port();
     drop(reservation);
-    let _deadline = iron_shell::safety::enter_deadline(Duration::from_millis(20));
+    let _deadline = ironshell::safety::enter_deadline(Duration::from_millis(20));
     let started = Instant::now();
     short_deadline(call(
         "net_listen",
@@ -4298,8 +4298,8 @@ fn project_scripts_reads_json_jsonc_python_and_cargo_without_running_commands() 
         .unwrap()
         .contains("project_scripts"));
     assert_eq!(
-        iron_shell::safety::effect_of("project_scripts"),
-        iron_shell::safety::Effect::ReadLocal
+        ironshell::safety::effect_of("project_scripts"),
+        ironshell::safety::Effect::ReadLocal
     );
 }
 
@@ -4478,8 +4478,8 @@ fn ed25519_generated_keys_sign_binary_and_language_examples() {
         Value::Bool(true)
     );
     for source in ["typeof(crypto_sign(crypto_generate_key(\"ed25519\"), \"example\"))", "key = crypto_generate_key(\"ed25519\"); signed = crypto_sign(key, \"example\"); crypto_verify_signature(signed.public_key, \"example\", signed.signature)"] {
-        let statements = iron_shell::parser::parse_program(source).unwrap();
-        let result = iron_shell::eval::eval_program(&statements, &mut Env::default()).unwrap();
+        let statements = ironshell::parser::parse_program(source).unwrap();
+        let result = ironshell::eval::eval_program(&statements, &mut Env::default()).unwrap();
         assert!(result == s("Record") || result == Value::Bool(true));
     }
 }

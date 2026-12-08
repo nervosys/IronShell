@@ -7,9 +7,9 @@
 //! clipboard is asked. The checks that a permitted call goes past the gate run
 //! on Linux only, with no display, so they end at E_NO_UI and read nothing.
 
-use iron_shell::builtins::call_with_input;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::call_with_input;
+use ironshell::env::Env;
+use ironshell::value::Value;
 
 const READERS: [&str; 3] = ["clipboard_get", "clipboard_get_image", "clipboard_history"];
 

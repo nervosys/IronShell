@@ -69,7 +69,7 @@ fn the_tools_the_langchain_text_names_exist() {
     assert!(names.len() >= 4, "parsed too few names: {names:?}");
     for name in names {
         assert!(
-            iron_shell::builtins::is_dispatched(name),
+            ironshell::builtins::is_dispatched(name),
             "langchain.py tells the model to call `{name}`, which is not a builtin"
         );
     }

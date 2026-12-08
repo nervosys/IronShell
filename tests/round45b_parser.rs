@@ -1,18 +1,18 @@
 //! Parser round 45b: a word-call argument is one atom, and an operator right
 //! after the arguments is E_PARSE with both readings in the hint.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 fn parse_err(src: &str) -> (String, String) {
-    let e = iron_shell::parser::parse_program(src).expect_err("must not parse");
+    let e = ironshell::parser::parse_program(src).expect_err("must not parse");
     let hint = e
-        .downcast_ref::<iron_shell::parser::ParseError>()
+        .downcast_ref::<ironshell::parser::ParseError>()
         .map(|p| p.hint.clone())
         .unwrap_or_default();
     (e.to_string(), hint)
@@ -66,7 +66,7 @@ fn parenthesised_calls_and_glued_calls_are_unambiguous() {
 
 #[test]
 fn a_negated_or_not_argument_is_one_argument() {
-    assert!(iron_shell::parser::parse_program("print !true").is_ok());
-    assert!(iron_shell::parser::parse_program("print -1").is_ok());
-    assert!(iron_shell::parser::parse_program("x = 1\nprint -x").is_ok());
+    assert!(ironshell::parser::parse_program("print !true").is_ok());
+    assert!(ironshell::parser::parse_program("print -1").is_ok());
+    assert!(ironshell::parser::parse_program("x = 1\nprint -x").is_ok());
 }

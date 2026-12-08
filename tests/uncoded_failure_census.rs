@@ -30,10 +30,10 @@
 //! been scoring `a2ui_confirm` as "accepted it and answered", because a killed
 //! call yields empty output; it now reports hangs separately.
 
-use iron_shell::builtins::{call_with_input, is_dispatched};
-use iron_shell::env::Env;
-use iron_shell::safety::{effect_of, Effect};
-use iron_shell::value::Value;
+use ironshell::builtins::{call_with_input, is_dispatched};
+use ironshell::env::Env;
+use ironshell::safety::{effect_of, Effect};
+use ironshell::value::Value;
 
 /// Categories whose builtins transform data and return.
 const SAFE_CATEGORIES: &[&str] = &[
@@ -55,7 +55,7 @@ fn sweepable() -> Vec<String> {
     let mut v: Vec<String> = SAFE_CATEGORIES
         .iter()
         .flat_map(|cat| {
-            iron_shell::agent_api::ontology_describe_json(cat)
+            ironshell::agent_api::ontology_describe_json(cat)
                 .get("builtins")
                 .and_then(|b| b.as_array())
                 .map(|bs| {

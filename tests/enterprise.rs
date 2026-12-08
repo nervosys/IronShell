@@ -1,7 +1,7 @@
 // tests/enterprise.rs - Enterprise features tests (RBAC, Audit, SSO, Compliance, Fine-tuning)
-use iron_shell::builtins::call;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::call;
+use ironshell::env::Env;
+use ironshell::value::Value;
 
 // ===================== RBAC Tests =====================
 

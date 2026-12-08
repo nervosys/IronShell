@@ -1,6 +1,6 @@
 //! Tests for OS tools database functionality
 
-use iron_shell::os_tools::*;
+use ironshell::os_tools::*;
 
 #[test]
 fn test_database_initialization() {

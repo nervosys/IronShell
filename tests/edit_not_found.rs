@@ -5,9 +5,9 @@
 //! refusal names the file and says what to do. A successful edit keeps its
 //! record, with its counts.
 
-use iron_shell::env::Env;
-use iron_shell::safety::{ErrorCode, SafetyError};
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::safety::{ErrorCode, SafetyError};
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -49,7 +49,7 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 
 fn call(name: &str, args: Vec<Value>) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    iron_shell::builtins::call(name, args, &mut env)
+    ironshell::builtins::call(name, args, &mut env)
 }
 
 fn refusal(name: &str, args: Vec<Value>) -> SafetyError {

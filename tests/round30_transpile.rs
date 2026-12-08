@@ -353,7 +353,7 @@ fn pwsh_a_variable_named_like_a_module_still_works() {
 
 #[test]
 fn zsh_a_variable_named_like_a_module_is_renamed_in_the_translation() {
-    let code = iron_shell::transpile::zsh::transpile_zsh_to_ae("file=a.txt\necho $file").unwrap();
+    let code = ironshell::transpile::zsh::transpile_zsh_to_ae("file=a.txt\necho $file").unwrap();
     assert!(code.contains("let sh_file = "), "got: {}", code);
     assert!(code.contains("print(sh_file)"), "got: {}", code);
 }
@@ -363,14 +363,14 @@ fn zsh_a_variable_named_like_a_module_is_renamed_in_the_translation() {
 /// A mapping target is a builtin, or `module.member` that the module has.
 fn resolves(target: &str) -> bool {
     match target.split_once('.') {
-        Some((module, member)) => iron_shell::modules::is_module_member(module, member),
-        None => iron_shell::builtins::is_dispatched(target),
+        Some((module, member)) => ironshell::modules::is_module_member(module, member),
+        None => ironshell::builtins::is_dispatched(target),
     }
 }
 
 #[test]
 fn every_zsh_mapping_target_exists() {
-    for (name, target, _) in iron_shell::transpile::zsh::ZSH_MAP.iter() {
+    for (name, target, _) in ironshell::transpile::zsh::ZSH_MAP.iter() {
         assert!(
             resolves(target),
             "zsh `{}` maps to `{}`, which is not a builtin or module member",
@@ -382,7 +382,7 @@ fn every_zsh_mapping_target_exists() {
 
 #[test]
 fn every_powershell_mapping_target_exists() {
-    for (name, target, _) in iron_shell::transpile::powershell::PS_MAP.iter() {
+    for (name, target, _) in ironshell::transpile::powershell::PS_MAP.iter() {
         assert!(
             resolves(target),
             "PowerShell `{}` maps to `{}`, which is not a builtin or module member",
@@ -395,11 +395,11 @@ fn every_powershell_mapping_target_exists() {
 #[test]
 fn the_tables_have_no_duplicate_names() {
     let mut seen = std::collections::HashSet::new();
-    for (name, _, _) in iron_shell::transpile::zsh::ZSH_MAP.iter() {
+    for (name, _, _) in ironshell::transpile::zsh::ZSH_MAP.iter() {
         assert!(seen.insert(*name), "zsh `{}` is listed twice", name);
     }
     let mut seen = std::collections::HashSet::new();
-    for (name, _, _) in iron_shell::transpile::powershell::PS_MAP.iter() {
+    for (name, _, _) in ironshell::transpile::powershell::PS_MAP.iter() {
         assert!(seen.insert(*name), "PowerShell `{}` is listed twice", name);
     }
 }

@@ -9,7 +9,7 @@
 //! the variables it touched. IRONSHELL_SESSION_DIR points at a temp directory so
 //! nothing here touches the real session journal.
 
-use iron_shell::agent_api::{process_request, AgentRequest};
+use ironshell::agent_api::{process_request, AgentRequest};
 use serde_json::{json, Value as JsonValue};
 use std::ffi::OsString;
 use std::path::PathBuf;

@@ -13,12 +13,12 @@
 //! - `db_sqlite_exec` names a syntax error as the SQL's fault. This one needs
 //!   sqlite3 on PATH and is skipped without it.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn eval(src: &str) -> anyhow::Result<Value> {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 fn refused(src: &str) -> String {
@@ -181,7 +181,7 @@ fn a_zero_count_is_still_an_empty_array() {
 fn skip_drop_and_rest_are_suggested_as_slice() {
     for name in ["skip", "drop", "rest"] {
         assert_eq!(
-            iron_shell::builtins::did_you_mean(name),
+            ironshell::builtins::did_you_mean(name),
             vec!["slice".to_string()],
             "{name}"
         );
@@ -192,7 +192,7 @@ fn skip_drop_and_rest_are_suggested_as_slice() {
 fn has_key_is_suggested_as_has() {
     // `has` itself exists now (round 33), so only the other spelling is mapped.
     assert_eq!(
-        iron_shell::builtins::did_you_mean("has_key"),
+        ironshell::builtins::did_you_mean("has_key"),
         vec!["has".to_string()]
     );
 }
@@ -285,8 +285,8 @@ fn db_sqlite_exec_names_a_syntax_error_as_the_sql_s_fault() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("x.db").to_string_lossy().replace('\\', "/");
-    let mut env = iron_shell::env::Env::new();
-    let made = iron_shell::builtins::call(
+    let mut env = ironshell::env::Env::new();
+    let made = ironshell::builtins::call(
         "db_sqlite_exec",
         vec![
             Value::Str(db.clone()),
@@ -294,7 +294,7 @@ fn db_sqlite_exec_names_a_syntax_error_as_the_sql_s_fault() {
         ],
         &mut env,
     );
-    let refusal = iron_shell::builtins::call(
+    let refusal = ironshell::builtins::call(
         "db_sqlite_exec",
         vec![Value::Str(db), Value::Str("selekt 1".to_string())],
         &mut env,

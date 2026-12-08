@@ -1,12 +1,12 @@
 //! Round 42b: `sql` takes a Record of tables as its first argument, as it does
 //! piped, and says what an empty CSV cell is.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 #[test]
@@ -34,7 +34,7 @@ fn a_record_of_tables_takes_params_too() {
 
 #[test]
 fn the_signature_states_the_empty_cell_rule() {
-    let sig = iron_shell::signature::SIGNATURES
+    let sig = ironshell::signature::SIGNATURES
         .iter()
         .find(|s| s.name == "sql")
         .expect("sql has a signature");

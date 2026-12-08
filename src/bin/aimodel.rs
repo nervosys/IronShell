@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
-use iron_shell::ai_api::*;
+use ironshell::ai_api::*;
 
 #[derive(Parser)]
 #[command(name = "aimodel")]
@@ -404,7 +404,7 @@ pub enum KeysAction {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    iron_shell::tls::install_provider();
+    ironshell::tls::install_provider();
     // Print deprecation notice
     eprintln!("⚠️  DEPRECATION NOTICE:");
     eprintln!("⚠️  The 'aimodel' command is deprecated.");
@@ -442,13 +442,13 @@ async fn main() -> Result<()> {
         // it is `false` whenever absent, and assigning it turned authentication
         // *off* for anyone who had enabled it in their config file. A CLI flag
         // may add a requirement; it may not silently drop one.
-        config.security.require_api_key = iron_shell::ai_api::config::resolve_auth_requirement(
+        config.security.require_api_key = ironshell::ai_api::config::resolve_auth_requirement(
             config.security.require_api_key,
             args.require_api_key,
         );
         // A non-loopback bind without keys, or TLS, is refused here, before a
         // daemon is spawned or anything is bound.
-        iron_shell::ai_api::config::check_startup(&config.server, &config.security)?;
+        ironshell::ai_api::config::check_startup(&config.server, &config.security)?;
     }
 
     match cli.command {
@@ -1075,8 +1075,8 @@ async fn run_provider(config: APIConfig, args: ProviderArgs) -> Result<()> {
                 "openai" => {
                     if std::env::var("OPENAI_API_KEY").is_ok() {
                         // Try to list models to verify API key works
-                        iron_shell::tls::install_provider();
-                        let client = iron_shell::security::create_secure_async_client()
+                        ironshell::tls::install_provider();
+                        let client = ironshell::security::create_secure_async_client()
                             .unwrap_or_else(|_| reqwest::Client::new());
 
                         match client
@@ -1104,8 +1104,8 @@ async fn run_provider(config: APIConfig, args: ProviderArgs) -> Result<()> {
                 }
                 "anthropic" => {
                     if std::env::var("ANTHROPIC_API_KEY").is_ok() {
-                        iron_shell::tls::install_provider();
-                        let client = iron_shell::security::create_secure_async_client()
+                        ironshell::tls::install_provider();
+                        let client = ironshell::security::create_secure_async_client()
                             .unwrap_or_else(|_| reqwest::Client::new());
 
                         // Anthropic doesn't have a simple models endpoint, so we just check the base URL
@@ -1338,8 +1338,8 @@ async fn run_backend(config: APIConfig, args: BackendArgs) -> Result<()> {
                         );
 
                         // Try health endpoint
-                        iron_shell::tls::install_provider();
-                        let client = iron_shell::security::create_secure_async_client()
+                        ironshell::tls::install_provider();
+                        let client = ironshell::security::create_secure_async_client()
                             .unwrap_or_else(|_| reqwest::Client::new());
 
                         match client
@@ -1405,8 +1405,8 @@ async fn run_backend(config: APIConfig, args: BackendArgs) -> Result<()> {
             });
 
             // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
-            iron_shell::tls::install_provider();
-            let client = iron_shell::security::create_secure_async_client()
+            ironshell::tls::install_provider();
+            let client = ironshell::security::create_secure_async_client()
                 .unwrap_or_else(|_| reqwest::Client::new());
 
             match client
@@ -1445,8 +1445,8 @@ async fn run_backend(config: APIConfig, args: BackendArgs) -> Result<()> {
             ];
 
             // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
-            iron_shell::tls::install_provider();
-            let client = iron_shell::security::create_secure_async_client()
+            ironshell::tls::install_provider();
+            let client = ironshell::security::create_secure_async_client()
                 .unwrap_or_else(|_| reqwest::Client::new());
 
             for (name, endpoint) in endpoints {
@@ -1477,7 +1477,7 @@ async fn run_backend(config: APIConfig, args: BackendArgs) -> Result<()> {
 }
 
 async fn run_keys(args: KeysArgs) -> Result<()> {
-    use iron_shell::secure_config::SecureApiConfig;
+    use ironshell::secure_config::SecureApiConfig;
     use std::io::{self, Write};
 
     match args.action {
@@ -1570,7 +1570,7 @@ async fn run_keys(args: KeysArgs) -> Result<()> {
             ];
 
             for provider in providers {
-                use iron_shell::secure_config::SecureApiConfig;
+                use ironshell::secure_config::SecureApiConfig;
 
                 match SecureApiConfig::from_keyring(
                     provider,
@@ -1642,7 +1642,7 @@ async fn run_keys(args: KeysArgs) -> Result<()> {
         }
 
         KeysAction::Validate { provider } => {
-            use iron_shell::secure_config::SecureApiConfig;
+            use ironshell::secure_config::SecureApiConfig;
 
             let config = SecureApiConfig::from_keyring(
                 &provider,
@@ -1796,7 +1796,7 @@ mod tests {
     /// A child that exits at once is reported as an error, not as started.
     #[test]
     fn daemon_confirmation_fails_when_child_exits() {
-        let spawned = iron_shell::safety::child_command("rustc")
+        let spawned = ironshell::safety::child_command("rustc")
             .arg("--version")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

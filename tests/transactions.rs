@@ -2,15 +2,15 @@
 //! a file-effecting batch wrapped in tx_begin can be rolled back to its prior
 //! state, or committed to keep the changes.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 // The transaction journal and IRONSHELL_WORKSPACE are process-global; serialize.
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn call(name: &str, args: Vec<Value>) -> Value {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env).expect("builtin call")
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env).expect("builtin call")
 }
 
 fn s(x: &str) -> Value {
@@ -21,10 +21,10 @@ fn s(x: &str) -> Value {
 /// and reset mode so a leaked IRONSHELL_MODE can't gate other tests.
 fn reset_tx() {
     std::env::remove_var("IRONSHELL_MODE");
-    let mut env = iron_shell::env::Env::new();
+    let mut env = ironshell::env::Env::new();
     // Drain any leftover nesting frames (a failed test could leave depth > 1).
     for _ in 0..16 {
-        if iron_shell::builtins::call("tx_rollback", vec![], &mut env).is_err() {
+        if ironshell::builtins::call("tx_rollback", vec![], &mut env).is_err() {
             break;
         }
     }
@@ -121,7 +121,7 @@ fn rollback_restores_prior_state() {
         "file_write",
         vec![s(&existing.to_string_lossy()), s("modified")],
     );
-    iron_shell::builtins::bi_rm(vec![s(&deleteme.to_string_lossy())], None).unwrap();
+    ironshell::builtins::bi_rm(vec![s(&deleteme.to_string_lossy())], None).unwrap();
     call("file_write", vec![s(&newf.to_string_lossy()), s("created")]);
 
     // Mid-transaction the changes are live.
@@ -177,11 +177,11 @@ fn plan_apply_requires_approval_then_applies_atomically() {
     // apply() without approval in agent mode is refused with E_NEEDS_APPROVAL
     // (an error, so the exit status is not 0), still nothing done, and the
     // plan token is readable from the error's approval payload.
-    let mut env = iron_shell::env::Env::new();
-    let refusal = iron_shell::builtins::call("apply", vec![ops.clone()], &mut env)
+    let mut env = ironshell::env::Env::new();
+    let refusal = ironshell::builtins::call("apply", vec![ops.clone()], &mut env)
         .expect_err("an unapproved apply must be refused");
     let se = refusal
-        .downcast_ref::<iron_shell::safety::SafetyError>()
+        .downcast_ref::<ironshell::safety::SafetyError>()
         .expect("a structured refusal");
     assert_eq!(
         se.approval.as_ref().map(|a| a.token.as_str()),
@@ -403,7 +403,7 @@ fn rollback_restores_a_deleted_directory_tree() {
     std::fs::write(dir.join("sub").join("leaf.txt"), b"leaf").unwrap();
 
     call("tx_begin", vec![]);
-    iron_shell::builtins::bi_rmdir(vec![s(&dir.to_string_lossy()), Value::Bool(true)], None)
+    ironshell::builtins::bi_rmdir(vec![s(&dir.to_string_lossy()), Value::Bool(true)], None)
         .unwrap();
     assert!(!dir.exists(), "tree deleted mid-transaction");
 
@@ -465,8 +465,8 @@ fn rollback_restores_a_sqlite_db_file() {
     // snapshot is recorded even when the sqlite3 CLI is unavailable on this host.
     // (We then stand in for the engine's mutation with a direct write — the point
     // under test is that exec captured a restorable snapshot.)
-    let mut env = iron_shell::env::Env::new();
-    let _ = iron_shell::builtins::call(
+    let mut env = ironshell::env::Env::new();
+    let _ = ironshell::builtins::call(
         "db_sqlite_exec",
         vec![s(&db.to_string_lossy()), s("DELETE FROM t WHERE 1=1")],
         &mut env,
@@ -502,8 +502,8 @@ fn rollback_restores_a_key_value_store_mutation() {
     call("tx_begin", vec![]);
     // db_kv_set → db_sqlite_exec → snapshot, taken before any sqlite3 shell-out
     // (so the test does not depend on the sqlite3 CLI being installed).
-    let mut env = iron_shell::env::Env::new();
-    let _ = iron_shell::builtins::call(
+    let mut env = ironshell::env::Env::new();
+    let _ = ironshell::builtins::call(
         "db_kv_set",
         vec![s(&store.to_string_lossy()), s("k"), s("v")],
         &mut env,

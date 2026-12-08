@@ -8,9 +8,9 @@
 //!   3. `safety::audit` — secrets never land in the persistent, hash-chained
 //!      audit log, and the chain still verifies over the redacted content.
 
-use iron_shell::builtins::render_agent;
-use iron_shell::safety;
-use iron_shell::value::Value;
+use ironshell::builtins::render_agent;
+use ironshell::safety;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 
 // Env is process-global; serialize the env-mutating tests in this binary.
@@ -35,8 +35,8 @@ fn clear() {
 }
 
 fn call(name: &str, args: Vec<Value>) -> Value {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env).expect("builtin call")
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env).expect("builtin call")
 }
 
 #[test]
@@ -192,8 +192,8 @@ fn a_password_argument_never_reaches_the_audit_log() {
     std::env::set_var("IRONSHELL_MODE", "agent");
     std::env::set_var("IRONSHELL_WORKSPACE", &dir);
 
-    let mut env = iron_shell::env::Env::new();
-    let out = iron_shell::builtins::call(
+    let mut env = ironshell::env::Env::new();
+    let out = ironshell::builtins::call(
         "rbac_login",
         vec![
             Value::Str("alice".into()),

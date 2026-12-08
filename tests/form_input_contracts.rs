@@ -9,9 +9,9 @@
 //! Argument refusals fail before the first prompt, so they are checked
 //! in-process, where no stdin is read.
 
-use iron_shell::builtins::{call, call_with_input};
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::{call, call_with_input};
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;

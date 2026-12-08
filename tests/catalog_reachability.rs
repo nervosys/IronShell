@@ -24,11 +24,11 @@
 //! instead of consulting a hand-copied list of the fallback names, which had
 //! drifted 27 entries out of date the moment it was needed.
 
-use iron_shell::agent_api::{
+use ironshell::agent_api::{
     builtin_tool_specs, generate_schema, ontology_describe_json, ontology_manifest_json,
     process_request, AgentRequest,
 };
-use iron_shell::builtins::BUILTIN_LOOKUP;
+use ironshell::builtins::BUILTIN_LOOKUP;
 use serde_json::{json, Value as J};
 
 const UNAVAILABLE: &[&str] = &[
@@ -84,7 +84,7 @@ fn reachable(name: &str) -> bool {
     // `ontology_*` family -- were reported as unreachable. Every one of them
     // runs. A test guarding against a second source of truth should not itself
     // be one; `is_dispatched` covers both halves by construction.
-    iron_shell::builtins::is_dispatched(name)
+    ironshell::builtins::is_dispatched(name)
         // The catalog carries a few display-cased names whose lookup entry is
         // lowercase; treat a case-insensitive hit as reachable, since the
         // dispatcher resolves them.
@@ -233,15 +233,15 @@ fn legacy_builtin_aliases_and_namespaced_calls_still_refuse() {
 
 #[test]
 fn search_and_completion_do_not_suggest_unavailable_builtins() {
-    let mut env = iron_shell::modules::env_with_modules();
+    let mut env = ironshell::modules::env_with_modules();
     for (builtin, query, known) in [
         ("tool_search", "cloud", "cloud_config"),
         ("suggest", "cloud", "cloud_config"),
         ("complete", "cloud_", "cloud_config"),
     ] {
-        let result = iron_shell::builtins::call(
+        let result = ironshell::builtins::call(
             builtin,
-            vec![iron_shell::value::Value::Str(query.into())],
+            vec![ironshell::value::Value::Str(query.into())],
             &mut env,
         )
         .expect("discovery call")
@@ -260,7 +260,7 @@ fn the_destructive_builtins_are_reachable_and_declared() {
     // The specific shape of the `rm` bug: `effect_of` classifies a name the
     // dispatcher does not have, so policy appears to govern an operation no
     // caller can invoke. Coverage that governs nothing reads as coverage.
-    use iron_shell::safety::{effect_is_declared, effect_of, Effect};
+    use ironshell::safety::{effect_is_declared, effect_of, Effect};
     for name in BUILTIN_LOOKUP.keys() {
         if effect_of(name) == Effect::Destructive {
             assert!(

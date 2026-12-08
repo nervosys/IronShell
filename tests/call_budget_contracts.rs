@@ -1,4 +1,4 @@
-use iron_shell::{
+use ironshell::{
     builtins::{budget_value, call, call_with_input},
     env::Env,
     value::{Table, Value},

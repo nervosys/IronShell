@@ -3,10 +3,10 @@
 //! Timing margins are generous on purpose. Windows process start-up is slow,
 //! and these tests must not depend on how quickly a child exits.
 
-use iron_shell::builtins::{call, call_with_input};
-use iron_shell::env::Env;
-use iron_shell::safety::{effect_of, Effect};
-use iron_shell::value::Value;
+use ironshell::builtins::{call, call_with_input};
+use ironshell::env::Env;
+use ironshell::safety::{effect_of, Effect};
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;

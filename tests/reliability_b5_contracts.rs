@@ -13,10 +13,10 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use iron_shell::marketplace::RegistryClient;
-use iron_shell::plugins::{MarketplaceRegistry, PluginRegistry};
-use iron_shell::safety::{ErrorCode, SafetyError};
-use iron_shell::value::Value;
+use ironshell::marketplace::RegistryClient;
+use ironshell::plugins::{MarketplaceRegistry, PluginRegistry};
+use ironshell::safety::{ErrorCode, SafetyError};
+use ironshell::value::Value;
 
 /// Tests that read or set the process environment run one at a time.
 static ENV: Mutex<()> = Mutex::new(());
@@ -366,7 +366,7 @@ fn a_workflow_post_redirect_is_followed_as_a_get_and_judged_per_hop() {
             answer(200, "final-body")
         }
     });
-    let outcome = iron_shell::workflows::__test_http_send(
+    let outcome = ironshell::workflows::__test_http_send(
         "POST",
         &format!("{}/start", server.base),
         Some(Value::Str("payload".to_string())),
@@ -396,7 +396,7 @@ fn a_workflow_redirect_to_a_private_address_is_refused() {
     let _env = lock_env();
     allow_loopback_only();
     let server = start(|_, _, _| redirect("http://10.255.255.1/x"));
-    let err = iron_shell::workflows::__test_http_send("GET", &format!("{}/", server.base), None)
+    let err = ironshell::workflows::__test_http_send("GET", &format!("{}/", server.base), None)
         .expect_err("the hop leaves the allowlist");
     let (code, _) = coded(&err);
     assert_eq!(code, ErrorCode::PolicyDeny, "got: {err}");
@@ -422,10 +422,10 @@ fn a_child_that_never_answers_is_stopped_at_the_deadline() {
     };
     cmd.stdin(std::process::Stdio::null());
     let started = Instant::now();
-    let io_err = iron_shell::safety::output_with_timeout(cmd, 2)
+    let io_err = ironshell::safety::output_with_timeout(cmd, 2)
         .expect_err("the child outlives its deadline");
     let elapsed = started.elapsed();
-    let err = iron_shell::safety::spawn_error("gui_dialog_message", "zenity", &io_err);
+    let err = ironshell::safety::spawn_error("gui_dialog_message", "zenity", &io_err);
     let (code, _) = coded(&err);
     assert_eq!(code, ErrorCode::BudgetExceeded, "got: {err}");
     assert!(

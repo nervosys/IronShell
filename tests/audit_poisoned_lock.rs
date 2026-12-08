@@ -3,10 +3,10 @@
 //!
 //! One test in its own binary: poisoning the audit lock lasts for the process.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::safety;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::safety;
+use ironshell::value::Value;
 
 fn audit_log() -> anyhow::Result<Value> {
     let mut env = Env::new();

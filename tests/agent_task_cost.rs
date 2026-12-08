@@ -27,11 +27,11 @@
 //! The corpus deliberately includes tasks the features do **not** help, so the
 //! aggregate is not cherry-picked.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn call(name: &str, args: Vec<Value>) -> Option<Value> {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env).ok()
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env).ok()
 }
 
 fn tokens(s: &str) -> usize {
@@ -47,7 +47,7 @@ fn tokens(s: &str) -> usize {
 
 /// Tokens a value costs when it crosses into the agent's context.
 fn cost(v: &Value) -> usize {
-    match iron_shell::builtins::render_agent(v, None) {
+    match ironshell::builtins::render_agent(v, None) {
         Some(text) => tokens(&text),
         None => 0,
     }

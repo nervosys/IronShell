@@ -242,7 +242,7 @@ fn explain_denies_a_tar_or_zip_member_that_is_a_link_out_of_the_workspace() {
 
 #[test]
 fn explain_keeps_unusual_declared_paths() {
-    use iron_shell::security::{judged_path_literals, LiteralSlot};
+    use ironshell::security::{judged_path_literals, LiteralSlot};
 
     for path in ["a".repeat(4100), "two\nlines.txt".to_string()] {
         let args = [(LiteralSlot::Position(0), path.clone())];

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use iron_shell::safety::redact_str;
+use ironshell::safety::redact_str;
 
 struct Dirs {
     root: PathBuf,

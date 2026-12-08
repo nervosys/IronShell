@@ -488,14 +488,14 @@ fn m4_pkcs12_and_hives_are_judged_by_structure() {
     ];
     der.truncate(12);
     d.write("cert.der", &der);
-    assert!(!iron_shell::security::file_holds_private_key(
+    assert!(!ironshell::security::file_holds_private_key(
         &d.ws().join("cert.der").to_string_lossy()
     ));
     // A DER PKCS#1 RSA key is: SEQUENCE { INTEGER 0, INTEGER ... }.
     let mut rsa = vec![0x30, 0x0A, 0x02, 0x01, 0x00, 0x02, 0x05];
     rsa.extend_from_slice(&[1, 2, 3, 4, 5]);
     d.write("k.der", &rsa);
-    assert!(iron_shell::security::file_holds_private_key(
+    assert!(ironshell::security::file_holds_private_key(
         &d.ws().join("k.der").to_string_lossy()
     ));
 }
@@ -634,7 +634,7 @@ fn native_age_identity_shapes_are_protected_and_redacted() {
         d.write("identity.txt", sample.as_bytes());
         assert!(denied(&d.run(r#"cat("identity.txt")"#)));
         let output = format!("before {sample} after");
-        let (redacted, changed) = iron_shell::safety::redact_str(&output);
+        let (redacted, changed) = ironshell::safety::redact_str(&output);
         assert!(changed);
         assert_eq!(redacted, "before [REDACTED] after");
     }
@@ -666,7 +666,7 @@ fn pem_text_with_each_standard_line_ending_is_protected() {
         d.write("key.pem", content.replace('\n', newline).as_bytes());
         let path = d.ws().join("key.pem");
         assert!(
-            iron_shell::security::file_holds_private_key(path.to_str().expect("test path")),
+            ironshell::security::file_holds_private_key(path.to_str().expect("test path")),
             "line ending {newline:?}"
         );
     }
@@ -768,12 +768,12 @@ fn m6_public_key_names_are_not_secret_names() {
         "key_usage",
         "key_size",
     ] {
-        assert!(!iron_shell::safety::is_secret_name(name), "{name}");
+        assert!(!ironshell::safety::is_secret_name(name), "{name}");
     }
     let o = d.run(r#"{private_key: "abcDEF123456789xyz", api_key: "abcDEF123456789xyz", secret_key: "abcDEF123456789xyz"}"#);
     let t = both(&o);
     assert!(!t.contains("abcDEF123456789xyz"), "{t}");
     for name in ["private_key", "api_key", "secret_key", "ssh_private_key"] {
-        assert!(iron_shell::safety::is_secret_name(name), "{name}");
+        assert!(ironshell::safety::is_secret_name(name), "{name}");
     }
 }

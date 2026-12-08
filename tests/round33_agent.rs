@@ -5,7 +5,7 @@
 //! The binary runs with IRONSHELL_SESSION_DIR in a temp dir of its own, and
 //! that dir as its working folder.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use serde_json::Value as Json;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -46,9 +46,9 @@ fn text(out: &[u8]) -> String {
 }
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 // 1
@@ -137,7 +137,7 @@ fn item3_a_file_name_given_as_the_request_says_it_is_json_text() {
 // 4
 #[test]
 fn item4_mcp_ontology_describe_returns_json_text() {
-    let res = iron_shell::mcp::McpServer::new().handle_rpc(&serde_json::json!({
+    let res = ironshell::mcp::McpServer::new().handle_rpc(&serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": { "name": "ontology_describe", "arguments": { "name": "pick" } }
     }));
@@ -161,7 +161,7 @@ fn item5_schema_help_and_the_unknown_format_error_list_the_same_formats() {
     assert_ne!(bad.status.code(), Some(0));
     assert!(err.contains("Unknown schema format"), "{err}");
     let err = err.split_whitespace().collect::<Vec<_>>().join(" ");
-    for name in iron_shell::agent_api::SCHEMA_FORMATS_HINT.split(", ") {
+    for name in ironshell::agent_api::SCHEMA_FORMATS_HINT.split(", ") {
         assert!(help.contains(name), "--help lacks {name}: {help}");
         assert!(err.contains(name), "the error lacks {name}: {err}");
     }
@@ -173,7 +173,7 @@ fn item5_schema_help_and_the_unknown_format_error_list_the_same_formats() {
 // 6
 #[test]
 fn item6_pick_declares_an_array_or_a_record() {
-    let sig = iron_shell::signature::signature_of("pick").expect("pick is declared");
+    let sig = ironshell::signature::signature_of("pick").expect("pick is declared");
     assert!(sig.returns.contains("Array"), "{}", sig.returns);
     assert!(sig.returns.contains("Record"), "{}", sig.returns);
     assert_eq!(
@@ -200,7 +200,7 @@ fn item7_in_memory_encoders_are_pure() {
         "url_encode",
     ] {
         assert_eq!(
-            iron_shell::safety::effect_of(name).as_str(),
+            ironshell::safety::effect_of(name).as_str(),
             "pure",
             "{name}"
         );
@@ -225,12 +225,12 @@ fn item9_in_is_not_an_operator_and_is_reported_once() {
     let src = "rows = [{labels: [\"bug\"]}]\n\
                a = rows | where(fn(r) => \"bug\" in r.labels)\n\
                b = rows | where(fn(r) => \"bug\" in r.labels)\n";
-    let err = iron_shell::parser::parse_program(src).expect_err("`in` is not an operator");
+    let err = ironshell::parser::parse_program(src).expect_err("`in` is not an operator");
     let msg = format!("{err}");
     assert!(!msg.contains("found"), "{msg}");
     assert_eq!(msg.lines().count(), 1, "{msg}");
     let pe = err
-        .downcast_ref::<iron_shell::parser::ParseError>()
+        .downcast_ref::<ironshell::parser::ParseError>()
         .expect("a ParseError");
     assert!(
         pe.hint

@@ -851,7 +851,7 @@ fn agent_mode_refuses_internal_hosts_unless_the_operator_lists_that_host() {
 
 #[test]
 fn reach_of_addresses() {
-    use iron_shell::security::{reach_of_ip, reach_of_url, Reach};
+    use ironshell::security::{reach_of_ip, reach_of_url, Reach};
     let reach = |s: &str| reach_of_ip(&s.parse().unwrap());
     for ip in [
         "127.0.0.1",

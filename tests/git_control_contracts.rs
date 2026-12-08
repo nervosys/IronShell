@@ -8,9 +8,9 @@
 //! `.git` (`safety::is_git_control_path`), and every git builtin runs with
 //! `core.fsmonitor=false`, for a repository that arrived already planted.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;

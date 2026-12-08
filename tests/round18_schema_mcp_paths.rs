@@ -6,9 +6,9 @@
 //! first parameter named `subject` in every generated schema and in
 //! `ontology_describe`, so an agent following the schema can pass the string.
 
-use iron_shell::agent_api::{generate_schema, ontology_describe_json};
-use iron_shell::mcp::McpServer;
-use iron_shell::signature::{signature_of, SIGNATURES};
+use ironshell::agent_api::{generate_schema, ontology_describe_json};
+use ironshell::mcp::McpServer;
+use ironshell::signature::{signature_of, SIGNATURES};
 use serde_json::Value as JsonValue;
 
 /// The input schema the Claude format gives the tool `name`.
@@ -386,7 +386,7 @@ fn item3_a_plain_missing_file_stays_not_found_outside_agent_mode() {
 
 #[test]
 fn item4_guessed_read_names_point_at_read_text_first() {
-    use iron_shell::builtins::did_you_mean;
+    use ironshell::builtins::did_you_mean;
     for guess in ["file_read", "read_file", "readfile"] {
         let dym = did_you_mean(guess);
         assert_eq!(
@@ -400,7 +400,7 @@ fn item4_guessed_read_names_point_at_read_text_first() {
 
 #[test]
 fn item4_exists_file_points_at_exists_and_repeat_is_a_builtin() {
-    use iron_shell::builtins::{did_you_mean, is_served};
+    use ironshell::builtins::{did_you_mean, is_served};
     assert_eq!(
         did_you_mean("exists_file").first().map(String::as_str),
         Some("exists")
@@ -415,12 +415,12 @@ fn item4_exists_file_points_at_exists_and_repeat_is_a_builtin() {
 
 #[test]
 fn item4_every_suggested_name_is_real() {
-    use iron_shell::builtins::is_served;
+    use ironshell::builtins::is_served;
     for name in ["read_text", "exists", "pad_left"] {
         assert!(is_served(name), "{name} is suggested but not served");
     }
     assert!(
-        iron_shell::modules::builtin_for_member("file", "read").is_some(),
+        ironshell::modules::builtin_for_member("file", "read").is_some(),
         "file.read is suggested but is not a module member"
     );
 }

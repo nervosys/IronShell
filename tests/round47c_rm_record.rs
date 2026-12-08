@@ -2,9 +2,9 @@
 //! option, rmdir(path, true) does.
 
 fn run_err(src: &str) -> String {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    let e = iron_shell::eval::eval_program(&stmts, &mut env).expect_err("must fail");
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    let e = ironshell::eval::eval_program(&stmts, &mut env).expect_err("must fail");
     format!("{e:#}")
 }
 

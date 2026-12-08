@@ -1,7 +1,7 @@
 //! Round 44a: the Windows name refusal, as the dispatcher words it and as
 //! `--explain` and the archive extractors apply it.
 
-use iron_shell::safety::windows_param_name_refusal;
+use ironshell::safety::windows_param_name_refusal;
 
 #[test]
 fn a_write_is_told_its_write_would_land_elsewhere_not_its_read() {
@@ -89,11 +89,11 @@ fn a_separator_after_a_file_name_is_refused_only_for_a_file() {
     let folder = dir.join("d").to_string_lossy().into_owned();
     for tail in ["\\", "/", "\\.", "/."] {
         let e =
-            iron_shell::safety::windows_trailing_separator_refusal("cat", &format!("{file}{tail}"))
+            ironshell::safety::windows_trailing_separator_refusal("cat", &format!("{file}{tail}"))
                 .unwrap_or_else(|| panic!("a.txt{tail} must be refused"));
         assert!(e.message.contains("separator"), "{}", e.message);
         assert!(
-            iron_shell::safety::windows_trailing_separator_refusal(
+            ironshell::safety::windows_trailing_separator_refusal(
                 "cat",
                 &format!("{folder}{tail}")
             )
@@ -101,10 +101,10 @@ fn a_separator_after_a_file_name_is_refused_only_for_a_file() {
             "a folder may end in {tail}"
         );
     }
-    assert!(iron_shell::safety::windows_trailing_separator_refusal("cat", &file).is_none());
+    assert!(ironshell::safety::windows_trailing_separator_refusal("cat", &file).is_none());
     let missing = dir.join("none").to_string_lossy().into_owned();
     assert!(
-        iron_shell::safety::windows_trailing_separator_refusal("cat", &format!("{missing}\\"))
+        ironshell::safety::windows_trailing_separator_refusal("cat", &format!("{missing}\\"))
             .is_none(),
         "a missing name is left to the open"
     );

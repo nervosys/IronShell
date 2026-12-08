@@ -148,7 +148,7 @@ fn a_literal_run_stays_one_string_in_the_transpiled_source() {
     // `echo("h" + "e" + "l" + "l" + "o")` -- correct, and four times the
     // tokens, in a shell whose case rests on token efficiency.
     let src =
-        iron_shell::transpile::bash::transpile_bash_to_ae("echo hello there").expect("transpile");
+        ironshell::transpile::bash::transpile_bash_to_ae("echo hello there").expect("transpile");
     assert!(
         src.contains(r#"echo("hello", "there")"#) || src.contains(r#"echo("hello""#),
         "literal run was split into per-character concatenation: {src}"
@@ -159,7 +159,7 @@ fn a_literal_run_stays_one_string_in_the_transpiled_source() {
     );
 
     // And a mixed literal/variable argument keeps the literal whole.
-    let mixed = iron_shell::transpile::bash::transpile_bash_to_ae("echo \"home is $HOME\"")
+    let mixed = ironshell::transpile::bash::transpile_bash_to_ae("echo \"home is $HOME\"")
         .expect("transpile");
     assert!(
         mixed.contains(r#""home is " + env("HOME", "")"#),

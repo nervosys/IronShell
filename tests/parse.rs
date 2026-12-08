@@ -1,4 +1,4 @@
-use iron_shell::parser;
+use ironshell::parser;
 
 #[test]
 fn lambda_no_space_is_ok() {

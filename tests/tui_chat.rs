@@ -2,13 +2,13 @@
 
 #[cfg(test)]
 mod tui_chat_tests {
-    use iron_shell::clock::UtcTime;
-    use iron_shell::tui::agents::MultiModalAgent;
-    use iron_shell::tui::app::{AgentInfo, AgentStatus, ChatMessage, MessageRole};
-    use iron_shell::tui::chat::{
+    use ironshell::clock::UtcTime;
+    use ironshell::tui::agents::MultiModalAgent;
+    use ironshell::tui::app::{AgentInfo, AgentStatus, ChatMessage, MessageRole};
+    use ironshell::tui::chat::{
         ChatManager, ChatSession, ChatSettings, Participant, ParticipantType,
     };
-    use iron_shell::tui::media::{MediaFile, MediaType};
+    use ironshell::tui::media::{MediaFile, MediaType};
     use uuid::Uuid;
 
     #[test]

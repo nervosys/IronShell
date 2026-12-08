@@ -5,12 +5,12 @@
 //! unknown-module hint names ontology_manifest(), and the mkdir signature takes
 //! its path.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 fn text(v: Value) -> String {
@@ -54,13 +54,13 @@ fn bare_help_is_still_the_short_reference_and_points_at_help_name() {
 
 /// The E_PARSE hint for a source that must not parse.
 fn parse_refusal_hint(src: &str) -> String {
-    let err = iron_shell::parser::parse_program(src)
+    let err = ironshell::parser::parse_program(src)
         .expect_err(&format!("{src:?} must be refused as a shell flag"));
     assert!(
         err.to_string().contains("\"code\":\"E_PARSE\""),
         "{src:?} is not E_PARSE: {err}"
     );
-    err.downcast_ref::<iron_shell::parser::ParseError>()
+    err.downcast_ref::<ironshell::parser::ParseError>()
         .unwrap_or_else(|| panic!("{src:?} is not a ParseError: {err}"))
         .hint
         .clone()
@@ -100,7 +100,7 @@ fn subtraction_negative_numbers_and_mid_statement_words_are_not_flags() {
         "total = 10\ndiscount = 3\ntotal -discount",
     ] {
         assert!(
-            iron_shell::parser::parse_program(src).is_ok(),
+            ironshell::parser::parse_program(src).is_ok(),
             "{src:?} is not a shell flag and must still parse"
         );
     }
@@ -183,7 +183,7 @@ fn mv_of_a_file_to_a_new_name_still_moves_it() {
 
 #[test]
 fn ontology_describes_mkdir_with_its_path_parameter() {
-    let def = iron_shell::agent_api::ontology_describe_json("mkdir");
+    let def = ironshell::agent_api::ontology_describe_json("mkdir");
     let params = def
         .get("parameters")
         .and_then(|v| v.as_array())
@@ -217,7 +217,7 @@ fn mkdir_takes_its_path_directly_and_through_a_pipe() {
 
 #[test]
 fn fs_walk_is_documented_as_returning_directories_too() {
-    let doc = iron_shell::signature::signature_of("fs_walk")
+    let doc = ironshell::signature::signature_of("fs_walk")
         .expect("fs_walk is declared")
         .doc;
     assert!(doc.contains("directories"), "{doc}");

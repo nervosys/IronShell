@@ -1,12 +1,12 @@
 //! Round 20: CSV column order and typing, SQL bind parameters, and the file
 //! append contract. Each test runs in process through the parser and evaluator.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::path::{Path, PathBuf};
 
 fn eval(src: &str) -> anyhow::Result<Value> {
-    let stmts = iron_shell::parser::parse_program(src).expect("parse");
-    iron_shell::eval::eval_program(&stmts, &mut iron_shell::env::Env::new())
+    let stmts = ironshell::parser::parse_program(src).expect("parse");
+    ironshell::eval::eval_program(&stmts, &mut ironshell::env::Env::new())
 }
 
 fn s(v: &str) -> Value {

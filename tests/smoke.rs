@@ -1,4 +1,4 @@
-use iron_shell::typecheck;
+use ironshell::typecheck;
 
 #[test]
 fn infer_last_type_for_pipeline() {

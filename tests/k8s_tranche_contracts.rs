@@ -15,10 +15,10 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use iron_shell::builtins::{call, call_with_input};
-use iron_shell::env::Env;
-use iron_shell::signature::signature_of;
-use iron_shell::value::Value;
+use ironshell::builtins::{call, call_with_input};
+use ironshell::env::Env;
+use ironshell::signature::signature_of;
+use ironshell::value::Value;
 use serde_json::{json, Value as Json};
 
 #[path = "fixtures/helm_examples.rs"]

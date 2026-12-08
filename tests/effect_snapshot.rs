@@ -9,8 +9,8 @@
 //! effect_snapshot`, and read the diff before committing it: a line moving from
 //! `Exec` to `Pure` is a builtin becoming invisible to policy.
 
-use iron_shell::builtins::{BUILTIN_LOOKUP, FALLBACK_BUILTINS};
-use iron_shell::safety::effect_of;
+use ironshell::builtins::{BUILTIN_LOOKUP, FALLBACK_BUILTINS};
+use ironshell::safety::effect_of;
 
 const SNAPSHOT: &str = "tests/effect_snapshot.txt";
 

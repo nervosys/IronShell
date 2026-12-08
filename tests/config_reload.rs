@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
-use iron_shell::config::{get_config, reload_config};
+use ironshell::config::{get_config, reload_config};
 
 const AE: &str = env!("CARGO_BIN_EXE_ish");
 

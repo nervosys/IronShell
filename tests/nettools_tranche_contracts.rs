@@ -12,9 +12,9 @@
 //! closed stdin, and the only programs run are this test binary and the
 //! `top_snapshot` process table read.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};

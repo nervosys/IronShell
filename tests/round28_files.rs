@@ -13,9 +13,9 @@
 //! In process, against real files in a temp directory. Serialised, since the
 //! journal is process-global.
 
-use iron_shell::journal;
-use iron_shell::safety::SafetyError;
-use iron_shell::value::Value;
+use ironshell::journal;
+use ironshell::safety::SafetyError;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -51,8 +51,8 @@ impl Drop for Session {
 }
 
 fn call(name: &str, args: Vec<Value>) -> Result<Value, anyhow::Error> {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env)
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env)
 }
 
 /// The structured refusal a call answers with; panics if it succeeded or was

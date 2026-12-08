@@ -95,11 +95,11 @@ fn file_digest_and_hmac_spellings_name_the_crypto_builtins() {
         "checksum",
         "file_checksum",
     ] {
-        let dym = iron_shell::builtins::did_you_mean(name);
+        let dym = ironshell::builtins::did_you_mean(name);
         assert_eq!(dym, vec!["crypto_hash_file".to_string()], "{name}");
     }
     assert_eq!(
-        iron_shell::builtins::did_you_mean("hmac"),
+        ironshell::builtins::did_you_mean("hmac"),
         vec!["crypto_hmac".to_string()]
     );
 }

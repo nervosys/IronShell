@@ -5,7 +5,7 @@
 // spawned programs and no file writes.
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use iron_shell::agent_api::{
+use ironshell::agent_api::{
     generate_schema_filtered, ontology_manifest_json, process_request, AgentRequest, PipelineStep,
 };
 use serde_json::json;

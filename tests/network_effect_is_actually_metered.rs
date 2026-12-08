@@ -28,7 +28,7 @@
 //! That is the lower bound its own documentation names, with a real instance
 //! attached.
 
-use iron_shell::safety::{effect_is_declared, effect_of, Effect};
+use ironshell::safety::{effect_is_declared, effect_of, Effect};
 
 /// The marketplace builtins that reach `packages.nervosys.ai`.
 const REACHES_REGISTRY: &[&str] = &[
@@ -75,8 +75,8 @@ fn every_network_builtin_is_metered_not_just_the_ones_that_opted_in() {
     // Each is called with arguments its declared signature accepts: a declared
     // builtin refuses a short call before the dispatcher reaches the meter, so
     // an empty call would test the arity check instead.
-    let s = |v: &str| iron_shell::value::Value::Str(v.into());
-    let not_self_guarded: Vec<(&str, Vec<iron_shell::value::Value>)> = vec![
+    let s = |v: &str| ironshell::value::Value::Str(v.into());
+    let not_self_guarded: Vec<(&str, Vec<ironshell::value::Value>)> = vec![
         ("scp_upload", vec![s("x.txt"), s("host:/tmp/x.txt")]),
         ("git_fetch", vec![]),
         ("host_lookup", vec![s("example.com")]),
@@ -96,8 +96,8 @@ fn every_network_builtin_is_metered_not_just_the_ones_that_opted_in() {
             Effect::Network,
             "{name} must be classified Network for the central path to charge it"
         );
-        let mut env = iron_shell::env::Env::new();
-        let out = iron_shell::builtins::call(name, args, &mut env);
+        let mut env = ironshell::env::Env::new();
+        let out = ironshell::builtins::call(name, args, &mut env);
         let msg = match out {
             Ok(v) => panic!("{name} ran with a zero network budget and answered {v:?}"),
             Err(e) => e.to_string(),
@@ -121,11 +121,11 @@ fn a_zero_network_budget_refuses_the_registry_call() {
     std::env::set_var("IRONSHELL_WORKSPACE", &jail);
     std::env::set_var("IRONSHELL_MAX_NET", "0");
 
-    let mut env = iron_shell::env::Env::new();
+    let mut env = ironshell::env::Env::new();
     let started = std::time::Instant::now();
-    let out = iron_shell::builtins::call(
+    let out = ironshell::builtins::call(
         "marketplace_search",
-        vec![iron_shell::value::Value::Str("x".into())],
+        vec![ironshell::value::Value::Str("x".into())],
         &mut env,
     );
     let elapsed = started.elapsed();
@@ -148,11 +148,11 @@ fn a_zero_network_budget_refuses_the_registry_call() {
 
     // Non-vacuity: the budget must not refuse everything. A pure builtin in
     // the same process, same env, still works.
-    let mut env2 = iron_shell::env::Env::new();
+    let mut env2 = ironshell::env::Env::new();
     assert!(
-        iron_shell::builtins::call(
+        ironshell::builtins::call(
             "upper",
-            vec![iron_shell::value::Value::Str("ok".into())],
+            vec![ironshell::value::Value::Str("ok".into())],
             &mut env2
         )
         .is_ok(),

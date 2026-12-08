@@ -1,7 +1,7 @@
 //! Comprehensive A2A (Agent-to-Agent) Communication Tests
 //! Tests for message bus, routing, agent communication, and protocols
 
-use iron_shell::ai::a2a::{A2AAgent, A2AMessage, A2AMessageBus, A2AMessageType};
+use ironshell::ai::a2a::{A2AAgent, A2AMessage, A2AMessageBus, A2AMessageType};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -472,7 +472,7 @@ fn test_message_has_timestamp() {
         },
     );
 
-    let now = iron_shell::clock::UtcTime::now();
+    let now = ironshell::clock::UtcTime::now();
     let diff = (now - msg.timestamp).num_seconds().abs();
     assert!(diff < 2); // Within 2 seconds
 }

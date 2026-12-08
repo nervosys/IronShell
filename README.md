@@ -100,8 +100,10 @@ ish tui                 # full-screen interactive mode
 ```
 
 IronShell was called AetherShell before 14.0.0, and this repository was
-`nervosys/AetherShell` (old links redirect). The crate is `iron-shell`, the Python
-SDK `ironshell`. The `ae` command is still installed as an alias of `ish`. Scripts
+`nervosys/AetherShell` (old links redirect). The library is `ironshell`
+(`use ironshell::...`), published on crates.io as the package `iron-shell`
+because the crates.io name `ironshell` belongs to another project; the Python
+SDK is `ironshell`. The `ae` command is still installed as an alias of `ish`. Scripts
 must be renamed from `.ae` to `.ish`, and variables from `AETHER_*` to
 `IRONSHELL_*`; the old names are no longer read. What else changed is in
 [CHANGELOG.md](CHANGELOG.md).

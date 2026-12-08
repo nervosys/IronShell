@@ -6,9 +6,9 @@
 //! here connects to a host other than 127.0.0.1, and every file the server
 //! writes lands under a temp directory set in `init`.
 
-use iron_shell::ai_api::config::APIConfig;
-use iron_shell::ai_api::server::APIServer;
-use iron_shell::ai_api::storage::{model_file_stem, url_model_id, validate_model_id};
+use ironshell::ai_api::config::APIConfig;
+use ironshell::ai_api::server::APIServer;
+use ironshell::ai_api::storage::{model_file_stem, url_model_id, validate_model_id};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
@@ -574,7 +574,7 @@ fn server_startup_prints_no_stored_key() {
 /// with the record may hold it: not the audit entries, not the stored record.
 #[test]
 fn api_key_creation_keeps_the_raw_key_out_of_records() {
-    use iron_shell::auth::{AuthManager, RbacManager};
+    use ironshell::auth::{AuthManager, RbacManager};
     use std::sync::Arc;
 
     let auth = AuthManager::new(Arc::new(RbacManager::new()));

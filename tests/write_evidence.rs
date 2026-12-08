@@ -33,10 +33,10 @@
 //! `is_filesystem()` rather than against a severity ordering on purpose: the jail
 //! is the control, so the control's own predicate is the thing to assert.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::safety::{effect_of, Effect};
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::safety::{effect_of, Effect};
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());

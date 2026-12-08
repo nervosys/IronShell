@@ -1,7 +1,7 @@
 //! Tests for proactive monitoring and alerting builtins
 
-use iron_shell::builtins::*;
-use iron_shell::value::Value;
+use ironshell::builtins::*;
+use ironshell::value::Value;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 

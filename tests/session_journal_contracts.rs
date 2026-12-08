@@ -6,8 +6,8 @@
 //! `IRONSHELL_SESSION_DIR`, so nothing leaks into the developer's own journal. The
 //! journal is process-global, so the tests are serialised by the lock below.
 
-use iron_shell::journal;
-use iron_shell::value::Value;
+use ironshell::journal;
+use ironshell::value::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -44,13 +44,13 @@ impl Drop for Session {
 }
 
 fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
 }
 
 fn call_piped(name: &str, args: Vec<Value>, input: Value) -> Result<Value, String> {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call_with_input(name, args, Some(input), &mut env)
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call_with_input(name, args, Some(input), &mut env)
         .map_err(|e| e.to_string())
 }
 
@@ -231,7 +231,7 @@ fn session_end_counts_irreversible_steps_it_forgets() {
     // A step that cannot be captured (a network call, say) is recorded as
     // irreversible, and the end of the session must say it was there. A call
     // that fails is rolled back, so this is recorded directly.
-    journal::record_irreversible("net_send", iron_shell::safety::Effect::Network, "sent");
+    journal::record_irreversible("net_send", ironshell::safety::Effect::Network, "sent");
 
     let ended = call("session_end", vec![]).expect("session_end");
     assert_eq!(field(&ended, "kept"), Value::Int(1));
@@ -385,7 +385,7 @@ fn tx_begin_and_tx_commit_keep_the_redo_stack_and_capture_no_path() {
 
 #[test]
 fn examples_and_module_aliases_execute_with_their_effects() {
-    use iron_shell::safety::Effect;
+    use ironshell::safety::Effect;
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _s = Session::new("examples");
     // Rewinding and ending a session write files (recorded contents put
@@ -399,14 +399,14 @@ fn examples_and_module_aliases_execute_with_their_effects() {
         ("session_history", "session.history", Effect::ReadLocal),
         ("session_end", "session.end", Effect::WriteLocal),
     ] {
-        assert_eq!(iron_shell::safety::effect_of(name), effect, "{name}");
-        for (code, expected) in iron_shell::signature::signature_of(name).unwrap().examples {
+        assert_eq!(ironshell::safety::effect_of(name), effect, "{name}");
+        for (code, expected) in ironshell::signature::signature_of(name).unwrap().examples {
             for source in [code.to_string(), code.replacen(name, alias, 1)] {
-                let mut env = iron_shell::env::Env::default();
-                env.register_module("session", iron_shell::modules::session_module());
-                let statements = iron_shell::parser::parse_program(&source).unwrap();
+                let mut env = ironshell::env::Env::default();
+                env.register_module("session", ironshell::modules::session_module());
+                let statements = ironshell::parser::parse_program(&source).unwrap();
                 assert_eq!(
-                    iron_shell::eval::eval_program(&statements, &mut env)
+                    ironshell::eval::eval_program(&statements, &mut env)
                         .unwrap()
                         .to_display_string(),
                     *expected,

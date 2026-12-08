@@ -6,9 +6,9 @@
 //! directory, which is also the workspace for the call. Nothing outside the
 //! temp directories is read, and nothing is written outside them.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
 

@@ -12,7 +12,7 @@
 #[allow(dead_code)]
 mod disposable;
 
-use iron_shell::{
+use ironshell::{
     builtins::{call, call_with_input},
     env::Env,
     value::Value,
@@ -57,7 +57,7 @@ impl Sandbox {
 
 impl Drop for Sandbox {
     fn drop(&mut self) {
-        while iron_shell::tx::rollback().is_ok() {}
+        while ironshell::tx::rollback().is_ok() {}
         for (key, value) in &self.saved {
             match value {
                 Some(v) => std::env::set_var(key, v),
@@ -352,7 +352,7 @@ fn every_builtin_refuses_inside_a_transaction_without_touching_anything() {
     let _lock = LOCK.lock().unwrap();
     let _sandbox = Sandbox::new();
     let mut env = Env::default();
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     code(call("acl_get", vec![s("/")], &mut env), "E_POLICY_DENY");
     code(
         call(
@@ -370,13 +370,13 @@ fn every_builtin_refuses_inside_a_transaction_without_touching_anything() {
         call("fs_unmount", vec![s(&abs("a"))], &mut env),
         "E_POLICY_DENY",
     );
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
 }
 
 #[test]
 fn declarations_include_argument_refusals() {
     for name in ["acl_get", "acl_set", "fs_mount", "fs_unmount"] {
-        let signature = iron_shell::signature::signature_of(name).unwrap();
+        let signature = ironshell::signature::signature_of(name).unwrap();
         assert!(
             signature
                 .examples
@@ -507,7 +507,7 @@ fn acl_get_reads_an_owned_file_without_changing_it() {
 #[cfg(target_os = "linux")]
 mod disposable_tests {
     use super::{code, rec, s, Sandbox, LOCK};
-    use iron_shell::{builtins::call, env::Env, value::Value};
+    use ironshell::{builtins::call, env::Env, value::Value};
     use std::{
         fs,
         path::{Path, PathBuf},

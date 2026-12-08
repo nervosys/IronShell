@@ -7349,7 +7349,7 @@ impl std::fmt::Display for PsLiteral {
 /// `String` is a *compile* error rather than an injection:
 ///
 /// ```
-/// use iron_shell::{ps_script, safety::ps_quote};
+/// use ironshell::{ps_script, safety::ps_quote};
 /// let name = "my service";
 /// assert_eq!(
 ///     ps_script!("Start-Service {}", ps_quote(name)),

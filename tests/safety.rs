@@ -5,8 +5,8 @@
 //! destructive ops behind approval and the workspace jail, while human mode is
 //! unchanged.
 
-use iron_shell::safety;
-use iron_shell::value::Value;
+use ironshell::safety;
+use ironshell::value::Value;
 
 // Env is process-global and tests run in parallel threads — serialize them.
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -73,7 +73,7 @@ fn rm_in_human_mode_just_works() {
     std::fs::write(&file, b"bye").unwrap();
 
     let res =
-        iron_shell::builtins::bi_rm(vec![Value::Str(file.to_string_lossy().to_string())], None);
+        ironshell::builtins::bi_rm(vec![Value::Str(file.to_string_lossy().to_string())], None);
     assert!(res.is_ok(), "human-mode rm should succeed: {:?}", res.err());
     assert!(!file.exists(), "file should be gone");
     let _ = std::fs::remove_dir_all(&dir);
@@ -91,7 +91,7 @@ fn rm_in_agent_mode_requires_then_accepts_approval() {
     let arg = Value::Str(file.to_string_lossy().to_string());
 
     // First call: blocked, file untouched, structured needs-approval error.
-    let err = iron_shell::builtins::bi_rm(vec![arg.clone()], None).unwrap_err();
+    let err = ironshell::builtins::bi_rm(vec![arg.clone()], None).unwrap_err();
     let rendered = format!("{}", err);
     assert!(rendered.contains("E_NEEDS_APPROVAL"), "got: {rendered}");
     assert!(file.exists(), "file must NOT be deleted before approval");
@@ -99,7 +99,7 @@ fn rm_in_agent_mode_requires_then_accepts_approval() {
     // Re-call with the bound token: now it proceeds.
     let token = token_from_error(&err);
     std::env::set_var("IRONSHELL_APPROVE", &token);
-    let res = iron_shell::builtins::bi_rm(vec![arg], None);
+    let res = ironshell::builtins::bi_rm(vec![arg], None);
     assert!(res.is_ok(), "approved rm should succeed: {:?}", res.err());
     assert!(!file.exists(), "file should be gone after approval");
 
@@ -125,12 +125,12 @@ fn governor_file_budget_blocks_second_rm_in_agent_mode() {
     std::fs::write(&f2, b"b").unwrap();
 
     // First delete is within the file budget.
-    let r1 = iron_shell::builtins::bi_rm(vec![Value::Str(f1.to_string_lossy().to_string())], None);
+    let r1 = ironshell::builtins::bi_rm(vec![Value::Str(f1.to_string_lossy().to_string())], None);
     assert!(r1.is_ok(), "first rm should succeed: {:?}", r1.err());
     assert!(!f1.exists());
 
     // Second delete exceeds IRONSHELL_MAX_FILES → E_BUDGET_EXCEEDED, file untouched.
-    let err = iron_shell::builtins::bi_rm(vec![Value::Str(f2.to_string_lossy().to_string())], None)
+    let err = ironshell::builtins::bi_rm(vec![Value::Str(f2.to_string_lossy().to_string())], None)
         .unwrap_err();
     let rendered = format!("{}", err);
     assert!(rendered.contains("E_BUDGET_EXCEEDED"), "got: {rendered}");
@@ -175,7 +175,7 @@ roles = ["deployer"]
     let file = dir.join("v.txt");
     std::fs::write(&file, b"x").unwrap();
     let res =
-        iron_shell::builtins::bi_rm(vec![Value::Str(file.to_string_lossy().to_string())], None);
+        ironshell::builtins::bi_rm(vec![Value::Str(file.to_string_lossy().to_string())], None);
     assert!(
         res.is_ok(),
         "RBAC-authorized principal should bypass approval: {:?}",
@@ -199,7 +199,7 @@ fn rm_outside_workspace_is_blocked_in_agent_mode() {
     } else {
         "/etc/hosts"
     };
-    let err = iron_shell::builtins::bi_rm(vec![Value::Str(outside.to_string())], None).unwrap_err();
+    let err = ironshell::builtins::bi_rm(vec![Value::Str(outside.to_string())], None).unwrap_err();
     let rendered = format!("{}", err);
     assert!(rendered.contains("E_OUTSIDE_WORKSPACE"), "got: {rendered}");
 
@@ -216,17 +216,17 @@ fn approve_builtin_unblocks_guarded_rm_and_audit_verify_passes() {
     let file = dir.join("v.txt");
     std::fs::write(&file, b"x").unwrap();
     let arg = Value::Str(file.to_string_lossy().to_string());
-    let mut env = iron_shell::env::Env::new();
+    let mut env = ironshell::env::Env::new();
 
     // Trigger the block via the real guarded builtin, then pull the bound token.
-    let err = iron_shell::builtins::bi_rm(vec![arg.clone()], None).unwrap_err();
+    let err = ironshell::builtins::bi_rm(vec![arg.clone()], None).unwrap_err();
     let token = token_from_error(&err);
 
     // The in-band `approve(token)` path is refused in agent mode (AS-2026-01):
     // the agent holding the token it was just refused with must not be the one
     // to spend it. This asserts the refusal, and that it points somewhere.
     let self_grant =
-        iron_shell::builtins::call("approve", vec![Value::Str(token.clone())], &mut env);
+        ironshell::builtins::call("approve", vec![Value::Str(token.clone())], &mut env);
     let e = self_grant.expect_err("an agent must not approve its own call");
     assert!(
         format!("{e:#}").contains("IRONSHELL_APPROVE"),
@@ -238,14 +238,14 @@ fn approve_builtin_unblocks_guarded_rm_and_audit_verify_passes() {
     // the guarded call and the audit chain still verifies.
     std::env::set_var("IRONSHELL_APPROVE", &token);
     assert!(
-        iron_shell::builtins::bi_rm(vec![arg], None).is_ok(),
+        ironshell::builtins::bi_rm(vec![arg], None).is_ok(),
         "rm should succeed once the token is approved out of band"
     );
     std::env::remove_var("IRONSHELL_APPROVE");
     assert!(!file.exists());
 
     // audit_verify() via the dispatch table (proves index 1105 → bi_audit_verify).
-    let verified = iron_shell::builtins::call("audit_verify", vec![], &mut env)
+    let verified = ironshell::builtins::call("audit_verify", vec![], &mut env)
         .expect("audit_verify builtin runs");
     match verified {
         Value::Record(m) => assert_eq!(m.get("valid"), Some(&Value::Bool(true))),
@@ -267,9 +267,9 @@ fn try_catch_binds_structured_safety_error() {
     // it refuses, and in agent mode `try` does not catch a policy refusal: it
     // re-raises it, so the script stops with the refusal's own error.
     let src = r#"try { db_sqlite_delete("x.db", "t", "1=1") } catch e { e }"#;
-    let stmts = iron_shell::parser::parse_program(src).expect("parse");
-    let mut env = iron_shell::env::Env::new();
-    let err = iron_shell::eval::eval_program(&stmts, &mut env)
+    let stmts = ironshell::parser::parse_program(src).expect("parse");
+    let mut env = ironshell::env::Env::new();
+    let err = ironshell::eval::eval_program(&stmts, &mut env)
         .expect_err("agent mode must not let try swallow a policy refusal");
     assert!(
         err.to_string().contains("E_NEEDS_APPROVAL"),
@@ -288,7 +288,7 @@ fn in_shell_rbac_principal_and_grant_bypass_approval() {
     let file = dir.join("v.txt");
     std::fs::write(&file, b"x").unwrap();
     let arg = Value::Str(file.to_string_lossy().to_string());
-    let mut env = iron_shell::env::Env::new();
+    let mut env = ironshell::env::Env::new();
 
     // Configure RBAC entirely through builtins (dispatch indices 1106-1108) --
     // from a *human* session. `rbac_principal`/`rbac_grant` are `Privileged`,
@@ -296,10 +296,10 @@ fn in_shell_rbac_principal_and_grant_bypass_approval() {
     // `tests/privilege_escalation.rs`. Here the operator sets it up and the
     // agent inherits it.
     std::env::set_var("IRONSHELL_MODE", "human");
-    iron_shell::builtins::call("rbac_principal", vec![Value::Str("alice".into())], &mut env)
+    ironshell::builtins::call("rbac_principal", vec![Value::Str("alice".into())], &mut env)
         .expect("set principal");
     // Before any grant, alice cannot perform destructive ops.
-    let can_before = iron_shell::builtins::call(
+    let can_before = ironshell::builtins::call(
         "rbac_can",
         vec![Value::Str("effect:destructive".into())],
         &mut env,
@@ -307,7 +307,7 @@ fn in_shell_rbac_principal_and_grant_bypass_approval() {
     .expect("rbac_can");
     assert_eq!(can_before, Value::Bool(false));
 
-    iron_shell::builtins::call(
+    ironshell::builtins::call(
         "rbac_grant",
         vec![
             Value::Str("alice".into()),
@@ -316,7 +316,7 @@ fn in_shell_rbac_principal_and_grant_bypass_approval() {
         &mut env,
     )
     .expect("grant");
-    let can_after = iron_shell::builtins::call(
+    let can_after = ironshell::builtins::call(
         "rbac_can",
         vec![Value::Str("effect:destructive".into())],
         &mut env,
@@ -329,7 +329,7 @@ fn in_shell_rbac_principal_and_grant_bypass_approval() {
 
     // The guarded destructive op now proceeds for alice without approval.
     assert!(
-        iron_shell::builtins::bi_rm(vec![arg], None).is_ok(),
+        ironshell::builtins::bi_rm(vec![arg], None).is_ok(),
         "authorized principal bypasses approval"
     );
     assert!(!file.exists());
@@ -342,10 +342,10 @@ fn in_shell_rbac_principal_and_grant_bypass_approval() {
 fn safety_status_reports_the_operating_envelope() {
     let _l = lock();
     clear();
-    let mut env = iron_shell::env::Env::new();
+    let mut env = ironshell::env::Env::new();
 
     // Human mode: everything allowed.
-    let st = iron_shell::builtins::call("safety_status", vec![], &mut env).unwrap();
+    let st = ironshell::builtins::call("safety_status", vec![], &mut env).unwrap();
     match st {
         Value::Record(m) => {
             assert_eq!(m.get("mode"), Some(&Value::Str("human".into())));
@@ -361,7 +361,7 @@ fn safety_status_reports_the_operating_envelope() {
 
     // Agent mode: dangerous classes are gated.
     std::env::set_var("IRONSHELL_MODE", "agent");
-    let st = iron_shell::builtins::call("safety_status", vec![], &mut env).unwrap();
+    let st = ironshell::builtins::call("safety_status", vec![], &mut env).unwrap();
     match st {
         Value::Record(m) => {
             assert_eq!(m.get("mode"), Some(&Value::Str("agent".into())));
@@ -385,11 +385,11 @@ fn remote_and_platform_deletes_are_gated_in_agent_mode() {
     clear();
     std::env::set_var("IRONSHELL_MODE", "agent");
     let dir = fresh_workspace("remote_del");
-    let mut env = iron_shell::env::Env::new();
+    let mut env = ironshell::env::Env::new();
 
     // platform_db_delete and k8s_delete are gated before they touch the db /
     // invoke kubectl — the guard short-circuits in agent mode.
-    let pdb = iron_shell::builtins::call(
+    let pdb = ironshell::builtins::call(
         "platform_db_delete",
         vec![Value::Str("some_key".into())],
         &mut env,
@@ -397,7 +397,7 @@ fn remote_and_platform_deletes_are_gated_in_agent_mode() {
     .unwrap_err();
     assert!(format!("{pdb}").contains("E_NEEDS_APPROVAL"), "got: {pdb}");
 
-    let k8s = iron_shell::builtins::call(
+    let k8s = ironshell::builtins::call(
         "k8s_delete",
         vec![Value::Str("pod".into()), Value::Str("nginx".into())],
         &mut env,
@@ -418,10 +418,10 @@ fn audit_tail_returns_recent_decisions() {
 
     // A guarded rm without approval writes a `needs_approval` audit entry.
     let target = dir.join("ae_tail_target.txt").to_string_lossy().to_string();
-    let _ = iron_shell::builtins::bi_rm(vec![Value::Str(target)], None);
+    let _ = ironshell::builtins::bi_rm(vec![Value::Str(target)], None);
 
-    let mut env = iron_shell::env::Env::new();
-    let tail = iron_shell::builtins::call("audit_tail", vec![Value::Int(10)], &mut env).unwrap();
+    let mut env = ironshell::env::Env::new();
+    let tail = ironshell::builtins::call("audit_tail", vec![Value::Int(10)], &mut env).unwrap();
     match tail {
         Value::Array(entries) => {
             assert!(!entries.is_empty(), "audit tail has recent entries");
@@ -448,7 +448,7 @@ fn audit_log_is_written_and_verifies_in_agent_mode() {
     let file = dir.join("a.txt");
     std::fs::write(&file, b"x").unwrap();
 
-    iron_shell::builtins::bi_rm(vec![Value::Str(file.to_string_lossy().to_string())], None)
+    ironshell::builtins::bi_rm(vec![Value::Str(file.to_string_lossy().to_string())], None)
         .expect("approve-all permits rm");
 
     assert!(log.exists(), "audit log should be written in agent mode");
@@ -470,7 +470,7 @@ fn path_jail_applies_only_in_agent_mode() {
 
     // Human mode (no IRONSHELL_MODE / IRONSHELL_WORKSPACE): unrestricted, like bash/zsh.
     assert!(
-        iron_shell::security::validate_read_path(outside).is_ok(),
+        ironshell::security::validate_read_path(outside).is_ok(),
         "human mode must NOT sandbox to the project directory"
     );
 
@@ -484,7 +484,7 @@ fn path_jail_applies_only_in_agent_mode() {
             .to_string(),
     );
     assert!(
-        iron_shell::security::validate_read_path(outside).is_err(),
+        ironshell::security::validate_read_path(outside).is_err(),
         "agent mode must jail reads to the workspace"
     );
 
@@ -505,7 +505,7 @@ fn remote_and_container_executors_require_approval_in_agent_mode() {
     let _dir = fresh_workspace("exec_gate");
     std::env::set_var("IRONSHELL_MODE", "agent");
 
-    let mut env = iron_shell::env::Env::new();
+    let mut env = ironshell::env::Env::new();
     for (name, args) in [
         (
             "ssh_exec",
@@ -534,7 +534,7 @@ fn remote_and_container_executors_require_approval_in_agent_mode() {
         ),
         ("tool_exec", vec![Value::Str("curl".into())]),
     ] {
-        let err = iron_shell::builtins::call(name, args, &mut env)
+        let err = ironshell::builtins::call(name, args, &mut env)
             .expect_err(&format!("{name} must be gated in agent mode"));
         let rendered = format!("{err}");
         assert!(
@@ -555,7 +555,7 @@ fn infrastructure_destroyers_require_approval_in_agent_mode() {
     let _dir = fresh_workspace("destroy_gate");
     std::env::set_var("IRONSHELL_MODE", "agent");
 
-    let mut env = iron_shell::env::Env::new();
+    let mut env = ironshell::env::Env::new();
     for (name, args) in [
         ("terraform_destroy", vec![Value::Str(".".into())]),
         // Changes a running release and runs its chart hooks.
@@ -569,7 +569,7 @@ fn infrastructure_destroyers_require_approval_in_agent_mode() {
             vec![Value::Str("x.db".into()), Value::Str("t".into())],
         ),
     ] {
-        let err = iron_shell::builtins::call(name, args, &mut env)
+        let err = ironshell::builtins::call(name, args, &mut env)
             .expect_err(&format!("{name} must be gated in agent mode"));
         let rendered = format!("{err}");
         assert!(
@@ -586,10 +586,10 @@ fn infrastructure_destroyers_require_approval_in_agent_mode() {
 fn the_new_gates_do_not_fire_in_human_mode() {
     let _g = lock();
     clear();
-    let mut env = iron_shell::env::Env::new();
+    let mut env = ironshell::env::Env::new();
     // Not asserting success — ssh/docker may be absent — only that whatever
     // comes back is not an approval refusal.
-    let res = iron_shell::builtins::call(
+    let res = ironshell::builtins::call(
         "ssh_exec",
         vec![
             Value::Str("user@nonexistent.invalid".into()),

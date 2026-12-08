@@ -12,8 +12,8 @@
 //! change. A listed name that gains a classification also fails, so the list
 //! can only shrink.
 
-use iron_shell::builtins::{BUILTIN_LOOKUP, FALLBACK_BUILTINS};
-use iron_shell::safety::effect_is_declared;
+use ironshell::builtins::{BUILTIN_LOOKUP, FALLBACK_BUILTINS};
+use ironshell::safety::effect_is_declared;
 use std::collections::BTreeSet;
 
 /// The stated class, one name per line; `#` lines are comments.

@@ -258,8 +258,8 @@ plugin_load("~/.config/ironshell/plugins/hello-plugin/plugin.toml")
 For native Rust plugins that implement the `FileHandlerPlugin` trait:
 
 ```rust
-use iron_shell::plugins::{FileHandlerPlugin, PluginMetadata, PluginCategory};
-use iron_shell::value::Value;
+use ironshell::plugins::{FileHandlerPlugin, PluginMetadata, PluginCategory};
+use ironshell::value::Value;
 use anyhow::Result;
 
 pub struct YamlFileHandler;

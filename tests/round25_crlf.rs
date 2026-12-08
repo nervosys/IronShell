@@ -6,7 +6,7 @@
 //! serialised, and the session directory is a temp directory so the repo's real
 //! journal is never touched.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -50,8 +50,8 @@ impl Drop for Session {
 }
 
 fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
 }
 
 fn insert_at_line(s: &Session, file: &str, line: i64, content: &str) {

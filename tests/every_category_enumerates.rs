@@ -12,10 +12,10 @@
 //! noticed: a check that only reads the manifest cannot see this. This walks
 //! the manifest the way an agent does and asks each category for its list.
 
-use iron_shell::agent_api::{
+use ironshell::agent_api::{
     ontology_describe_json, ontology_manifest_json, process_request, AgentRequest,
 };
-use iron_shell::modules::all_modules;
+use ironshell::modules::all_modules;
 use std::collections::BTreeSet;
 
 #[test]

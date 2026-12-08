@@ -9,7 +9,7 @@
 //! or `ping` running. Every wait is bounded. Human mode allows the Process
 //! effect, so these calls need no approval.
 
-use iron_shell::{builtins::call, env::Env, value::Value};
+use ironshell::{builtins::call, env::Env, value::Value};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 use std::{collections::BTreeMap, sync::Mutex};

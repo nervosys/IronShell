@@ -5,8 +5,8 @@
 //! (the journal and `IRONSHELL_MODE` are process-global), which the harness is told
 //! via the lock below rather than by hoping.
 
-use iron_shell::journal;
-use iron_shell::value::Value;
+use ironshell::journal;
+use ironshell::value::Value;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -46,8 +46,8 @@ impl Drop for Session {
 }
 
 fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
 }
 
 /// `undo(1, {force: true})`: restores a file changed since its step.

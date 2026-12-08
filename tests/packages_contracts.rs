@@ -12,9 +12,9 @@
 #[path = "support/disposable.rs"]
 mod disposable;
 
-use iron_shell::builtins::{call, call_with_input};
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::{call, call_with_input};
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 
 fn s(text: &str) -> Value {
@@ -185,11 +185,11 @@ fn changes_are_refused_inside_a_transaction() {
     struct Rollback;
     impl Drop for Rollback {
         fn drop(&mut self) {
-            while iron_shell::tx::rollback().is_ok() {}
+            while ironshell::tx::rollback().is_ok() {}
         }
     }
     let _rollback = Rollback;
-    iron_shell::tx::begin().expect("begin transaction");
+    ironshell::tx::begin().expect("begin transaction");
     // A valid call: the transaction check must come before any apt run.
     let text = refusal("pkg_update", vec![]);
     assert!(text.contains("E_UNIMPLEMENTED"), "{text}");

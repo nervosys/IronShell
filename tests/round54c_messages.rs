@@ -1,6 +1,6 @@
 //! Round 54c: messages and small correctness.
 
-use iron_shell::safety::{redact_str, take_redaction_count};
+use ironshell::safety::{redact_str, take_redaction_count};
 
 #[test]
 fn a_key_value_secret_whose_value_is_a_bare_key_counts_once() {
@@ -13,9 +13,9 @@ fn a_key_value_secret_whose_value_is_a_bare_key_counts_once() {
 }
 
 fn refusal(src: &str) -> String {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    match iron_shell::eval::eval_program(&stmts, &mut env) {
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    match ironshell::eval::eval_program(&stmts, &mut env) {
         Ok(_) => panic!("{src}: expected a refusal"),
         Err(e) => e.to_string(),
     }

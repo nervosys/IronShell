@@ -157,13 +157,13 @@ fn tee_names_its_one_option_when_given_another() {
 #[test]
 fn redo_and_get_are_suggested_as_the_builtins_an_agent_means() {
     assert_eq!(
-        iron_shell::builtins::did_you_mean("redo")
+        ironshell::builtins::did_you_mean("redo")
             .first()
             .map(String::as_str),
         Some("session_redo")
     );
     assert_eq!(
-        iron_shell::builtins::did_you_mean("get")
+        ironshell::builtins::did_you_mean("get")
             .first()
             .map(String::as_str),
         Some("http_get")
@@ -190,7 +190,7 @@ fn every_journal_row_has_the_id_undo_takes() {
 
 #[test]
 fn ontology_describe_is_described_as_the_argument_its_schema_takes() {
-    let server = iron_shell::mcp::McpServer::new();
+    let server = ironshell::mcp::McpServer::new();
     let tool = server
         .list_builtin_tools()
         .into_iter()

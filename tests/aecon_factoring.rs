@@ -7,7 +7,7 @@
 //! each test is the round-trip: `aecon_decode(aecon(x)) == x`. The token win is
 //! asserted separately, and only where it is real.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 
 fn rec(pairs: &[(&str, Value)]) -> Value {
@@ -19,8 +19,8 @@ fn rec(pairs: &[(&str, Value)]) -> Value {
 }
 
 fn call(name: &str, args: Vec<Value>) -> Value {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env).expect("builtin call")
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env).expect("builtin call")
 }
 
 fn encode(v: &Value) -> String {
@@ -517,8 +517,8 @@ fn a_malformed_delta_cell_is_refused_not_read_as_zero() {
     };
     assert_eq!(ids, vec![Value::Int(100), Value::Int(101), Value::Int(102)]);
 
-    let mut env = iron_shell::env::Env::new();
-    let err = iron_shell::builtins::call(
+    let mut env = ironshell::env::Env::new();
+    let err = ironshell::builtins::call(
         "aecon_decode",
         vec![Value::Str(
             "id\tname\n@delta: id\n100\ta\nx\tb\n1\tc".into(),
@@ -527,7 +527,7 @@ fn a_malformed_delta_cell_is_refused_not_read_as_zero() {
     )
     .expect_err("a non-integer delta cell must be refused");
     let se = err
-        .downcast_ref::<iron_shell::safety::SafetyError>()
+        .downcast_ref::<ironshell::safety::SafetyError>()
         .expect("a coded error");
     assert_eq!(se.code.as_str(), "E_BAD_ARG", "{err:#}");
 }

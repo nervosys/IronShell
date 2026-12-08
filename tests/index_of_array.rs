@@ -1,7 +1,7 @@
 //! index_of takes an Array subject: the index of the first equal element, -1
 //! when none is, as it answers -1 for text without the substring.
 
-use iron_shell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
+use ironshell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
 
 fn eval(src: &str) -> Value {
     let stmts = parse_program(src).expect("parse");

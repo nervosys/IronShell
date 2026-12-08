@@ -17,7 +17,7 @@
 //! the error was `expected ')'` pointing at a comma on a line the author had
 //! no reason to suspect.
 
-use iron_shell::parser::parse_program;
+use ironshell::parser::parse_program;
 
 fn parses(src: &str) -> bool {
     parse_program(src).is_ok()

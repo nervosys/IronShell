@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tui_media_tests {
-    use iron_shell::tui::media::{
+    use ironshell::tui::media::{
         get_supported_formats, is_media_file, AudioPlayer, MediaFile, MediaType,
     };
 

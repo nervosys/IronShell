@@ -27,11 +27,11 @@
 //!     parse+eval). Traditional shells lack these by construction (locale/width/ANSI
 //!     text; unstructured errors), noted as capability gaps rather than re-measured.
 
-use iron_shell::builtins::{est_token_count, render_canonical};
-use iron_shell::env::Env;
-use iron_shell::eval::eval_program;
-use iron_shell::parser::parse_program;
-use iron_shell::safety::SafetyError;
+use ironshell::builtins::{est_token_count, render_canonical};
+use ironshell::env::Env;
+use ironshell::eval::eval_program;
+use ironshell::parser::parse_program;
+use ironshell::safety::SafetyError;
 
 use agentic_eval::{
     assess_cache, assess_determinism, assess_error_quality, assess_exfiltration,

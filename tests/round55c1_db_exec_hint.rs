@@ -3,14 +3,14 @@
 //! database. help("db") describes every member, including the two that the
 //! catalogue files under the shorter spelling of their dispatch row.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::process::Command;
 
 #[test]
 fn help_db_describes_sqlite_exec_and_query() {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(r#"help("db").members"#).expect("parses");
-    let members = match iron_shell::eval::eval_program(&stmts, &mut env).expect("runs") {
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(r#"help("db").members"#).expect("parses");
+    let members = match ironshell::eval::eval_program(&stmts, &mut env).expect("runs") {
         Value::Array(a) => a,
         other => panic!("members is a {}", other.type_name()),
     };

@@ -4,7 +4,7 @@
 //!
 //! One test in this binary: it sets process environment.
 
-use iron_shell::safety::resolve_path_str;
+use ironshell::safety::resolve_path_str;
 use std::path::MAIN_SEPARATOR;
 
 #[test]

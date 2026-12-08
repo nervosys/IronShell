@@ -25,9 +25,9 @@
 //! So these tests pin the separation and the classification. If someone
 //! bridges the stores, they go red and say what has to happen first.
 
-use iron_shell::env::Env;
-use iron_shell::safety::{effect_of, Effect};
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::safety::{effect_of, Effect};
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -35,7 +35,7 @@ static ENV: Mutex<()> = Mutex::new(());
 
 fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
     let mut env = Env::new();
-    iron_shell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
+    ironshell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
 }
 
 fn s(v: &str) -> Value {
@@ -48,7 +48,7 @@ fn agent_mode() -> std::path::PathBuf {
     std::env::set_var("IRONSHELL_MODE", "agent");
     std::env::set_var("IRONSHELL_WORKSPACE", &ws);
     std::env::remove_var("IRONSHELL_POLICY");
-    iron_shell::safety::set_principal(None);
+    ironshell::safety::set_principal(None);
     ws
 }
 

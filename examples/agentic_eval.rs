@@ -8,13 +8,13 @@
 //! This is the "apply it to IronShell" companion to the standalone crate's own
 //! `evaluate` example: same four axes, but wired to the shipped engine.
 
-use iron_shell::builtins::{est_token_count, render_canonical};
-use iron_shell::env::Env;
-use iron_shell::eval::eval_program;
-use iron_shell::parser::parse_program;
-use iron_shell::safety::{self, SafetyError};
-use iron_shell::transpile::agentic::describe_ontology;
-use iron_shell::value::Value;
+use ironshell::builtins::{est_token_count, render_canonical};
+use ironshell::env::Env;
+use ironshell::eval::eval_program;
+use ironshell::parser::parse_program;
+use ironshell::safety::{self, SafetyError};
+use ironshell::transpile::agentic::describe_ontology;
+use ironshell::value::Value;
 
 use agentic_eval::determinism::assess_determinism;
 use agentic_eval::reliability::{assess_reliability, Outcome};

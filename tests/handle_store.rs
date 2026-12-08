@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
-use iron_shell::handles::{self, MAX_HANDLES};
-use iron_shell::value::Value;
+use ironshell::handles::{self, MAX_HANDLES};
+use ironshell::value::Value;
 
 /// Serialises the tests: the handle store is process-global, and each test
 /// points `IRONSHELL_SESSION_DIR` at its own directory.
@@ -173,7 +173,7 @@ fn a_handled_result_stores_the_redacted_form() {
         .collect();
     let raw = Value::Array(rows);
 
-    let rendered = iron_shell::builtins::render_agent(&raw, None).expect("a rendered result");
+    let rendered = ironshell::builtins::render_agent(&raw, None).expect("a rendered result");
     let id = rendered
         .lines()
         .find_map(|line| line.strip_prefix("@handle "))
@@ -185,7 +185,7 @@ fn a_handled_result_stores_the_redacted_form() {
     assert_ne!(stored, raw, "the handle kept the raw value");
     assert_eq!(
         stored,
-        iron_shell::builtins::redact_value(&raw),
+        ironshell::builtins::redact_value(&raw),
         "the stored value must be the redacted form"
     );
 }

@@ -5,9 +5,9 @@
 //! 0, and text must be a whole number. `float` takes a decimal. A refusal is
 //! `E_BAD_VALUE`, names the text, and says which conversion parses it.
 
-use iron_shell::env::Env;
-use iron_shell::safety::{ErrorCode, SafetyError};
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::safety::{ErrorCode, SafetyError};
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -18,8 +18,8 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 
 fn run(src: &str) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    let stmts = iron_shell::parser::parse_program(src)?;
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let stmts = ironshell::parser::parse_program(src)?;
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 fn refusal(src: &str) -> SafetyError {
@@ -168,13 +168,13 @@ fn int_refuses_a_value_that_is_neither_text_nor_a_number() {
 
 #[test]
 fn the_names_other_languages_use_point_at_int_and_float() {
-    assert!(iron_shell::builtins::did_you_mean("to_int").contains(&"int".to_string()));
-    assert!(iron_shell::builtins::did_you_mean("parse_int").contains(&"int".to_string()));
-    assert!(iron_shell::builtins::did_you_mean("to_float").contains(&"float".to_string()));
-    let number = iron_shell::builtins::did_you_mean("number");
+    assert!(ironshell::builtins::did_you_mean("to_int").contains(&"int".to_string()));
+    assert!(ironshell::builtins::did_you_mean("parse_int").contains(&"int".to_string()));
+    assert!(ironshell::builtins::did_you_mean("to_float").contains(&"float".to_string()));
+    let number = ironshell::builtins::did_you_mean("number");
     assert!(number.contains(&"int".to_string()), "{number:?}");
     assert!(number.contains(&"float".to_string()), "{number:?}");
-    assert!(iron_shell::builtins::did_you_mean("to_number").contains(&"float".to_string()));
+    assert!(ironshell::builtins::did_you_mean("to_number").contains(&"float".to_string()));
 }
 
 #[test]

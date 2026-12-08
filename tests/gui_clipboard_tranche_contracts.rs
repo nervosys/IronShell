@@ -8,10 +8,10 @@
 //! that stops refusing one of these would be caught by its assertion and not
 //! by touching a real desktop.
 
-use iron_shell::builtins::{call_with_input, is_dispatched};
-use iron_shell::env::Env;
-use iron_shell::signature::signature_of;
-use iron_shell::value::Value;
+use ironshell::builtins::{call_with_input, is_dispatched};
+use ironshell::env::Env;
+use ironshell::signature::signature_of;
+use ironshell::value::Value;
 
 /// An environment whose undo journal is this test process's own, as the
 /// declaration tests use.

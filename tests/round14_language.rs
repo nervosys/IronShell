@@ -3,21 +3,21 @@
 //! ontology_describe on an unknown name, and the merge and format_number
 //! builtins.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 fn run_err(src: &str) -> String {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = match iron_shell::parser::parse_program(src) {
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = match ironshell::parser::parse_program(src) {
         Ok(s) => s,
         Err(e) => return format!("{e:?}"),
     };
-    match iron_shell::eval::eval_program(&stmts, &mut env) {
+    match ironshell::eval::eval_program(&stmts, &mut env) {
         Ok(v) => panic!("expected an error, got {v:?}"),
         Err(e) => format!("{e:?}"),
     }
@@ -94,8 +94,8 @@ fn else_if_without_a_final_else_yields_null() {
 
 /// The hint of the parse error for `src`; panics if it parses.
 fn parse_hint(src: &str) -> String {
-    let e = iron_shell::parser::parse_program(src).expect_err(src);
-    e.downcast_ref::<iron_shell::parser::ParseError>()
+    let e = ironshell::parser::parse_program(src).expect_err(src);
+    e.downcast_ref::<ironshell::parser::ParseError>()
         .unwrap_or_else(|| panic!("not a ParseError for {src}: {e:#}"))
         .hint
         .clone()
@@ -223,15 +223,15 @@ fn format_number_refuses_bad_decimals_and_non_numbers() {
 
 #[test]
 fn ontology_describe_of_an_unknown_name_is_an_error_not_a_record() {
-    let mut env = iron_shell::env::Env::new();
-    let e = iron_shell::builtins::call(
+    let mut env = ironshell::env::Env::new();
+    let e = ironshell::builtins::call(
         "ontology_describe",
         vec![Value::Str("format".into())],
         &mut env,
     )
     .expect_err("an unknown name is an error, not a record with an error field");
     let j = e
-        .downcast_ref::<iron_shell::safety::SafetyError>()
+        .downcast_ref::<ironshell::safety::SafetyError>()
         .expect("a structured error")
         .to_json();
     assert_eq!(j["error"]["code"], "E_UNKNOWN_BUILTIN");

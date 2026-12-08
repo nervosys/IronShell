@@ -6,9 +6,9 @@
 //! every test in this binary, so each test takes `LOCK` and restores what it
 //! changed through a guard, including when an assertion fails.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -210,7 +210,7 @@ fn an_ai_call_names_its_gateway_in_the_approval() {
     let _gate = Set::to("IRONGATE_URL", Some("http://gate.example:7700/v1"));
 
     // Agent mode with no egress allowlist asks before any model call.
-    let err = iron_shell::safety::guard_dispatch("ai", &[s("hello")])
+    let err = ironshell::safety::guard_dispatch("ai", &[s("hello")])
         .expect_err("ai needs approval in agent mode");
     let approval = err.approval.expect("the refusal carries the descriptor");
     assert_eq!(
@@ -221,7 +221,7 @@ fn an_ai_call_names_its_gateway_in_the_approval() {
 
     // Naming another provider takes the call elsewhere, so no gateway is named.
     let _other = Set::to("IRONSHELL_AI", Some("openai"));
-    assert_eq!(iron_shell::ai::ai_gate_destination(), None);
+    assert_eq!(ironshell::ai::ai_gate_destination(), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -245,7 +245,7 @@ fn a_shell_assignment_or_export_of_a_steering_name_is_refused_in_agent_mode() {
         "GIT_CONFIG_GLOBAL=/ae_steer_probe ae_no_such_program_xyz",
     ];
     for script in scripts {
-        let code = iron_shell::posix::run(script);
+        let code = ironshell::posix::run(script);
         assert_ne!(code, Some(0), "`{script}` was not refused (exit {code:?})");
     }
     assert_eq!(
@@ -374,6 +374,6 @@ fn posix_export_of_a_steering_name_applies_in_human_mode() {
     let _session = Set::to("IRONSHELL_SESSION_DIR", dir.join("state").to_str());
     let _path = Set::restoring("PATH");
     // The same assignment that is refused in agent mode runs in human mode.
-    assert_eq!(iron_shell::posix::run("export PATH=$PATH"), Some(0));
+    assert_eq!(ironshell::posix::run("export PATH=$PATH"), Some(0));
     let _ = std::fs::remove_dir_all(&dir);
 }

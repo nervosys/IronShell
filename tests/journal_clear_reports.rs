@@ -4,9 +4,9 @@
 //! One test in its own binary: it sets `IRONSHELL_SESSION_DIR` for the process,
 //! which also keeps it away from the real journal.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::safety;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::safety;
 
 #[test]
 fn a_journal_that_cannot_be_removed_is_an_error_and_a_removable_one_is_not() {

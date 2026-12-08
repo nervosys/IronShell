@@ -1,9 +1,9 @@
 // Tests for conditional compilation (#[cfg(...)] attribute)
 
-use iron_shell::env::Env;
-use iron_shell::eval::eval_program;
-use iron_shell::parser::parse_program;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::eval::eval_program;
+use ironshell::parser::parse_program;
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 /// Mutex to serialize tests that mutate the process-wide IRONSHELL_FEATURES env var.

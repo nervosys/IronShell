@@ -1,6 +1,6 @@
 // Tests for TUI Search Mode
 
-use iron_shell::tui::app::{App, AppMode, MessageRole};
+use ironshell::tui::app::{App, AppMode, MessageRole};
 
 #[test]
 fn test_search_mode_initialization() {

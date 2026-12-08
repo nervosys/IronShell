@@ -8,9 +8,9 @@
 //! the workspace, the caches and the config directory) lives under a fresh temp
 //! directory; no test touches the real user data.
 
-use iron_shell::builtins::{call, call_with_input};
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::{call, call_with_input};
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -58,7 +58,7 @@ fn world(tag: &str) -> World {
         std::env::set_var(k, root.join(sub));
     }
     std::env::set_var("IRONSHELL_WORKSPACE", root.join("ws"));
-    iron_shell::safety::set_principal(None);
+    ironshell::safety::set_principal(None);
     World { _lock: lock, root }
 }
 
@@ -783,7 +783,7 @@ fn update_checks_its_arguments_and_installed_state_before_any_request() {
 #[test]
 fn registry_download_refuses_a_name_that_is_not_one_path_segment() {
     let _w = world("registry_names");
-    let client = iron_shell::packages::RegistryClient::default();
+    let client = ironshell::packages::RegistryClient::default();
     for (name, version) in [
         ("../escape", "1.0.0"),
         ("/abs", "1.0.0"),
@@ -824,7 +824,7 @@ fn registry_archives_with_links_or_escaping_entries_are_refused() {
             .finish()
             .expect("gzip");
     }
-    let client = iron_shell::packages::RegistryClient::default();
+    let client = ironshell::packages::RegistryClient::default();
     let err = client
         .extract_tarball(&link_path, &dest)
         .expect_err("a link entry must be refused");

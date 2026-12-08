@@ -1,7 +1,7 @@
 //! SHA-crypt ($5$ / $6$) verification through `crypto_password_verify`.
 //! Vectors are from Ulrich Drepper's "Unix crypt using SHA-256 and SHA-512"
 //! (the sha256crypt.c and sha512crypt.c test tables).
-use iron_shell::{builtins::call, env::Env, value::Value};
+use ironshell::{builtins::call, env::Env, value::Value};
 use std::sync::{Mutex, MutexGuard};
 
 static LOCK: Mutex<()> = Mutex::new(());

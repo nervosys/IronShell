@@ -1,9 +1,9 @@
 //! Round 77b: net_ports typed fields and UDP rows (round 76 ops M7), and the
 //! gzip messages of `tail` and the gzip readers (ops L3, L4).
 
-use iron_shell::builtins::call;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::call;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::io::Write;
 use std::net::{TcpListener, UdpSocket};
 

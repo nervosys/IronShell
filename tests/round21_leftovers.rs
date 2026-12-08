@@ -8,8 +8,8 @@
 //! - `IRONSHELL_REFUSE_LINKED_READS=1` refuses reads through a hard link under
 //!   the jail. It is off by default, because package stores hard-link files.
 
-use iron_shell::agent_api::parse_request;
-use iron_shell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
+use ironshell::agent_api::parse_request;
+use ironshell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -43,7 +43,7 @@ fn sql_with_a_third_string_is_refused_as_one_argument_too_many() {
 
 #[test]
 fn the_sql_signature_shows_query_as_one_optional_string() {
-    let sig = iron_shell::signature::signature_of("sql").expect("sql is declared");
+    let sig = ironshell::signature::signature_of("sql").expect("sql is declared");
     let rendered = sig.render();
     assert!(!rendered.contains("query..."), "{rendered}");
     assert!(rendered.contains("query?: String"), "{rendered}");

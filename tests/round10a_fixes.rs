@@ -3,16 +3,16 @@
 //! statements and for `??`, a builtin read as a module, and where a failing
 //! lambda was written. The undo cases are in round9a_undo_hand_edits.rs.
 
-use iron_shell::parser::ParseError;
-use iron_shell::value::Value;
+use ironshell::parser::ParseError;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn run_err(src: &str) -> String {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    match iron_shell::eval::eval_program(&stmts, &mut env) {
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    match ironshell::eval::eval_program(&stmts, &mut env) {
         Ok(v) => panic!("expected an error, got {v:?}"),
         Err(e) => e.to_string(),
     }
@@ -20,7 +20,7 @@ fn run_err(src: &str) -> String {
 
 /// The parse error for `src`, which must not parse.
 fn parse_err(src: &str) -> anyhow::Error {
-    match iron_shell::parser::parse_program(src) {
+    match ironshell::parser::parse_program(src) {
         Ok(_) => panic!("expected a parse error for {src:?}"),
         Err(e) => e,
     }
@@ -59,8 +59,8 @@ impl Drop for Scratch {
 }
 
 fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
 }
 
 fn s(text: &str) -> Value {
@@ -181,9 +181,9 @@ fn a_malformed_unicode_escape_is_a_parse_error_with_its_position() {
 
 #[test]
 fn well_formed_unicode_escapes_and_unknown_escapes_still_work() {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program("\"\\u0041\\u{42}\\q\"").expect("parses");
-    let v = iron_shell::eval::eval_program(&stmts, &mut env).expect("runs");
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program("\"\\u0041\\u{42}\\q\"").expect("parses");
+    let v = ironshell::eval::eval_program(&stmts, &mut env).expect("runs");
     assert_eq!(v, Value::Str("AB\\q".to_string()));
 }
 

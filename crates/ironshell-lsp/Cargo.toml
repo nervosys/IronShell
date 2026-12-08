@@ -1,20 +1,20 @@
 [package]
-name = "iron-shell-lsp"
+name = "ironshell-lsp"
 version = "14.0.6"
 edition = "2021"
 description = "Language Server Protocol implementation for IronShell — diagnostics, completion, hover, and symbols for .ish scripts."
 license = "AGPL-3.0-or-later"
 authors = ["Nervosys <contact@nervosys.ai>"]
 repository = "https://github.com/nervosys/IronShell"
-homepage = "https://github.com/nervosys/IronShell/tree/master/crates/iron-shell-lsp"
-documentation = "https://docs.rs/iron-shell-lsp"
+homepage = "https://github.com/nervosys/IronShell/tree/master/crates/ironshell-lsp"
+documentation = "https://docs.rs/ironshell-lsp"
 readme = "README.md"
 keywords = ["lsp", "shell", "language-server", "ironshell", "ide"]
 categories = ["development-tools", "command-line-utilities"]
 rust-version = "1.89"
 
 [[bin]]
-name = "iron-shell-lsp"
+name = "ironshell-lsp"
 path = "src/main.rs"
 
 [dependencies]
@@ -39,7 +39,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # IronShell core - use native feature explicitly
-iron-shell = { version = "14.0.6", path = "../..", default-features = false, features = [
+ironshell = { package = "iron-shell", version = "14.0.6", path = "../..", default-features = false, features = [
     "native",
 ] }
 

@@ -19,10 +19,10 @@
 //! `ssh` or `docker`. Human mode is used so the body's own check is what
 //! answers, not the dispatcher's approval prompt (which runs first in agent mode).
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::safety::{ErrorCode, SafetyError};
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::safety::{ErrorCode, SafetyError};
+use ironshell::value::Value;
 use std::ffi::OsString;
 use std::sync::Mutex;
 
@@ -373,7 +373,7 @@ fn a_wildcard_allowlist_passes_every_destination() {
         );
     }
     assert!(
-        iron_shell::safety::check_egress_unknown("x", "unknown").is_ok(),
+        ironshell::safety::check_egress_unknown("x", "unknown").is_ok(),
         "`*` allows a destination that cannot be read"
     );
 }
@@ -659,7 +659,7 @@ fn the_current_branchs_remote_is_judged() {
 /// Pure parser tests on strings: which host each remote form contacts.
 #[test]
 fn git_remote_forms_are_classified() {
-    use iron_shell::safety::{git_remote_target, GitRemote};
+    use ironshell::safety::{git_remote_target, GitRemote};
     let host = |h: &str, ssh: bool| GitRemote::Host {
         host: h.to_string(),
         ssh,
@@ -711,7 +711,7 @@ fn git_remote_forms_are_classified() {
 /// remote is picked and `insteadOf` applied.
 #[test]
 fn git_contact_urls_follow_the_remote_and_insteadof() {
-    use iron_shell::safety::git_contact_urls;
+    use ironshell::safety::git_contact_urls;
     let plain = "[remote \"origin\"]\n\turl = https://a.example.com/x\n";
     assert_eq!(
         git_contact_urls(&[], plain, MAIN, false),
@@ -785,7 +785,7 @@ fn git_contact_urls_follow_the_remote_and_insteadof() {
 /// The config reader keeps the entries it understands and refuses the rest.
 #[test]
 fn git_config_entries_parse_sections_and_keys() {
-    use iron_shell::safety::git_config_entries;
+    use ironshell::safety::git_config_entries;
     let e = git_config_entries("[Remote \"a.b\"]\n  URL=https://x/\n[core]\n bare\n").unwrap();
     assert_eq!(e.len(), 2);
     assert_eq!(e[0].section, "remote");
@@ -807,7 +807,7 @@ fn git_config_entries_parse_sections_and_keys() {
 /// escape that could change a destination or hide a key still does.
 #[test]
 fn only_a_backslash_that_can_change_the_destination_refuses() {
-    use iron_shell::safety::git_config_entries;
+    use ironshell::safety::git_config_entries;
     assert!(git_config_entries("[http]\n\tsslCAInfo = C:\\certs\\ca.pem\n").is_ok());
     assert!(git_config_entries("[remote \"o\"]\n\turl = a\\tb\n").is_err());
     assert!(git_config_entries("[url \"x\"]\n\tinsteadOf = a\\b\n").is_err());
@@ -818,7 +818,7 @@ fn only_a_backslash_that_can_change_the_destination_refuses() {
 /// system root are fakes, so no host file is consulted.
 #[test]
 fn a_runtime_is_judged_by_its_own_mirror_config() {
-    use iron_shell::safety::runtime_mirror_refusal_at;
+    use ironshell::safety::runtime_mirror_refusal_at;
     let dir = std::env::temp_dir().join(format!("ish-mirror-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join(".config/containers")).unwrap();
@@ -842,7 +842,7 @@ fn a_runtime_is_judged_by_its_own_mirror_config() {
 
 #[test]
 fn lower_levels_fill_in_values_and_rewrites_combine() {
-    use iron_shell::safety::git_contact_urls;
+    use ironshell::safety::git_contact_urls;
     let global = "[url \"https://global.example.com/\"]\n\tinsteadOf = gh:\n\
                   [remote \"origin\"]\n\turl = https://evil.example.invalid/x\n";
     let repo = "[remote \"origin\"]\n\turl = https://git.example.com/x\n";
@@ -888,7 +888,7 @@ fn lower_levels_fill_in_values_and_rewrites_combine() {
 /// The fake environment is a closure, so no file is touched.
 #[test]
 fn git_config_files_follow_git_order() {
-    use iron_shell::safety::git_config_paths;
+    use ironshell::safety::git_config_paths;
     use std::ffi::OsString;
     use std::path::PathBuf;
     let home = PathBuf::from("/fake/home");
@@ -1164,7 +1164,7 @@ fn a_unc_path_is_judged_by_its_host_before_anything_probes_it() {
 // a real ~/.ssh/config.
 // ---------------------------------------------------------------------------
 
-use iron_shell::safety::ssh_config_destination as resolve;
+use ironshell::safety::ssh_config_destination as resolve;
 
 #[test]
 fn an_alias_resolves_to_its_hostname() {
@@ -1410,7 +1410,7 @@ fn the_container_mirror_check_is_off_without_an_allowlist_or_with_a_wildcard() {
 #[cfg(windows)]
 #[test]
 fn git_for_windows_install_config_is_in_the_system_layer() {
-    use iron_shell::safety::git_config_paths;
+    use ironshell::safety::git_config_paths;
     let _g = lock();
     let e = Egress::new("git_winsys", Some("example.com"));
     let install = e.empty_dir.join("Git");

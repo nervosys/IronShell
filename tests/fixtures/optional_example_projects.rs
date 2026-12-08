@@ -1,6 +1,6 @@
 //! Run worked examples that need a fixture or a separate shell process.
 
-use iron_shell::signature::signature_of;
+use ironshell::signature::signature_of;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1627,13 +1627,13 @@ fn terminal_examples_produce_the_results_they_claim() {
     if let Ok(case) = std::env::var(CASE_ENV) {
         let index: usize = case.parse().expect("terminal example index");
         let (builtin, code, expected) = examples[index];
-        let statements = iron_shell::parser::parse_program(code).unwrap();
-        let actual = iron_shell::eval::eval_program(&statements, &mut iron_shell::env::Env::new())
+        let statements = ironshell::parser::parse_program(code).unwrap();
+        let actual = ironshell::eval::eval_program(&statements, &mut ironshell::env::Env::new())
             .unwrap_or_else(|error| panic!("{builtin}: {error}"));
         let expected = expected
             .parse()
-            .map(iron_shell::value::Value::Bool)
-            .unwrap_or_else(|_| iron_shell::value::Value::Str(expected.into()));
+            .map(ironshell::value::Value::Bool)
+            .unwrap_or_else(|_| ironshell::value::Value::Str(expected.into()));
         assert_eq!(actual, expected, "{builtin}: {code}");
         return;
     }

@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod multimodal_ai_tests {
-    use iron_shell::ai::{
+    use ironshell::ai::{
         complete_multimodal_sync, MultiModalContent, MultiModalLlmBackend, MultiModalMessage,
     };
 

@@ -3,14 +3,14 @@
 //! to_jsonl exist, unique compares as `==` does, archive_test reports an unsafe
 //! entry, and an empty file name is not "no file named ''".
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::io::Write as _;
 use std::process::Command;
 
 fn eval(src: &str) -> anyhow::Result<Value> {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src)?;
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src)?;
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 fn run(src: &str) -> Value {
@@ -36,9 +36,9 @@ fn ints(v: &[i64]) -> Value {
 
 #[test]
 fn a_float_literal_that_overflows_is_a_parse_error() {
-    assert!(iron_shell::parser::parse_program("print(1e400)").is_err());
-    assert!(iron_shell::parser::parse_program("x = -1e999").is_err());
-    assert!(iron_shell::parser::parse_program("print(1e308)").is_ok());
+    assert!(ironshell::parser::parse_program("print(1e400)").is_err());
+    assert!(ironshell::parser::parse_program("x = -1e999").is_err());
+    assert!(ironshell::parser::parse_program("print(1e308)").is_ok());
 }
 
 #[test]
@@ -57,11 +57,11 @@ fn to_yaml_and_to_toml_refuse_a_non_finite_float() {
             .into_iter()
             .collect(),
     );
-    let mut env = iron_shell::modules::env_with_modules();
+    let mut env = ironshell::modules::env_with_modules();
     env.set_var("v", rec).unwrap();
     for call in ["to_yaml(v)", "to_toml(v)"] {
-        let stmts = iron_shell::parser::parse_program(call).unwrap();
-        let err = iron_shell::eval::eval_program(&stmts, &mut env)
+        let stmts = ironshell::parser::parse_program(call).unwrap();
+        let err = ironshell::eval::eval_program(&stmts, &mut env)
             .expect_err("a non-finite float must be refused");
         assert!(format!("{err:#}").contains("infinity"), "{call}: {err:#}");
     }
@@ -125,11 +125,11 @@ fn from_yaml_refuses_tab_indentation() {
 
 #[test]
 fn from_yaml_strips_a_leading_bom() {
-    let mut env = iron_shell::modules::env_with_modules();
+    let mut env = ironshell::modules::env_with_modules();
     env.set_var("t", text("\u{feff}a: 1\n")).unwrap();
-    let stmts = iron_shell::parser::parse_program("from_yaml(t).a").unwrap();
+    let stmts = ironshell::parser::parse_program("from_yaml(t).a").unwrap();
     assert_eq!(
-        iron_shell::eval::eval_program(&stmts, &mut env).unwrap(),
+        ironshell::eval::eval_program(&stmts, &mut env).unwrap(),
         Value::Int(1)
     );
 }

@@ -16,10 +16,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use iron_shell::builtins::call_with_input;
-use iron_shell::env::Env;
-use iron_shell::signature::signature_of;
-use iron_shell::value::Value;
+use ironshell::builtins::call_with_input;
+use ironshell::env::Env;
+use ironshell::signature::signature_of;
+use ironshell::value::Value;
 
 /// cwd and IRONSHELL_ALLOW_SH are process-global; tests that change them take this.
 static GLOBAL: Mutex<()> = Mutex::new(());

@@ -4,9 +4,9 @@
 //! through a hard link, as `audit_alias_contracts.rs` and
 //! `governance_file_contracts.rs` require for symbolic links on Unix.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 

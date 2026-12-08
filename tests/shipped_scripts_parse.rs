@@ -38,7 +38,7 @@ fn parse_failures(files: &[PathBuf]) -> Vec<(String, String)> {
                 continue;
             }
         };
-        if let Err(e) = iron_shell::parser::parse_program(&src) {
+        if let Err(e) = ironshell::parser::parse_program(&src) {
             let first = e.to_string().lines().take(2).collect::<Vec<_>>().join(" ");
             bad.push((
                 path.file_name().unwrap().to_string_lossy().to_string(),
@@ -135,12 +135,12 @@ fn every_stdlib_file_parses() {
 #[test]
 fn block_comments_are_not_valid_and_no_shipped_script_uses_them() {
     assert!(
-        iron_shell::parser::parse_program("/* nope */\n1\n").is_err(),
+        ironshell::parser::parse_program("/* nope */\n1\n").is_err(),
         "`/* */` now parses — if block comments were added, this test and the \
          comment rules in editors/vscode should learn about them together"
     );
-    assert!(iron_shell::parser::parse_program("# yes\n1\n").is_ok());
-    assert!(iron_shell::parser::parse_program("// yes\n1\n").is_ok());
+    assert!(ironshell::parser::parse_program("# yes\n1\n").is_ok());
+    assert!(ironshell::parser::parse_program("// yes\n1\n").is_ok());
 
     let mut offenders = Vec::new();
     for dir in ["examples", "lib"] {

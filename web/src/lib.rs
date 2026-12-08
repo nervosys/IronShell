@@ -20,7 +20,7 @@
 
 // This crate is WASM-only. Re-export everything from the main wasm module.
 #[cfg(target_arch = "wasm32")]
-pub use iron_shell::wasm::*;
+pub use ironshell::wasm::*;
 
 // Compile error message for non-WASM targets
 #[cfg(not(target_arch = "wasm32"))]

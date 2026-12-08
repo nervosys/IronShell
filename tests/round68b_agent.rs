@@ -64,7 +64,7 @@ fn read(path: &str) -> String {
 // ---- module names ----
 
 fn module_names() -> BTreeSet<String> {
-    iron_shell::modules::all_modules()
+    ironshell::modules::all_modules()
         .into_iter()
         .map(|(n, _)| n.to_string())
         .collect()

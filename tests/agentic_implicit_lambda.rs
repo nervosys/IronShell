@@ -20,7 +20,7 @@
 //! The lambda is now lifted to the argument of the lambda-taking builtin, with
 //! every `~.` in it bound to the same parameter.
 
-use iron_shell::transpile::agentic::transpile_agentic_to_ae;
+use ironshell::transpile::agentic::transpile_agentic_to_ae;
 
 /// Transpile the stage in pipeline position and return just the stage.
 ///

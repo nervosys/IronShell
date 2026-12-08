@@ -9,11 +9,11 @@
 
 #![cfg(target_os = "linux")]
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn call(name: &str) -> Value {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, vec![], &mut env).expect("builtin call")
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, vec![], &mut env).expect("builtin call")
 }
 
 fn kernel_mask(key: &str) -> u64 {

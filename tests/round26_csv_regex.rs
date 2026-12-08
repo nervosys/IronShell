@@ -2,7 +2,7 @@
 //! dropping a column, and the same holds for open and sql. Each test runs in
 //! process through the parser and evaluator.
 
-use iron_shell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
+use ironshell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
 
 fn eval(src: &str) -> anyhow::Result<Value> {
     let stmts = parse_program(src).expect("parse");

@@ -4,9 +4,9 @@
 //! outside the workspace was E_OUTSIDE_WORKSPACE, and `mcp_call("cp", ...)`
 //! made the same copy. Its own process, since it sets the mode.
 
-use iron_shell::builtins::call;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::call;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 
 #[test]

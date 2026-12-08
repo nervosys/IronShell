@@ -7,7 +7,7 @@
 //! dotted name no module has is still unknown.
 
 fn describe(query: &str) -> serde_json::Value {
-    iron_shell::agent_api::ontology_describe_json(query)
+    ironshell::agent_api::ontology_describe_json(query)
 }
 
 fn builtin_of(query: &str) -> String {

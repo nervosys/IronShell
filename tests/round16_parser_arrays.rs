@@ -4,20 +4,20 @@
 //!
 //! In-process, as tests/curried_closure_builtins.rs runs them.
 
-use iron_shell::safety::SafetyError;
-use iron_shell::value::Value;
+use ironshell::safety::SafetyError;
+use ironshell::value::Value;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 /// The structured refusal `src` ends in; panics if it runs or fails without one.
 fn refusal(src: &str) -> SafetyError {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    match iron_shell::eval::eval_program(&stmts, &mut env) {
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    match ironshell::eval::eval_program(&stmts, &mut env) {
         Err(e) => e
             .chain()
             .find_map(|c| c.downcast_ref::<SafetyError>())
@@ -88,7 +88,7 @@ fn a_negative_literal_in_a_match_arm_stays_a_literal() {
 
 #[test]
 fn ls_with_a_spaced_one_still_parses_as_subtraction() {
-    assert!(iron_shell::parser::parse_program("ls -1").is_ok());
+    assert!(ironshell::parser::parse_program("ls -1").is_ok());
 }
 
 // Item 2: take refuses a negative count; head and tail take an Array first.
@@ -148,7 +148,7 @@ fn group_by_still_groups_equal_values_of_one_type() {
 #[test]
 fn help_with_an_empty_name_is_refused() {
     let e = refusal("help(\"\")");
-    assert_eq!(e.code, iron_shell::safety::ErrorCode::BadArg);
+    assert_eq!(e.code, ironshell::safety::ErrorCode::BadArg);
     assert!(
         e.message.contains("name must not be empty"),
         "{}",
@@ -167,7 +167,7 @@ fn format_number_names_the_decimals_range_it_refused() {
         ("format_number(1.5, -1)", "-1"),
     ] {
         let e = refusal(src);
-        assert_eq!(e.code, iron_shell::safety::ErrorCode::BadArg, "{src}");
+        assert_eq!(e.code, ironshell::safety::ErrorCode::BadArg, "{src}");
         assert!(
             e.message
                 .contains(&format!("decimals must be from 0 to 15, got {got}")),
@@ -190,7 +190,7 @@ fn format_number_still_formats_with_decimals_at_the_edges() {
 #[test]
 fn ontology_describe_with_an_empty_name_is_refused() {
     let e = refusal("ontology_describe(\"\")");
-    assert_eq!(e.code, iron_shell::safety::ErrorCode::BadArg);
+    assert_eq!(e.code, ironshell::safety::ErrorCode::BadArg);
     assert!(
         e.message.contains("name must not be empty"),
         "{}",

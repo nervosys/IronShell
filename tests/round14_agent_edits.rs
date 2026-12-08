@@ -122,7 +122,7 @@ fn undo_reverts_every_file_an_approved_apply_wrote() {
 
 #[test]
 fn outside_agent_mode_the_hint_still_names_approve() {
-    let hint = iron_shell::safety::approval_instruction("apv_0000000000000000");
+    let hint = ironshell::safety::approval_instruction("apv_0000000000000000");
     assert!(
         hint.contains("call approve(\"apv_0000000000000000\")"),
         "{hint}"
@@ -232,7 +232,7 @@ fn delete_lines_refuses_a_selector_that_is_neither_int_string_nor_record() {
 
 #[test]
 fn the_approval_hint_says_a_comma_list_approves_several_calls() {
-    let hint = iron_shell::safety::approval_instruction("apv_0000000000000000");
+    let hint = ironshell::safety::approval_instruction("apv_0000000000000000");
     assert!(hint.contains("comma-separated list"), "{hint}");
     assert!(hint.contains("approves several calls at once"), "{hint}");
 }

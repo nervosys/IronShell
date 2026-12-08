@@ -3,7 +3,7 @@
 //! and json_set, and did-you-mean spellings. Each test runs in process through
 //! the parser and evaluator.
 
-use iron_shell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
+use ironshell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
 
 fn eval(src: &str) -> anyhow::Result<Value> {
     let stmts = parse_program(src).expect("parse");
@@ -267,10 +267,10 @@ fn grep_refuses_an_option_it_does_not_take() {
 #[test]
 fn a_file_delete_spelling_is_suggested_as_rm() {
     let members = ["delete_lines", "copy", "move"];
-    let got = iron_shell::builtins::module_member_candidates("file", "delete", &members);
+    let got = ironshell::builtins::module_member_candidates("file", "delete", &members);
     assert_eq!(got.first().map(String::as_str), Some("rm"), "{got:?}");
     for spelling in ["remove", "unlink", "file_delete", "delete_file"] {
-        let got = iron_shell::builtins::did_you_mean(spelling);
+        let got = ironshell::builtins::did_you_mean(spelling);
         assert_eq!(
             got.first().map(String::as_str),
             Some("rm"),

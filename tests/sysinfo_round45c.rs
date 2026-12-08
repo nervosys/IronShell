@@ -1,10 +1,10 @@
 //! System-information builtins: types, field names and invariants only. No
 //! assertion depends on the host's values.
 
-use iron_shell::builtins::call;
-use iron_shell::env::Env;
-use iron_shell::safety::{effect_of, Effect};
-use iron_shell::value::Value;
+use ironshell::builtins::call;
+use ironshell::env::Env;
+use ironshell::safety::{effect_of, Effect};
+use ironshell::value::Value;
 use std::process::{Command, Stdio};
 
 fn run(name: &str, args: Vec<Value>) -> anyhow::Result<Value> {
@@ -144,7 +144,7 @@ fn boot_time_is_stable_across_calls() {
 fn sys_info_documents_missing_as_an_array() {
     let r = record(run("sys_info", vec![]).expect("sys_info"));
     assert!(matches!(r.get("missing"), Some(Value::Array(_))));
-    let doc = iron_shell::signature::signature_of("sys_info")
+    let doc = ironshell::signature::signature_of("sys_info")
         .map(|s| s.doc)
         .expect("sys_info is declared");
     assert!(doc.contains("missing"), "{doc}");

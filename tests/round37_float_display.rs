@@ -5,12 +5,12 @@
 //! integral Float now carries `.0`; a magnitude of 1e16 or more, or under 1e-5,
 //! uses the exponent form (as the JSON writer does). Int display is unchanged.
 
-use iron_shell::value::{float_text, plain_text, Value};
+use ironshell::value::{float_text, plain_text, Value};
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 /// `Display` writes ANSI colour, so strip it before comparing.

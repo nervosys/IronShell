@@ -1,4 +1,4 @@
-use iron_shell::{
+use ironshell::{
     builtins::{call, call_with_input},
     env::Env,
     safety::{effect_of, Effect},

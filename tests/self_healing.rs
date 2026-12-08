@@ -5,15 +5,15 @@
 //! real, repair context is cheap, and a failed attempt leaves no debris. These
 //! tests assert each of those four things directly.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 // The transaction journal, IRONSHELL_WORKSPACE and IRONSHELL_MODE are process-global.
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn try_call(name: &str, args: Vec<Value>) -> Result<Value, anyhow::Error> {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env)
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env)
 }
 
 fn call(name: &str, args: Vec<Value>) -> Value {
@@ -28,7 +28,7 @@ fn s(x: &str) -> Value {
 fn caught(name: &str, args: Vec<Value>) -> Value {
     let e = try_call(name, args).expect_err("expected failure");
     let se = e
-        .downcast_ref::<iron_shell::safety::SafetyError>()
+        .downcast_ref::<ironshell::safety::SafetyError>()
         .unwrap_or_else(|| panic!("failure carried no structured error: {e}"));
     Value::from_json(&se.to_json())
 }
@@ -48,9 +48,9 @@ fn field<'a>(v: &'a Value, path: &[&str]) -> &'a Value {
 
 fn reset() {
     std::env::remove_var("IRONSHELL_MODE");
-    let mut env = iron_shell::env::Env::new();
+    let mut env = ironshell::env::Env::new();
     for _ in 0..16 {
-        if iron_shell::builtins::call("tx_rollback", vec![], &mut env).is_err() {
+        if ironshell::builtins::call("tx_rollback", vec![], &mut env).is_err() {
             break;
         }
     }
@@ -65,9 +65,9 @@ fn reset() {
 fn an_uncoded_io_failure_is_coded_by_its_cause() {
     use anyhow::Context as _;
     let code_of = |e: anyhow::Error| {
-        let netted = iron_shell::safety::ensure_structured("some_builtin", e);
+        let netted = ironshell::safety::ensure_structured("some_builtin", e);
         let se = netted
-            .downcast_ref::<iron_shell::safety::SafetyError>()
+            .downcast_ref::<ironshell::safety::SafetyError>()
             .expect("coded");
         se.code.as_str().to_string()
     };
@@ -94,8 +94,8 @@ fn an_uncoded_failure_still_arrives_with_a_code() {
     // happens to be uncoded today gets invalidated by every improvement. The
     // net is what this test is about, so drive the net.
     let bare = anyhow::anyhow!("something went wrong in a way nobody classified");
-    let netted = iron_shell::safety::ensure_structured("some_builtin", bare);
-    let err = match netted.downcast_ref::<iron_shell::safety::SafetyError>() {
+    let netted = ironshell::safety::ensure_structured("some_builtin", bare);
+    let err = match netted.downcast_ref::<ironshell::safety::SafetyError>() {
         Some(se) => Value::from_json(&se.to_json()),
         None => panic!("the boundary let a bare error through: {netted}"),
     };
@@ -187,9 +187,9 @@ fn every_suggestion_names_a_builtin_that_exists() {
         "ontology_manifst",
         "aecon_decod",
     ] {
-        for cand in iron_shell::builtins::did_you_mean(typo) {
+        for cand in ironshell::builtins::did_you_mean(typo) {
             assert!(
-                iron_shell::builtins::BUILTIN_LOOKUP.contains_key(cand.as_str()),
+                ironshell::builtins::BUILTIN_LOOKUP.contains_key(cand.as_str()),
                 "suggested '{cand}' for '{typo}', which is not a builtin"
             );
         }
@@ -208,14 +208,14 @@ fn a_misspelled_module_function_suggests_the_real_field() {
         ("file.raed(\"x\")", "file.read"),
         ("str.uppr(\"x\")", "str.upper"),
     ] {
-        let mut env = iron_shell::env::Env::new();
-        for (name, module) in iron_shell::modules::all_modules() {
+        let mut env = ironshell::env::Env::new();
+        for (name, module) in ironshell::modules::all_modules() {
             let _ = env.set_var(name.to_string(), module);
         }
-        let stmts = iron_shell::parser::parse_program(code).expect("parses");
-        let e = iron_shell::eval::eval_program(&stmts, &mut env).expect_err("expected failure");
+        let stmts = ironshell::parser::parse_program(code).expect("parses");
+        let e = ironshell::eval::eval_program(&stmts, &mut env).expect_err("expected failure");
         let se = e
-            .downcast_ref::<iron_shell::safety::SafetyError>()
+            .downcast_ref::<ironshell::safety::SafetyError>()
             .unwrap_or_else(|| panic!("{code}: no structured error: {e}"));
         // A module has no such member: the member is a builtin that does not
         // exist, so it is an unknown builtin with the module's members as candidates.
@@ -233,9 +233,9 @@ fn a_misspelled_module_function_suggests_the_real_field() {
 /// must not see the ordering shift under it.
 #[test]
 fn suggestions_are_deterministic() {
-    let first = iron_shell::builtins::did_you_mean("tokns");
+    let first = ironshell::builtins::did_you_mean("tokns");
     for _ in 0..5 {
-        assert_eq!(iron_shell::builtins::did_you_mean("tokns"), first);
+        assert_eq!(ironshell::builtins::did_you_mean("tokns"), first);
     }
 }
 

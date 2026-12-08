@@ -7,10 +7,10 @@
 //! - Agentic → token-minimized syntax for AI agent consumption
 //!
 //! Re-exported as:
-//! - `iron_shell::transpile::bash::transpile_bash_to_ae`
-//! - `iron_shell::transpile::zsh::transpile_zsh_to_ae`
-//! - `iron_shell::transpile::powershell::transpile_powershell_to_ae`
-//! - `iron_shell::transpile::agentic::transpile_agentic_to_ae`
+//! - `ironshell::transpile::bash::transpile_bash_to_ae`
+//! - `ironshell::transpile::zsh::transpile_zsh_to_ae`
+//! - `ironshell::transpile::powershell::transpile_powershell_to_ae`
+//! - `ironshell::transpile::agentic::transpile_agentic_to_ae`
 
 pub mod agentic;
 pub mod bash;

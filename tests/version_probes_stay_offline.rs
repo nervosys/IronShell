@@ -10,7 +10,7 @@
 
 #![cfg(unix)]
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -58,8 +58,8 @@ fn version_probes_ask_the_offline_question() {
     // The only test in this binary, so changing PATH races nothing.
     let old = std::env::var("PATH").unwrap_or_default();
     std::env::set_var("PATH", format!("{}:{old}", dir.display()));
-    let mut env = iron_shell::env::Env::new();
-    let result = iron_shell::builtins::call("platform_tool_versions", vec![], &mut env);
+    let mut env = ironshell::env::Env::new();
+    let result = ironshell::builtins::call("platform_tool_versions", vec![], &mut env);
     std::env::set_var("PATH", old);
 
     let Value::Record(versions) = result.unwrap() else {

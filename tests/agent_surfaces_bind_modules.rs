@@ -20,7 +20,7 @@
 //! assert the property an agent actually depends on: run source through the
 //! surface, and see whether the module resolved.
 
-use iron_shell::agent_api::{process_request, AgentRequest};
+use ironshell::agent_api::{process_request, AgentRequest};
 
 /// Representative of the classes an agent reaches for: filesystem, system info,
 /// string handling, data. If the namespace is unbound they all fail the same
@@ -33,7 +33,7 @@ const PROBES: &[(&str, &str)] = &[
     ("arr", "arr.range(3)"),
 ];
 
-fn eval(code: &str) -> iron_shell::agent_api::AgentResponse {
+fn eval(code: &str) -> ironshell::agent_api::AgentResponse {
     process_request(&AgentRequest::Eval {
         code: code.to_string(),
     })

@@ -4,22 +4,22 @@
 //! string, an unclosed `${` is a parse error, and so on. Run in-process, as
 //! `tests/curried_closure_builtins.rs` does.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 /// The error the program fails with, as its message (the JSON error record).
 fn run_err(src: &str) -> String {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = match iron_shell::parser::parse_program(src) {
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = match ironshell::parser::parse_program(src) {
         Ok(stmts) => stmts,
         Err(e) => return e.to_string(),
     };
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    ironshell::eval::eval_program(&stmts, &mut env)
         .expect_err("should fail")
         .to_string()
 }
@@ -66,13 +66,13 @@ fn an_escaped_dollar_brace_is_still_literal() {
 
 #[test]
 fn a_one_letter_slip_in_a_short_name_still_gets_its_builtin() {
-    let found = iron_shell::builtins::did_you_mean("lenn");
+    let found = ironshell::builtins::did_you_mean("lenn");
     assert!(found.contains(&"len".to_string()), "{found:?}");
 }
 
 #[test]
 fn a_four_letter_name_is_not_offered_a_two_letter_slip() {
-    let found = iron_shell::builtins::did_you_mean("nope");
+    let found = ironshell::builtins::did_you_mean("nope");
     assert!(!found.contains(&"Some".to_string()), "{found:?}");
 }
 

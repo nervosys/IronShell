@@ -137,7 +137,7 @@ fn cd_above_the_workspace_through_a_builtin_is_refused() {
 /// leave a marker naming the old log, not start a silent new chain.
 #[test]
 fn a_moved_audit_log_in_one_process_starts_with_a_marker_naming_the_old_one() {
-    use iron_shell::safety::{self, Effect};
+    use ironshell::safety::{self, Effect};
 
     let d = Dirs::new("lib");
     let first = d.root.join("first").join("audit.log");

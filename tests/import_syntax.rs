@@ -1,7 +1,7 @@
 //! Tests for import statement parsing
 
-use iron_shell::ast::Stmt;
-use iron_shell::parser::parse_program;
+use ironshell::ast::Stmt;
+use ironshell::parser::parse_program;
 
 #[test]
 fn test_import_simple_path() {

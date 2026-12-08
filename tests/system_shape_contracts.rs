@@ -6,9 +6,9 @@
 //! coded absence is the only failure a test accepts. Every builtin called here
 //! only reads the system; none changes it.
 
-use iron_shell::builtins::call;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::call;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -60,7 +60,7 @@ fn is_utc_iso_second(text: &str) -> bool {
             19 => *c == b'Z',
             _ => c.is_ascii_digit(),
         })
-        && iron_shell::clock::parse_rfc3339(text).is_some()
+        && ironshell::clock::parse_rfc3339(text).is_some()
 }
 
 #[test]

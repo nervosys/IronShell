@@ -21,7 +21,7 @@
 //! These are cosmetic next to a jail escape, and they are the same *kind* of
 //! defect: a description that nobody checked against the thing described.
 
-use iron_shell::builtins::{BUILTIN_LOOKUP, FALLBACK_BUILTINS};
+use ironshell::builtins::{BUILTIN_LOOKUP, FALLBACK_BUILTINS};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 

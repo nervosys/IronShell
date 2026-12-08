@@ -23,7 +23,7 @@ This extension uses the IronShell Language Server (LSP) for advanced features. B
 
 ```bash
 cd IronShell
-cargo build -p iron-shell-lsp --release
+cargo build -p ironshell-lsp --release
 ```
 
 The extension will automatically find the language server if built in the standard location. You can also set a custom path in settings.

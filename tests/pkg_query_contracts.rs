@@ -17,17 +17,17 @@
 #[path = "support/disposable.rs"]
 mod disposable;
 
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::value::Value;
 
 fn call(name: &str, args: Vec<Value>) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    iron_shell::builtins::call(name, args, &mut env)
+    ironshell::builtins::call(name, args, &mut env)
 }
 
 fn call_piped(name: &str, args: Vec<Value>, input: Value) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    iron_shell::builtins::call_with_input(name, args, Some(input), &mut env)
+    ironshell::builtins::call_with_input(name, args, Some(input), &mut env)
 }
 
 /// The coded refusal an error carries: the first `E_` token in its text.

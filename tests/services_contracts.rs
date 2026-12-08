@@ -9,8 +9,8 @@
 #[path = "support/disposable.rs"]
 mod disposable;
 
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -44,7 +44,7 @@ fn record(pairs: &[(&str, Value)]) -> Value {
 }
 
 fn call(name: &str, args: Vec<Value>, env: &mut Env) -> anyhow::Result<Value> {
-    iron_shell::builtins::call(name, args, env)
+    ironshell::builtins::call(name, args, env)
 }
 
 fn code(result: anyhow::Result<Value>, expected: &str) {
@@ -103,7 +103,7 @@ fn malformed_arguments_are_refused_with_bad_arg_on_every_platform() {
         code(call("svc_create", args, &mut env), "E_BAD_ARG");
     }
     code(
-        iron_shell::builtins::call_with_input(
+        ironshell::builtins::call_with_input(
             "svc_create",
             vec![s("aesvc-ok"), argv(&["/usr/bin/true"])],
             Some(s("piped")),
@@ -122,7 +122,7 @@ fn malformed_arguments_are_refused_with_bad_arg_on_every_platform() {
         code(call("svc_delete", args, &mut env), "E_BAD_ARG");
     }
     code(
-        iron_shell::builtins::call_with_input(
+        ironshell::builtins::call_with_input(
             "svc_delete",
             vec![s("aesvc-ok")],
             Some(s("piped")),
@@ -155,7 +155,7 @@ fn malformed_arguments_are_refused_with_bad_arg_on_every_platform() {
         code(call("sudo_exec", args, &mut env), "E_BAD_ARG");
     }
     code(
-        iron_shell::builtins::call_with_input(
+        ironshell::builtins::call_with_input(
             "sudo_exec",
             vec![argv(&["/usr/bin/id"])],
             Some(s("piped")),
@@ -169,7 +169,7 @@ fn malformed_arguments_are_refused_with_bad_arg_on_every_platform() {
 fn every_effect_is_refused_inside_a_transaction() {
     let _lock = LOCK.lock().unwrap();
     let mut env = Env::default();
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     let refused = [
         call(
             "svc_create",
@@ -179,7 +179,7 @@ fn every_effect_is_refused_inside_a_transaction() {
         call("svc_delete", vec![s("aesvc-tx")], &mut env),
         call("sudo_exec", vec![argv(&["/usr/bin/true"])], &mut env),
     ];
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     for result in refused {
         code(result, "E_POLICY_DENY");
     }

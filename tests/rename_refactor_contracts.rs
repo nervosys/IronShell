@@ -1,4 +1,4 @@
-use iron_shell::{
+use ironshell::{
     builtins::{call, call_with_input},
     env::Env,
     value::Value,
@@ -203,16 +203,16 @@ fn oversize_source_and_names_are_budget_errors() {
 fn new_example_and_alias_execute_with_pure_effects() {
     for (name, alias) in [("refactor_rename", "refactor.rename")] {
         assert_eq!(
-            iron_shell::safety::effect_of(name),
-            iron_shell::safety::Effect::Pure
+            ironshell::safety::effect_of(name),
+            ironshell::safety::Effect::Pure
         );
-        for (code, expected) in iron_shell::signature::signature_of(name).unwrap().examples {
+        for (code, expected) in ironshell::signature::signature_of(name).unwrap().examples {
             for source in [code.to_string(), code.replacen(name, alias, 1)] {
                 let mut env = Env::default();
-                env.register_module("refactor", iron_shell::modules::refactor_module());
-                let statements = iron_shell::parser::parse_program(&source).unwrap();
+                env.register_module("refactor", ironshell::modules::refactor_module());
+                let statements = ironshell::parser::parse_program(&source).unwrap();
                 assert_eq!(
-                    iron_shell::eval::eval_program(&statements, &mut env)
+                    ironshell::eval::eval_program(&statements, &mut env)
                         .unwrap()
                         .to_display_string(),
                     *expected

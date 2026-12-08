@@ -5,14 +5,14 @@
 
 #![allow(dead_code)]
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 fn decision(code: &str) -> String {

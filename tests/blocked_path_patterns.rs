@@ -37,7 +37,7 @@
 //! agent mode (`security::protected_content`); the name list keeps only fixed
 //! system locations, which this file still asserts.
 
-use iron_shell::security::validate_read_path;
+use ironshell::security::validate_read_path;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -87,10 +87,10 @@ fn key_content_is_what_is_judged() {
     let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n".repeat(4);
     let key = format!("{begin}PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\n");
     let with_key = write(&dir, "notes.txt", &key);
-    assert!(iron_shell::security::file_holds_private_key(&with_key));
+    assert!(ironshell::security::file_holds_private_key(&with_key));
     let cert = format!("{begin}CERTIFICATE-----\n{body}-----END CERTIFICATE-----\n");
     let chain = write(&dir, "chain.pem", &cert);
-    assert!(!iron_shell::security::file_holds_private_key(&chain));
+    assert!(!ironshell::security::file_holds_private_key(&chain));
 }
 
 // ── the breakage: ordinary files the denylist blocked ───────────────────
@@ -154,7 +154,7 @@ fn a_bare_hive_name_is_judged_by_structure_not_name() {
             validate_read_path(&path).is_ok(),
             "{name} was refused by its name"
         );
-        assert!(!iron_shell::security::file_holds_private_key(&path));
+        assert!(!ironshell::security::file_holds_private_key(&path));
     }
     // A registry hive is known by its `regf` header, whatever its name.
     let mut hive = b"regf".to_vec();
@@ -163,7 +163,7 @@ fn a_bare_hive_name_is_judged_by_structure_not_name() {
     hive.extend_from_slice(&[0u8; 512]);
     let p = dir.join("copy.dat");
     fs::write(&p, &hive).unwrap();
-    assert!(iron_shell::security::file_holds_private_key(
+    assert!(ironshell::security::file_holds_private_key(
         &p.to_string_lossy()
     ));
 }

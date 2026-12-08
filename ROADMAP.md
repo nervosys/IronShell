@@ -252,7 +252,7 @@ This document tracks the development progress of IronShell, the world's first ag
 - [x] Distributed computing builtins
 - [x] Advanced AI (RAG, Knowledge Graphs, Semantic Caching)
 - [x] Enterprise features (RBAC, Audit, SSO, Compliance)
-- [x] LSP server (iron-shell-lsp crate)
+- [x] LSP server (ironshell-lsp crate)
 - [x] VS Code extension v0.2.0 with hover, symbols, folding
 - [x] Error recovery with multi-error reporting
 - [x] Async/await syntax
@@ -364,7 +364,7 @@ This document tracks the development progress of IronShell, the world's first ag
 
 ### Tooling & Distribution
 - [x] VS Code extension (`admercs.ironshell`) — syntax, snippets, hover, LSP
-- [x] LSP server (`iron-shell-lsp`) — completions, diagnostics, symbols, go-to-def
+- [x] LSP server (`ironshell-lsp`) — completions, diagnostics, symbols, go-to-def
 - [x] TextMate grammar + Markdown injection grammar
 - [x] Homebrew formula
 - [ ] npm package: none has ever been published (`@nervosys/aethershell` returns 404 on the registry, checked 2026-11-20)

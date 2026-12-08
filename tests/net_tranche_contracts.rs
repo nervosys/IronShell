@@ -10,9 +10,9 @@
 //! Ordinary tests run on every platform. Where a host tool may be absent, the
 //! test accepts the coded absence (E_TOOL_MISSING) and nothing else.
 
-use iron_shell::builtins::{call, call_with_input};
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::{call, call_with_input};
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::net::TcpListener;
 
 fn s(text: &str) -> Value {

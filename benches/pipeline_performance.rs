@@ -2,9 +2,9 @@
 // Benchmarks for IronShell pipeline execution
 
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
-use iron_shell::env::Env;
-use iron_shell::eval::eval_program;
-use iron_shell::parser::parse_program;
+use ironshell::env::Env;
+use ironshell::eval::eval_program;
+use ironshell::parser::parse_program;
 
 fn create_test_env() -> Env {
     Env::new()

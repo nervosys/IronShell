@@ -1,7 +1,7 @@
 // tests/plugins.rs
 // Tests for the IronShell plugin system builtins
 
-use iron_shell::{env::Env, eval, parser};
+use ironshell::{env::Env, eval, parser};
 
 /// Strip ANSI escape codes from a string
 fn strip_ansi(s: &str) -> String {

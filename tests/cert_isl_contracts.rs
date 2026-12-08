@@ -11,9 +11,9 @@
 //! every test that sets it holds ENV_LOCK and restores it.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use iron_shell::builtins::call;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::call;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;

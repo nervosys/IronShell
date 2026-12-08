@@ -1,6 +1,6 @@
 //! A malformed program reports a handful of errors, not thousands.
 
-use iron_shell::parser::parse_program;
+use ironshell::parser::parse_program;
 
 /// Parse on a thread with the stack the ish binary gives its evaluator: the
 /// test harness's 2 MB thread overflows on 512 nested levels in a debug build.

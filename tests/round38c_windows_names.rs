@@ -3,7 +3,7 @@
 //! space, and an alternate data stream. One check, in `safety::guard`, so the
 //! builtins and `ish -b` agree.
 
-use iron_shell::safety::windows_name_refusal;
+use ironshell::safety::windows_name_refusal;
 
 #[test]
 fn the_name_check_names_each_kind_of_name() {

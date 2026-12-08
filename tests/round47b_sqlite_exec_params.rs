@@ -1,11 +1,11 @@
 //! `db_sqlite_exec` takes an optional Array of bind values for its `?`s.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn try_run(src: &str) -> anyhow::Result<Value> {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 fn run(src: &str) -> Value {

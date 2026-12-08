@@ -129,7 +129,7 @@ impl LineState {
     /// [`set_line`](Self::set_line)) rather than assigning `buffer` directly.
     ///
     /// ```
-    /// use iron_shell::line_editor::LineState;
+    /// use ironshell::line_editor::LineState;
     /// let mut s = LineState::default();
     /// s.suggestions_enabled = true;
     /// s.history = vec!["ls(\"./src\")".into()];

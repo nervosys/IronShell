@@ -4,8 +4,8 @@
 
 use std::path::Path;
 
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::value::Value;
 
 /// The absolute path of a `lib/` file, with forward slashes so it reads as an
 /// IronShell string literal on every platform.
@@ -23,20 +23,20 @@ fn lib(name: &str) -> String {
 /// Imports each of `files`, then evaluates `expr`, in one environment.
 fn run_with(files: &[&str], expr: &str) -> anyhow::Result<Value> {
     let (mut env, _) = fresh(files)?;
-    let stmts = iron_shell::parser::parse_program(expr)?;
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let stmts = ironshell::parser::parse_program(expr)?;
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 /// A fresh environment with `files` imported; returns it for further checks.
 fn fresh(files: &[&str]) -> anyhow::Result<(Env, Value)> {
-    let mut env = iron_shell::modules::env_with_modules();
+    let mut env = ironshell::modules::env_with_modules();
     let mut src = String::new();
     for f in files {
         src.push_str(&format!("import \"{}\"\n", lib(f)));
     }
     src.push_str("null");
-    let stmts = iron_shell::parser::parse_program(&src)?;
-    let v = iron_shell::eval::eval_program(&stmts, &mut env)?;
+    let stmts = ironshell::parser::parse_program(&src)?;
+    let v = ironshell::eval::eval_program(&stmts, &mut env)?;
     Ok((env, v))
 }
 

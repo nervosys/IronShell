@@ -1,4 +1,4 @@
-use iron_shell::{env::Env, eval, parser, value::Value};
+use ironshell::{env::Env, eval, parser, value::Value};
 
 fn eval_code(code: &str) -> Value {
     let mut env = Env::default();
@@ -35,11 +35,11 @@ fn print_equivalence() {
     let c = eval_code(r#""hi" | print"#);
 
     let pretty_a =
-        iron_shell::value::pretty::display_inline(&a, &iron_shell::value::pretty::Theme::default());
+        ironshell::value::pretty::display_inline(&a, &ironshell::value::pretty::Theme::default());
     let pretty_b =
-        iron_shell::value::pretty::display_inline(&b, &iron_shell::value::pretty::Theme::default());
+        ironshell::value::pretty::display_inline(&b, &ironshell::value::pretty::Theme::default());
     let pretty_c =
-        iron_shell::value::pretty::display_inline(&c, &iron_shell::value::pretty::Theme::default());
+        ironshell::value::pretty::display_inline(&c, &ironshell::value::pretty::Theme::default());
 
     assert_eq!(strip_ansi(&pretty_a), strip_ansi(&pretty_b));
     assert_eq!(strip_ansi(&pretty_b), strip_ansi(&pretty_c));

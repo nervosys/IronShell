@@ -213,7 +213,7 @@ fn a_single_writer_still_produces_one_valid_chain() {
         "a single writer should number its entries 1..n with no gaps"
     );
 
-    let n = iron_shell::safety::verify_audit_with(&shared.log(), None)
+    let n = ironshell::safety::verify_audit_with(&shared.log(), None)
         .expect("a single writer's log must verify");
     assert_eq!(n, 10);
 }
@@ -235,7 +235,7 @@ fn relabelling_a_writer_id_is_detected_as_tampering() {
     w.wait().expect("writer");
 
     assert_eq!(
-        iron_shell::safety::verify_audit_with(&shared.log(), None).expect("clean log verifies"),
+        ironshell::safety::verify_audit_with(&shared.log(), None).expect("clean log verifies"),
         3
     );
 
@@ -247,7 +247,7 @@ fn relabelling_a_writer_id_is_detected_as_tampering() {
     lines[0] = serde_json::to_string(&first).expect("reserialize");
     std::fs::write(shared.log(), lines.join("\n") + "\n").expect("write log");
 
-    let err = iron_shell::safety::verify_audit_with(&shared.log(), None)
+    let err = ironshell::safety::verify_audit_with(&shared.log(), None)
         .expect_err("a relabelled writer id must not verify");
     assert!(
         err.contains("tampered") || err.contains("mismatch"),

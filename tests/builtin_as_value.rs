@@ -6,9 +6,9 @@
 //! a module member already is, so `g` calls the same builtin, through the same
 //! gate. A name that is neither bound nor a builtin is E_UNKNOWN_NAME.
 
-use iron_shell::env::Env;
-use iron_shell::safety::ErrorCode;
-use iron_shell::value::{BuiltinRef, Value};
+use ironshell::env::Env;
+use ironshell::safety::ErrorCode;
+use ironshell::value::{BuiltinRef, Value};
 use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -19,8 +19,8 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 
 fn run(src: &str) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    let stmts = iron_shell::parser::parse_program(src)?;
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let stmts = ironshell::parser::parse_program(src)?;
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 #[test]
@@ -46,7 +46,7 @@ fn an_unbound_name_that_is_not_a_builtin_is_an_unknown_name() {
     let _g = lock();
     let err = run("nosuchname_zz").expect_err("an unbound name must not be null");
     let se = err
-        .downcast_ref::<iron_shell::safety::SafetyError>()
+        .downcast_ref::<ironshell::safety::SafetyError>()
         .expect("structured refusal");
     assert_eq!(se.code, ErrorCode::UnknownName);
 }
@@ -77,7 +77,7 @@ fn a_bound_destructive_builtin_is_still_gated_in_agent_mode() {
     std::env::remove_var("IRONSHELL_MODE");
     let err = r.expect_err("a delete through a variable must need approval");
     let se = err
-        .downcast_ref::<iron_shell::safety::SafetyError>()
+        .downcast_ref::<ironshell::safety::SafetyError>()
         .expect("structured refusal");
     assert_eq!(se.code, ErrorCode::NeedsApproval);
     assert!(

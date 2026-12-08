@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use iron_shell::agent_api::{
+use ironshell::agent_api::{
     eval_code_from_body, generate_schema, ontology_describe_json, process_request,
     unknown_builtin_refusal, AgentRequest, AgentResponse,
 };

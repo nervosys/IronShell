@@ -1,7 +1,7 @@
 //! help("MODULE") always answers the module record, whatever else shares the name.
 
-use iron_shell::agent_api::{build_language_ontology, ontology_describe_json};
-use iron_shell::safety::SafetyError;
+use ironshell::agent_api::{build_language_ontology, ontology_describe_json};
+use ironshell::safety::SafetyError;
 
 #[test]
 fn every_schema_module_lists_members_that_resolve() {
@@ -78,9 +78,9 @@ fn crypto_and_math_answer_the_module_not_the_category() {
 
 #[test]
 fn a_top_level_builtin_named_as_a_member_gets_the_call_hint() {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program("help(\"math.ps_add\")").expect("parses");
-    let e = iron_shell::eval::eval_program(&stmts, &mut env).expect_err("not a member");
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program("help(\"math.ps_add\")").expect("parses");
+    let e = ironshell::eval::eval_program(&stmts, &mut env).expect_err("not a member");
     let s = e.downcast_ref::<SafetyError>().expect("a coded error");
     assert!(s.hint.contains("is a top-level builtin"), "{}", s.hint);
     assert!(!s.hint.contains("ontology_manifest"), "{}", s.hint);
@@ -88,7 +88,7 @@ fn a_top_level_builtin_named_as_a_member_gets_the_call_hint() {
 
 #[test]
 fn argument_errors_name_the_type_not_the_rust_debug_form() {
-    let mut env = iron_shell::modules::env_with_modules();
+    let mut env = ironshell::modules::env_with_modules();
     for (src, ty) in [
         ("len(true)", "Bool"),
         ("sum(5)", "Int"),
@@ -96,8 +96,8 @@ fn argument_errors_name_the_type_not_the_rust_debug_form() {
         ("keys(1)", "Int"),
         ("sum([1, \"a\"])", "String"),
     ] {
-        let stmts = iron_shell::parser::parse_program(src).expect("parses");
-        let e = iron_shell::eval::eval_program(&stmts, &mut env).expect_err(src);
+        let stmts = ironshell::parser::parse_program(src).expect("parses");
+        let e = ironshell::eval::eval_program(&stmts, &mut env).expect_err(src);
         let msg = format!("{e}");
         assert!(msg.contains(&format!("got {ty}")), "{src}: {msg}");
         assert!(

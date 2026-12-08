@@ -5,19 +5,19 @@
 //! subjects their declarations did not admit; `chunk` was advertised and absent.
 //! The lines examples read the repo's working directory, so they now use text.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 /// The refusal a program raises, as its JSON-rendered error.
 fn refusal(src: &str) -> String {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    match iron_shell::eval::eval_program(&stmts, &mut env) {
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    match ironshell::eval::eval_program(&stmts, &mut env) {
         Ok(v) => panic!("{src} was accepted and answered {v:?}"),
         Err(e) => e.to_string(),
     }
@@ -97,7 +97,7 @@ fn a_piped_failed_assert_raises_the_same_error() {
 
 #[test]
 fn assert_declares_its_condition_and_its_message() {
-    let sig = iron_shell::signature::signature_of("assert").expect("assert is declared");
+    let sig = ironshell::signature::signature_of("assert").expect("assert is declared");
     let names: Vec<&str> = sig.params.iter().map(|p| p.name).collect();
     assert_eq!(names, vec!["condition", "message"]);
 }

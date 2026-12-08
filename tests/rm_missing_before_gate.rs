@@ -6,10 +6,10 @@
 //! `E_NOT_FOUND`. A path that exists still goes through the gate, and a path
 //! outside the workspace still answers to the jail.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::safety::{ErrorCode, SafetyError};
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::safety::{ErrorCode, SafetyError};
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());

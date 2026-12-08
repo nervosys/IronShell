@@ -1,12 +1,12 @@
 //! diff_values(a, b): the structural difference of two values as
 //! {path, op, old, new} rows.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 fn strs(v: &[&str]) -> Value {
@@ -51,12 +51,12 @@ fn an_int_and_the_equal_float_do_not_differ_and_a_pipe_works() {
 #[test]
 fn the_guessed_names_suggest_it() {
     for name in ["json_diff", "deep_diff", "record_diff"] {
-        let mut env = iron_shell::modules::env_with_modules();
-        let stmts = iron_shell::parser::parse_program(&format!("{name}({{a: 1}}, {{a: 2}})"))
+        let mut env = ironshell::modules::env_with_modules();
+        let stmts = ironshell::parser::parse_program(&format!("{name}({{a: 1}}, {{a: 2}})"))
             .expect("parses");
-        let err = iron_shell::eval::eval_program(&stmts, &mut env).expect_err("not a builtin");
+        let err = ironshell::eval::eval_program(&stmts, &mut env).expect_err("not a builtin");
         let se = err
-            .downcast_ref::<iron_shell::safety::SafetyError>()
+            .downcast_ref::<ironshell::safety::SafetyError>()
             .expect("a structured refusal");
         assert!(
             se.did_you_mean.iter().any(|s| s == "diff_values"),

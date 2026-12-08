@@ -5,9 +5,9 @@
 //! its own Xvfb on display :95 and an xmessage window on it, and never touches
 //! the user's desktop.
 
-use iron_shell::builtins::call_with_input;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::call_with_input;
+use ironshell::env::Env;
+use ironshell::value::Value;
 
 #[cfg(target_os = "linux")]
 #[path = "support/disposable.rs"]

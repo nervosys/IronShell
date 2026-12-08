@@ -10,18 +10,18 @@
 //! 127.0.0.1 port 1, with BatchMode, where the connection is refused at once.
 //! No test reads or writes ~/.ssh, ~/.gnupg or a keyring.
 
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::path::{Path, PathBuf};
 
 fn call(name: &str, args: Vec<Value>) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    iron_shell::builtins::call(name, args, &mut env)
+    ironshell::builtins::call(name, args, &mut env)
 }
 
 fn call_piped(name: &str, args: Vec<Value>, input: Value) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    iron_shell::builtins::call_with_input(name, args, Some(input), &mut env)
+    ironshell::builtins::call_with_input(name, args, Some(input), &mut env)
 }
 
 fn code_of(e: &anyhow::Error) -> String {

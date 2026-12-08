@@ -6,8 +6,8 @@
 //! builtins. Names that are bound (variables, lambda parameters, match and catch
 //! bindings, modules, builtins as values) are unaffected.
 
-use iron_shell::safety::{ErrorCode, SafetyError};
-use iron_shell::value::Value;
+use ironshell::safety::{ErrorCode, SafetyError};
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -19,9 +19,9 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 fn run(src: &str) -> anyhow::Result<Value> {
     // The shell's own environment, with the module namespaces bound, as the
     // REPL and scripts run.
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src)?;
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src)?;
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 fn refusal(src: &str) -> SafetyError {

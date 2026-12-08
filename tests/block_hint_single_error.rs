@@ -2,7 +2,7 @@
 //! to give five parse errors: an unclosed '{' first, the one-expression hint
 //! last, and the statements after the block as knock-on errors.
 
-use iron_shell::parser::{parse_program, ParseError};
+use ironshell::parser::{parse_program, ParseError};
 
 fn parse_error(src: &str) -> (String, ParseError) {
     let err = parse_program(src).expect_err("a two-statement block is refused");

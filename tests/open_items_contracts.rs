@@ -7,10 +7,10 @@
 //! process it is this test binary itself, selected by name and told what to do
 //! through an environment variable, so it behaves the same on Windows and Linux.
 
-use iron_shell::builtins::{call, call_with_input};
-use iron_shell::env::Env;
-use iron_shell::os_tools::run_capped;
-use iron_shell::value::Value;
+use ironshell::builtins::{call, call_with_input};
+use ironshell::env::Env;
+use ironshell::os_tools::run_capped;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -307,16 +307,16 @@ fn piped_rag_search_takes_top_k_from_its_only_argument() {
 fn backend_probes_are_refused_by_the_budget_before_any_connection() {
     let _g = lock();
     let _env = EnvSet::new(&[("IRONSHELL_MODE", "agent"), ("IRONSHELL_MAX_NET", "0")]);
-    iron_shell::safety::governor_reset();
+    ironshell::safety::governor_reset();
 
-    let err = iron_shell::ai::try_detect_available_backends()
+    let err = ironshell::ai::try_detect_available_backends()
         .expect_err("a zero network budget refuses the first probe");
     assert_eq!(code_of(&err.to_string()), "E_BUDGET_EXCEEDED");
 
     // Through the builtin the call's own charge refuses first, the same way.
     assert_eq!(outcome(run("ai_backends", vec![])), "E_BUDGET_EXCEEDED");
 
-    iron_shell::safety::governor_reset();
+    ironshell::safety::governor_reset();
 }
 
 // ─────────────────────────────────────────────────────────────────────────

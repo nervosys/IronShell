@@ -22,10 +22,10 @@ use std::process::{Command, Stdio};
 use std::sync::{mpsc, Once};
 use std::time::{Duration, Instant};
 
-use iron_shell::builtins::{call_with_input, is_dispatched};
-use iron_shell::env::Env;
-use iron_shell::signature::signature_of;
-use iron_shell::value::Value;
+use ironshell::builtins::{call_with_input, is_dispatched};
+use ironshell::env::Env;
+use ironshell::signature::signature_of;
+use ironshell::value::Value;
 
 #[path = "fixtures/compose_examples.rs"]
 mod compose_examples;

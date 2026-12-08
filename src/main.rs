@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{self, Read};
 
 use clap::{Parser, Subcommand};
-use iron_shell::{env::Env, modules, transpile};
+use ironshell::{env::Env, modules, transpile};
 
 /// Create an environment with all builtin modules pre-registered
 fn create_env_with_modules() -> Env {
@@ -13,7 +13,7 @@ fn create_env_with_modules() -> Env {
 
 /// Counts live heap bytes so the evaluator can enforce the memory budget.
 #[global_allocator]
-static ALLOCATOR: iron_shell::memory::CountingAlloc = iron_shell::memory::CountingAlloc;
+static ALLOCATOR: ironshell::memory::CountingAlloc = ironshell::memory::CountingAlloc;
 
 #[derive(Parser)]
 #[command(name = "ish")]
@@ -280,7 +280,7 @@ enum AgentApiCommands {
             long,
             short = 'f',
             default_value = "compact",
-            help = format!("Output format: {}", iron_shell::agent_api::SCHEMA_FORMATS_HINT)
+            help = format!("Output format: {}", ironshell::agent_api::SCHEMA_FORMATS_HINT)
         )]
         format: String,
         /// Output to file
@@ -312,7 +312,7 @@ enum AgentApiCommands {
 /// reader is a program and the whitespace is tokens.
 fn explain_text(report: &serde_json::Value) -> Result<String> {
     use std::io::IsTerminal as _;
-    let agent = iron_shell::safety::current_mode() == iron_shell::safety::Mode::Agent;
+    let agent = ironshell::safety::current_mode() == ironshell::safety::Mode::Agent;
     if agent || !io::stdout().is_terminal() {
         Ok(serde_json::to_string(report)?)
     } else {
@@ -321,7 +321,7 @@ fn explain_text(report: &serde_json::Value) -> Result<String> {
 }
 
 fn main() -> Result<()> {
-    iron_shell::tls::install_provider();
+    ironshell::tls::install_provider();
     // Everything runs on a thread with a large stack (finding 13). The
     // interpreter recurses through `eval_expr` for nested calls, and on the
     // default main-thread stack — 1 MB on Windows — that overflowed and aborted
@@ -333,7 +333,7 @@ fn main() -> Result<()> {
     // argument errors on the real main thread, so their exit codes and output
     // are unchanged.
     let cli = parse_cli();
-    iron_shell::safety::with_eval_stack(move || run(cli))
+    ironshell::safety::with_eval_stack(move || run(cli))
 }
 
 impl Cli {
@@ -443,8 +443,8 @@ fn exit_on_cli_error(e: clap::Error, argv: &[std::ffi::OsString]) -> ! {
         .map(|l| l.trim().trim_start_matches("error: "))
         .collect::<Vec<_>>()
         .join(" ");
-    let error = iron_shell::safety::SafetyError {
-        code: iron_shell::safety::ErrorCode::BadArg,
+    let error = ironshell::safety::SafetyError {
+        code: ironshell::safety::ErrorCode::BadArg,
         message,
         builtin: String::new(),
         hint: "run `ish --help` for the options and the values they take".to_string(),
@@ -529,7 +529,7 @@ fn run(mut cli: Cli) -> Result<()> {
     if let Some(mb) = cli.memory_limit {
         std::env::set_var("IRONSHELL_MEMORY_LIMIT_MB", mb.to_string());
     }
-    iron_shell::memory::init_from_env();
+    ironshell::memory::init_from_env();
     // The evaluation deadline: `--timeout`, else IRONSHELL_TIMEOUT (seconds).
     // None by default. The guard bounds this thread until `run` returns.
     let timeout = match cli.timeout {
@@ -549,7 +549,7 @@ fn run(mut cli: Cli) -> Result<()> {
     };
     let _deadline = timeout
         .filter(|n| *n > 0)
-        .map(iron_shell::safety::enter_cli_deadline);
+        .map(ironshell::safety::enter_cli_deadline);
     // An output token budget applies to all eval/print paths via the REPL.
     if let Some(n) = cli.budget {
         std::env::set_var("IRONSHELL_TOKEN_BUDGET", n.to_string());
@@ -564,7 +564,7 @@ fn run(mut cli: Cli) -> Result<()> {
         // quietly made a new jail. A UNC path is not probed: `is_dir` on it
         // opens an SMB session (see `names_a_remote_share`).
         let given = std::path::Path::new(ws);
-        if !iron_shell::safety::names_a_remote_share(ws) && !given.is_dir() {
+        if !ironshell::safety::names_a_remote_share(ws) && !given.is_dir() {
             eprintln!("ish: --workspace {ws} does not exist");
             eprintln!("hint: create the directory first (for example: mkdir {ws}), then run again");
             std::process::exit(2);
@@ -620,7 +620,7 @@ fn run(mut cli: Cli) -> Result<()> {
     // The mode is now final for every route below (`--agent`, IRONSHELL_MODE,
     // the serving subcommands, `-b`, `-c`, the REPL). Fix the workspace root
     // before anything reads it: `cd` must not move the jail or the audit log.
-    iron_shell::safety::pin_workspace_root();
+    ironshell::safety::pin_workspace_root();
     if let Some(p) = &cli.policy {
         std::env::set_var("IRONSHELL_POLICY", p);
     }
@@ -629,7 +629,7 @@ fn run(mut cli: Cli) -> Result<()> {
     }
     // Load the RBAC manager + acting principal from config at startup, if
     // configured (IRONSHELL_RBAC_CONFIG / <workspace>/.ironshell/rbac.toml / IRONSHELL_PRINCIPAL).
-    iron_shell::safety::init_rbac_from_env();
+    ironshell::safety::init_rbac_from_env();
 
     // `ish script.ish a b`: the first word is the script and the rest are its
     // arguments. Under -c there is no script, so the words after -c are not
@@ -645,9 +645,9 @@ fn run(mut cli: Cli) -> Result<()> {
     } else {
         file_and_args
     };
-    iron_shell::builtins::set_script_args(script_args);
+    ironshell::builtins::set_script_args(script_args);
     if cli.command.is_some() {
-        iron_shell::builtins::set_run_under_c();
+        ironshell::builtins::set_run_under_c();
         // Under -b the words are positional parameters; under plain -c nothing
         // reads them, so say so instead of dropping them without a word.
         if !cli.bash && !c_args.is_empty() {
@@ -663,14 +663,14 @@ fn run(mut cli: Cli) -> Result<()> {
     if let Some(cmd) = cli.subcommand {
         return match cmd {
             Commands::Tui => {
-                iron_shell::tui::run()?;
+                ironshell::tui::run()?;
                 Ok(())
             }
-            Commands::Ai { command } => iron_shell::serve::run_then_release(
+            Commands::Ai { command } => ironshell::serve::run_then_release(
                 tokio::runtime::Runtime::new()?,
                 handle_ai_command(command),
             ),
-            Commands::Mcp { command } => iron_shell::serve::run_then_release(
+            Commands::Mcp { command } => ironshell::serve::run_then_release(
                 tokio::runtime::Runtime::new()?,
                 handle_mcp_command(command),
             ),
@@ -731,9 +731,9 @@ fn run(mut cli: Cli) -> Result<()> {
                 // As a run reports a missing script: E_NOT_FOUND, exit 66, the
                 // JSON error shape under --agent.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let err = iron_shell::safety::script_not_found("explain", f);
-                    iron_shell::repl::report_error(&err);
-                    std::process::exit(iron_shell::repl::exit_status_for(&err));
+                    let err = ironshell::safety::script_not_found("explain", f);
+                    ironshell::repl::report_error(&err);
+                    std::process::exit(ironshell::repl::exit_status_for(&err));
                 }
                 Err(e) => return Err(e).with_context(|| format!("failed to read {f}")),
             },
@@ -747,7 +747,7 @@ fn run(mut cli: Cli) -> Result<()> {
         // is explained as the subset runs it: a program is an exec, and the
         // decision is the one the run gets.
         if cli.bash {
-            let report = iron_shell::explain::explain_posix(&code)?;
+            let report = ironshell::explain::explain_posix(&code)?;
             println!("{}", explain_text(&report.to_json())?);
             return Ok(());
         }
@@ -755,18 +755,18 @@ fn run(mut cli: Cli) -> Result<()> {
         // parser's own `E_PARSE` JSON on stderr and exit status 2. Going through
         // `explain`, which wraps the message as a builtin argument error, nested
         // that JSON inside a string and exited 1.
-        if let Err(e) = iron_shell::parser::parse_program(&code) {
+        if let Err(e) = ironshell::parser::parse_program(&code) {
             eprintln!("{e}");
-            std::process::exit(iron_shell::repl::exit_status_for(&e));
+            std::process::exit(ironshell::repl::exit_status_for(&e));
         }
         // A file's imports are read relative to the file, as a run reads them.
         let _entry = match (&cli.command, &file) {
-            (None, Some(f)) => Some(iron_shell::module_loader::enter_entry_file(
+            (None, Some(f)) => Some(ironshell::module_loader::enter_entry_file(
                 std::path::Path::new(f),
             )),
             _ => None,
         };
-        let report = iron_shell::explain::explain(&code)?;
+        let report = ironshell::explain::explain(&code)?;
         println!("{}", explain_text(&report.to_json())?);
         return Ok(());
     }
@@ -812,7 +812,7 @@ fn run(mut cli: Cli) -> Result<()> {
 }
 
 async fn handle_ai_command(command: AiCommands) -> Result<()> {
-    use iron_shell::ai_api::*;
+    use ironshell::ai_api::*;
 
     match command {
         AiCommands::Serve { host, port, cors } => {
@@ -892,7 +892,7 @@ async fn handle_ai_command(command: AiCommands) -> Result<()> {
 }
 
 async fn handle_keys_action(action: KeysAction) -> Result<()> {
-    use iron_shell::secure_config::SecureApiConfig;
+    use ironshell::secure_config::SecureApiConfig;
     use std::io::Write;
 
     match action {
@@ -939,8 +939,8 @@ async fn handle_keys_action(action: KeysAction) -> Result<()> {
 }
 
 async fn handle_mcp_command(command: McpCommands) -> Result<()> {
-    use iron_shell::mcp::{server::*, McpServer};
-    use iron_shell::os_tools::SafetyLevel;
+    use ironshell::mcp::{server::*, McpServer};
+    use ironshell::os_tools::SafetyLevel;
 
     match command {
         McpCommands::Serve {
@@ -1010,7 +1010,7 @@ async fn handle_mcp_command(command: McpCommands) -> Result<()> {
 }
 
 fn handle_agent_api_command(command: AgentApiCommands) -> Result<()> {
-    use iron_shell::agent_api::{self, AgentRequest};
+    use ironshell::agent_api::{self, AgentRequest};
     use std::io::{BufRead, Write};
 
     match command {
@@ -1048,9 +1048,9 @@ fn handle_agent_api_command(command: AgentApiCommands) -> Result<()> {
                 // unauthenticated-adjacent caller can reach.
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
-                    .thread_stack_size(iron_shell::safety::EVAL_STACK_SIZE)
+                    .thread_stack_size(ironshell::safety::EVAL_STACK_SIZE)
                     .build()?;
-                iron_shell::serve::run_then_release(
+                ironshell::serve::run_then_release(
                     rt,
                     agent_api::server::start_agent_api_server(config),
                 )
@@ -1086,7 +1086,7 @@ fn handle_agent_api_command(command: AgentApiCommands) -> Result<()> {
                         let status = response
                             .code
                             .as_deref()
-                            .map_or(1, iron_shell::safety::ErrorCode::exit_code_for_wire);
+                            .map_or(1, ironshell::safety::ErrorCode::exit_code_for_wire);
                         std::process::exit(status);
                     }
                     Ok(())
@@ -1202,7 +1202,7 @@ fn handle_assist(
              what it does, followed by the code on the next line. Separate suggestions with blank lines.",
             system_prompt, ctx
         );
-        let suggestions = iron_shell::ai::complete_sync_router(&suggest_prompt)
+        let suggestions = ironshell::ai::complete_sync_router(&suggest_prompt)
             .context("AI completion failed — is IRONSHELL_AI configured?")?;
         println!("{}", clean_ai_output(&suggestions));
         return Ok(());
@@ -1436,7 +1436,7 @@ fn assist_once(
     query: &str,
     execute: bool,
 ) -> Result<String> {
-    use iron_shell::ai;
+    use ironshell::ai;
 
     let prompt = format!(
         "{}\n\n{}{}\nUser request: {}",
@@ -1468,7 +1468,7 @@ fn repl() -> Result<()> {
     // the real REPL was never reached interactively and none of the prompt or
     // history configuration had any effect.
     let mut env = create_env_with_modules();
-    iron_shell::repl::run(&mut env)
+    ironshell::repl::run(&mut env)
 }
 
 /// Transpilation mode for legacy shell compatibility.
@@ -1510,9 +1510,9 @@ fn strip_bom(text: String) -> String {
 /// of it is parsed: each line of a key run as a script became a command whose
 /// error quoted the line.
 fn refuse_key_script(builtin: &str, path: &str) {
-    if let Err(err) = iron_shell::security::refuse_private_key_read(builtin, path) {
-        iron_shell::repl::report_error(&err);
-        std::process::exit(iron_shell::repl::exit_status_for(&err));
+    if let Err(err) = ironshell::security::refuse_private_key_read(builtin, path) {
+        ironshell::repl::report_error(&err);
+        std::process::exit(ironshell::repl::exit_status_for(&err));
     }
 }
 
@@ -1524,9 +1524,9 @@ fn run_file(path: &str, explicit_mode: Option<TranspileMode>) -> Result<()> {
         // file is anywhere else in the language; under --agent it is the JSON
         // error shape.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let err = iron_shell::safety::script_not_found("ish", path);
-            iron_shell::repl::report_error(&err);
-            std::process::exit(iron_shell::repl::exit_status_for(&err));
+            let err = ironshell::safety::script_not_found("ish", path);
+            ironshell::repl::report_error(&err);
+            std::process::exit(ironshell::repl::exit_status_for(&err));
         }
         Err(e) => return Err(e).with_context(|| format!("failed to read {}", path)),
     };
@@ -1537,13 +1537,13 @@ fn run_file(path: &str, explicit_mode: Option<TranspileMode>) -> Result<()> {
     if let Some(m) = mode {
         code = match m {
             TranspileMode::Bash => {
-                run_posix_or_fall_back(&code, Some(path), iron_shell::builtins::script_args());
+                run_posix_or_fall_back(&code, Some(path), ironshell::builtins::script_args());
                 transpile::bash::transpile_bash_to_ae(&code).with_context(|| {
                     format!("bash\u{2192}ironshell transpile failed for {}", path)
                 })?
             }
             TranspileMode::Zsh => {
-                run_zsh_or_fall_back(&code, Some(path), iron_shell::builtins::script_args());
+                run_zsh_or_fall_back(&code, Some(path), ironshell::builtins::script_args());
                 transpile_zsh_checked(&code).with_context(|| {
                     format!("zsh\u{2192}ironshell transpile failed for {}", path)
                 })?
@@ -1559,8 +1559,8 @@ fn run_file(path: &str, explicit_mode: Option<TranspileMode>) -> Result<()> {
     }
 
     // `import` paths in this file resolve against its own directory.
-    let _entry = iron_shell::module_loader::enter_entry_file(std::path::Path::new(path));
-    run_code_as(&code, iron_shell::record::Surface::File)
+    let _entry = ironshell::module_loader::enter_entry_file(std::path::Path::new(path));
+    run_code_as(&code, ironshell::record::Surface::File)
 }
 
 /// Run shell source natively when it is inside the POSIX subset
@@ -1573,14 +1573,14 @@ fn run_file(path: &str, explicit_mode: Option<TranspileMode>) -> Result<()> {
 fn run_posix_or_fall_back(src: &str, script: Option<&str>, args: &[String]) {
     let started = std::time::Instant::now();
     let ran = match script {
-        Some(path) => iron_shell::posix::run_script(src, path, args),
-        None => iron_shell::posix::run_with_args(src, args),
+        Some(path) => ironshell::posix::run_script(src, path, args),
+        None => ironshell::posix::run_with_args(src, args),
     };
     if let Some(status) = ran {
-        iron_shell::record::note_status(
-            iron_shell::record::Surface::Sh,
+        ironshell::record::note_status(
+            ironshell::record::Surface::Sh,
             src,
-            iron_shell::posix::heads,
+            ironshell::posix::heads,
             status,
             started.elapsed(),
         );
@@ -1591,19 +1591,19 @@ fn run_posix_or_fall_back(src: &str, script: Option<&str>, args: &[String]) {
     // through `bash -lc`, and without it each refuses at run time, after the
     // lines before it have already run. Without the opt-in, refuse here, naming
     // the construct and where it starts.
-    if let Some(r) = iron_shell::posix::refusal(src) {
+    if let Some(r) = ironshell::posix::refusal(src) {
         // A syntax error is wrong in every shell, so it is reported as one
         // (E_PARSE, exit 2) whether or not the transpiler fallback is allowed.
         if r.syntax {
-            let e = anyhow::Error::new(iron_shell::parser::ParseError::with_hint(
+            let e = anyhow::Error::new(ironshell::parser::ParseError::with_hint(
                 format!("{} at line {}, column {}", r.construct, r.line, r.column),
                 r.hint,
             ));
-            iron_shell::repl::report_error(&e);
-            std::process::exit(iron_shell::repl::exit_status_for(&e));
+            ironshell::repl::report_error(&e);
+            std::process::exit(ironshell::repl::exit_status_for(&e));
         }
-        if iron_shell::security::validate_sh_allowed().is_err() {
-            let e = iron_shell::safety::policy_deny(
+        if ironshell::security::validate_sh_allowed().is_err() {
+            let e = ironshell::safety::policy_deny(
                 "posix",
                 format!(
                     "{} at line {}, column {} is not in the in-process POSIX subset, so nothing in this script was run",
@@ -1611,19 +1611,19 @@ fn run_posix_or_fall_back(src: &str, script: Option<&str>, args: &[String]) {
                 ),
                 r.hint,
             );
-            iron_shell::repl::report_error(&e);
-            std::process::exit(iron_shell::repl::exit_status_for(&e));
+            ironshell::repl::report_error(&e);
+            std::process::exit(ironshell::repl::exit_status_for(&e));
         }
     }
 }
 
 fn run_code(code: &str) -> Result<()> {
-    run_code_as(code, iron_shell::record::Surface::C)
+    run_code_as(code, ironshell::record::Surface::C)
 }
 
-fn run_code_as(code: &str, surface: iron_shell::record::Surface) -> Result<()> {
+fn run_code_as(code: &str, surface: ironshell::record::Surface) -> Result<()> {
     let mut env = create_env_with_modules();
-    let exit_code = iron_shell::repl::run_one_as(&mut env, code, surface)?;
+    let exit_code = ironshell::repl::run_one_as(&mut env, code, surface)?;
     // The process ends here, and freeing the environment -- ~120 module
     // records, a few thousand small allocations -- was 14% of the
     // instructions `ish -c 1` executes. Neither `Env` nor `Value` has a `Drop`
@@ -1645,7 +1645,7 @@ fn run_zsh_or_fall_back(src: &str, script: Option<&str>, args: &[String]) {
         Ok(transpile::zsh::Route::Posix(posix)) => run_posix_or_fall_back(&posix, script, args),
         Ok(transpile::zsh::Route::Transpile) => {}
         Err(r) => {
-            let e = iron_shell::safety::policy_deny(
+            let e = ironshell::safety::policy_deny(
                 "zsh",
                 format!(
                     "{} at line {} is not translated, so nothing in this script was run",
@@ -1653,8 +1653,8 @@ fn run_zsh_or_fall_back(src: &str, script: Option<&str>, args: &[String]) {
                 ),
                 r.hint,
             );
-            iron_shell::repl::report_error(&e);
-            std::process::exit(iron_shell::repl::exit_status_for(&e));
+            ironshell::repl::report_error(&e);
+            std::process::exit(ironshell::repl::exit_status_for(&e));
         }
     }
 }
@@ -1693,25 +1693,25 @@ fn transpile_pwsh_checked(src: &str) -> Result<String> {
         Err(why) => {
             // A syntax error in the PowerShell is wrong in every shell: E_PARSE.
             if why
-                .downcast_ref::<iron_shell::parser::ParseError>()
+                .downcast_ref::<ironshell::parser::ParseError>()
                 .is_some()
             {
-                iron_shell::repl::report_error(&why);
-                std::process::exit(iron_shell::repl::exit_status_for(&why));
+                ironshell::repl::report_error(&why);
+                std::process::exit(ironshell::repl::exit_status_for(&why));
             }
-            let e = iron_shell::safety::policy_deny(
+            let e = ironshell::safety::policy_deny(
                 "powershell",
                 pwsh_refusal_wording(&why.to_string()),
                 "rewrite it with commands and expressions the powershell transpiler translates, or write it in ish",
             );
-            iron_shell::repl::report_error(&e);
-            std::process::exit(iron_shell::repl::exit_status_for(&e));
+            ironshell::repl::report_error(&e);
+            std::process::exit(ironshell::repl::exit_status_for(&e));
         }
     };
     refuse_sh_fallbacks("powershell", &fallbacks);
     // The translation has no line map: a runtime error would name its line, not
     // the PowerShell source's.
-    iron_shell::repl::set_source_lines_unknown();
+    ironshell::repl::set_source_lines_unknown();
     Ok(code)
 }
 
@@ -1719,10 +1719,10 @@ fn refuse_sh_fallbacks(shell: &str, fallbacks: &[transpile::Fallback]) {
     let Some(f) = fallbacks.first() else {
         return;
     };
-    if iron_shell::security::validate_sh_allowed().is_ok() {
+    if ironshell::security::validate_sh_allowed().is_ok() {
         return;
     }
-    let agent = iron_shell::safety::current_mode() == iron_shell::safety::Mode::Agent;
+    let agent = ironshell::safety::current_mode() == ironshell::safety::Mode::Agent;
     let hint = if agent {
         format!("rewrite it with commands this {shell} transpiler maps, or write it in ish")
     } else {
@@ -1734,7 +1734,7 @@ fn refuse_sh_fallbacks(shell: &str, fallbacks: &[transpile::Fallback]) {
     } else {
         "is not translated to IronShell"
     };
-    let e = iron_shell::safety::policy_deny(
+    let e = ironshell::safety::policy_deny(
         shell,
         format!(
             "{} at line {} {reason}, so nothing in this script was run",
@@ -1742,6 +1742,6 @@ fn refuse_sh_fallbacks(shell: &str, fallbacks: &[transpile::Fallback]) {
         ),
         hint,
     );
-    iron_shell::repl::report_error(&e);
-    std::process::exit(iron_shell::repl::exit_status_for(&e));
+    ironshell::repl::report_error(&e);
+    std::process::exit(ironshell::repl::exit_status_for(&e));
 }

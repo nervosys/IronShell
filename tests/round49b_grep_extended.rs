@@ -1,14 +1,14 @@
 //! `grep` is BRE; `{extended: true}` reads the pattern as an extended regex,
 //! and the refusal of `recursive` names the recursive alternatives.
 
-fn run(src: &str) -> iron_shell::value::Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+fn run(src: &str) -> ironshell::value::Value {
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
-fn int(n: i64) -> iron_shell::value::Value {
-    iron_shell::value::Value::Int(n)
+fn int(n: i64) -> ironshell::value::Value {
+    ironshell::value::Value::Int(n)
 }
 
 #[test]

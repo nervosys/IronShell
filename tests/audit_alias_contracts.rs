@@ -16,7 +16,7 @@
 //! passed, and the builtin then followed it. `safety::is_audit_artifact` now
 //! also compares the resolved path and, on Unix, the file's identity. The
 //! "Wrote through" comments record which cases were open.
-use iron_shell::{builtins::call, env::Env, value::Value};
+use ironshell::{builtins::call, env::Env, value::Value};
 use std::{os::unix::fs::MetadataExt, os::unix::fs::PermissionsExt, path::PathBuf, sync::Mutex};
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -70,7 +70,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        while iron_shell::tx::rollback().is_ok() {}
+        while ironshell::tx::rollback().is_ok() {}
         for (key, value) in &self.vars {
             match value {
                 Some(v) => std::env::set_var(key, v),

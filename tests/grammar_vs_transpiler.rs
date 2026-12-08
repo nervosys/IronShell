@@ -17,13 +17,13 @@
 //! adopted must parse. Either way, moving one across the line makes a test here
 //! fail and say so, rather than leaving a paragraph quietly wrong.
 
-use iron_shell::env::Env;
-use iron_shell::transpile::agentic::transpile_agentic_to_ae;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::transpile::agentic::transpile_agentic_to_ae;
+use ironshell::value::Value;
 
 /// Does the real grammar accept this source on its own?
 fn grammar_accepts(src: &str) -> bool {
-    iron_shell::parser::parse_program(src).is_ok()
+    ironshell::parser::parse_program(src).is_ok()
 }
 
 /// Evaluate `src` through the real grammar with **no** transpiler in front of it.
@@ -31,17 +31,17 @@ fn grammar_accepts(src: &str) -> bool {
 /// `Err` covers both "the parser has no production for this" and "it parsed but
 /// meant something the evaluator rejected".
 fn direct_eval(src: &str) -> Result<Value, String> {
-    let stmts = iron_shell::parser::parse_program(src).map_err(|e| e.to_string())?;
+    let stmts = ironshell::parser::parse_program(src).map_err(|e| e.to_string())?;
     let mut env = Env::new();
-    iron_shell::eval::eval_program(&stmts, &mut env).map_err(|e| e.to_string())
+    ironshell::eval::eval_program(&stmts, &mut env).map_err(|e| e.to_string())
 }
 
 /// Evaluate through the transpiler, the way the `.ishg` surface actually runs.
 fn eval_aeg(src: &str) -> Value {
     let ae = transpile_agentic_to_ae(src).expect("transpile");
-    let stmts = iron_shell::parser::parse_program(&ae).expect("parse transpiled output");
+    let stmts = ironshell::parser::parse_program(&ae).expect("parse transpiled output");
     let mut env = Env::new();
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("eval")
+    ironshell::eval::eval_program(&stmts, &mut env).expect("eval")
 }
 
 #[test]

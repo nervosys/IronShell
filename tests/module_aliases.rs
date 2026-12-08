@@ -24,9 +24,9 @@
 //! it should only ever shrink. Wiring up or withdrawing an entry means deleting
 //! its line here.
 
-use iron_shell::builtins::BUILTIN_LOOKUP;
-use iron_shell::modules::all_modules;
-use iron_shell::value::Value;
+use ironshell::builtins::BUILTIN_LOOKUP;
+use ironshell::modules::all_modules;
+use ironshell::value::Value;
 
 /// Builtins reachable through the fallback `match` at the end of
 /// `builtins::call` but absent from `BUILTIN_LOOKUP`.
@@ -140,12 +140,12 @@ fn previously_broken_aliases_now_resolve() {
 /// builtin".
 #[test]
 fn every_member_the_schema_lists_resolves_to_a_builtin() {
-    let ontology = iron_shell::agent_api::build_language_ontology();
+    let ontology = ironshell::agent_api::build_language_ontology();
     assert!(!ontology.modules.is_empty());
     let mut phantom = Vec::new();
     for m in &ontology.modules {
         for f in &m.functions {
-            if !resolves(&f.builtin) && !iron_shell::builtins::is_dispatched(&f.builtin) {
+            if !resolves(&f.builtin) && !ironshell::builtins::is_dispatched(&f.builtin) {
                 phantom.push(format!("{}.{} -> {}", m.name, f.method, f.builtin));
             }
         }

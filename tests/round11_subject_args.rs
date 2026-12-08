@@ -2,14 +2,14 @@
 //! when nothing is piped, as well as through the pipe. With no value at all,
 //! the refusal's hint shows both forms.
 
-use iron_shell::env::Env;
-use iron_shell::safety::SafetyError;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::safety::SafetyError;
+use ironshell::value::Value;
 
 fn run(src: &str) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    let stmts = iron_shell::parser::parse_program(src)?;
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let stmts = ironshell::parser::parse_program(src)?;
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 fn refusal(src: &str) -> SafetyError {

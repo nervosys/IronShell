@@ -208,7 +208,7 @@ pub fn get_completions(
             if let Some(doc) = store.get(uri) {
                 if let Some(ref ast) = doc.ast {
                     for stmt in ast {
-                        if let iron_shell::ast::Stmt::Let { name, .. } = stmt {
+                        if let ironshell::ast::Stmt::Let { name, .. } = stmt {
                             completions.push(CompletionItem {
                                 label: name.clone(),
                                 kind: Some(CompletionItemKind::VARIABLE),

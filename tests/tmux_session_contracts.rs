@@ -6,9 +6,9 @@
 //! reaches a session the person has open. The server is killed when the test
 //! ends, pass or fail. No terminal is attached.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::path::PathBuf;
 use std::sync::Mutex;
 

@@ -10,7 +10,7 @@
 //! The attribute is always cleared again before the fixture is removed, since
 //! a read-only file blocks cleanup.
 
-use iron_shell::{builtins::call, env::Env, value::Value};
+use ironshell::{builtins::call, env::Env, value::Value};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -70,7 +70,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        while iron_shell::tx::rollback().is_ok() {}
+        while ironshell::tx::rollback().is_ok() {}
         for (key, value) in &self.vars {
             match value {
                 Some(v) => std::env::set_var(key, v),

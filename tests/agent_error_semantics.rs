@@ -6,9 +6,9 @@
 //! The outside-workspace hint also told the agent to set `IRONSHELL_WORKSPACE`,
 //! which is the operator's decision, not the agent's.
 
-use iron_shell::env::Env;
-use iron_shell::safety::{self, ErrorCode, SafetyError};
-use iron_shell::{eval::eval_program, parser::parse_program};
+use ironshell::env::Env;
+use ironshell::safety::{self, ErrorCode, SafetyError};
+use ironshell::{eval::eval_program, parser::parse_program};
 
 fn structured(e: &anyhow::Error) -> &SafetyError {
     e.downcast_ref::<SafetyError>()
@@ -85,7 +85,7 @@ fn outside_workspace_hint_names_the_root_and_never_tells_the_agent_to_widen() {
 fn uniq_is_described_as_adjacent_only_and_points_to_unique() {
     // uniq removes adjacent duplicates only (like Unix uniq). The description
     // must say so and name the all-duplicates builtin. Behaviour is unchanged.
-    let sig = iron_shell::signature::signature_of("uniq").expect("uniq has a signature");
+    let sig = ironshell::signature::signature_of("uniq").expect("uniq has a signature");
     assert!(sig.doc.contains("ADJACENT"), "{}", sig.doc);
     assert!(
         sig.doc.contains("arr.unique") && sig.doc.contains("unique"),
@@ -101,7 +101,7 @@ fn uniq_is_described_as_adjacent_only_and_points_to_unique() {
     let prog = parse_program("[1, 1, 2, 1] | uniq").expect("parse");
     let v = eval_program(&prog, &mut Env::new()).expect("eval");
     match v {
-        iron_shell::value::Value::Array(a) => {
+        ironshell::value::Value::Array(a) => {
             assert_eq!(a.len(), 3, "uniq must stay adjacent-only")
         }
         other => panic!("uniq returned {other:?}, not an Array"),
@@ -238,7 +238,7 @@ fn an_unknown_name_is_reported_unknown_before_the_approval_gate() {
 fn did_you_mean_offers_the_module_spelling_ahead_of_edit_distance_guesses() {
     // `file_read` is not a builtin; the real name `read_text` comes first, then
     // the `file.read` call the agent meant, ahead of any edit-distance guess.
-    let dym = iron_shell::builtins::did_you_mean("file_read");
+    let dym = ironshell::builtins::did_you_mean("file_read");
     assert_eq!(
         dym.first().map(String::as_str),
         Some("read_text"),
@@ -246,7 +246,7 @@ fn did_you_mean_offers_the_module_spelling_ahead_of_edit_distance_guesses() {
     );
     assert_eq!(dym.get(1).map(String::as_str), Some("file.read"), "{dym:?}");
     // A name whose prefix is not a module gets no module-form guess.
-    let none = iron_shell::builtins::did_you_mean("nosuch_thing");
+    let none = ironshell::builtins::did_you_mean("nosuch_thing");
     assert!(none.iter().all(|s| !s.contains('.')), "{none:?}");
 }
 

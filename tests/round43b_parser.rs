@@ -1,18 +1,18 @@
 //! Parser round 43b: values that were dropped silently, and parse hints.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 /// The error text (message and hint, as the JSON form carries them).
 fn parse_err(src: &str) -> String {
-    let e = iron_shell::parser::parse_program(src).expect_err("must not parse");
+    let e = ironshell::parser::parse_program(src).expect_err("must not parse");
     let hint = e
-        .downcast_ref::<iron_shell::parser::ParseError>()
+        .downcast_ref::<ironshell::parser::ParseError>()
         .map(|p| p.hint.clone())
         .unwrap_or_default();
     format!("{e} || {hint}")
@@ -133,7 +133,7 @@ fn trailing_commas_are_accepted() {
 
 #[test]
 fn a_double_comma_is_still_an_error() {
-    assert!(iron_shell::parser::parse_program("[1,,2]").is_err());
+    assert!(ironshell::parser::parse_program("[1,,2]").is_err());
 }
 
 #[test]

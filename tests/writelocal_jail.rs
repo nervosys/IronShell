@@ -43,10 +43,10 @@
 //! known ones to it, and the count of names relying on their bodies is asserted
 //! so it is a measured number rather than an assumption.
 
-use iron_shell::builtins::{self, BUILTIN_LOOKUP, FALLBACK_BUILTINS};
-use iron_shell::env::Env;
-use iron_shell::safety::{effect_of, Effect, SELF_GUARDED};
-use iron_shell::value::Value;
+use ironshell::builtins::{self, BUILTIN_LOOKUP, FALLBACK_BUILTINS};
+use ironshell::env::Env;
+use ironshell::safety::{effect_of, Effect, SELF_GUARDED};
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -407,11 +407,11 @@ fn file_move_finds_a_relative_source_in_the_workspace() {
     let code = result
         .as_ref()
         .err()
-        .and_then(|e| e.downcast_ref::<iron_shell::safety::SafetyError>())
+        .and_then(|e| e.downcast_ref::<ironshell::safety::SafetyError>())
         .map(|s| s.code);
     assert_ne!(
         code,
-        Some(iron_shell::safety::ErrorCode::NotFound),
+        Some(ironshell::safety::ErrorCode::NotFound),
         "{result:?}"
     );
 }

@@ -256,7 +256,7 @@ fn agent_serve_on_a_taken_port_fails_before_the_banner() {
 
 #[test]
 fn the_api_unknown_builtin_error_has_the_cli_suggestions() {
-    let r = iron_shell::agent_api::unknown_builtin_refusal("file_read").expect("unknown");
+    let r = ironshell::agent_api::unknown_builtin_refusal("file_read").expect("unknown");
     let near = r
         .metadata
         .as_ref()

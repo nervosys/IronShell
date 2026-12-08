@@ -22,8 +22,8 @@
 //!
 //! bash, jq and nushell all raise an error here.
 
-use iron_shell::env::Env;
-use iron_shell::{eval::eval_program, parser::parse_program, value::Value};
+use ironshell::env::Env;
+use ironshell::{eval::eval_program, parser::parse_program, value::Value};
 
 fn eval(src: &str) -> anyhow::Result<Value> {
     let prog = parse_program(src).unwrap_or_else(|e| panic!("parse {src}: {e:?}"));

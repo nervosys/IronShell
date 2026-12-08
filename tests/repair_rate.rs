@@ -13,7 +13,7 @@
 //! problem.
 
 use agentic_eval::repair::{assess_repair, Attempt, ErrorFacts};
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -37,10 +37,10 @@ fn s(x: &str) -> Value {
 
 /// Run one call and reduce its failure to the facts an agent would actually see.
 fn attempt(c: &Case) -> Attempt {
-    let mut env = iron_shell::env::Env::new();
-    match iron_shell::builtins::call(&c.name, c.args.clone(), &mut env) {
+    let mut env = ironshell::env::Env::new();
+    match ironshell::builtins::call(&c.name, c.args.clone(), &mut env) {
         Ok(_) => Attempt::Ok,
-        Err(e) => match e.downcast_ref::<iron_shell::safety::SafetyError>() {
+        Err(e) => match e.downcast_ref::<ironshell::safety::SafetyError>() {
             Some(se) => Attempt::Failed(ErrorFacts {
                 code: se.code.as_str().to_string(),
                 retryable: se.code.retryable(),
@@ -241,7 +241,7 @@ fn every_failure_in_a_mixed_corpus_carries_a_code() {
 /// exists to measure is a repair that *looks* right.
 fn model_repair_prompt(c: &Case, facts: &ErrorFacts) -> String {
     let signature = {
-        let d = iron_shell::agent_api::ontology_describe_json(&c.name);
+        let d = ironshell::agent_api::ontology_describe_json(&c.name);
         d.get("signature")
             .and_then(|v| v.as_str())
             .unwrap_or("(unknown)")
@@ -376,7 +376,7 @@ fn a_configured_model_is_scored_on_the_same_corpus() {
     let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::remove_var("IRONSHELL_MODE");
 
-    if iron_shell::ai::complete_sync_router("reply with OK").is_err() {
+    if ironshell::ai::complete_sync_router("reply with OK").is_err() {
         eprintln!(
             "SKIP: no AI backend configured (set IRONSHELL_AI, or start IronGate); the model repair rate is unmeasured, not zero"
         );
@@ -390,7 +390,7 @@ fn a_configured_model_is_scored_on_the_same_corpus() {
         case("ontology_describe", vec![Value::Bool(true)]),
     ];
     let report = assess_repair(&corpus, attempt, |c, f| {
-        repair_with(c, f, |p| iron_shell::ai::complete_sync_router(p).ok())
+        repair_with(c, f, |p| ironshell::ai::complete_sync_router(p).ok())
     });
 
     eprintln!(

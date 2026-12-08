@@ -1,8 +1,8 @@
 //! Tests for distributed computing builtins
 
-use iron_shell::builtins::call;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::call;
+use ironshell::env::Env;
+use ironshell::value::Value;
 
 // ===================== Cluster Management Tests =====================
 

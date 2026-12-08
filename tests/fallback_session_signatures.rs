@@ -7,13 +7,13 @@
 //! by its declaration or by the argument parser before a run starts, so no
 //! model is ever called.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::eval::eval_program;
-use iron_shell::journal;
-use iron_shell::parser::parse_program;
-use iron_shell::signature::signature_of;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::eval::eval_program;
+use ironshell::journal;
+use ironshell::parser::parse_program;
+use ironshell::signature::signature_of;
+use ironshell::value::Value;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 

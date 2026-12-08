@@ -9,13 +9,13 @@
 //! - `from_yaml` names the unsupported construct in its hint.
 //! - `sql`'s "no such table" hint names the Record-of-tables form.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 
 fn eval(src: &str) -> anyhow::Result<Value> {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 fn run(src: &str) -> Value {
@@ -106,7 +106,7 @@ fn group_by_names_are_strings_sorted_as_text() {
         run(r#"typeof(([{n: 1}] | group_by("n") | first).Name)"#),
         Value::Str("String".into())
     );
-    let doc = iron_shell::signature::signature_of("group_by")
+    let doc = ironshell::signature::signature_of("group_by")
         .expect("declared")
         .doc;
     assert!(doc.contains("Name is always a String"), "{doc}");
@@ -165,11 +165,11 @@ fn has_tests_for_a_key() {
 #[test]
 fn has_is_a_builtin_and_has_key_points_at_it() {
     assert_eq!(
-        iron_shell::builtins::did_you_mean("has_key"),
+        ironshell::builtins::did_you_mean("has_key"),
         vec!["has".to_string()]
     );
-    assert!(iron_shell::builtins::BUILTIN_LOOKUP.contains_key("has"));
-    assert!(iron_shell::builtins::BUILTIN_LOOKUP.contains_key("get"));
+    assert!(ironshell::builtins::BUILTIN_LOOKUP.contains_key("has"));
+    assert!(ironshell::builtins::BUILTIN_LOOKUP.contains_key("get"));
 }
 
 #[test]
@@ -285,7 +285,7 @@ fn open_parses_a_tsv_file_like_a_csv_one() {
 
 #[test]
 fn open_documents_tsv() {
-    let sig = iron_shell::signature::signature_of("open").expect("declared");
+    let sig = ironshell::signature::signature_of("open").expect("declared");
     assert!(sig.doc.contains("TSV"), "{}", sig.doc);
     assert!(sig.params[0].doc.contains(".tsv"), "{}", sig.params[0].doc);
 }

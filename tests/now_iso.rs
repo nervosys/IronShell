@@ -4,9 +4,9 @@
 //!
 //! The shape is checked, not the value: the clock is different on every run.
 
-use iron_shell::env::Env;
-use iron_shell::safety::{ErrorCode, SafetyError};
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::safety::{ErrorCode, SafetyError};
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -17,8 +17,8 @@ fn lock() -> std::sync::MutexGuard<'static, ()> {
 
 fn run(src: &str) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    let stmts = iron_shell::parser::parse_program(src)?;
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let stmts = ironshell::parser::parse_program(src)?;
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 fn text(src: &str) -> String {
@@ -99,7 +99,7 @@ fn piped_input_is_refused() {
 #[test]
 fn the_date_names_other_tools_use_point_at_now_iso() {
     for name in ["date_iso", "iso_date", "today"] {
-        let got = iron_shell::builtins::did_you_mean(name);
+        let got = ironshell::builtins::did_you_mean(name);
         assert!(got.contains(&"now_iso".to_string()), "{name}: {got:?}");
     }
 }

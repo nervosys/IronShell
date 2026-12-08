@@ -6,7 +6,7 @@
 //! As everywhere else in this format, the load-bearing assertion is the exact
 //! round-trip; the token win is measured separately.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 
 fn rec(pairs: &[(&str, Value)]) -> Value {
@@ -18,8 +18,8 @@ fn rec(pairs: &[(&str, Value)]) -> Value {
 }
 
 fn call(name: &str, args: Vec<Value>) -> Value {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env).expect("builtin call")
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env).expect("builtin call")
 }
 
 fn encode(v: &Value) -> String {

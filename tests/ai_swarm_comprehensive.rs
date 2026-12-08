@@ -1,7 +1,7 @@
 //! Comprehensive Multi-Agent Swarm Tests
 //! Tests for swarm coordination, blackboard communication, policies, and multi-agent workflows
 
-use iron_shell::{
+use ironshell::{
     ai::agents::{
         swarm::{AgentConfig, Policy, Swarm},
         ToolRegistry,

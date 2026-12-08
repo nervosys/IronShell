@@ -1,20 +1,20 @@
 //! Round 9, agent A: empty find strings, negative slice indices, `len` in
 //! characters, `\uHHHH` escapes, and a module's private helpers.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 fn run_err(src: &str) -> String {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    match iron_shell::eval::eval_program(&stmts, &mut env) {
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    match ironshell::eval::eval_program(&stmts, &mut env) {
         Ok(v) => panic!("expected an error, got {v:?}"),
         Err(e) => e.to_string(),
     }
@@ -53,8 +53,8 @@ impl Drop for Scratch {
 }
 
 fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
 }
 
 // ---- 1. An empty find string is refused before anything is written ----
@@ -166,10 +166,10 @@ fn module_run(tag: &str, module: &str, main: &str) -> Value {
     std::fs::write(dir.0.join("lib.ish"), module).expect("module");
     let entry = dir.0.join("main.ish");
     std::fs::write(&entry, main).expect("entry");
-    let _guard = iron_shell::module_loader::enter_entry_file(Path::new(&entry));
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(main).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let _guard = ironshell::module_loader::enter_entry_file(Path::new(&entry));
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(main).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 #[test]
@@ -228,10 +228,10 @@ fn module_run_err(tag: &str, module: &str, main: &str) -> String {
     std::fs::write(dir.0.join("lib.ish"), module).expect("module");
     let entry = dir.0.join("main.ish");
     std::fs::write(&entry, main).expect("entry");
-    let _guard = iron_shell::module_loader::enter_entry_file(Path::new(&entry));
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(main).expect("parses");
-    match iron_shell::eval::eval_program(&stmts, &mut env) {
+    let _guard = ironshell::module_loader::enter_entry_file(Path::new(&entry));
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(main).expect("parses");
+    match ironshell::eval::eval_program(&stmts, &mut env) {
         Ok(v) => panic!("expected an error, got {v:?}"),
         Err(e) => e.to_string(),
     }

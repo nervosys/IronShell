@@ -1,7 +1,7 @@
 //! Round 53a: file_replace explains a miss that is only a line-ending mismatch.
 
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::value::Value;
 
 fn hint_of_miss(contents: &[u8], old_text: &str) -> String {
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -12,7 +12,7 @@ fn hint_of_miss(contents: &[u8], old_text: &str) -> String {
     let file = dir.join("f.txt");
     std::fs::write(&file, contents).unwrap();
     let mut env = Env::new();
-    let result = iron_shell::builtins::call(
+    let result = ironshell::builtins::call(
         "file_replace",
         vec![
             Value::Str(file.to_string_lossy().into_owned()),
@@ -23,7 +23,7 @@ fn hint_of_miss(contents: &[u8], old_text: &str) -> String {
     );
     match result {
         Ok(_) => panic!("the replacement unexpectedly succeeded"),
-        Err(e) => match e.downcast_ref::<iron_shell::safety::SafetyError>() {
+        Err(e) => match e.downcast_ref::<ironshell::safety::SafetyError>() {
             Some(se) => se.hint.clone(),
             None => panic!("not a coded error"),
         },

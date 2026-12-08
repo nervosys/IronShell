@@ -10,11 +10,11 @@ use std::sync::Mutex;
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn code_of(src: &str) -> String {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    match iron_shell::eval::eval_program(&stmts, &mut env) {
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    match ironshell::eval::eval_program(&stmts, &mut env) {
         Ok(_) => "ok".to_string(),
-        Err(e) => match e.downcast_ref::<iron_shell::safety::SafetyError>() {
+        Err(e) => match e.downcast_ref::<ironshell::safety::SafetyError>() {
             Some(se) => format!("{:?}", se.code),
             None => "other".to_string(),
         },
@@ -23,9 +23,9 @@ fn code_of(src: &str) -> String {
 
 fn with_limit<T>(mb: usize, f: impl FnOnce() -> T) -> T {
     let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    iron_shell::memory::set_limit_mb(mb);
+    ironshell::memory::set_limit_mb(mb);
     let out = f();
-    iron_shell::memory::set_limit_mb(0);
+    ironshell::memory::set_limit_mb(0);
     out
 }
 

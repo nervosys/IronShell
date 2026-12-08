@@ -1,7 +1,7 @@
 //! Round 26: to_yaml and from_yaml. Each test runs in process, either through
 //! the yaml module or through the builtins by evaluating ish source.
 
-use iron_shell::{env::Env, eval::eval_program, parser::parse_program, value::Value, yaml};
+use ironshell::{env::Env, eval::eval_program, parser::parse_program, value::Value, yaml};
 use std::collections::BTreeMap;
 
 fn eval(src: &str) -> anyhow::Result<Value> {

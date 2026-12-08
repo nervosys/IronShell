@@ -19,8 +19,8 @@
 //! # Example
 //!
 //! ```
-//! use iron_shell::prompt::{PromptContext, PromptStyle, render_left};
-//! use iron_shell::config::PromptConfig;
+//! use ironshell::prompt::{PromptContext, PromptStyle, render_left};
+//! use ironshell::config::PromptConfig;
 //!
 //! let cfg = PromptConfig { style: "fish".into(), ..Default::default() };
 //! let ctx = PromptContext::for_test("/home/ada/dev/proj", "ada", "box");
@@ -245,7 +245,7 @@ fn palette() -> CustomColors {
 /// final component is always kept in full.
 ///
 /// ```
-/// use iron_shell::prompt::abbreviate_path;
+/// use ironshell::prompt::abbreviate_path;
 /// assert_eq!(
 ///     abbreviate_path("/home/ada/dev/nervosys/cli/IronShell", "/home/ada", true, 0),
 ///     "~/d/n/c/IronShell"
@@ -446,7 +446,7 @@ fn terminal_columns() -> u16 {
 /// Format a command duration the way fish does: `1.2s`, `3m14s`, `1h02m`.
 ///
 /// ```
-/// use iron_shell::prompt::format_duration;
+/// use ironshell::prompt::format_duration;
 /// assert_eq!(format_duration(1_250), "1.2s");
 /// assert_eq!(format_duration(194_000), "3m14s");
 /// ```

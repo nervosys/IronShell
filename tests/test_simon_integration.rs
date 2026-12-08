@@ -7,7 +7,7 @@
 // machine-specific data.
 //   Run with: SIMON_BIN=/path/to/simon cargo test --test test_simon_integration -- --nocapture
 
-use iron_shell::external_tools::ExternalToolRegistry;
+use ironshell::external_tools::ExternalToolRegistry;
 use std::path::PathBuf;
 
 /// The `simon` binary path from `SIMON_BIN`, or `None` to skip the test.

@@ -3,7 +3,7 @@
 //! unchanged, and an explicit did-you-mean mapping is the whole suggestion.
 //! Each test runs in process through the parser and evaluator.
 
-use iron_shell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
+use ironshell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
 
 fn eval(src: &str) -> anyhow::Result<Value> {
     let stmts = parse_program(src).expect("parse");
@@ -78,7 +78,7 @@ fn source_and_query_with_params_still_reads_the_file() {
 #[test]
 fn redo_is_suggested_as_session_redo_and_nothing_else() {
     assert_eq!(
-        iron_shell::builtins::did_you_mean("redo"),
+        ironshell::builtins::did_you_mean("redo"),
         vec!["session_redo".to_string()]
     );
 }
@@ -86,7 +86,7 @@ fn redo_is_suggested_as_session_redo_and_nothing_else() {
 #[test]
 fn get_is_still_suggested_as_http_get() {
     assert_eq!(
-        iron_shell::builtins::did_you_mean("get")
+        ironshell::builtins::did_you_mean("get")
             .first()
             .map(String::as_str),
         Some("http_get")

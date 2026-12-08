@@ -4,14 +4,14 @@
 //! through the real binary where it is what reaches stdout or stderr. Scratch
 //! files go under the system temp directory.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::path::PathBuf;
 use std::process::Command;
 
 fn run(src: &str) -> anyhow::Result<Value> {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src)?;
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src)?;
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 fn run_ok(src: &str) -> Value {
@@ -133,10 +133,10 @@ fn a_bad_argument_hint_comes_from_the_signature() {
 
 #[test]
 fn a_lambda_body_with_assignment_gets_the_lambda_hint() {
-    let err = iron_shell::parser::parse_program("f = fn(x) => y = x * 2")
+    let err = ironshell::parser::parse_program("f = fn(x) => y = x * 2")
         .expect_err("assignment in a lambda body must not parse");
     let hint = err
-        .downcast_ref::<iron_shell::parser::ParseError>()
+        .downcast_ref::<ironshell::parser::ParseError>()
         .map(|p| p.hint.clone())
         .unwrap_or_default();
     assert!(

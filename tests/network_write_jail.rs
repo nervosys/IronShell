@@ -25,9 +25,9 @@
 //! is deliberate — if the jail's policy is later loosened, this test should
 //! follow it rather than fossilise today's answer.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 /// `IRONSHELL_MODE` and `IRONSHELL_WORKSPACE` are process-global.
@@ -215,7 +215,7 @@ fn an_upload_is_deliberately_not_jailed_and_this_is_the_note_saying_so() {
     //
     // If reads are ever jailed, `is_filesystem()` is the one place to change and
     // this test is the marker that says `web_upload_file` should follow.
-    use iron_shell::safety::Effect;
+    use ironshell::safety::Effect;
     assert!(
         !Effect::ReadLocal.is_filesystem(),
         "reads are unjailed by design; if that changes, jail web_upload_file too"

@@ -4,9 +4,9 @@
 //! Pure: every call here is in-process, with no network, launcher or file
 //! access. The parser and evaluator are unit-tested in `src/web_xpath.rs`.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::sync::{Mutex, Once};
 
 fn isolate() {
@@ -302,7 +302,7 @@ fn a_refusal_names_the_unsupported_part() {
 
 #[test]
 fn oversized_html_is_a_budget_refusal_before_parsing() {
-    let big = "a".repeat(iron_shell::web_xpath::MAX_HTML_BYTES + 1);
+    let big = "a".repeat(ironshell::web_xpath::MAX_HTML_BYTES + 1);
     let r = call(vec![text(&big), text("//a")]);
     assert_eq!(code_of(&r), "E_BUDGET_EXCEEDED", "{r:?}");
 }
@@ -319,7 +319,7 @@ fn more_than_the_result_cap_is_refused_not_truncated() {
 
 #[test]
 fn nesting_deeper_than_the_cap_is_a_budget_refusal() {
-    let deep = "<p>".repeat(iron_shell::web_xpath::MAX_DEPTH + 1);
+    let deep = "<p>".repeat(ironshell::web_xpath::MAX_DEPTH + 1);
     let r = call(vec![text(&deep), text("//p")]);
     assert_eq!(code_of(&r), "E_BUDGET_EXCEEDED", "{r:?}");
 }

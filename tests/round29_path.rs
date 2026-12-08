@@ -5,12 +5,12 @@
 //! included on purpose: `\` separates components on every platform, and every
 //! result uses `/`.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 fn text(src: &str) -> String {
@@ -176,13 +176,13 @@ fn a_non_string_is_refused_with_bad_arg() {
 #[test]
 fn path_is_not_a_module_so_a_script_may_bind_it() {
     // `path` is one of the commonest variable names an agent writes.
-    assert!(!iron_shell::modules::is_module_name("path"));
+    assert!(!ironshell::modules::is_module_name("path"));
     assert_eq!(text(r#"path = "a/b.txt"; path_basename(path)"#), "b.txt");
 }
 
 #[test]
 fn the_path_member_spellings_name_the_builtins() {
-    use iron_shell::builtins::mapped_module_spelling;
+    use ironshell::builtins::mapped_module_spelling;
     for (member, builtin) in [
         ("join", "path_join"),
         ("basename", "path_basename"),
@@ -214,7 +214,7 @@ fn the_path_builtins_are_pure() {
         "path_split",
     ] {
         assert_eq!(
-            format!("{:?}", iron_shell::safety::effect_of(name)),
+            format!("{:?}", ironshell::safety::effect_of(name)),
             "Pure",
             "{name} must be a pure builtin"
         );
@@ -223,7 +223,7 @@ fn the_path_builtins_are_pure() {
 
 #[test]
 fn the_pathlib_and_os_path_names_point_at_the_new_builtins() {
-    use iron_shell::builtins::did_you_mean;
+    use ironshell::builtins::did_you_mean;
     assert!(did_you_mean("basename").contains(&"path_basename".to_string()));
     assert!(did_you_mean("dirname").contains(&"path_dirname".to_string()));
     assert!(did_you_mean("extname").contains(&"path_extension".to_string()));
@@ -232,7 +232,7 @@ fn the_pathlib_and_os_path_names_point_at_the_new_builtins() {
     assert!(did_you_mean("splitext").contains(&"path_stem".to_string()));
     assert!(did_you_mean("abspath").contains(&"path_is_absolute".to_string()));
     assert_eq!(
-        iron_shell::builtins::mapped_module_spelling("path", "normpath"),
+        ironshell::builtins::mapped_module_spelling("path", "normpath"),
         vec!["path_normalize".to_string()]
     );
 }

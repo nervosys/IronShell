@@ -8,10 +8,10 @@
 //! names (`r.from`, `{match: 1}`) were a parse error before any of this and
 //! are fixed with it, since `and`/`or`/`not` would otherwise have joined them.
 
-use iron_shell::env::Env;
-use iron_shell::eval::eval_program;
-use iron_shell::parser::parse_program;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::eval::eval_program;
+use ironshell::parser::parse_program;
+use ironshell::value::Value;
 
 fn run(code: &str) -> Value {
     let stmts = parse_program(code).unwrap_or_else(|e| panic!("parse failed for {code}: {e}"));
@@ -68,7 +68,7 @@ fn keyword_named_fields_are_ordinary_fields() {
 
 #[test]
 fn from_json_of_a_path_names_the_repair() {
-    let err = iron_shell::builtins::call(
+    let err = ironshell::builtins::call(
         "from_json",
         vec![Value::Str("Cargo.toml".into())],
         &mut Env::new(),

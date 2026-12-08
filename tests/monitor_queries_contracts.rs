@@ -9,8 +9,8 @@
 //! E_BUDGET_EXCEEDED), and the assertion message says which one it saw. The
 //! parsers are unit-tested on fixed text in src/monitor_parse.rs.
 
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::value::Value;
 
 /// The ten readers this file covers.
 const READERS: &[&str] = &[
@@ -42,12 +42,12 @@ fn s(text: &str) -> Value {
 
 fn call(name: &str, args: Vec<Value>) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    iron_shell::builtins::call(name, args, &mut env)
+    ironshell::builtins::call(name, args, &mut env)
 }
 
 fn call_piped(name: &str, args: Vec<Value>, input: Value) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    iron_shell::builtins::call_with_input(name, args, Some(input), &mut env)
+    ironshell::builtins::call_with_input(name, args, Some(input), &mut env)
 }
 
 /// The coded refusal an error carries: the first `E_` token in its text.

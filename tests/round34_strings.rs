@@ -8,12 +8,12 @@
 //! - `from_epoch` and `to_epoch` convert between epoch seconds and ISO 8601 UTC
 //!   text, for the years 0001 to 9999 only.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 /// The error code a refused call answers, read through try/catch.
@@ -347,7 +347,7 @@ fn every_new_name_is_a_served_builtin() {
         "to_epoch",
     ] {
         assert!(
-            iron_shell::builtins::is_served(name),
+            ironshell::builtins::is_served(name),
             "{name} is not served"
         );
     }

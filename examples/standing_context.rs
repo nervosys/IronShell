@@ -13,9 +13,9 @@
 //! determinism/reliability/safety/legibility — it changes none of the result
 //! semantics, only how much of the catalog rides along each turn.
 
-use iron_shell::agent_api::{builtin_tool_specs, ontology_describe_json, ontology_manifest_json};
-use iron_shell::builtins::est_token_count;
-use iron_shell::mcp::McpServer;
+use ironshell::agent_api::{builtin_tool_specs, ontology_describe_json, ontology_manifest_json};
+use ironshell::builtins::est_token_count;
+use ironshell::mcp::McpServer;
 
 fn toks(j: &serde_json::Value) -> usize {
     est_token_count(&serde_json::to_string(j).unwrap_or_default())

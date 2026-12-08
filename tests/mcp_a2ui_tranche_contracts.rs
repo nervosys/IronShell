@@ -10,11 +10,11 @@
 //! server. The only child processes are `ish` itself, each with a hard deadline,
 //! and their home directory is a temporary one this test writes.
 
-use iron_shell::builtins::{call, call_with_input, is_dispatched};
-use iron_shell::env::Env;
-use iron_shell::safety::SafetyError;
-use iron_shell::signature::signature_of;
-use iron_shell::value::Value;
+use ironshell::builtins::{call, call_with_input, is_dispatched};
+use ironshell::env::Env;
+use ironshell::safety::SafetyError;
+use ironshell::signature::signature_of;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

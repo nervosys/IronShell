@@ -4,23 +4,23 @@
 //! entry points the other contract tests use; the CLI tests spawn the binary
 //! with a scratch directory, for the behaviour that reads a file.
 
-use iron_shell::safety::SafetyError;
-use iron_shell::value::Value;
+use ironshell::safety::SafetyError;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 /// The structured error a source line fails with.
 fn run_err(src: &str) -> SafetyError {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    let err = iron_shell::eval::eval_program(&stmts, &mut env).expect_err("fails");
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    let err = ironshell::eval::eval_program(&stmts, &mut env).expect_err("fails");
     err.downcast_ref::<SafetyError>()
         .unwrap_or_else(|| panic!("not a structured error: {err:#}"))
         .clone()
@@ -84,8 +84,8 @@ fn regex_find_all_records_carry_named_groups() {
 #[test]
 fn a_huge_pattern_is_quoted_briefly_and_the_cap_is_named() {
     let pattern = format!("({}", "a".repeat(100_000));
-    let mut env = iron_shell::modules::env_with_modules();
-    let err = iron_shell::builtins::call(
+    let mut env = ironshell::modules::env_with_modules();
+    let err = ironshell::builtins::call(
         "regex_find",
         vec![Value::Str("x".into()), Value::Str(pattern)],
         &mut env,
@@ -237,7 +237,7 @@ fn a_top_level_builtin_as_a_module_member_says_how_to_call_it() {
 // 7. Did-you-mean names the builtin a misspelling was meant as.
 
 fn suggestions(name: &str) -> Vec<String> {
-    iron_shell::builtins::did_you_mean(name)
+    ironshell::builtins::did_you_mean(name)
 }
 
 #[test]

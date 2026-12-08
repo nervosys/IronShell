@@ -2,10 +2,10 @@
 //! help("csv_to_sqlite") describes db.csv_to_sqlite, and calling the bare name
 //! suggests it.
 
-fn try_run(src: &str) -> anyhow::Result<iron_shell::value::Value> {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env)
+fn try_run(src: &str) -> anyhow::Result<ironshell::value::Value> {
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 #[test]
@@ -23,7 +23,7 @@ fn help_of_a_bare_member_name_resolves() {
 fn an_unknown_bare_member_name_suggests_the_module_call() {
     let err = try_run(r#"csv_to_sqlite("a.db", "a.csv", "t")"#).expect_err("not a builtin");
     let se = err
-        .downcast_ref::<iron_shell::safety::SafetyError>()
+        .downcast_ref::<ironshell::safety::SafetyError>()
         .expect("a structured refusal");
     assert!(
         se.did_you_mean.iter().any(|s| s == "db.csv_to_sqlite"),

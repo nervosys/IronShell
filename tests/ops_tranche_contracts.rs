@@ -17,10 +17,10 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use iron_shell::builtins::{call_with_input, is_dispatched};
-use iron_shell::env::Env;
-use iron_shell::signature::signature_of;
-use iron_shell::value::Value;
+use ironshell::builtins::{call_with_input, is_dispatched};
+use ironshell::env::Env;
+use ironshell::signature::signature_of;
+use ironshell::value::Value;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
@@ -413,7 +413,7 @@ fn a_valid_cloud_call_is_not_implemented_and_creates_nothing() {
 #[test]
 fn a_registered_node_is_refused_as_unimplemented_and_an_unknown_one_is_not_found() {
     let mut env = env();
-    iron_shell::builtins::call(
+    ironshell::builtins::call(
         "cluster_add_node",
         vec![s("ops-tranche-node"), s("10.0.0.9:8080")],
         &mut env,

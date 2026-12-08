@@ -9,9 +9,9 @@
 //! workspace for the length of the test. The make recipe only echoes, and the
 //! CMake project declares no languages, so configure needs no compiler.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};

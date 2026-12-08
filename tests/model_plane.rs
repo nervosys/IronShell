@@ -8,9 +8,9 @@
 //!   stack is absent, and *loud* about skipping: a suite that silently passes
 //!   because it tested nothing is the failure mode this project keeps hitting.
 
-use iron_shell::ai::{parse_model_ref, Provider};
-use iron_shell::model_plane;
-use iron_shell::providers::{ProviderConfig, ProviderType};
+use ironshell::ai::{parse_model_ref, Provider};
+use ironshell::model_plane;
+use ironshell::providers::{ProviderConfig, ProviderType};
 use std::sync::{Mutex, MutexGuard};
 
 /// Serialises every test that reads or writes `IRONGATE_URL` / `IRONVAULT_BIN`.
@@ -143,7 +143,7 @@ fn the_new_builtins_declare_the_effects_they_actually_have() {
     // The house failure mode is a builtin that acts while `effect_of` reports
     // Pure, which tells every policy check it is safe. Assert directly rather
     // than trusting the ratchet's silence: a lint that goes blind reports zero.
-    use iron_shell::safety::{effect_of, Effect};
+    use ironshell::safety::{effect_of, Effect};
 
     assert_eq!(
         effect_of("ai_gateway"),
@@ -170,7 +170,7 @@ fn conversion_no_longer_reports_success_for_a_file_copy() {
     // `fs::copy` and which returned `success: true` with a checksum of the
     // unchanged bytes. It must refuse rather than lie, and the refusal must
     // name where conversion moved to.
-    use iron_shell::value::Value;
+    use ironshell::value::Value;
     use std::collections::BTreeMap;
 
     let mut cfg = BTreeMap::new();
@@ -182,8 +182,8 @@ fn conversion_no_longer_reports_success_for_a_file_copy() {
         Value::Str("safetensors".into()),
     );
 
-    let mut env = iron_shell::env::Env::new();
-    let err = iron_shell::builtins::call("ai_convert_model", vec![Value::Record(cfg)], &mut env)
+    let mut env = ironshell::env::Env::new();
+    let err = ironshell::builtins::call("ai_convert_model", vec![Value::Record(cfg)], &mut env)
         .expect_err("the path form must be refused, not silently copied");
 
     let text = err.to_string();

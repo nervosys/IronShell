@@ -13,7 +13,7 @@
 
 #![cfg(feature = "native")]
 
-use iron_shell::agent_api::server::{start_agent_api_server, AgentApiConfig};
+use ironshell::agent_api::server::{start_agent_api_server, AgentApiConfig};
 
 /// Bind an ephemeral port, start the server on it, and wait for it to accept.
 async fn serve(token: &str) -> u16 {
@@ -55,7 +55,7 @@ async fn serve_with_timeout(token: &str, request_timeout_secs: u64) -> u16 {
 /// reqwest is built without a crypto provider of its own, so a client needs
 /// IronCrypto's installed first, as every client in the crate does.
 fn client() -> reqwest::Client {
-    iron_shell::tls::install_provider();
+    ironshell::tls::install_provider();
     reqwest::Client::new()
 }
 

@@ -21,10 +21,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use iron_shell::builtins::{call, call_with_input, is_dispatched};
-use iron_shell::env::Env;
-use iron_shell::signature::signature_of;
-use iron_shell::value::Value;
+use ironshell::builtins::{call, call_with_input, is_dispatched};
+use ironshell::env::Env;
+use ironshell::signature::signature_of;
+use ironshell::value::Value;
 
 /// Deadline for a child `ish` that only refuses or reports a missing tool.
 const DEADLINE: Duration = Duration::from_secs(30);

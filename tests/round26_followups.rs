@@ -6,7 +6,7 @@
 //! - `sql` over a JSON lines file placed a bad record at "line 1" after
 //!   naming the file's own line.
 
-use iron_shell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
+use ironshell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
 
 fn eval(src: &str) -> anyhow::Result<Value> {
     let stmts = parse_program(src).expect("parse");

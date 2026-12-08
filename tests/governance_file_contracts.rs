@@ -8,9 +8,9 @@
 //! agent could write itself a new role table. `safety::is_governance_file`
 //! now refuses those writes, aliases included.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 

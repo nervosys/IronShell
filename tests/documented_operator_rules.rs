@@ -1,11 +1,11 @@
 //! The operator rules AGENTS.md states, and the `error` parameter doc.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn try_run(src: &str) -> anyhow::Result<Value> {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src)?;
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src)?;
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 #[test]
@@ -37,7 +37,7 @@ fn if_and_logic_operators_take_only_bool() {
 
 #[test]
 fn error_message_param_is_documented_as_required_unless_piped() {
-    let sig = iron_shell::signature::signature_of("error").expect("a declared signature");
+    let sig = ironshell::signature::signature_of("error").expect("a declared signature");
     let doc = sig
         .params
         .iter()

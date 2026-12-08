@@ -1,9 +1,9 @@
 //! Round 51c: undo({step: n}) and its option errors.
 
-fn try_run(src: &str) -> anyhow::Result<iron_shell::value::Value> {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env)
+fn try_run(src: &str) -> anyhow::Result<ironshell::value::Value> {
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 #[test]
@@ -55,7 +55,7 @@ fn a_brace_glob_sorts_across_alternatives() {
         dir.to_string_lossy().replace(char::from(92), "/")
     );
     let v = try_run(&format!("glob(\"{pattern}\")")).expect("glob runs");
-    let iron_shell::value::Value::Array(items) = v else {
+    let ironshell::value::Value::Array(items) = v else {
         panic!("not an array");
     };
     let names: Vec<String> = items

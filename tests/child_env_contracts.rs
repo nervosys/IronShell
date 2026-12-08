@@ -7,11 +7,11 @@
 //! Setting it on `ish` itself is different: `ish` is the parent there, and its
 //! own settings are read normally.
 
-use iron_shell::builtins::call;
-use iron_shell::env::Env;
-use iron_shell::os_tools::run_capped;
-use iron_shell::safety::CHILD_ENV_KEEP;
-use iron_shell::value::Value;
+use ironshell::builtins::call;
+use ironshell::env::Env;
+use ironshell::os_tools::run_capped;
+use ironshell::safety::CHILD_ENV_KEEP;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -420,7 +420,7 @@ fn the_named_well_known_credentials_are_secret_names() {
         "GOOGLE_APPLICATION_CREDENTIALS",
     ] {
         assert!(
-            iron_shell::safety::is_secret_name(name),
+            ironshell::safety::is_secret_name(name),
             "{name} must be a secret name"
         );
     }
@@ -436,7 +436,7 @@ fn a_child_command_spawn_scrubs_the_shell_and_its_credentials() {
     std::env::set_var("IRONSHELL_MODE", "agent");
     std::env::set_var(MARKER, MARKER_VALUE);
     std::env::set_var(FAKE_SECRET, FAKE_VALUE);
-    let mut cmd = iron_shell::safety::child_command(program);
+    let mut cmd = ironshell::safety::child_command(program);
     cmd.args(&args);
     let output = cmd.output();
     for name in [MARKER, FAKE_SECRET] {

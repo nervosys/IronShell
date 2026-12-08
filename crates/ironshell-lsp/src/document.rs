@@ -4,8 +4,8 @@ use dashmap::DashMap;
 use ropey::Rope;
 use tower_lsp::lsp_types::*;
 
-use iron_shell::ast::Stmt;
-use iron_shell::parser::parse_program;
+use ironshell::ast::Stmt;
+use ironshell::parser::parse_program;
 
 /// Stores document state for all open files
 #[derive(Debug)]

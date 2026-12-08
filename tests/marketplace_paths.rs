@@ -10,12 +10,12 @@
 
 #![cfg(feature = "native")]
 
-use iron_shell::marketplace::{
+use ironshell::marketplace::{
     validate_package_name, AgentDefinition, AgentManifest, AuthorInfo, PublishedAgent,
     RegistryClient,
 };
-use iron_shell::packages::RegistryClient as PkgClient;
-use iron_shell::safety::{ErrorCode, SafetyError};
+use ironshell::packages::RegistryClient as PkgClient;
+use ironshell::safety::{ErrorCode, SafetyError};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::TcpListener;

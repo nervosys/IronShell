@@ -13,12 +13,12 @@
 //! or listed in `SELF_COVERED` with where it does so), or be listed in
 //! `HARMLESS` with the reason a rollback need not undo it.
 
-use iron_shell::builtins::{call, is_dispatched, BUILTIN_LOOKUP, FALLBACK_BUILTINS};
-use iron_shell::env::Env;
-use iron_shell::safety::{effect_of, Effect};
-use iron_shell::signature::signature_of;
-use iron_shell::tx::IRREVERSIBLE;
-use iron_shell::value::Value;
+use ironshell::builtins::{call, is_dispatched, BUILTIN_LOOKUP, FALLBACK_BUILTINS};
+use ironshell::env::Env;
+use ironshell::safety::{effect_of, Effect};
+use ironshell::signature::signature_of;
+use ironshell::tx::IRREVERSIBLE;
+use ironshell::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 

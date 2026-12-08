@@ -22,12 +22,12 @@
 //! that rejection by stripping the envelope and presenting the remains as a
 //! legacy ciphertext.
 
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::value::Value;
 
 fn call(name: &str, args: Vec<&str>) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    iron_shell::builtins::call(
+    ironshell::builtins::call(
         name,
         args.into_iter()
             .map(|a| Value::Str(a.to_string()))

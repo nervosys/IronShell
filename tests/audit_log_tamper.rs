@@ -19,10 +19,10 @@
 //! rather than a patch, and is deliberately left open. AS-2026-02 stays partially
 //! open for that reason.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::safety;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::safety;
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());

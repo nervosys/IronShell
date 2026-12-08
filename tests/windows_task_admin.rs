@@ -15,8 +15,8 @@
 
 #![cfg(windows)]
 
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::process::Command;
 use std::sync::Mutex;
@@ -37,7 +37,7 @@ fn s(text: &str) -> Value {
 
 fn call(name: &str, args: Vec<Value>) -> anyhow::Result<Value> {
     let mut env = Env::default();
-    iron_shell::builtins::call(name, args, &mut env)
+    ironshell::builtins::call(name, args, &mut env)
 }
 
 fn call_ok(name: &str, args: Vec<Value>) -> Value {
@@ -165,7 +165,7 @@ fn malformed_scheduler_calls_are_refused_before_the_scheduler() {
 #[test]
 fn scheduler_changes_are_refused_inside_a_transaction() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     let refused = [
         call("cron_add", vec![s("@daily"), s(CMD)]),
         call("cron_remove", vec![s("IronShell-cron-tx")]),
@@ -175,7 +175,7 @@ fn scheduler_changes_are_refused_inside_a_transaction() {
             vec![s("IronShell-at-00000000-0000-4000-8000-000000000001")],
         ),
     ];
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     for result in refused {
         expect_code(result, "E_UNIMPLEMENTED");
     }

@@ -6341,7 +6341,7 @@ pub fn sanitize_path_in_error(path: &str) -> String {
 /// # Example
 ///
 /// ```rust
-/// use iron_shell::security::sanitize_tui_output;
+/// use ironshell::security::sanitize_tui_output;
 /// let malicious = "\x1b]0;Hack\x07\x1b[2J\x1b[HCleared!";
 /// let safe = sanitize_tui_output(malicious);
 /// assert_eq!(safe, "Cleared!");

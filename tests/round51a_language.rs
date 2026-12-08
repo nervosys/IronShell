@@ -1,12 +1,12 @@
 //! Round 51a: language and data fixes (aggregates, group_by, hints).
 
-use iron_shell::safety::{ErrorCode, SafetyError};
-use iron_shell::value::Value;
+use ironshell::safety::{ErrorCode, SafetyError};
+use ironshell::value::Value;
 
 fn try_run(src: &str) -> anyhow::Result<Value> {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src)?;
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src)?;
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 fn run(src: &str) -> Value {
@@ -174,9 +174,9 @@ fn a8_a_float_with_no_int_value_prints_in_display_form() {
 // A9
 #[test]
 fn a9_the_power_operator_is_one_token_in_the_word_call_hint() {
-    let e = iron_shell::parser::parse_program("print 2 ** 10").expect_err("must not parse");
+    let e = ironshell::parser::parse_program("print 2 ** 10").expect_err("must not parse");
     let hint = e
-        .downcast_ref::<iron_shell::parser::ParseError>()
+        .downcast_ref::<ironshell::parser::ParseError>()
         .map(|p| p.hint.clone())
         .unwrap_or_default();
     assert!(hint.contains("print(2) ** 10"), "{hint}");

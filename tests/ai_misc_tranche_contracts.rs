@@ -14,10 +14,10 @@
 //! Process-wide state (environment, approvals, transactions) is touched only
 //! under `LOCK`.
 
-use iron_shell::builtins::{call, call_with_input};
-use iron_shell::env::Env;
-use iron_shell::safety;
-use iron_shell::value::Value;
+use ironshell::builtins::{call, call_with_input};
+use ironshell::env::Env;
+use ironshell::safety;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -209,11 +209,11 @@ fn a_child_process_never_inherits_a_gate_variable_in_agent_mode() {
     let program = "ae_no_such_program_xyz";
     // With the gate variable as a prefix: refused before any spawn (77, a policy refusal).
     assert_eq!(
-        iron_shell::posix::run(&format!("IRONSHELL_MODE=human {program}")),
+        ironshell::posix::run(&format!("IRONSHELL_MODE=human {program}")),
         Some(77)
     );
     // Without it, the same command reaches the spawn and is not found (127).
-    assert_eq!(iron_shell::posix::run(program), Some(127));
+    assert_eq!(ironshell::posix::run(program), Some(127));
 }
 
 #[test]
@@ -821,14 +821,14 @@ fn the_tranche_declarations_answer_their_own_examples() {
     // Run on a thread with a larger stack: evaluating an example is recursive.
     let body = || {
         for name in DECLARED {
-            let sig = iron_shell::signature::signature_of(name)
+            let sig = ironshell::signature::signature_of(name)
                 .unwrap_or_else(|| panic!("{name} is not declared"));
             assert!(!sig.examples.is_empty(), "{name} declares no example");
             for (code, want) in sig.examples {
-                let stmts = iron_shell::parser::parse_program(code)
+                let stmts = ironshell::parser::parse_program(code)
                     .unwrap_or_else(|e| panic!("{name}: {code}: {e}"));
                 let mut env = Env::new();
-                let got = iron_shell::eval::eval_program(&stmts, &mut env)
+                let got = ironshell::eval::eval_program(&stmts, &mut env)
                     .unwrap_or_else(|e| panic!("{name}'s example failed: {code}: {e}"));
                 let shown = plain(&format!("{got}"));
                 assert!(

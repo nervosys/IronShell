@@ -12,7 +12,7 @@
 //! The tree tests also start a child under a parent this test owns. That child
 //! is not a `Child`, so it is killed by pid through a guard as well.
 
-use iron_shell::{
+use ironshell::{
     builtins::{call, call_with_input},
     env::Env,
     eval::eval_program,

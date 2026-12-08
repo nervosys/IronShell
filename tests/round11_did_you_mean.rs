@@ -3,24 +3,24 @@
 //! is named for the builtin it means, rather than for the nearest module or
 //! builtin by edit distance.
 
-use iron_shell::env::Env;
-use iron_shell::safety::SafetyError;
+use ironshell::env::Env;
+use ironshell::safety::SafetyError;
 
 fn refusal(src: &str) -> SafetyError {
     let mut env = Env::new();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
     let err =
-        iron_shell::eval::eval_program(&stmts, &mut env).expect_err("the program must be refused");
+        ironshell::eval::eval_program(&stmts, &mut env).expect_err("the program must be refused");
     err.downcast_ref::<SafetyError>()
         .expect("a structured refusal")
         .clone()
 }
 
 fn refusal_with_modules(src: &str) -> SafetyError {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
     let err =
-        iron_shell::eval::eval_program(&stmts, &mut env).expect_err("the program must be refused");
+        ironshell::eval::eval_program(&stmts, &mut env).expect_err("the program must be refused");
     err.downcast_ref::<SafetyError>()
         .expect("a structured refusal")
         .clone()

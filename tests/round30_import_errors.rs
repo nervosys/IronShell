@@ -4,9 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use iron_shell::env::Env;
-use iron_shell::parser::ParseError;
-use iron_shell::safety::{ErrorCode, SafetyError};
+use ironshell::env::Env;
+use ironshell::parser::ParseError;
+use ironshell::safety::{ErrorCode, SafetyError};
 
 fn scratch(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -23,15 +23,15 @@ fn write(dir: &Path, name: &str, body: &str) {
 }
 
 /// Runs `code` as a script in `dir`, the way `ish FILE` does.
-fn run_in(dir: &Path, code: &str, env: &mut Env) -> anyhow::Result<iron_shell::value::Value> {
+fn run_in(dir: &Path, code: &str, env: &mut Env) -> anyhow::Result<ironshell::value::Value> {
     let script = dir.join("main.ish");
-    let _entry = iron_shell::module_loader::enter_entry_file(&script);
-    let stmts = iron_shell::parser::parse_program(code)?;
-    iron_shell::eval::eval_program(&stmts, env)
+    let _entry = ironshell::module_loader::enter_entry_file(&script);
+    let stmts = ironshell::parser::parse_program(code)?;
+    ironshell::eval::eval_program(&stmts, env)
 }
 
 fn fresh_env() -> Env {
-    iron_shell::modules::env_with_modules()
+    ironshell::modules::env_with_modules()
 }
 
 // ===== item 9: a syntax error inside an imported module =====
@@ -57,7 +57,7 @@ fn a_syntax_error_in_an_imported_module_is_an_e_parse_naming_the_module() {
         format!("{err}").starts_with(r#"{"error":{"code":"E_PARSE""#),
         "{err}"
     );
-    assert_eq!(iron_shell::repl::exit_status_for(&err), 2);
+    assert_eq!(ironshell::repl::exit_status_for(&err), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -118,6 +118,6 @@ fn reading_a_field_of_an_import_alias_still_works() {
     write(&dir, "m.ish", "pub let x = 1\n");
     let mut env = fresh_env();
     let v = run_in(&dir, "import \"m.ish\" as a\na.x", &mut env).expect("reads");
-    assert_eq!(v, iron_shell::value::Value::Int(1));
+    assert_eq!(v, ironshell::value::Value::Int(1));
     let _ = std::fs::remove_dir_all(&dir);
 }

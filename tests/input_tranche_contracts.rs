@@ -12,9 +12,9 @@
 //! input_editor is never launched here: without a terminal it refuses with
 //! E_NO_UI before it runs anything, and that is the only path tested.
 
-use iron_shell::builtins::{call, call_with_input};
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::{call, call_with_input};
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};

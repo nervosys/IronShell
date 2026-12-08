@@ -2,7 +2,7 @@
 //! op is refused by the workspace jail must leave the disk untouched, open no
 //! transaction, and need no rollback.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -11,8 +11,8 @@ use std::sync::Mutex;
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn call(name: &str, args: Vec<Value>) -> Value {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env).expect("builtin call")
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env).expect("builtin call")
 }
 
 fn s(x: &str) -> Value {
@@ -51,8 +51,8 @@ fn get_str(v: &Value, key: &str) -> String {
 fn reset_tx() {
     std::env::remove_var("IRONSHELL_MODE");
     for _ in 0..16 {
-        let mut env = iron_shell::env::Env::new();
-        if iron_shell::builtins::call("tx_rollback", vec![], &mut env).is_err() {
+        let mut env = ironshell::env::Env::new();
+        if ironshell::builtins::call("tx_rollback", vec![], &mut env).is_err() {
             break;
         }
     }

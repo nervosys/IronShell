@@ -1,5 +1,5 @@
-use iron_shell::typecheck;
-use iron_shell::types::Type;
+use ironshell::typecheck;
+use ironshell::types::Type;
 
 #[test]
 fn literals_basic() {

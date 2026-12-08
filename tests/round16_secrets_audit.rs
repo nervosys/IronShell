@@ -69,10 +69,10 @@ fn an_audit_entry_for_a_content_write_names_the_path_but_not_the_content() {
 
 // ── Item 3: cat over several files keeps a file that lacks a newline apart ──
 
-fn run_in_process(src: &str) -> iron_shell::value::Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+fn run_in_process(src: &str) -> ironshell::value::Value {
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 #[test]
@@ -86,19 +86,19 @@ fn cat_of_files_without_trailing_newlines_keeps_their_lines_apart() {
     // The glob matches in either order; both orders must keep the lines apart.
     let text = run_in_process(&format!(r#"cat("{glob}")"#));
     assert!(
-        text == iron_shell::value::Value::Str("one\ntwo".into())
-            || text == iron_shell::value::Value::Str("two\none".into()),
+        text == ironshell::value::Value::Str("one\ntwo".into())
+            || text == ironshell::value::Value::Str("two\none".into()),
         "{text:?}"
     );
     let n = run_in_process(&format!(r#"cat("{glob}") | lines | len"#));
-    assert_eq!(n, iron_shell::value::Value::Int(2));
+    assert_eq!(n, ironshell::value::Value::Int(2));
 }
 
 // ── Item 4: `+` concatenates two Arrays ──
 
 #[test]
 fn plus_concatenates_two_arrays_into_a_new_array() {
-    use iron_shell::value::Value;
+    use ironshell::value::Value;
     let v = run_in_process("[1, 2] + [3]");
     assert_eq!(
         v,
@@ -163,7 +163,7 @@ fn the_journal_and_audit_builtins_are_described_not_refused() {
         ("audit_stats", "audit_stats"),
     ];
     for (name, canonical) in cases {
-        let d = iron_shell::agent_api::ontology_describe_json(name);
+        let d = ironshell::agent_api::ontology_describe_json(name);
         assert!(d.get("error").is_none(), "{name} is not described: {d}");
         assert_eq!(d["builtin"], canonical, "{name}: {d}");
         assert!(
@@ -175,7 +175,7 @@ fn the_journal_and_audit_builtins_are_described_not_refused() {
 
 #[test]
 fn the_typechecker_accepts_array_plus_array() {
-    use iron_shell::types::Type;
-    let t = iron_shell::typecheck::infer_last_type("[1] + [2]").expect("typechecks");
+    use ironshell::types::Type;
+    let t = ironshell::typecheck::infer_last_type("[1] + [2]").expect("typechecks");
     assert_eq!(t, Type::Array(Box::new(Type::Int)));
 }

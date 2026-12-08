@@ -13,9 +13,9 @@
 //! All checks that depend on the process PATH live in ONE test, because PATH
 //! and the other environment variables are shared by every test in the binary.
 
-use iron_shell::builtins::call;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::call;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

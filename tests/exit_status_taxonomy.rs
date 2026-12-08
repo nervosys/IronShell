@@ -14,7 +14,7 @@
 //! rest follow `sysexits.h`. `E_UNKNOWN` stays 1, because an unidentified
 //! fault should look like the generic failure it is.
 
-use iron_shell::safety::ErrorCode;
+use ironshell::safety::ErrorCode;
 use std::process::Command;
 
 fn exit_of(args: &[&str]) -> i32 {

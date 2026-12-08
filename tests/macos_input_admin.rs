@@ -23,8 +23,8 @@
 
 #![cfg(target_os = "macos")]
 
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::process::{Child, Command};
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -43,7 +43,7 @@ fn call(name: &str, args: Vec<Value>) -> anyhow::Result<Value> {
         let dir = std::env::temp_dir().join(format!("ae_mac_input_{}", std::process::id()));
         std::env::set_var("IRONSHELL_SESSION_DIR", dir);
     });
-    iron_shell::builtins::call(name, args, &mut Env::new())
+    ironshell::builtins::call(name, args, &mut Env::new())
 }
 
 /// The coded refusal an error carries: the first `E_` token in its text.

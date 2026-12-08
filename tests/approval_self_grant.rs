@@ -24,10 +24,10 @@
 //! language models, prompt injection is the defining threat, and hardening in
 //! that direction is the conservative error.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::safety::{self, effect_of, Effect};
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::safety::{self, effect_of, Effect};
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 static LOCK: Mutex<()> = Mutex::new(());

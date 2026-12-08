@@ -5,10 +5,10 @@
 //! has no sorted form, so it is an `E_BAD_ARG` that names the types. Arrays of
 //! one orderable type sort as before, and so does a mix of ints and floats.
 
-use iron_shell::env::Env;
-use iron_shell::safety::{ErrorCode, SafetyError};
-use iron_shell::value::Value;
-use iron_shell::{eval, parser};
+use ironshell::env::Env;
+use ironshell::safety::{ErrorCode, SafetyError};
+use ironshell::value::Value;
+use ironshell::{eval, parser};
 
 fn run(src: &str) -> anyhow::Result<Value> {
     let mut env = Env::new();

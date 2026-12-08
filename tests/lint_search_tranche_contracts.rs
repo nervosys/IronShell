@@ -10,9 +10,9 @@
 //! is spawned. A tool that is absent on this machine must answer E_TOOL_MISSING;
 //! a tool that is present is exercised only on files the test wrote itself.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Mutex, Once};

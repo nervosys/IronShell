@@ -5,7 +5,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn rpc(req: Value) -> Option<Value> {
-    iron_shell::mcp::McpServer::new().handle_rpc(&req)
+    ironshell::mcp::McpServer::new().handle_rpc(&req)
 }
 
 fn call(name: &str, arguments: Value) -> Value {
@@ -54,7 +54,7 @@ fn an_error_from_a_module_member_names_what_the_client_asked_for() {
 #[test]
 fn ontology_describe_of_a_member_says_which_builtin_it_runs() {
     // `builtin` names the builtin the member runs: file.read runs cat.
-    let v = iron_shell::agent_api::ontology_describe_json("file.read");
+    let v = ironshell::agent_api::ontology_describe_json("file.read");
     assert_eq!(v["builtin"], "cat", "{v}");
 }
 

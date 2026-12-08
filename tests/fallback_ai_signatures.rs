@@ -7,9 +7,9 @@
 //! and Linux without network access. The one exception is the `nosuch:`
 //! handles, which name no backend and so never leave the process.
 
-use iron_shell::builtins::call_with_input;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::call_with_input;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 
 fn env() -> Env {

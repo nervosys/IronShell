@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 
-use iron_shell::ai::{MultiModalContent, MultiModalMessage};
-use iron_shell::tui::agents::Modality;
-use iron_shell::tui::reasoning::*;
+use ironshell::ai::{MultiModalContent, MultiModalMessage};
+use ironshell::tui::agents::Modality;
+use ironshell::tui::reasoning::*;
 
 #[test]
 fn test_reasoning_engine_creation() {
@@ -26,7 +26,7 @@ fn test_knowledge_base_operations() {
         confidence: 0.9,
         modalities: vec![Modality::Text],
         source: "test_source".to_string(),
-        timestamp: iron_shell::clock::UtcTime::now(),
+        timestamp: ironshell::clock::UtcTime::now(),
     };
 
     kb.add_fact(fact.clone());
@@ -465,7 +465,7 @@ async fn test_experience_storage() {
             execution_time: 500.0,
         },
         lessons_learned: vec!["Test lesson learned".to_string()],
-        timestamp: iron_shell::clock::UtcTime::now(),
+        timestamp: ironshell::clock::UtcTime::now(),
     };
 
     assert_eq!(experience.task_description, goal.description);

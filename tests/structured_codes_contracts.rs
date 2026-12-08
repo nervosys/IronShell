@@ -13,12 +13,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::value::Value;
 
 fn call(name: &str, args: Vec<Value>) -> anyhow::Result<Value> {
     let mut env = Env::new();
-    iron_shell::builtins::call(name, args, &mut env)
+    ironshell::builtins::call(name, args, &mut env)
 }
 
 fn s(v: &str) -> Value {
@@ -156,7 +156,7 @@ fn database_open_failure_is_coded_io() {
 
 #[test]
 fn crypto_failed_constructor_carries_its_code() {
-    let e = iron_shell::safety::crypto_failed("crypto_encrypt", "boom", "retry later");
+    let e = ironshell::safety::crypto_failed("crypto_encrypt", "boom", "retry later");
     let r = structured(&e);
     assert_eq!(r.code, "E_CRYPTO_FAILED");
     assert!(!r.retryable);

@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tui_dashboard_tests {
-    use iron_shell::tui::app::{App, AppMode, MessageRole};
+    use ironshell::tui::app::{App, AppMode, MessageRole};
 
     #[test]
     fn test_export_to_markdown() {

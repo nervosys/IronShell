@@ -27,7 +27,7 @@
 //! was one careless step away. It is now refused before anything is bound, with
 //! the setting that would allow it named in the error.
 
-use iron_shell::ai_api::config::{check_startup, is_loopback, resolve_auth_requirement, APIConfig};
+use ironshell::ai_api::config::{check_startup, is_loopback, resolve_auth_requirement, APIConfig};
 
 #[test]
 fn an_absent_flag_cannot_switch_configured_auth_off() {

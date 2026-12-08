@@ -46,8 +46,8 @@
 //! # Example
 //!
 //! ```
-//! use iron_shell::yaml;
-//! use iron_shell::value::Value;
+//! use ironshell::yaml;
+//! use ironshell::value::Value;
 //!
 //! let v = yaml::parse("name: ae\nports:\n  - 80\n  - 443\n").unwrap();
 //! let Value::Record(r) = &v else { panic!("expected a record") };

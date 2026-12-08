@@ -2,7 +2,7 @@
 //!
 //! Tests the JSON-based API for AI agent integration.
 
-use iron_shell::agent_api::{
+use ironshell::agent_api::{
     build_language_ontology, generate_schema, parse_schema_format, process_json_request,
     process_request, AgentRequest, AgentResponse, SchemaFormat,
 };
@@ -1212,7 +1212,7 @@ fn an_unknown_schema_format_is_an_error_and_lmstudio_is_known() {
 /// `E_BAD_ARG`, and an accepted one a 200 that is narrower than the whole.
 #[cfg(feature = "native")]
 mod schema_filter_over_http {
-    use iron_shell::agent_api::server::{start_agent_api_server, AgentApiConfig};
+    use ironshell::agent_api::server::{start_agent_api_server, AgentApiConfig};
     use serde_json::json;
 
     const TOKEN: &str = "schema-filter-token";
@@ -1249,7 +1249,7 @@ mod schema_filter_over_http {
     #[tokio::test]
     async fn an_unknown_module_is_400_and_a_known_one_is_a_narrower_200() {
         let port = serve().await;
-        iron_shell::tls::install_provider();
+        ironshell::tls::install_provider();
         let client = reqwest::Client::new();
         let get = |path: &str| {
             client

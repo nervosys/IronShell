@@ -6,8 +6,8 @@
 //! - Resources and prompts
 //! - Category and safety level filtering
 
-use iron_shell::mcp::{McpConfig, McpServer, McpToolCall};
-use iron_shell::os_tools::{OSToolsDatabase, SafetyLevel, ToolCategory};
+use ironshell::mcp::{McpConfig, McpServer, McpToolCall};
+use ironshell::os_tools::{OSToolsDatabase, SafetyLevel, ToolCategory};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -667,9 +667,9 @@ fn test_concurrent_server_access() {
 // IronShell builtins as MCP tools (effect-tagged, safety-guarded)
 // ============================================================================
 
-fn builtin_text(res: &iron_shell::mcp::McpToolResult) -> String {
+fn builtin_text(res: &ironshell::mcp::McpToolResult) -> String {
     match res.content.first() {
-        Some(iron_shell::mcp::McpContent::Text { text }) => text.clone(),
+        Some(ironshell::mcp::McpContent::Text { text }) => text.clone(),
         other => panic!("expected text content, got {other:?}"),
     }
 }

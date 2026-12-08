@@ -11,7 +11,7 @@
 //! On non-Windows `C:..` is an ordinary relative name, so only the checks that
 //! hold everywhere run there.
 
-use iron_shell::safety::{is_drive_relative, windows_name_refusal, windows_read_name_refusal};
+use ironshell::safety::{is_drive_relative, windows_name_refusal, windows_read_name_refusal};
 
 #[test]
 fn only_a_drive_prefix_with_no_root_is_drive_relative_and_only_on_windows() {
@@ -76,7 +76,7 @@ fn a_read_is_refused_for_the_names_a_write_is_except_a_stream() {
 
 #[test]
 fn a_refusal_shows_dot_dot_in_the_same_form_as_any_other_path() {
-    use iron_shell::security::sanitize_path_in_error;
+    use ironshell::security::sanitize_path_in_error;
     assert_eq!(sanitize_path_in_error("a/secret.txt"), "[...]/secret.txt");
     assert_eq!(sanitize_path_in_error(".."), "[...]/..");
     assert_eq!(sanitize_path_in_error("sub/.."), "[...]/..");
@@ -265,9 +265,9 @@ mod windows {
         let Some(parent) = cwd.parent() else { return };
         let d = drive(&cwd);
         let given = format!("{d}../outside/w.txt");
-        let resolved = iron_shell::safety::resolve_path_str(&given);
+        let resolved = ironshell::safety::resolve_path_str(&given);
         assert!(std::path::Path::new(&resolved).is_absolute(), "{resolved}");
-        let recorded = iron_shell::journal::normalized_path(&given);
+        let recorded = ironshell::journal::normalized_path(&given);
         assert_eq!(
             recorded,
             parent.join("outside").join("w.txt").display().to_string()

@@ -7,8 +7,8 @@
 //! analysis may over-approximate (`unknown`, a stronger effect); it may not
 //! under-approximate.
 
-use iron_shell::explain::explain;
-use iron_shell::value::Value;
+use ironshell::explain::explain;
+use ironshell::value::Value;
 
 struct Report {
     decision: String,

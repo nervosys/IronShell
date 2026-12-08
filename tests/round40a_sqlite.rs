@@ -2,8 +2,8 @@
 //! column types, row shapes, identifiers, TSV and empty cells in SQL, and the
 //! error messages.
 
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -19,7 +19,7 @@ fn have_sqlite3() -> bool {
 
 fn call(name: &str, args: Vec<Value>) -> Result<Value, String> {
     let mut env = Env::new();
-    iron_shell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
+    ironshell::builtins::call(name, args, &mut env).map_err(|e| e.to_string())
 }
 
 fn s(v: impl AsRef<str>) -> Value {
@@ -87,7 +87,7 @@ fn vacuum_runs() {
 
 #[test]
 fn delete_without_a_where_is_refused() {
-    let delete = iron_shell::agent_api::build_language_ontology()
+    let delete = ironshell::agent_api::build_language_ontology()
         .builtins
         .into_iter()
         .find(|builtin| builtin.name == "db_sqlite_delete")

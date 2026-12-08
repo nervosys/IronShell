@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use iron_shell::safety::redact_str;
+use ironshell::safety::redact_str;
 
 struct Dirs {
     root: PathBuf,
@@ -225,18 +225,18 @@ fn text_with_an_escaped_pem_block_is_redacted_whole() {
     let (r, _) = redact_str(&text);
     assert!(!r.contains(BODY) && r.contains("after"), "{r}");
     // As a record value, and as one element of an array of lines.
-    use iron_shell::value::Value;
+    use ironshell::value::Value;
     use std::collections::BTreeMap;
     let mut m = BTreeMap::new();
     m.insert("blob".to_string(), Value::Str(text.clone()));
-    let v = iron_shell::builtins::redact_value(&Value::Record(m));
+    let v = ironshell::builtins::redact_value(&Value::Record(m));
     assert!(!format!("{v:?}").contains(BODY), "{v:?}");
     let lines = Value::Array(
         text.lines()
             .map(|l| Value::Str(l.to_string()))
             .collect::<Vec<_>>(),
     );
-    let v = iron_shell::builtins::redact_value(&lines);
+    let v = ironshell::builtins::redact_value(&lines);
     assert!(!format!("{v:?}").contains(BODY), "{v:?}");
 }
 
@@ -394,13 +394,13 @@ fn code_that_reads_a_secret_is_not_garbled() {
 
 #[test]
 fn ordinary_pair_records_and_policy_text_are_kept() {
-    use iron_shell::value::Value;
+    use ironshell::value::Value;
     use std::collections::BTreeMap;
     let pair = |name: &str, value: Value| {
         let mut m = BTreeMap::new();
         m.insert("name".to_string(), Value::Str(name.to_string()));
         m.insert("value".to_string(), value);
-        iron_shell::builtins::redact_value(&Value::Record(m))
+        ironshell::builtins::redact_value(&Value::Record(m))
     };
     let shown = |v: &Value| format!("{v:?}");
     assert!(shown(&pair("token_count", Value::Int(5))).contains("Int(5)"));

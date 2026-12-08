@@ -15,8 +15,8 @@ use std::process::{Command, Output};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use iron_shell::safety::redact_str;
-use iron_shell::security::{bytes_hold_private_key, file_holds_private_key};
+use ironshell::safety::redact_str;
+use ironshell::security::{bytes_hold_private_key, file_holds_private_key};
 
 struct Dirs {
     root: PathBuf,

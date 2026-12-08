@@ -1,7 +1,7 @@
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
-use iron_shell::builtins::call_with_input;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins::call_with_input;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 
 fn create_test_array(size: usize) -> Value {
@@ -55,12 +55,12 @@ fn benchmark_array_functions(c: &mut Criterion) {
         });
 
         // Create a simple lambda for any/all tests
-        let lambda_gt_500 = Value::Lambda(iron_shell::value::Lambda {
+        let lambda_gt_500 = Value::Lambda(ironshell::value::Lambda {
             params: vec!["x".to_string()],
-            body: Box::new(iron_shell::ast::Expr::Binary {
-                op: iron_shell::ast::BinOp::Gt,
-                left: Box::new(iron_shell::ast::Expr::Ident("x".to_string())),
-                right: Box::new(iron_shell::ast::Expr::LitInt(500)),
+            body: Box::new(ironshell::ast::Expr::Binary {
+                op: ironshell::ast::BinOp::Gt,
+                left: Box::new(ironshell::ast::Expr::Ident("x".to_string())),
+                right: Box::new(ironshell::ast::Expr::LitInt(500)),
             }),
             // References only its own parameter, so nothing is free to capture.
             captured: Default::default(),

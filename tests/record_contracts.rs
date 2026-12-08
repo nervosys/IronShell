@@ -12,11 +12,11 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use iron_shell::agent_api::server::{stream_eval_events, stream_pipeline_events};
-use iron_shell::agent_api::{process_request, AgentRequest, AgentResponse, PipelineStep};
-use iron_shell::env::Env;
-use iron_shell::record::Surface;
-use iron_shell::value::Value;
+use ironshell::agent_api::server::{stream_eval_events, stream_pipeline_events};
+use ironshell::agent_api::{process_request, AgentRequest, AgentResponse, PipelineStep};
+use ironshell::env::Env;
+use ironshell::record::Surface;
+use ironshell::value::Value;
 use serde_json::{json, Value as J};
 
 /// Serialises the tests that set `IRONSHELL_SESSION_DIR`, `IRONSHELL_RECORD`
@@ -210,8 +210,8 @@ fn the_file_and_c_surfaces_are_named() {
     std::env::set_var("IRONSHELL_RECORD", "1");
 
     let mut env = Env::new();
-    let _ = iron_shell::repl::run_one_as(&mut env, "1 + 1", Surface::File);
-    let _ = iron_shell::repl::run_one(&mut env, "1 + 1");
+    let _ = ironshell::repl::run_one_as(&mut env, "1 + 1", Surface::File);
+    let _ = ironshell::repl::run_one(&mut env, "1 + 1");
 
     let lines = sb.lines();
     assert_eq!(lines.len(), 2);
@@ -253,7 +253,7 @@ fn summary_counts_a_retry_and_a_recovery() {
     std::fs::write(sb.record_file(), text).expect("write record file");
 
     let mut env = Env::new();
-    let summary = iron_shell::builtins::call("record_summary", vec![], &mut env)
+    let summary = ironshell::builtins::call("record_summary", vec![], &mut env)
         .expect("record_summary runs");
     let Value::Record(m) = summary else {
         panic!("record_summary must return a Record");
@@ -280,7 +280,7 @@ fn summary_is_zero_and_disabled_when_recording_is_off() {
     std::fs::write(sb.record_file(), "{\"ts\":1,\"ok\":false}\n").unwrap();
 
     let mut env = Env::new();
-    let summary = iron_shell::builtins::call("record_summary", vec![], &mut env).unwrap();
+    let summary = ironshell::builtins::call("record_summary", vec![], &mut env).unwrap();
     let Value::Record(m) = summary else {
         panic!("record_summary must return a Record");
     };
@@ -293,7 +293,7 @@ fn summary_is_zero_and_disabled_when_recording_is_off() {
 fn record_summary_refuses_piped_input() {
     let _sb = Sandbox::new("piped");
     let mut env = Env::new();
-    let err = iron_shell::builtins::call_with_input(
+    let err = ironshell::builtins::call_with_input(
         "record_summary",
         vec![],
         Some(Value::Str("x".to_string())),
@@ -307,7 +307,7 @@ fn record_summary_refuses_piped_input() {
 fn record_summary_refuses_arguments() {
     let _sb = Sandbox::new("args");
     let mut env = Env::new();
-    let err = iron_shell::builtins::call_with_input(
+    let err = ironshell::builtins::call_with_input(
         "record_summary",
         vec![Value::Int(1)],
         None,
@@ -566,7 +566,7 @@ fn an_empty_head_never_counts_as_a_retry() {
     std::fs::write(sb.record_file(), text).expect("write record file");
 
     let mut env = Env::new();
-    let summary = iron_shell::builtins::call("record_summary", vec![], &mut env)
+    let summary = ironshell::builtins::call("record_summary", vec![], &mut env)
         .expect("record_summary runs");
     let Value::Record(m) = summary else {
         panic!("record_summary must return a Record");

@@ -2,7 +2,7 @@
 //! are not retryable. Each test runs in process through the parser and
 //! evaluator.
 
-use iron_shell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
+use ironshell::{env::Env, eval::eval_program, parser::parse_program, value::Value};
 
 fn eval(src: &str) -> anyhow::Result<Value> {
     let stmts = parse_program(src).expect("parse");
@@ -209,7 +209,7 @@ fn from_csv_keeps_a_wide_integer_as_text_and_types_an_i64_as_int() {
 fn a_from_json_parse_error_is_e_bad_arg_and_not_retryable() {
     let err = eval(r#"from_json("{")"#).expect_err("not JSON");
     let coded = err
-        .downcast_ref::<iron_shell::safety::SafetyError>()
+        .downcast_ref::<ironshell::safety::SafetyError>()
         .expect("a coded error");
     assert_eq!(coded.code.as_str(), "E_BAD_ARG");
     assert!(!coded.is_retryable(), "{}", coded.message);
@@ -225,7 +225,7 @@ fn a_from_json_parse_error_is_e_bad_arg_and_not_retryable() {
 fn a_from_toml_parse_error_is_not_retryable() {
     let err = eval(r#"from_toml("a = ")"#).expect_err("not TOML");
     let coded = err
-        .downcast_ref::<iron_shell::safety::SafetyError>()
+        .downcast_ref::<ironshell::safety::SafetyError>()
         .expect("a coded error");
     assert_eq!(coded.code.as_str(), "E_BAD_VALUE");
     assert!(!coded.is_retryable(), "{}", coded.message);

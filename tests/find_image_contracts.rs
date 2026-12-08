@@ -11,9 +11,9 @@
 //!   is empty; it must be refused from its header, never decoded
 //! - not_an_image.txt: a text file
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 
 fn fixture(name: &str) -> String {

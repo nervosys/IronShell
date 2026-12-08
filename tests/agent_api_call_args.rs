@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-use iron_shell::agent_api::{process_request, AgentRequest, AgentResponse, SchemaFormat};
+use ironshell::agent_api::{process_request, AgentRequest, AgentResponse, SchemaFormat};
 use serde_json::{json, Value as JsonValue};
 
 /// Serialises the tests that set `IRONSHELL_SESSION_DIR`.

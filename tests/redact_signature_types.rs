@@ -6,8 +6,8 @@
 //! is a description, so it is left. A real secret after the same key is still
 //! redacted, and the paren that follows a secret is kept.
 
-use iron_shell::safety::{redact_str, REDACTION_MARKER};
-use iron_shell::signature::{signature_of, Ty};
+use ironshell::safety::{redact_str, REDACTION_MARKER};
+use ironshell::signature::{signature_of, Ty};
 
 #[test]
 fn the_approve_signature_is_not_redacted() {

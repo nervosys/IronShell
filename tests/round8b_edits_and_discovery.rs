@@ -3,12 +3,12 @@
 //! the schema lists underscore names only, and map and where say what their
 //! two-parameter lambda receives.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 fn text(v: Value) -> String {
@@ -84,20 +84,20 @@ fn now_iso_names_the_zone_it_was_given() {
 #[test]
 fn the_names_people_guess_for_the_clock_and_for_raising_point_at_the_real_ones() {
     for guess in ["date", "datetime", "timestamp_iso", "date_iso"] {
-        let found = iron_shell::builtins::did_you_mean(guess);
+        let found = ironshell::builtins::did_you_mean(guess);
         assert!(found.contains(&"now_iso".to_string()), "{guess}: {found:?}");
     }
     for guess in ["raise", "throw", "fail"] {
-        let found = iron_shell::builtins::did_you_mean(guess);
+        let found = ironshell::builtins::did_you_mean(guess);
         assert!(found.contains(&"error".to_string()), "{guess}: {found:?}");
     }
 }
 
 #[test]
 fn a_candidate_offered_twice_is_listed_once() {
-    let found = iron_shell::builtins::nearest_names("yq", ["yq", "yq", "y"].into_iter());
+    let found = ironshell::builtins::nearest_names("yq", ["yq", "yq", "y"].into_iter());
     assert_eq!(found, vec!["yq".to_string(), "y".to_string()]);
-    let module_guess = iron_shell::builtins::did_you_mean("file_read");
+    let module_guess = ironshell::builtins::did_you_mean("file_read");
     let mut seen = module_guess.clone();
     seen.sort();
     seen.dedup();
@@ -106,7 +106,7 @@ fn a_candidate_offered_twice_is_listed_once() {
 
 #[test]
 fn the_schema_advertises_underscore_names_only() {
-    let schema = iron_shell::agent_api::generate_schema("compact").expect("schema");
+    let schema = ironshell::agent_api::generate_schema("compact").expect("schema");
     assert!(!schema.contains("\"ai-detect\""), "hyphenated name listed");
     assert!(
         !schema.contains("\"ai-detect-format\""),

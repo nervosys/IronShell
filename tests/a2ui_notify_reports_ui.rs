@@ -3,10 +3,10 @@
 //!
 //! One test in its own binary: attachment is a one-way flag on a global channel.
 
-use iron_shell::ai::a2ui::A2UI_CHANNEL;
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::value::Value;
+use ironshell::ai::a2ui::A2UI_CHANNEL;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::value::Value;
 
 fn notify() -> Value {
     let mut env = Env::new();

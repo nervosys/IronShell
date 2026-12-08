@@ -122,13 +122,13 @@ fn the_size_cap_counts_all_members() {
     let both = root.join("ws").join("both.gz");
     std::fs::write(&both, members(&[&part, &part])).unwrap();
     let both = both.to_string_lossy().to_string();
-    let err = iron_shell::builtins::__test_gzip_decompress_capped(&both, 1000)
+    let err = ironshell::builtins::__test_gzip_decompress_capped(&both, 1000)
         .unwrap_err()
-        .downcast_ref::<iron_shell::safety::SafetyError>()
+        .downcast_ref::<ironshell::safety::SafetyError>()
         .map(|s| s.code);
-    assert_eq!(err, Some(iron_shell::safety::ErrorCode::BudgetExceeded));
+    assert_eq!(err, Some(ironshell::safety::ErrorCode::BudgetExceeded));
     let _ = std::fs::remove_file(root.join("ws").join("both"));
-    assert!(iron_shell::builtins::__test_gzip_decompress_capped(&both, 1200).is_ok());
+    assert!(ironshell::builtins::__test_gzip_decompress_capped(&both, 1200).is_ok());
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use iron_shell::{
+use ironshell::{
     builtins::{call, call_with_input},
     env::Env,
     eval::eval_program,
@@ -1066,7 +1066,7 @@ fn metadata_options_do_not_silently_turn_wrong_shapes_into_defaults() {
         ("tool_schema", Value::Uri("https://example.com".into())),
         (
             "telemetry_report",
-            Value::Table(iron_shell::value::Table {
+            Value::Table(ironshell::value::Table {
                 rows: vec![],
                 schema: vec![],
             }),
@@ -1411,17 +1411,17 @@ fn malformed_csv_text_is_a_coded_bad_argument() {
 /// zero, so a builtin added without a Signature fails here.
 #[test]
 fn every_dispatched_name_has_a_signature() {
-    let mut undeclared: Vec<&str> = iron_shell::builtins::BUILTIN_LOOKUP
+    let mut undeclared: Vec<&str> = ironshell::builtins::BUILTIN_LOOKUP
         .keys()
         .copied()
         .chain(
-            iron_shell::builtins::FALLBACK_BUILTINS
+            ironshell::builtins::FALLBACK_BUILTINS
                 .iter()
                 .map(|(name, _)| *name),
         )
         // A hyphenated name parses as subtraction, so no source can call it.
         .filter(|name| !name.contains('-'))
-        .filter(|name| iron_shell::signature::signature_of(name).is_none())
+        .filter(|name| ironshell::signature::signature_of(name).is_none())
         .collect();
     undeclared.sort_unstable();
     undeclared.dedup();
@@ -1434,7 +1434,7 @@ fn every_dispatched_name_has_a_signature() {
 /// their shared implementation.
 #[test]
 fn declared_batch_carries_the_effect_its_body_acts_with() {
-    use iron_shell::safety::{effect_of, Effect};
+    use ironshell::safety::{effect_of, Effect};
     for (name, effect) in [
         ("get-content", Effect::ReadLocal),
         ("Get-Content", Effect::ReadLocal),

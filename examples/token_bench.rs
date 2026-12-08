@@ -25,8 +25,8 @@
 //! Run: `cargo run --example token_bench`  (heuristic)
 //!  or: `cargo run --example token_bench --features real-tokens`  (real BPE)
 
-use iron_shell::parser::parse_program;
-use iron_shell::transpile::agentic::{describe_ontology, transpile_agentic_to_ae};
+use ironshell::parser::parse_program;
+use ironshell::transpile::agentic::{describe_ontology, transpile_agentic_to_ae};
 
 struct Task {
     name: &'static str,
@@ -114,7 +114,7 @@ const SESSION_TURNS: usize = 30;
 
 // Token count — the single source of truth shared with the runtime builtins.
 // Real GPT-4 cl100k BPE under `--features real-tokens`, heuristic otherwise.
-use iron_shell::builtins::est_token_count as est_tokens;
+use ironshell::builtins::est_token_count as est_tokens;
 
 /// A SECOND real tokenizer — GPT-4o `o200k_base`, a genuinely different BPE — for
 /// the cross-tokenizer robustness check (confirm the verdict isn't cl100k-specific).

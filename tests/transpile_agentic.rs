@@ -10,8 +10,8 @@
 //! Decoupling from exact emitted text lets the 10-pass pipeline be replaced by a
 //! single tokenizing pass without rewriting every assertion.
 
-use iron_shell::transpile::agentic::transpile_agentic_to_ae;
-use iron_shell::value::Value;
+use ironshell::transpile::agentic::transpile_agentic_to_ae;
+use ironshell::value::Value;
 
 fn tr(src: &str) -> String {
     transpile_agentic_to_ae(src).expect("transpile")
@@ -20,9 +20,9 @@ fn tr(src: &str) -> String {
 /// Transpile → parse → eval, returning the value (for evaluable forms).
 fn eval_aeg(src: &str) -> Value {
     let ae = tr(src);
-    let stmts = iron_shell::parser::parse_program(&ae).expect("transpiled .ish should parse");
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("transpiled .ish should eval")
+    let stmts = ironshell::parser::parse_program(&ae).expect("transpiled .ish should parse");
+    let mut env = ironshell::env::Env::new();
+    ironshell::eval::eval_program(&stmts, &mut env).expect("transpiled .ish should eval")
 }
 
 /// Assert a cipher form resolves to the expected dotted call/keyword. `needle` is

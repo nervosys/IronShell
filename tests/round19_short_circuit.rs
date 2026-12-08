@@ -3,10 +3,10 @@
 //! `false && (x >= 1)` raised E_BAD_ARG comparing "" with 1, so the usual
 //! guard `r.amount != "" && r.amount > 100` failed on the very row it guards.
 
-use iron_shell::env::Env;
-use iron_shell::eval::eval_program;
-use iron_shell::parser::parse_program;
-use iron_shell::value::Value;
+use ironshell::env::Env;
+use ironshell::eval::eval_program;
+use ironshell::parser::parse_program;
+use ironshell::value::Value;
 
 fn eval(src: &str) -> anyhow::Result<Value> {
     let stmts = parse_program(src).expect("parse");

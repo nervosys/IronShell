@@ -5,7 +5,7 @@
 use std::process::Command;
 
 fn ontology() -> serde_json::Value {
-    let text = iron_shell::agent_api::generate_schema("ontology").expect("schema");
+    let text = ironshell::agent_api::generate_schema("ontology").expect("schema");
     serde_json::from_str(&text).expect("schema is JSON")
 }
 
@@ -31,7 +31,7 @@ fn every_syntax_example_in_the_schema_parses() {
         let text = example.as_str().expect("example is text");
         // The import form carries a prose note after two spaces.
         let code = text.split("  ").next().unwrap();
-        iron_shell::parser::parse_program(code)
+        ironshell::parser::parse_program(code)
             .unwrap_or_else(|e| panic!("syntax example `{name}`: {code:?} does not parse: {e}"));
     }
 }
@@ -51,15 +51,15 @@ fn the_ops_list_names_percent_and_not() {
             "!" => "!true".to_string(),
             _ => format!("7 {op} 2"),
         };
-        iron_shell::parser::parse_program(&src).expect("operator parses");
+        ironshell::parser::parse_program(&src).expect("operator parses");
     }
 }
 
 #[test]
 fn the_suggester_never_offers_none_for_a_lowercase_name() {
-    assert!(!iron_shell::builtins::did_you_mean("nope").contains(&"None".to_string()));
+    assert!(!ironshell::builtins::did_you_mean("nope").contains(&"None".to_string()));
     assert!(
-        !iron_shell::builtins::nearest_names("nope", ["None", "Some"].into_iter())
+        !ironshell::builtins::nearest_names("nope", ["None", "Some"].into_iter())
             .contains(&"None".to_string())
     );
 }
@@ -104,7 +104,7 @@ fn dash_c_takes_a_leading_hyphen() {
 
 #[test]
 fn the_same_error_code_has_the_same_retryable() {
-    use iron_shell::safety::{unknown_builtin, SafetyError};
+    use ironshell::safety::{unknown_builtin, SafetyError};
     let none = unknown_builtin("zzzzzz", vec![]);
     let some = unknown_builtin("lenn", vec!["len".to_string()]);
     let r = |e: &anyhow::Error| e.downcast_ref::<SafetyError>().unwrap().is_retryable();

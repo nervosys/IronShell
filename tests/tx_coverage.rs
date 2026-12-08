@@ -4,12 +4,12 @@
 //! process-wide state: in the library's unit tests, an open one would have
 //! journaled, and rolled back, the writes of tests running beside it.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::collections::BTreeMap;
 
 fn call(name: &str, args: Vec<Value>) -> anyhow::Result<Value> {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env)
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env)
 }
 /// Transactions are process-wide state, so these tests take one at a time.
 static TX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -20,7 +20,7 @@ struct TxCleanup;
 
 impl Drop for TxCleanup {
     fn drop(&mut self) {
-        while iron_shell::tx::rollback().is_ok() {}
+        while ironshell::tx::rollback().is_ok() {}
     }
 }
 
@@ -57,10 +57,10 @@ fn file_patch_is_undone_by_rollback() {
         ("find".to_string(), text("alpha")),
         ("replace".to_string(), text("omega")),
     ]));
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     call("file_patch", vec![path_arg(&p), Value::Array(vec![patch])]).unwrap();
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "omega beta\n");
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "alpha beta\n");
     let _ = std::fs::remove_file(&p);
 }
@@ -72,14 +72,14 @@ fn file_insert_is_undone_by_rollback() {
     let p = scratch_path("insert.txt");
     std::fs::write(&p, "alpha\nbeta\n").unwrap();
 
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     call(
         "file_insert",
         vec![path_arg(&p), Value::Int(1), text("new")],
     )
     .unwrap();
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "new\nalpha\nbeta\n");
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "alpha\nbeta\n");
     let _ = std::fs::remove_file(&p);
 }
@@ -93,11 +93,11 @@ fn file_move_restores_source_and_removes_new_destination() {
     std::fs::write(&src, "moving\n").unwrap();
     let _ = std::fs::remove_file(&dst);
 
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     call("file_move", vec![path_arg(&src), path_arg(&dst)]).unwrap();
     assert!(!src.exists());
     assert_eq!(std::fs::read_to_string(&dst).unwrap(), "moving\n");
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(std::fs::read_to_string(&src).unwrap(), "moving\n");
     assert!(
         !dst.exists(),
@@ -115,9 +115,9 @@ fn file_move_restores_a_destination_it_replaced() {
     std::fs::write(&src, "new\n").unwrap();
     std::fs::write(&dst, "old\n").unwrap();
 
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     call("file_move", vec![path_arg(&src), path_arg(&dst)]).unwrap();
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(std::fs::read_to_string(&src).unwrap(), "new\n");
     assert_eq!(std::fs::read_to_string(&dst).unwrap(), "old\n");
     let _ = std::fs::remove_file(&src);
@@ -133,11 +133,11 @@ fn save_json_is_undone_by_rollback() {
     std::fs::write(&existing, "\"before\"").unwrap();
     let _ = std::fs::remove_file(&created);
 
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     call("save_json", vec![path_arg(&existing), text("after")]).unwrap();
     call("save_json", vec![path_arg(&created), text("made")]).unwrap();
     assert!(created.exists());
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(std::fs::read_to_string(&existing).unwrap(), "\"before\"");
     assert!(!created.exists(), "rollback must remove the created file");
     let _ = std::fs::remove_file(&existing);
@@ -155,10 +155,10 @@ fn platform_db_export_over_a_file_is_undone_by_rollback() {
     let existing = scratch_path("pdb-existing.json");
     std::fs::write(&existing, "before").unwrap();
 
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     let written = call("platform_db_export", vec![path_arg(&existing)]);
     let replaced = std::fs::read_to_string(&existing).unwrap();
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     match saved_home {
         Some(h) => std::env::set_var("HOME", h),
         None => std::env::remove_var("HOME"),
@@ -196,13 +196,13 @@ fn db_sqlite_to_csv_over_a_file_is_undone_by_rollback() {
     let existing = scratch_path("csv-existing.csv");
     std::fs::write(&existing, "before").unwrap();
 
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     let written = call(
         "db_sqlite_to_csv",
         vec![path_arg(&db), text("t"), path_arg(&existing)],
     );
     let replaced = std::fs::read_to_string(&existing).unwrap();
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     written.unwrap();
     let rows: Vec<&str> = replaced.lines().map(|l| l.trim_end_matches('\r')).collect();
     assert_eq!(rows, ["a", "7"], "{replaced:?}");
@@ -219,12 +219,12 @@ fn a_journal_directory_that_cannot_be_made_is_a_coded_error() {
     let file = scratch_path("not-a-workspace");
     std::fs::write(&file, "x").unwrap();
     std::env::set_var("IRONSHELL_WORKSPACE", &file);
-    let result = iron_shell::tx::begin();
+    let result = ironshell::tx::begin();
     workspace();
     let _ = std::fs::remove_file(&file);
     let err = result.expect_err("begin must fail under a file");
     assert!(
-        err.downcast_ref::<iron_shell::safety::SafetyError>()
+        err.downcast_ref::<ironshell::safety::SafetyError>()
             .is_some(),
         "the failure must carry a code: {err}"
     );
@@ -235,7 +235,7 @@ fn zip_extract_is_refused_inside_a_transaction() {
     let _lock = TX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _cleanup = TxCleanup;
     let dest = scratch_path("extract-dest");
-    iron_shell::tx::begin().unwrap();
+    ironshell::tx::begin().unwrap();
     let err = call(
         "zip_extract",
         vec![text("no-such-archive.zip"), path_arg(&dest)],
@@ -246,7 +246,7 @@ fn zip_extract_is_refused_inside_a_transaction() {
         "{err:#}"
     );
     assert!(!dest.exists(), "a refused extraction must write nothing");
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
 }
 
 #[test]
@@ -260,7 +260,7 @@ fn a_rollback_that_cannot_restore_says_so_and_keeps_its_journal() {
     )
     .unwrap();
 
-    let id = iron_shell::tx::begin().unwrap();
+    let id = ironshell::tx::begin().unwrap();
     call(
         "file_write",
         vec![
@@ -277,14 +277,14 @@ fn a_rollback_that_cannot_restore_says_so_and_keeps_its_journal() {
     for entry in std::fs::read_dir(&journal).unwrap() {
         std::fs::remove_file(entry.unwrap().path()).unwrap();
     }
-    let err = iron_shell::tx::rollback().expect_err("nothing could be restored");
+    let err = ironshell::tx::rollback().expect_err("nothing could be restored");
     let code = err
-        .downcast_ref::<iron_shell::safety::SafetyError>()
+        .downcast_ref::<ironshell::safety::SafetyError>()
         .map(|s| s.code);
-    assert_eq!(code, Some(iron_shell::safety::ErrorCode::Io), "{err:#}");
+    assert_eq!(code, Some(ironshell::safety::ErrorCode::Io), "{err:#}");
     assert!(format!("{err:#}").contains("lost-backup.txt"), "{err:#}");
     assert!(journal.exists(), "the journal is kept for recovery");
-    assert!(!iron_shell::tx::is_active(), "the transaction still ended");
+    assert!(!ironshell::tx::is_active(), "the transaction still ended");
     let _ = std::fs::remove_dir_all(&journal);
     let _ = std::fs::remove_file(&p);
 }
@@ -306,10 +306,10 @@ fn gzip_decompress_output_created_in_a_transaction_is_removed_by_rollback() {
     assert!(gz.exists());
     std::fs::remove_file(&plain).unwrap();
 
-    iron_shell::tx::begin().unwrap();
-    iron_shell::builtins::__test_gzip_decompress_capped(gz.to_str().unwrap(), 1 << 20).unwrap();
+    ironshell::tx::begin().unwrap();
+    ironshell::builtins::__test_gzip_decompress_capped(gz.to_str().unwrap(), 1 << 20).unwrap();
     assert_eq!(std::fs::read_to_string(&plain).unwrap(), "payload\n");
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert!(
         !plain.exists(),
         "rollback must remove the decompressed output"
@@ -332,8 +332,8 @@ fn a_rollback_that_cannot_clear_a_directory_reports_it() {
     let keep = dir.join("keep.txt");
     std::fs::write(&keep, "before").unwrap();
 
-    iron_shell::tx::begin().unwrap();
-    iron_shell::tx::snapshot(&dir.to_string_lossy());
+    ironshell::tx::begin().unwrap();
+    ironshell::tx::snapshot(&dir.to_string_lossy());
     std::fs::write(&keep, "after").unwrap();
     let stuck = dir.join("added");
     std::fs::create_dir(&stuck).unwrap();
@@ -341,7 +341,7 @@ fn a_rollback_that_cannot_clear_a_directory_reports_it() {
     std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o555)).unwrap();
     let is_root = std::fs::write(stuck.join("probe"), "").is_ok();
 
-    let rolled = iron_shell::tx::rollback();
+    let rolled = ironshell::tx::rollback();
     let _ = std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o755));
     let restored = std::fs::read_to_string(&keep).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
@@ -370,8 +370,8 @@ fn a_transaction_backup_of_a_private_file_is_private() {
     std::fs::write(&p, "secret").unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-    let id = iron_shell::tx::begin().unwrap();
-    iron_shell::tx::snapshot(&p.to_string_lossy());
+    let id = ironshell::tx::begin().unwrap();
+    ironshell::tx::snapshot(&p.to_string_lossy());
     let journal = workspace().join(".ironshell").join("tx").join(&id);
     let mode = |m: &std::fs::Metadata| m.permissions().mode() & 0o777;
     assert_eq!(mode(&std::fs::metadata(&journal).unwrap()), 0o700);
@@ -386,7 +386,7 @@ fn a_transaction_backup_of_a_private_file_is_private() {
     assert!(backups > 0, "the snapshot kept a backup");
 
     std::fs::write(&p, "overwritten").unwrap();
-    iron_shell::tx::rollback().unwrap();
+    ironshell::tx::rollback().unwrap();
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "secret");
     assert_eq!(mode(&std::fs::metadata(&p).unwrap()), 0o600);
     let _ = std::fs::remove_file(&p);

@@ -3,7 +3,7 @@
 //! file builtins. Every test works in its own scratch directory under the system
 //! temp dir, with the workspace jail pointed at it, and removes it on the way out.
 
-use iron_shell::{builtins::call, env::Env, safety::SafetyError, value::Value};
+use ironshell::{builtins::call, env::Env, safety::SafetyError, value::Value};
 use std::collections::BTreeMap;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};

@@ -6,8 +6,8 @@
 //! called a guard. This file asserts the control is now wired, and keeps the
 //! self-guarding list honest against the source.
 
-use iron_shell::safety::{self, Effect};
-use iron_shell::value::Value;
+use ironshell::safety::{self, Effect};
+use ironshell::value::Value;
 use std::sync::Mutex;
 
 /// `IRONSHELL_MODE` is process-global, and these tests switch it.
@@ -148,8 +148,8 @@ fn a_builtin_that_runs_its_own_approval_flow_is_not_double_gated() {
     );
 
     std::env::set_var("IRONSHELL_MODE", "agent");
-    let mut env = iron_shell::env::Env::new();
-    let result = iron_shell::builtins::call("apply", vec![Value::Array(vec![])], &mut env);
+    let mut env = ironshell::env::Env::new();
+    let result = ironshell::builtins::call("apply", vec![Value::Array(vec![])], &mut env);
     std::env::remove_var("IRONSHELL_MODE");
 
     // It must reach apply's own logic rather than being refused by the
@@ -268,8 +268,8 @@ fn enforcement_reaches_the_dispatcher_not_just_the_helper() {
     // it. Go through the real entry point.
     let _g = lock();
     std::env::set_var("IRONSHELL_MODE", "agent");
-    let mut env = iron_shell::env::Env::new();
-    let result = iron_shell::builtins::call("git_clean", vec![Value::Bool(false)], &mut env);
+    let mut env = ironshell::env::Env::new();
+    let result = ironshell::builtins::call("git_clean", vec![Value::Bool(false)], &mut env);
     std::env::remove_var("IRONSHELL_MODE");
 
     let err = result.expect_err("the dispatcher must enforce, not merely offer enforcement");

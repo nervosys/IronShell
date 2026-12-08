@@ -4,15 +4,15 @@
 //! for builtins used as callbacks, A6 `to_json` indent, A7 AECON quoting of
 //! radix-looking strings, A8 `Lambda` in the annotation list.
 
-use iron_shell::safety::SafetyError;
-use iron_shell::value::Value;
+use ironshell::safety::SafetyError;
+use ironshell::value::Value;
 use std::path::PathBuf;
 use std::process::Command;
 
 fn run(src: &str) -> anyhow::Result<Value> {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src)?;
-    iron_shell::eval::eval_program(&stmts, &mut env)
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src)?;
+    ironshell::eval::eval_program(&stmts, &mut env)
 }
 
 fn ok(src: &str) -> Value {

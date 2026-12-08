@@ -9,7 +9,7 @@ use serde_json::json;
 
 /// Send one agent request and return the response as JSON.
 fn agent_call(request: &str) -> serde_json::Value {
-    let out = iron_shell::agent_api::process_json_request(request).expect("a response");
+    let out = ironshell::agent_api::process_json_request(request).expect("a response");
     serde_json::from_str(&out).expect("response is JSON")
 }
 

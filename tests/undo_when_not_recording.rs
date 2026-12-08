@@ -6,7 +6,7 @@
 //! These tests use real files in a temp directory and set the environment for
 //! each case. The environment is process-global, so every case takes the lock.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -54,8 +54,8 @@ impl Drop for Case {
 }
 
 fn call(name: &str, args: Vec<Value>) -> anyhow::Result<Value> {
-    let mut env = iron_shell::env::Env::new();
-    iron_shell::builtins::call(name, args, &mut env)
+    let mut env = ironshell::env::Env::new();
+    ironshell::builtins::call(name, args, &mut env)
 }
 
 /// The first `E_...` code in an error's rendered text.

@@ -6,7 +6,7 @@ use std::process::Command;
 
 #[test]
 fn fs_stat_declares_a_null_return() {
-    let sig = iron_shell::signature::signature_of("fs_stat").expect("fs_stat has a signature");
+    let sig = ironshell::signature::signature_of("fs_stat").expect("fs_stat has a signature");
     assert_eq!(sig.returns, "Record | Null");
 }
 

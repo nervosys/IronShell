@@ -13,7 +13,7 @@ use std::process::{Command, Output};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use iron_shell::safety::redact_str;
+use ironshell::safety::redact_str;
 
 struct Dirs {
     root: PathBuf,

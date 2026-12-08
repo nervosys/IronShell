@@ -1,17 +1,17 @@
 //! Parser round 44b: BOM, word-call arguments, projection suffixes, hints.
 
-use iron_shell::value::Value;
+use ironshell::value::Value;
 
 fn run(src: &str) -> Value {
-    let mut env = iron_shell::modules::env_with_modules();
-    let stmts = iron_shell::parser::parse_program(src).expect("parses");
-    iron_shell::eval::eval_program(&stmts, &mut env).expect("runs")
+    let mut env = ironshell::modules::env_with_modules();
+    let stmts = ironshell::parser::parse_program(src).expect("parses");
+    ironshell::eval::eval_program(&stmts, &mut env).expect("runs")
 }
 
 fn parse_err(src: &str) -> String {
-    let e = iron_shell::parser::parse_program(src).expect_err("must not parse");
+    let e = ironshell::parser::parse_program(src).expect_err("must not parse");
     let hint = e
-        .downcast_ref::<iron_shell::parser::ParseError>()
+        .downcast_ref::<ironshell::parser::ParseError>()
         .map(|p| p.hint.clone())
         .unwrap_or_default();
     format!("{e} || {hint}")
@@ -29,9 +29,9 @@ fn a_word_call_argument_is_one_atom() {
     assert_eq!(run("abs -3"), Value::Int(3));
     assert_eq!(run("len [1, 2, 3]"), Value::Int(3));
     assert_eq!(run("[1, 2, 3] | len"), Value::Int(3));
-    assert!(iron_shell::parser::parse_program("print -1").is_ok());
-    assert!(iron_shell::parser::parse_program("print {a: 1}").is_ok());
-    assert!(iron_shell::parser::parse_program("print (1+2)").is_ok());
+    assert!(ironshell::parser::parse_program("print -1").is_ok());
+    assert!(ironshell::parser::parse_program("print {a: 1}").is_ok());
+    assert!(ironshell::parser::parse_program("print (1+2)").is_ok());
     // An operator after the argument is ambiguous: `print x + 1` could be
     // print(x + 1), and `len x - 1` could be (len x) - 1.
     let e = parse_err("x = 4\nprint x + 1");
@@ -70,7 +70,7 @@ fn indexing_after_a_projection_applies_to_the_projected_result() {
         run(&format!("{rows}rows |.n[1]")),
         Value::Array(vec![Value::Int(3), Value::Int(4)])
     );
-    assert!(iron_shell::parser::parse_program(
+    assert!(ironshell::parser::parse_program(
         "x = [[{n: [1]}]]
 x | first |.n[0]"
     )

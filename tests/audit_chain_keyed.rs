@@ -17,7 +17,7 @@
 //! process appends with it can also forge with. That needs an append-only sink
 //! the process cannot rewrite, which is a deployment decision.
 
-use iron_shell::safety;
+use ironshell::safety;
 use std::path::PathBuf;
 
 /// A fixed 32-byte key, hex-encoded. Every test in this binary installs the

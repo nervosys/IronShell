@@ -1,8 +1,10 @@
 [workspace]
-members = [".", "crates/iron-shell-lsp", "crates/agentic-eval"]
+members = [".", "crates/ironshell-lsp", "crates/agentic-eval"]
 exclude = ["web", "integrations/python"]
 
 [package]
+# The library is `ironshell` ([lib] below). The package keeps the name it is
+# published under on crates.io, where `ironshell` belongs to another project.
 name = "iron-shell"
 default-run = "ish"
 version = "14.0.6"
@@ -119,7 +121,7 @@ web = [
 ]
 
 [lib]
-name = "iron_shell"
+name = "ironshell"
 path = "src/lib.rs"
 
 [[bin]]

@@ -3,10 +3,10 @@
 //! The refusals happen before sqlite3 is spawned, so they need no sqlite3 on the
 //! host. Only the nested-value round trip reads a real database back.
 
-use iron_shell::builtins;
-use iron_shell::env::Env;
-use iron_shell::safety;
-use iron_shell::value::Value;
+use ironshell::builtins;
+use ironshell::env::Env;
+use ironshell::safety;
+use ironshell::value::Value;
 use std::path::PathBuf;
 
 fn scratch(tag: &str) -> PathBuf {
