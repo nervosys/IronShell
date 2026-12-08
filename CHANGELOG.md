@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `use ironshell::...` (it was `iron_shell`). The language server crate, its
   folder and its binary are `ironshell-lsp` (`cargo build -p ironshell-lsp`),
   and the VS Code extension looks for `ironshell-lsp` first and then the
-  `iron-shell-lsp` that 14.0.6 and earlier installed. The crates.io package
+  `iron-shell-lsp` that 14.0.6 and earlier installed; the server is on
+  crates.io as `ironshell-lsp` from 14.0.6 on. The crates.io package
   stays `iron-shell` (`cargo install iron-shell`): the crates.io name
   `ironshell` belongs to another project. A crate that depends on `iron-shell`
   names it `ironshell` in its code.

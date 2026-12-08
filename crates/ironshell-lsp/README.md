@@ -16,14 +16,13 @@ and any LSP client) language intelligence for `.ish` scripts.
 ## Install
 
 ```sh
-cargo install --path crates/ironshell-lsp
+cargo install ironshell-lsp
 ```
 
-Run it from a checkout of the IronShell repository. This installs the
-`ironshell-lsp` binary. Release 14.0.6 and earlier are on crates.io as
-`iron-shell-lsp` (`cargo install iron-shell-lsp`), which installs the binary
-under that name. Point your editor's LSP client at it for
-files with the `.ish` extension; it speaks LSP over stdio.
+This installs the `ironshell-lsp` binary. Up to 14.0.6 the crate was
+published as `iron-shell-lsp`, which installs a binary of that name. Point your
+editor's LSP client at it for files with the `.ish` extension; it speaks LSP
+over stdio.
 
 ## Example (Neovim, `nvim-lspconfig`-style)
 
