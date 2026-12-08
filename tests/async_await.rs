@@ -137,10 +137,7 @@ fn type_of_async_lambda() {
     "#);
     assert!(result.is_ok(), "Failed: {:?}", result);
     let val = result.unwrap();
-    assert_eq!(
-        val,
-        ironshell::value::Value::Str("AsyncLambda".to_string())
-    );
+    assert_eq!(val, ironshell::value::Value::Str("AsyncLambda".to_string()));
 }
 
 #[test]

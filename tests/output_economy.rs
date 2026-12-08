@@ -812,9 +812,8 @@ fn ontology_manifest_is_compact_and_describe_expands() {
 /// The structured error `ontology_describe(name)` returns for an unknown name.
 fn describe_error_json(name: &str) -> serde_json::Value {
     let mut env = ironshell::env::Env::new();
-    let e =
-        ironshell::builtins::call("ontology_describe", vec![Value::Str(name.into())], &mut env)
-            .expect_err("an unknown name is an error");
+    let e = ironshell::builtins::call("ontology_describe", vec![Value::Str(name.into())], &mut env)
+        .expect_err("an unknown name is an error");
     e.downcast_ref::<ironshell::safety::SafetyError>()
         .unwrap_or_else(|| panic!("not a structured error: {e:#}"))
         .to_json()

@@ -346,9 +346,6 @@ fn every_new_name_is_a_served_builtin() {
         "from_epoch",
         "to_epoch",
     ] {
-        assert!(
-            ironshell::builtins::is_served(name),
-            "{name} is not served"
-        );
+        assert!(ironshell::builtins::is_served(name), "{name} is not served");
     }
 }

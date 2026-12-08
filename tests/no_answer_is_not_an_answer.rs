@@ -559,10 +559,7 @@ fn a_helper_only_names_builtins_that_exist() {
     assert!(!names.is_empty());
     for n in names {
         let Value::Str(n) = n else { panic!() };
-        assert!(
-            ironshell::builtins::is_dispatched(&n),
-            "complete named {n}"
-        );
+        assert!(ironshell::builtins::is_dispatched(&n), "complete named {n}");
     }
 }
 

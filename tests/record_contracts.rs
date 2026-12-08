@@ -253,8 +253,8 @@ fn summary_counts_a_retry_and_a_recovery() {
     std::fs::write(sb.record_file(), text).expect("write record file");
 
     let mut env = Env::new();
-    let summary = ironshell::builtins::call("record_summary", vec![], &mut env)
-        .expect("record_summary runs");
+    let summary =
+        ironshell::builtins::call("record_summary", vec![], &mut env).expect("record_summary runs");
     let Value::Record(m) = summary else {
         panic!("record_summary must return a Record");
     };
@@ -307,13 +307,9 @@ fn record_summary_refuses_piped_input() {
 fn record_summary_refuses_arguments() {
     let _sb = Sandbox::new("args");
     let mut env = Env::new();
-    let err = ironshell::builtins::call_with_input(
-        "record_summary",
-        vec![Value::Int(1)],
-        None,
-        &mut env,
-    )
-    .expect_err("an argument must be refused, not ignored");
+    let err =
+        ironshell::builtins::call_with_input("record_summary", vec![Value::Int(1)], None, &mut env)
+            .expect_err("an argument must be refused, not ignored");
     assert!(err.to_string().contains("E_BAD_ARG"), "{err}");
 }
 
@@ -566,8 +562,8 @@ fn an_empty_head_never_counts_as_a_retry() {
     std::fs::write(sb.record_file(), text).expect("write record file");
 
     let mut env = Env::new();
-    let summary = ironshell::builtins::call("record_summary", vec![], &mut env)
-        .expect("record_summary runs");
+    let summary =
+        ironshell::builtins::call("record_summary", vec![], &mut env).expect("record_summary runs");
     let Value::Record(m) = summary else {
         panic!("record_summary must return a Record");
     };

@@ -82,8 +82,8 @@ fn work() -> PathBuf {
 /// Run one example in this process; the error, or the result it gives when that
 /// is not the one it claims.
 fn run_example(builtin: &str, code: &str, want: &str) -> Option<String> {
-    let stmts = ironshell::parser::parse_program(code)
-        .unwrap_or_else(|e| panic!("{builtin}: {code}: {e}"));
+    let stmts =
+        ironshell::parser::parse_program(code).unwrap_or_else(|e| panic!("{builtin}: {code}: {e}"));
     match ironshell::eval::eval_program(&stmts, &mut Env::new()) {
         Ok(got) if claimed(&got, want) => None,
         Ok(got) => Some(format!(
