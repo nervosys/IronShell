@@ -270,44 +270,98 @@ fn is_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
+/// Encodes a non-NUL 31-bit code point (`0x0001..=0x7FFF_FFFF`), including
+/// UTF-16 surrogates (`0xD800..=0xDFFF`) and code points above `U+10FFFF`, as
+/// bash 5.2's `u32toutf8` encodes them for `$'\u...'`, `$'\U...'` and `printf`.
+/// Values `>= 0x8000_0000` produce no bytes, as in bash 5.2.
+fn encode_extended_utf8(v: u32) -> Vec<u8> {
+    if v <= 0x7F {
+        vec![v as u8]
+    } else if v <= 0x7FF {
+        vec![(0xC0 | (v >> 6)) as u8, (0x80 | (v & 0x3F)) as u8]
+    } else if v <= 0xFFFF {
+        vec![
+            (0xE0 | (v >> 12)) as u8,
+            (0x80 | ((v >> 6) & 0x3F)) as u8,
+            (0x80 | (v & 0x3F)) as u8,
+        ]
+    } else if v <= 0x1F_FFFF {
+        vec![
+            (0xF0 | (v >> 18)) as u8,
+            (0x80 | ((v >> 12) & 0x3F)) as u8,
+            (0x80 | ((v >> 6) & 0x3F)) as u8,
+            (0x80 | (v & 0x3F)) as u8,
+        ]
+    } else if v <= 0x3FF_FFFF {
+        vec![
+            (0xF8 | (v >> 24)) as u8,
+            (0x80 | ((v >> 18) & 0x3F)) as u8,
+            (0x80 | ((v >> 12) & 0x3F)) as u8,
+            (0x80 | ((v >> 6) & 0x3F)) as u8,
+            (0x80 | (v & 0x3F)) as u8,
+        ]
+    } else if v <= 0x7FFF_FFFF {
+        vec![
+            (0xFC | (v >> 30)) as u8,
+            (0x80 | ((v >> 24) & 0x3F)) as u8,
+            (0x80 | ((v >> 18) & 0x3F)) as u8,
+            (0x80 | ((v >> 12) & 0x3F)) as u8,
+            (0x80 | ((v >> 6) & 0x3F)) as u8,
+            (0x80 | (v & 0x3F)) as u8,
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
 /// The operand of a `${x:-...}` inside double quotes, less its own unescaped
-/// `"` characters: the text between them is quoted already. A `$(...)` and a
-/// backquoted command keep theirs.
+/// `"` characters (the text between them is quoted already) and with `\}`
+/// unescaped to `}`. Nested `${...}`, `$(...)` and backquoted commands keep
+/// their own quoting intact.
 fn strip_inner_quotes(inner: &[char]) -> Vec<char> {
     let mut out = Vec::with_capacity(inner.len());
     let mut i = 0;
     while i < inner.len() {
         match inner[i] {
             '\\' => {
-                out.push('\\');
-                if let Some(&n) = inner.get(i + 1) {
-                    out.push(n);
+                if inner.get(i + 1) == Some(&'}') {
+                    out.push('}');
                     i += 1;
+                } else {
+                    out.push('\\');
+                    if let Some(&n) = inner.get(i + 1) {
+                        out.push(n);
+                        i += 1;
+                    }
                 }
             }
-            '$' if inner.get(i + 1) == Some(&'(') => {
-                let mut depth = 0;
-                while i < inner.len() {
-                    out.push(inner[i]);
-                    match inner[i] {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    i += 1;
+            '$' if inner.get(i + 1) == Some(&'{') => {
+                let mut sub = Lexer { s: inner, i: i + 2 };
+                if sub.scan_param_body(true, i).is_ok() {
+                    out.extend_from_slice(&inner[i..sub.i]);
+                    i = sub.i;
+                    continue;
                 }
+                out.push('$');
+            }
+            '$' if inner.get(i + 1) == Some(&'(') => {
+                let mut sub = Lexer { s: inner, i };
+                if sub.skip_dollar_paren(i).is_ok() {
+                    out.extend_from_slice(&inner[i..sub.i]);
+                    i = sub.i;
+                    continue;
+                }
+                out.push('$');
             }
             '`' => {
                 out.push('`');
                 i += 1;
                 while i < inner.len() {
                     out.push(inner[i]);
-                    if inner[i] == '`' {
+                    if inner[i] == '\\' && i + 1 < inner.len() {
+                        i += 1;
+                        out.push(inner[i]);
+                    } else if inner[i] == '`' {
                         break;
                     }
                     i += 1;
@@ -625,135 +679,171 @@ impl<'a> Lexer<'a> {
     }
 
     /// The body of `$'...'`, called just past the opening `$'` (`open` is the
-    /// `$`): backslash escapes are decoded, the closing `'` is consumed.
+    /// `$`): first scans to the closing unescaped `'` as bash's lexer does
+    /// (skipping every `\X` pair), then decodes backslash escapes in the raw
+    /// body as bash 5.2's `ansicstr` does.
     fn ansi_c_quoted(&mut self, open: usize) -> PResult<String> {
-        let mut q = String::new();
-        // Where a NUL (`\x00`, `\0`) cut the text: bash ends the word at the
-        // first one, and the rest of the quote is read and dropped.
-        let mut cut: Option<usize> = None;
-        loop {
-            let Some(c) = self.peek() else {
-                return unterminated("unterminated quote", open, "a `'`");
-            };
-            self.i += 1;
-            match c {
-                // The bytes `\xHH` and `\NNN` give are joined into the
-                // characters they form (`$'\xc3\xa9'` is `é`); a byte that is
-                // no part of one is held as that byte (see `shell_text`).
-                '\'' => {
-                    if let Some(n) = cut {
-                        q.truncate(n);
-                    }
-                    return Ok(rejoin_held(q));
-                }
-                '\\' => {
-                    let Some(e) = self.peek() else {
-                        return unterminated("unterminated quote", open, "a `'`");
-                    };
+        let raw_start = self.i;
+        let raw_end = loop {
+            match self.peek() {
+                None => return unterminated("unterminated quote", open, "a `'`"),
+                Some('\'') => {
+                    let end = self.i;
                     self.i += 1;
-                    match e {
-                        'n' => q.push('\n'),
-                        't' => q.push('\t'),
-                        'r' => q.push('\r'),
-                        'a' => q.push('\x07'),
-                        'b' => q.push('\x08'),
-                        'e' | 'E' => q.push('\x1b'),
-                        'f' => q.push('\x0c'),
-                        'v' => q.push('\x0b'),
-                        '\\' | '\'' | '"' | '?' => q.push(e),
-                        '0'..='7' => {
-                            let mut v = e.to_digit(8).unwrap_or(0);
-                            for _ in 0..2 {
-                                match self.peek().and_then(|d| d.to_digit(8)) {
-                                    Some(d) => {
-                                        v = v * 8 + d;
-                                        self.i += 1;
-                                    }
-                                    None => break,
-                                }
+                    break end;
+                }
+                Some('\\') => {
+                    self.i += 1;
+                    if self.peek().is_none() {
+                        return unterminated("unterminated quote", open, "a `'`");
+                    }
+                    self.i += 1;
+                }
+                Some(_) => self.i += 1,
+            }
+        };
+        let raw = &self.s[raw_start..raw_end];
+        let mut q = String::new();
+        // Where a NUL (`\x00`, `\0`, `\u0000`, `\c@`) cut the text: bash ends
+        // the word at the first one, and the rest of the quote is dropped.
+        let mut cut: Option<usize> = None;
+        let mut j = 0;
+        while j < raw.len() {
+            let c = raw[j];
+            j += 1;
+            if c != '\\' {
+                q.push(c);
+                continue;
+            }
+            let Some(&e) = raw.get(j) else {
+                q.push('\\');
+                break;
+            };
+            j += 1;
+            match e {
+                'n' => q.push('\n'),
+                't' => q.push('\t'),
+                'r' => q.push('\r'),
+                'a' => q.push('\x07'),
+                'b' => q.push('\x08'),
+                'e' | 'E' => q.push('\x1b'),
+                'f' => q.push('\x0c'),
+                'v' => q.push('\x0b'),
+                '\\' | '\'' | '"' | '?' => q.push(e),
+                '0'..='7' => {
+                    let mut v = e.to_digit(8).unwrap_or(0);
+                    for _ in 0..2 {
+                        match raw.get(j).and_then(|d| d.to_digit(8)) {
+                            Some(d) => {
+                                v = v * 8 + d;
+                                j += 1;
                             }
-                            if v & 0xff == 0 {
+                            None => break,
+                        }
+                    }
+                    if v & 0xff == 0 {
+                        cut.get_or_insert(q.len());
+                    }
+                    q.push(byte_char((v & 0xff) as u8));
+                }
+                'x' => {
+                    let mut v = 0u32;
+                    let mut n = 0;
+                    while n < 2 {
+                        match raw.get(j).and_then(|d| d.to_digit(16)) {
+                            Some(d) => {
+                                v = v * 16 + d;
+                                j += 1;
+                                n += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    if n == 0 {
+                        q.push_str("\\x");
+                    } else {
+                        if v == 0 {
+                            cut.get_or_insert(q.len());
+                        }
+                        q.push(byte_char(v as u8));
+                    }
+                }
+                // \uHHHH and \UHHHHHHHH: up to four or eight hex digits; none
+                // at all is literal. Surrogates (0xD800..=0xDFFF) and code
+                // points 0x110000..=0x7FFFFFFF encode as extended UTF-8 bytes
+                // (CESU-8 / RFC 2279), as bash 5.2's `u32toutf8` does.
+                'u' | 'U' => {
+                    let max = if e == 'u' { 4 } else { 8 };
+                    let mut v = 0u32;
+                    let mut n = 0;
+                    while n < max {
+                        match raw.get(j).and_then(|d| d.to_digit(16)) {
+                            Some(d) => {
+                                v = v * 16 + d;
+                                j += 1;
+                                n += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    if n == 0 {
+                        q.push('\\');
+                        q.push(e);
+                    } else if v == 0 {
+                        cut.get_or_insert(q.len());
+                        q.push('\0');
+                    } else if let Some(ch) = char::from_u32(v) {
+                        push_text(&mut q, ch.encode_utf8(&mut [0u8; 4]));
+                    } else {
+                        for b in encode_extended_utf8(v) {
+                            q.push(byte_char(b));
+                        }
+                    }
+                }
+                // \cX: Control-X (\c? is DEL). In bash 5.2, `\c\\` is Control-\
+                // (\x1c) consuming both backslashes, whereas `\c\'` or `\c\n`
+                // takes the single `\` as Control-\ and leaves the next char.
+                'c' => match raw.get(j).copied() {
+                    Some(x) => {
+                        j += 1;
+                        if x == '\\' && raw.get(j) == Some(&'\\') {
+                            j += 1;
+                        }
+                        if x.is_ascii() {
+                            let control = if x == '?' {
+                                '\x7f'
+                            } else {
+                                char::from(x as u8 & 0x1f)
+                            };
+                            if control == '\0' {
                                 cut.get_or_insert(q.len());
                             }
-                            q.push(byte_char((v & 0xff) as u8));
-                        }
-                        'x' => {
-                            let mut v = 0u32;
-                            let mut n = 0;
-                            while n < 2 {
-                                match self.peek().and_then(|d| d.to_digit(16)) {
-                                    Some(d) => {
-                                        v = v * 16 + d;
-                                        self.i += 1;
-                                        n += 1;
-                                    }
-                                    None => break,
-                                }
+                            q.push(control);
+                        } else {
+                            let mut buf = [0u8; 4];
+                            let bytes = x.encode_utf8(&mut buf).as_bytes();
+                            let first = bytes[0] & 0x1f;
+                            if first == 0 {
+                                cut.get_or_insert(q.len());
                             }
-                            if n == 0 {
-                                q.push_str("\\x");
-                            } else {
-                                if v == 0 {
-                                    cut.get_or_insert(q.len());
-                                }
-                                q.push(byte_char(v as u8));
+                            q.push(byte_char(first));
+                            for &b in &bytes[1..] {
+                                q.push(byte_char(b));
                             }
-                        }
-                        // \uHHHH and \UHHHHHHHH: a Unicode code point of up to
-                        // four or eight hex digits; none at all is literal.
-                        'u' | 'U' => {
-                            let max = if e == 'u' { 4 } else { 8 };
-                            let mut v = 0u32;
-                            let mut n = 0;
-                            while n < max {
-                                match self.peek().and_then(|d| d.to_digit(16)) {
-                                    Some(d) => {
-                                        v = v * 16 + d;
-                                        self.i += 1;
-                                        n += 1;
-                                    }
-                                    None => break,
-                                }
-                            }
-                            match (n, char::from_u32(v)) {
-                                (0, _) | (_, None) => {
-                                    q.push('\\');
-                                    q.push(e);
-                                }
-                                // A NUL ends the word, as `\x00` does.
-                                (_, Some('\0')) => {
-                                    cut.get_or_insert(q.len());
-                                    q.push('\0');
-                                }
-                                (_, Some(ch)) => push_text(&mut q, ch.encode_utf8(&mut [0u8; 4])),
-                            }
-                        }
-                        // \cX: the control character, X with its high bits cleared
-                        // (\c? is DEL).
-                        'c' => match self.peek() {
-                            Some(x) if x.is_ascii() => {
-                                self.i += 1;
-                                let control = if x == '?' {
-                                    '\x7f'
-                                } else {
-                                    char::from(x as u8 & 0x1f)
-                                };
-                                if control == '\0' {
-                                    cut.get_or_insert(q.len());
-                                }
-                                q.push(control);
-                            }
-                            _ => q.push_str("\\c"),
-                        },
-                        other => {
-                            q.push('\\');
-                            q.push(other);
                         }
                     }
+                    None => q.push_str("\\c"),
+                },
+                other => {
+                    q.push('\\');
+                    q.push(other);
                 }
-                _ => q.push(c),
             }
         }
+        if let Some(n) = cut {
+            q.truncate(n);
+        }
+        Ok(rejoin_held(q))
     }
 
     /// At an unquoted `{`: does a brace expansion (`{a,b}` or `{1..3}`) start
@@ -951,12 +1041,15 @@ impl<'a> Lexer<'a> {
                     return Ok(());
                 }
                 if self.peek() == Some('#')
-                    && self
+                    && (self
                         .peek_at(1)
                         .is_some_and(|c| is_name_start(c) || c.is_ascii_digit())
+                        || (matches!(self.peek_at(1), Some('?' | '$' | '#'))
+                            && self.peek_at(2) == Some('}')))
                 {
                     self.i += 1;
-                    // `${#1}` is the length of the first argument.
+                    // `${#1}` is the length of the first argument; `${#?}`,
+                    // `${#$}`, `${##}` are the lengths of `$?`, `$$`, `$#`.
                     let name = if self.peek().is_some_and(|c| c.is_ascii_digit()) {
                         let mut digits = String::new();
                         while let Some(d) = self.peek().filter(|d| d.is_ascii_digit()) {
@@ -964,6 +1057,9 @@ impl<'a> Lexer<'a> {
                             self.i += 1;
                         }
                         digits
+                    } else if let Some(c @ ('?' | '$' | '#')) = self.peek() {
+                        self.i += 1;
+                        c.to_string()
                     } else {
                         self.name()
                     };
@@ -1044,27 +1140,10 @@ impl<'a> Lexer<'a> {
                         return unsupported_at(&format!("${{...}} operator `{named}`"), dollar_at);
                     }
                 }
-                // The operator's word, up to the matching brace.
+                // The operator's word, up to the matching brace (respecting
+                // quotes, escapes and nested expansions).
                 let start = self.i;
-                let mut depth = 1;
-                while let Some(c) = self.peek() {
-                    match c {
-                        '{' => depth += 1,
-                        '}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.i += 1;
-                }
-                if self.peek() != Some('}') {
-                    return unterminated("unterminated ${", dollar_at, "a `}`");
-                }
-                let inner: Vec<char> = self.s[start..self.i].to_vec();
-                self.i += 1;
+                let inner = self.scan_param_body(quoted, dollar_at)?;
                 let word = if op == ":" {
                     // The offset, then (after a marker part) the length, each
                     // read as double-quoted text so `$n` and blanks work.
@@ -1164,6 +1243,189 @@ impl<'a> Lexer<'a> {
             _ => parts.push(Part::Lit("$".into(), quoted)),
         }
         Ok(())
+    }
+
+    /// With `self.i` at the `$` of `$(...)` or `$((...))`: advances `self.i`
+    /// past its matching `)` (or `))`), respecting quotes and escapes.
+    fn skip_dollar_paren(&mut self, dollar_at: usize) -> PResult<()> {
+        self.i += 2; // skip `$` and `(`
+        let mut depth = 1usize;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut in_ansi = false;
+        while let Some(c) = self.peek() {
+            if in_ansi {
+                match c {
+                    '\\' => self.i += 1,
+                    '\'' => in_ansi = false,
+                    _ => {}
+                }
+                self.i += 1;
+                continue;
+            }
+            match c {
+                '\\' if !in_single => self.i += 1,
+                '$' if !in_single && !in_double && self.peek_at(1) == Some('\'') => {
+                    in_ansi = true;
+                    self.i += 1;
+                }
+                '\'' if !in_double => in_single = !in_single,
+                '"' if !in_single => in_double = !in_double,
+                '(' if !in_single && !in_double => depth += 1,
+                ')' if !in_single && !in_double => {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.i += 1;
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+            self.i += 1;
+        }
+        unterminated("unterminated $(", dollar_at, "a `)`")
+    }
+
+    /// Reads the operand of `${name<op>...}` up to its matching `}`, respecting
+    /// `\`-escapes, nested `'...'`, `"..."`, `$'...'`, `${...}`, `$(...)` and
+    /// backquotes, as bash 5.2 does.
+    fn scan_param_body(&mut self, outer_quoted: bool, dollar_at: usize) -> PResult<Vec<char>> {
+        let start = self.i;
+        let mut in_single = false;
+        let mut single_open = 0usize;
+        let mut in_double = false;
+        let mut double_open = 0usize;
+        let mut in_ansi = false;
+        let mut ansi_open = 0usize;
+        let mut in_bt = false;
+        let mut bt_open = 0usize;
+        while let Some(c) = self.peek() {
+            if in_ansi {
+                match c {
+                    '\\' => {
+                        self.i += 1;
+                        if self.peek().is_none() {
+                            return unterminated("unterminated quote", ansi_open, "a `'`");
+                        }
+                    }
+                    '\'' => in_ansi = false,
+                    _ => {}
+                }
+                self.i += 1;
+                continue;
+            }
+            if in_single {
+                if outer_quoted && c == '\\' {
+                    self.i += 1;
+                    if self.peek().is_none() {
+                        return unterminated("unterminated quote", single_open, "a `'`");
+                    }
+                } else if c == '\'' {
+                    in_single = false;
+                }
+                self.i += 1;
+                continue;
+            }
+            if in_bt {
+                if c == '\\' {
+                    self.i += 1;
+                    if self.peek().is_none() {
+                        return unterminated(
+                            "unterminated backquote",
+                            bt_open,
+                            "a closing backquote",
+                        );
+                    }
+                } else if c == '`' {
+                    in_bt = false;
+                }
+                self.i += 1;
+                continue;
+            }
+            if in_double {
+                match c {
+                    '\\' => {
+                        self.i += 1;
+                        if self.peek().is_none() {
+                            return unterminated("unterminated quote", double_open, "a `\"`");
+                        }
+                    }
+                    '"' => in_double = false,
+                    '$' if self.peek_at(1) == Some('{') => {
+                        let nested = self.i;
+                        self.i += 2;
+                        let _ = self.scan_param_body(true, nested)?;
+                        continue;
+                    }
+                    '$' if self.peek_at(1) == Some('(') => {
+                        self.skip_dollar_paren(self.i)?;
+                        continue;
+                    }
+                    '`' => {
+                        in_bt = true;
+                        bt_open = self.i;
+                    }
+                    _ => {}
+                }
+                self.i += 1;
+                continue;
+            }
+            match c {
+                '\\' => {
+                    self.i += 1;
+                    if self.peek().is_none() {
+                        return unterminated("unterminated ${", dollar_at, "a `}`");
+                    }
+                }
+                '\'' => {
+                    in_single = true;
+                    single_open = self.i;
+                }
+                '"' => {
+                    in_double = true;
+                    double_open = self.i;
+                }
+                '`' => {
+                    in_bt = true;
+                    bt_open = self.i;
+                }
+                '$' if self.peek_at(1) == Some('\'') => {
+                    in_ansi = true;
+                    ansi_open = self.i;
+                    self.i += 1;
+                }
+                '$' if self.peek_at(1) == Some('{') => {
+                    let nested = self.i;
+                    self.i += 2;
+                    let _ = self.scan_param_body(outer_quoted, nested)?;
+                    continue;
+                }
+                '$' if self.peek_at(1) == Some('(') => {
+                    self.skip_dollar_paren(self.i)?;
+                    continue;
+                }
+                '}' => {
+                    let inner = self.s[start..self.i].to_vec();
+                    self.i += 1;
+                    return Ok(inner);
+                }
+                _ => {}
+            }
+            self.i += 1;
+        }
+        if in_single {
+            return unterminated("unterminated quote", single_open, "a `'`");
+        }
+        if in_ansi {
+            return unterminated("unterminated quote", ansi_open, "a `'`");
+        }
+        if in_double {
+            return unterminated("unterminated quote", double_open, "a `\"`");
+        }
+        if in_bt {
+            return unterminated("unterminated backquote", bt_open, "a closing backquote");
+        }
+        unterminated("unterminated ${", dollar_at, "a `}`")
     }
 
     /// With `self.i` at the `(` of `$((`: the offset of the first `)` of the
@@ -3577,7 +3839,39 @@ impl Shell {
                 .zip(mask.iter())
                 .any(|(c, &m)| m && matches!(c, '*' | '?' | '['));
             if globby {
-                match glob_expand(&text) {
+                // Escape quoted/backslash-escaped glob characters (`\-`, `\*`,
+                // `\]`, etc.) inside any path component that goes through
+                // `glob_match`, while leaving literal components untouched.
+                let chars: Vec<char> = text.chars().collect();
+                let mut glob_pat = String::with_capacity(text.len());
+                let mut start = 0usize;
+                while start <= chars.len() {
+                    let end = chars[start..]
+                        .iter()
+                        .position(|&c| c == '/')
+                        .map_or(chars.len(), |off| start + off);
+                    let comp_meta = chars[start..end]
+                        .iter()
+                        .any(|&c| matches!(c, '*' | '?' | '['));
+                    for k in start..end {
+                        let c = chars[k];
+                        let unquoted = mask.get(k).copied().unwrap_or(true);
+                        if comp_meta
+                            && !unquoted
+                            && matches!(c, '*' | '?' | '[' | ']' | '-' | '!' | '^' | '\\')
+                        {
+                            glob_pat.push('\\');
+                        }
+                        glob_pat.push(c);
+                    }
+                    if end < chars.len() {
+                        glob_pat.push('/');
+                        start = end + 1;
+                    } else {
+                        break;
+                    }
+                }
+                match glob_expand(&glob_pat) {
                     Some(matches) if !matches.is_empty() => {
                         out.extend(matches);
                         continue;
@@ -3828,6 +4122,10 @@ impl Shell {
                 let shown = length_text.unwrap_or_default();
                 self.unbound =
                     Some(self.expansion_message(shown.trim(), "substring expression < 0"));
+                // Like arithmetic errors, a negative substring expression fails
+                // the current command/line with status 1 and continues on the
+                // next line in bash 5.2.
+                self.arith_failed = true;
             }
             return String::new();
         }
@@ -3841,6 +4139,7 @@ impl Shell {
                 &format!("{name}: {}", text.trim()),
                 "syntax error: operand expected",
             ));
+            self.arith_failed = true;
         }
     }
 
@@ -3928,11 +4227,26 @@ impl Shell {
     /// its quoting is not told apart here.
     fn pattern(&mut self, word: &Word, quoted: bool, stdin: &mut Input) -> String {
         let mut out = String::new();
-        for part in word {
+        for (idx, part) in word.iter().enumerate() {
             match part {
                 Part::Lit(s, lit_quoted) => {
                     if *lit_quoted && !quoted {
                         out.push_str(&escape_glob(s));
+                    } else if idx == 0 && !*lit_quoted && s.starts_with('~') {
+                        // Tilde expansion at the start of an unquoted pattern
+                        // (`${x#~/}`, `${x%~/}`, `${x##~/*}`): the expanded
+                        // home path is literal while any suffix keeps its glob
+                        // metacharacters.
+                        let slash = s.find('/');
+                        let end = slash.unwrap_or(s.len());
+                        if slash.is_some() || word.len() == 1 {
+                            if let Some(home) = self.tilde_value(&s[1..end]) {
+                                out.push_str(&escape_glob(&home));
+                                out.push_str(&s[end..]);
+                                continue;
+                            }
+                        }
+                        out.push_str(s);
                     } else {
                         out.push_str(s);
                     }
@@ -4837,6 +5151,21 @@ impl Shell {
                 }
             }
         }
+        // In bash 5.2, an external command forks before expanding its
+        // redirections and here-strings, so a failed `${u:?}` or `set -u` in
+        // one kills only the child (exit 127 in `-c`, 1 in a script file or
+        // under `set -e`) and the script continues. Builtins, compound
+        // commands, and bare redirections do not fork, so the error aborts the
+        // shell itself.
+        let redir_forks = match cmd {
+            Cmd::Simple { words, .. } if !words.is_empty() => {
+                let first = words
+                    .first()
+                    .and_then(|w| lit_text(w).or_else(|| self.plain_word(w)));
+                !first.as_deref().is_some_and(bash_builtin)
+            }
+            _ => false,
+        };
         // Resolve redirections into a local input and sink, left to right as
         // the shell applies them: each descriptor points at a destination, and
         // `2>&1` copies where descriptor 1 points at that moment.
@@ -4851,7 +5180,7 @@ impl Shell {
         for r in redirs {
             match r {
                 Redir::In(w) => {
-                    let path = match self.redirect_target(w, stdin, sink) {
+                    let path = match self.redirect_target(w, redir_forks, stdin, sink) {
                         Ok(p) => p,
                         Err(flow) => return flow,
                     };
@@ -4895,6 +5224,9 @@ impl Shell {
                 Redir::Str(w) => {
                     // As a double-quoted word: no field splitting and no globbing.
                     let mut text = self.expand_assign(w, stdin);
+                    if let Some(flow) = self.redirect_unbound(redir_forks, sink) {
+                        return flow;
+                    }
                     text.push('\n');
                     for p in opens.iter_mut() {
                         if let Pending::Read(_, used) = p {
@@ -4904,7 +5236,7 @@ impl Shell {
                     local_in = Some(Input::buf(shell_bytes(text.as_bytes()).into_owned()));
                 }
                 Redir::Out { fd, append, target } => {
-                    let path = match self.redirect_target(target, stdin, sink) {
+                    let path = match self.redirect_target(target, redir_forks, stdin, sink) {
                         Ok(p) => p,
                         Err(flow) => return flow,
                     };
@@ -4934,7 +5266,7 @@ impl Shell {
                     }
                 }
                 Redir::Both(target) => {
-                    let path = match self.redirect_target(target, stdin, sink) {
+                    let path = match self.redirect_target(target, redir_forks, stdin, sink) {
                         Ok(p) => p,
                         Err(flow) => return flow,
                     };
@@ -5118,26 +5450,40 @@ impl Shell {
         }
     }
 
+    /// Handles an expansion error raised while expanding a redirection or
+    /// here-string word: arithmetic/substring errors discard the line, while
+    /// `${u:?}` / `set -u` either abort the shell (builtins/compound/bare
+    /// redirs) or fail only this command with bash's status (external commands).
+    fn redirect_unbound(&mut self, redir_forks: bool, sink: &mut Sink) -> Option<Flow> {
+        self.unbound.as_ref()?;
+        if self.arith_failed || !redir_forks {
+            return self.unbound_refusal(sink);
+        }
+        let msg = self.unbound.take()?;
+        sink.expansion_eline(&msg);
+        let status = if self.subst_depth > 0 || self.errexit {
+            1
+        } else if self.script_name == SHELL_NAME {
+            127
+        } else {
+            1
+        };
+        self.last = status;
+        Some(Flow::Next(status))
+    }
+
     /// The one file name a redirection's word expands to. A word that gives
     /// none or several is bash's `ambiguous redirect`: the command does not run
     /// and the status is 1.
     fn redirect_target(
         &mut self,
         w: &Word,
+        redir_forks: bool,
         stdin: &mut Input,
         sink: &mut Sink,
     ) -> Result<String, Flow> {
         let mut fields = self.expand(w, stdin);
-        // A failed expansion in a redirection's word fails that command, as in
-        // bash, and the script goes on (the arithmetic error aside).
-        if !self.arith_failed {
-            if let Some(msg) = self.unbound.take() {
-                sink.eline(&msg);
-                self.last = 1;
-                return Err(Flow::Next(1));
-            }
-        }
-        if let Some(flow) = self.unbound_refusal(sink) {
+        if let Some(flow) = self.redirect_unbound(redir_forks, sink) {
             return Err(flow);
         }
         if fields.len() != 1 {
@@ -5688,7 +6034,8 @@ impl Shell {
                 };
             }
             "test" | "[" if env.is_empty() => {
-                let operands = if name == "[" {
+                let is_bracket = name == "[";
+                let operands = if is_bracket {
                     match args.split_last() {
                         Some((last, rest)) if last == "]" => rest,
                         _ => {
@@ -5699,7 +6046,10 @@ impl Shell {
                 } else {
                     args
                 };
-                return Flow::Next(test(operands, sink, Some(&*self)));
+                let prev = TEST_AS_BRACKET.with(|b| b.replace(is_bracket));
+                let code = test(operands, sink, Some(&*self));
+                TEST_AS_BRACKET.with(|b| b.set(prev));
+                return Flow::Next(code);
             }
             "read" => return Flow::Next(self.read_builtin(args, env, stdin)),
             // `printf -v VAR` sets a variable, and bash reads options before the
@@ -9082,10 +9432,12 @@ pub(crate) fn glob_match(pat: &str, s: &str) -> bool {
 }
 
 /// `s` with its glob characters escaped, so a pattern matches them literally.
+/// Escapes `-`, `]`, `!` and `^` too so quoted/escaped text inside a bracket
+/// expression (`[a\-c]`, `[\!a]`, `[a\]c]`) stays literal.
 fn escape_glob(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
-        if matches!(c, '*' | '?' | '[' | '\\') {
+        if matches!(c, '*' | '?' | '[' | ']' | '-' | '!' | '^' | '\\') {
             out.push('\\');
         }
         out.push(c);
@@ -9959,6 +10311,12 @@ fn name_tool(is_base: bool, args: &[String], sink: &mut Sink) -> Util {
         k += 1;
         if options_done || !a.starts_with('-') || a == "-" {
             operands.push(&args[k - 1]);
+            // GNU `basename` stops option parsing at the first non-option
+            // operand (`+` getopt mode), so `basename /a/foo-b -b` treats `-b`
+            // as the suffix. `dirname` still permutes options after operands.
+            if is_base {
+                options_done = true;
+            }
             continue;
         }
         if a == "--" {
@@ -10319,22 +10677,19 @@ fn unescape(s: &str, percent_b: bool) -> (Vec<u8>, bool) {
                         None => break,
                     }
                 }
-                match (digits, char::from_u32(v)) {
-                    // A surrogate is written in the three bytes UTF-8 would
-                    // give it, as bash writes it (`\uD800` is ED A0 80).
-                    (1.., None) if (0xD800..0xE000).contains(&v) => {
-                        push_byte(&mut out, 0xE0 | (v >> 12) as u8);
-                        push_byte(&mut out, 0x80 | ((v >> 6) & 0x3F) as u8);
-                        push_byte(&mut out, 0x80 | (v & 0x3F) as u8);
-                    }
-                    (0, _) | (_, None) => {
-                        out.push(b'\\');
-                        out.push(d as u8);
-                    }
-                    (_, Some(ch)) => {
-                        let mut held = String::new();
-                        push_text(&mut held, ch.encode_utf8(&mut [0u8; 4]));
-                        out.extend_from_slice(held.as_bytes());
+                if digits == 0 {
+                    out.push(b'\\');
+                    out.push(d as u8);
+                } else if let Some(ch) = char::from_u32(v) {
+                    let mut held = String::new();
+                    push_text(&mut held, ch.encode_utf8(&mut [0u8; 4]));
+                    out.extend_from_slice(held.as_bytes());
+                } else {
+                    // Surrogates (0xD800..=0xDFFF) and code points above
+                    // U+10FFFF up to 0x7FFFFFFF encode as extended UTF-8 bytes,
+                    // as bash 5.2 writes them.
+                    for b in encode_extended_utf8(v) {
+                        push_byte(&mut out, b);
                     }
                 }
             }
@@ -13362,26 +13717,36 @@ fn read_inputs_dirs(
 /// `head` and `tail`: `-n N`, `-nN`, `-N`, `-c N`, and `tail -n +N`.
 fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     let tool = if head { "head" } else { "tail" };
-    let mut count: i64 = 10;
+    let mut count: u64 = 10;
     let mut from_start = false;
+    let mut from_end = false;
     let mut bytes = false;
     let mut quiet = false;
     let mut files = Vec::new();
     let mut i = 0;
-    let parse_n = |s: &str, from_start: &mut bool| -> Option<i64> {
-        let s = if let Some(r) = s.strip_prefix('+') {
-            *from_start = true;
-            r
+    let parse_n = |s: &str, from_start: &mut bool, from_end: &mut bool| -> Option<u64> {
+        let (fs, fe, digits) = if let Some(r) = s.strip_prefix('+') {
+            (true, false, r)
+        } else if let Some(r) = s.strip_prefix('-') {
+            (false, true, r)
         } else {
-            s
+            (false, false, s)
         };
-        s.parse::<i64>().ok()
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n = digits.parse::<u64>().ok()?;
+        *from_start = fs;
+        *from_end = fe;
+        Some(n)
     };
     while i < args.len() {
         let a = &args[i];
         if a == "-n" || a == "-c" {
             bytes = a == "-c";
-            let v = args.get(i + 1).and_then(|v| parse_n(v, &mut from_start));
+            let v = args
+                .get(i + 1)
+                .and_then(|v| parse_n(v, &mut from_start, &mut from_end));
             match v {
                 Some(v) => count = v,
                 None => return Util::Decline,
@@ -13392,7 +13757,7 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
         if let Some(v) = a.strip_prefix("-n").or_else(|| a.strip_prefix("-c")) {
             if !v.is_empty() {
                 bytes = a.starts_with("-c");
-                match parse_n(v, &mut from_start) {
+                match parse_n(v, &mut from_start, &mut from_end) {
                     Some(v) => count = v,
                     None => return Util::Decline,
                 }
@@ -13403,6 +13768,8 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
         if a == "-q" {
             quiet = true;
         } else if a.len() > 1 && a.starts_with('-') && a[1..].chars().all(|c| c.is_ascii_digit()) {
+            from_start = false;
+            from_end = false;
             count = a[1..].parse().unwrap_or(10);
         } else if a.starts_with('-') && a != "-" {
             return Util::Decline;
@@ -13456,35 +13823,36 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
                 sink.out
                     .extend_from_slice(&name_bytes(&format!("==> {shown} <==\n")));
             }
-            if head && count >= 0 {
+            let count_usize = usize::try_from(count).unwrap_or(usize::MAX);
+            if head && !from_end {
                 // `head` has what it wanted: a producer that never ends is done.
                 let have = if bytes {
                     data.len()
                 } else {
                     lines_of(data).len()
                 };
-                if have >= count as usize {
+                if have >= count_usize {
                     note_limit();
                 }
             }
             if bytes {
                 let n = data.len();
                 let slice = if head {
-                    if count >= 0 {
-                        &data[..(count as usize).min(n)]
+                    if !from_end {
+                        &data[..count_usize.min(n)]
                     } else {
-                        &data[..n.saturating_sub((-count) as usize)]
+                        &data[..n.saturating_sub(count_usize)]
                     }
                 } else if from_start {
-                    &data[(count.max(1) as usize - 1).min(n)..]
+                    &data[(count_usize.max(1) - 1).min(n)..]
                 } else {
-                    &data[n.saturating_sub(count.unsigned_abs() as usize)..]
+                    &data[n.saturating_sub(count_usize)..]
                 };
                 sink.out.extend_from_slice(slice);
                 if head && stdin_only {
                     // GNU `head -c N` reads exactly N bytes, from a pipe too, and
                     // leaves the rest for the next reader.
-                    if count >= 0 {
+                    if !from_end {
                         stdin.unread_any(n - slice.len());
                     } else {
                         stdin.unread(n - slice.len());
@@ -13501,15 +13869,15 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
             }
             let nlines = if data.is_empty() { 0 } else { starts.len() };
             let (from, to) = if head {
-                if count >= 0 {
-                    (0, (count as usize).min(nlines))
+                if !from_end {
+                    (0, count_usize.min(nlines))
                 } else {
-                    (0, nlines.saturating_sub((-count) as usize))
+                    (0, nlines.saturating_sub(count_usize))
                 }
             } else if from_start {
-                ((count.max(1) as usize - 1).min(nlines), nlines)
+                ((count_usize.max(1) - 1).min(nlines), nlines)
             } else {
-                (nlines.saturating_sub(count.unsigned_abs() as usize), nlines)
+                (nlines.saturating_sub(count_usize), nlines)
             };
             if from < to {
                 let a = starts[from];
@@ -13812,6 +14180,13 @@ fn bre_translate_with(p: &str, keep_backrefs: bool, posix: Option<bool>) -> Opti
                 out.push_str(if anchor { "$" } else { "\\$" });
             }
             '\\' => match it.next() {
+                // In GNU BRE (sed 4.9, grep 3.11), `\+` and `\?` at the start
+                // of the regex, after `\(` or `\|`, or right after a leading
+                // `^` anchor are literal `+`/`?`, just like `*`.
+                Some(o @ ('+' | '?')) if first => {
+                    out.push('\\');
+                    out.push(o);
+                }
                 Some(o @ ('+' | '?' | '|' | '(' | ')' | '{' | '}')) => {
                     out.push(o);
                     star_literal = matches!(o, '|' | '(');
@@ -13982,7 +14357,7 @@ fn grep_cluster(a: &str) -> Result<GrepCluster, char> {
             }
             context.push(('C', Some(digits)));
             continue;
-        } else if "rRnclLivEFwoqshHxba".contains(c) {
+        } else if "rRnclLivEFGwoqshHxba".contains(c) {
             plain.push(c);
         } else {
             return Err(c);
@@ -14044,6 +14419,11 @@ fn grep_long_flag(a: &str) -> Option<char> {
         "with-filename" => Some('H'),
         "no-filename" => Some('h'),
         "text" => Some('a'),
+        "extended-regexp" => Some('E'),
+        "fixed-strings" => Some('F'),
+        "basic-regexp" => Some('G'),
+        "files-with-matches" => Some('l'),
+        "files-without-match" => Some('L'),
         _ => None,
     }
 }
@@ -14235,18 +14615,502 @@ const GREP_LONG: &[&str] = &[
     "no-group-separator",
 ];
 
+/// Whether `c` is a word constituent in GNU grep's `C.UTF-8` locale:
+/// `[[:alnum:]_]` (Unicode `iswalnum` or `_`).
+fn is_word_char(c: char) -> bool {
+    c == '_'
+        || c.is_ascii_alphanumeric()
+        || (!c.is_ascii() && ctype::is_class("alnum", c).unwrap_or(false))
+}
+
+/// Byte offset of the start of the UTF-8 character (or single invalid byte)
+/// immediately preceding `pos` (`pos > 0`).
+fn prev_char_start(line: &[u8], pos: usize) -> usize {
+    let mut k = pos - 1;
+    if line[k] < 0x80 {
+        return k;
+    }
+    let floor = pos.saturating_sub(4);
+    while k > floor && (line[k] & 0xC0) == 0x80 {
+        k -= 1;
+    }
+    if std::str::from_utf8(&line[k..pos]).is_ok() {
+        k
+    } else {
+        pos - 1
+    }
+}
+
+/// Byte offset immediately after the UTF-8 character (or single invalid byte)
+/// starting at `pos`. Returns `line.len() + 1` when `pos >= line.len()`.
+fn next_char_pos(line: &[u8], pos: usize) -> usize {
+    if pos >= line.len() {
+        return line.len() + 1;
+    }
+    if line[pos] < 0x80 {
+        return pos + 1;
+    }
+    let end = line.len().min(pos + 4);
+    match line[pos..end].utf8_chunks().next() {
+        Some(chunk) if !chunk.valid().is_empty() => {
+            pos + chunk.valid().chars().next().map_or(1, char::len_utf8)
+        }
+        _ => pos + 1,
+    }
+}
+
+fn prev_is_word(line: &[u8], start: usize) -> bool {
+    if start == 0 {
+        return false;
+    }
+    let k = prev_char_start(line, start);
+    std::str::from_utf8(&line[k..start])
+        .ok()
+        .and_then(|s| s.chars().next())
+        .is_some_and(is_word_char)
+}
+
+fn next_is_word(line: &[u8], end: usize) -> bool {
+    if end >= line.len() {
+        return false;
+    }
+    let k = next_char_pos(line, end);
+    std::str::from_utf8(&line[end..k])
+        .ok()
+        .and_then(|s| s.chars().next())
+        .is_some_and(is_word_char)
+}
+
+/// Splits a translated Rust regex into its top-level `|`-separated branches
+/// (at parenthesis depth 0, outside `[...]`).
+fn split_top_alts(pat: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let c: Vec<char> = pat.chars().collect();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut in_bracket = false;
+    let mut bracket_start = false;
+    while i < c.len() {
+        let ch = c[i];
+        if in_bracket {
+            let at_start = std::mem::replace(&mut bracket_start, false);
+            if ch == '^' && at_start {
+                bracket_start = true;
+            } else if ch == ']' && !at_start {
+                in_bracket = false;
+            } else if ch == '\\' && i + 1 < c.len() {
+                cur.push(ch);
+                cur.push(c[i + 1]);
+                i += 2;
+                continue;
+            }
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\\' if i + 1 < c.len() => {
+                cur.push(ch);
+                cur.push(c[i + 1]);
+                i += 2;
+            }
+            '[' => {
+                in_bracket = true;
+                bracket_start = true;
+                cur.push(ch);
+                i += 1;
+            }
+            '(' => {
+                depth += 1;
+                cur.push(ch);
+                i += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+                i += 1;
+            }
+            '|' if depth == 0 => {
+                out.push(std::mem::take(&mut cur));
+                i += 1;
+            }
+            _ => {
+                cur.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// Whether a translated Rust regex contains an alternation `|` outside `[...]`.
+fn regex_has_alt(pat: &str) -> bool {
+    let c: Vec<char> = pat.chars().collect();
+    let mut i = 0;
+    let mut in_bracket = false;
+    let mut bracket_start = false;
+    while i < c.len() {
+        let ch = c[i];
+        if in_bracket {
+            let at_start = std::mem::replace(&mut bracket_start, false);
+            if ch == '^' && at_start {
+                bracket_start = true;
+            } else if ch == ']' && !at_start {
+                in_bracket = false;
+            } else if ch == '\\' && i + 1 < c.len() {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\\' => i += 2,
+            '[' => {
+                in_bracket = true;
+                bracket_start = true;
+                i += 1;
+            }
+            '|' => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Anchored-at-start matcher for one top-level alternation branch without
+/// internal `|`: tests whether the branch starts at `start` in O(1) without
+/// scanning the rest of the line, preserving `^`, `\A`, `(?m)^`, `\b`, `\B`,
+/// `$` and `\z`.
+#[derive(Clone)]
+struct AnchoredBranch {
+    flags: &'static str,
+    inner: String,
+    cache: std::sync::Arc<[std::sync::OnceLock<Option<regex::bytes::Regex>>; 3]>,
+}
+
+impl AnchoredBranch {
+    fn new(flags: &'static str, inner: String) -> Self {
+        Self {
+            flags,
+            inner,
+            cache: std::sync::Arc::new([
+                std::sync::OnceLock::new(),
+                std::sync::OnceLock::new(),
+                std::sync::OnceLock::new(),
+            ]),
+        }
+    }
+
+    fn match_end_at(&self, hay: &[u8], start: usize) -> Option<usize> {
+        let (slice_start, sk) = if start == 0 {
+            (0, 0)
+        } else {
+            let p = prev_char_start(hay, start);
+            let sk = if std::str::from_utf8(&hay[p..start]).is_ok() {
+                1
+            } else {
+                2
+            };
+            (p, sk)
+        };
+        let re = self.cache[sk]
+            .get_or_init(|| {
+                let pre = match sk {
+                    0 => "",
+                    1 => "(?s:.)",
+                    _ => "(?-u:[\\x00-\\xFF])",
+                };
+                let src = format!("{}\\A{}(?:{})", self.flags, pre, self.inner);
+                regex::bytes::Regex::new(&src).ok()
+            })
+            .as_ref()?;
+        re.find(&hay[slice_start..]).map(|m| slice_start + m.end())
+    }
+}
+
+/// Tests whether `inner` matches the exact byte span `[start, end)` of `hay`,
+/// keeping one neighboring char/byte on each side so `^`, `\A`, `$`, `\z`,
+/// `\b`, `\B` and multiline `(?m)` behave identically to matching in full `hay`.
+#[derive(Clone)]
+struct ExactSpanMatcher {
+    flags: &'static str,
+    inner: String,
+    cache: std::sync::Arc<[std::sync::OnceLock<Option<regex::bytes::Regex>>; 9]>,
+}
+
+impl ExactSpanMatcher {
+    fn new(flags: &'static str, inner: String) -> Self {
+        Self {
+            flags,
+            inner,
+            cache: std::sync::Arc::new(std::array::from_fn(|_| std::sync::OnceLock::new())),
+        }
+    }
+
+    fn captures_span<'h>(
+        &self,
+        hay: &'h [u8],
+        start: usize,
+        end: usize,
+    ) -> Option<regex::bytes::Captures<'h>> {
+        let (slice_start, sk) = if start == 0 {
+            (0, 0)
+        } else {
+            let p = prev_char_start(hay, start);
+            let sk = if std::str::from_utf8(&hay[p..start]).is_ok() {
+                1
+            } else {
+                2
+            };
+            (p, sk)
+        };
+        let (slice_end, ek) = if end == hay.len() {
+            (end, 0)
+        } else {
+            let n = next_char_pos(hay, end);
+            let ek = if std::str::from_utf8(&hay[end..n]).is_ok() {
+                1
+            } else {
+                2
+            };
+            (n, ek)
+        };
+        let slot = sk * 3 + ek;
+        let re = self.cache[slot]
+            .get_or_init(|| {
+                let pre = match sk {
+                    0 => "",
+                    1 => "(?s:.)",
+                    _ => "(?-u:[\\x00-\\xFF])",
+                };
+                let suf = match ek {
+                    0 => "",
+                    1 => "(?s:.)",
+                    _ => "(?-u:[\\x00-\\xFF])",
+                };
+                let src = format!("{}\\A{}(?:{}){}\\z", self.flags, pre, self.inner, suf);
+                regex::bytes::Regex::new(&src).ok()
+            })
+            .as_ref()?;
+        re.captures(&hay[slice_start..slice_end])
+    }
+
+    fn is_match_span(&self, hay: &[u8], start: usize, end: usize) -> bool {
+        self.captures_span(hay, start, end).is_some()
+    }
+}
+
+/// POSIX leftmost-longest regex matcher for `grep` (`-o`, `-w`, multi `-e`,
+/// `-F`, `-E`, BRE) and `sed` (`s///`).
+#[derive(Clone)]
+struct PosixRegex {
+    re: regex::bytes::Regex,
+    has_alt: bool,
+    top_branches: Vec<AnchoredBranch>,
+    has_nested_alt: bool,
+    exact: ExactSpanMatcher,
+}
+
+impl PosixRegex {
+    fn new(flags: &'static str, inner: &str) -> Option<Self> {
+        let held = held_regex(inner).into_owned();
+        let full = if flags.is_empty() {
+            held.clone()
+        } else {
+            format!("{flags}{held}")
+        };
+        let re = regex::bytes::Regex::new(&full).ok()?;
+        let has_alt = regex_has_alt(&held);
+        let mut top_branches = Vec::new();
+        let mut has_nested_alt = false;
+        if has_alt {
+            let parts = split_top_alts(&held);
+            if parts.len() > 1 {
+                for p in parts {
+                    if regex_has_alt(&p) {
+                        has_nested_alt = true;
+                    } else {
+                        top_branches.push(AnchoredBranch::new(flags, p));
+                    }
+                }
+            } else {
+                has_nested_alt = true;
+            }
+        }
+        let exact = ExactSpanMatcher::new(flags, held);
+        Some(Self {
+            re,
+            has_alt,
+            top_branches,
+            has_nested_alt,
+            exact,
+        })
+    }
+
+    fn captures_len(&self) -> usize {
+        self.re.captures_len()
+    }
+
+    fn is_match(&self, hay: &[u8]) -> bool {
+        self.re.is_match(hay)
+    }
+
+    /// Longest end byte `>= initial_end` for a match starting at `start`.
+    fn longest_end_at(&self, hay: &[u8], start: usize, initial_end: usize) -> usize {
+        if !self.has_alt {
+            return initial_end;
+        }
+        let mut best = initial_end;
+        for b in &self.top_branches {
+            if let Some(e) = b.match_end_at(hay, start) {
+                if e > best {
+                    best = e;
+                }
+            }
+        }
+        if self.has_nested_alt && best < hay.len() {
+            let mut e = hay.len();
+            while e > best {
+                if self.exact.is_match_span(hay, start, e) {
+                    return e;
+                }
+                if e == 0 {
+                    break;
+                }
+                e = prev_char_start(hay, e);
+            }
+        }
+        best
+    }
+
+    /// Leftmost-longest match `(start, end)` at or after `from` (without `-w`).
+    fn find_longest_at(&self, hay: &[u8], from: usize) -> Option<(usize, usize)> {
+        if from > hay.len() {
+            return None;
+        }
+        let m = self.re.find_at(hay, from)?;
+        let start = m.start();
+        let end = self.longest_end_at(hay, start, m.end());
+        Some((start, end))
+    }
+
+    /// Leftmost-longest match with captures at or after `from`, for `sed s///`.
+    fn captures_longest_at<'h>(
+        &self,
+        hay: &'h [u8],
+        from: usize,
+    ) -> Option<(usize, usize, regex::bytes::Captures<'h>)> {
+        if from > hay.len() {
+            return None;
+        }
+        let caps = self.re.captures_at(hay, from)?;
+        let whole = caps.get(0).expect("group 0 always matches");
+        let start = whole.start();
+        let init_end = whole.end();
+        let best_end = self.longest_end_at(hay, start, init_end);
+        if best_end == init_end {
+            return Some((start, init_end, caps));
+        }
+        let best_caps = self.exact.captures_span(hay, start, best_end)?;
+        Some((start, best_end, best_caps))
+    }
+
+    /// Leftmost-longest word-bounded match `(start, end)` at or after `from`
+    /// (`grep -w` without `-x`): `!prev_is_word(hay, start) && !next_is_word(hay, end)`.
+    fn find_word_at(&self, hay: &[u8], from: usize) -> Option<(usize, usize)> {
+        let mut pos = from;
+        while pos <= hay.len() {
+            let m = self.re.find_at(hay, pos)?;
+            let start = m.start();
+            if prev_is_word(hay, start) {
+                pos = next_char_pos(hay, start);
+                continue;
+            }
+            let best_end = self.longest_end_at(hay, start, m.end());
+            if !next_is_word(hay, best_end) {
+                return Some((start, best_end));
+            }
+            // Right boundary failed: backtrack for a shorter match at `start`
+            // whose right boundary is not followed by a word character.
+            if best_end > start {
+                let mut e = prev_char_start(hay, best_end);
+                loop {
+                    if !next_is_word(hay, e) && self.exact.is_match_span(hay, start, e) {
+                        return Some((start, e));
+                    }
+                    if e <= start {
+                        break;
+                    }
+                    e = prev_char_start(hay, e);
+                }
+            }
+            pos = next_char_pos(hay, start);
+        }
+        None
+    }
+
+    /// Whether `hay` has any match (respecting `word` when `-w` is set without `-x`).
+    fn matches_line(&self, hay: &[u8], word: bool) -> bool {
+        if word {
+            self.find_word_at(hay, 0).is_some()
+        } else {
+            self.re.is_match(hay)
+        }
+    }
+
+    /// All non-overlapping matches `(start, end)` on `hay` for `grep -o` / `-ow`.
+    fn find_all_matches(&self, hay: &[u8], word: bool) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos <= hay.len() {
+            let found = if word {
+                self.find_word_at(hay, pos)
+            } else {
+                self.find_longest_at(hay, pos)
+            };
+            let Some((start, end)) = found else { break };
+            if end > start {
+                out.push((start, end));
+                pos = end;
+            } else {
+                pos = next_char_pos(hay, start);
+            }
+        }
+        out
+    }
+}
+
 fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     if let Some(msg) = invalid_option("grep", args, GREP_SHORT, GREP_LONG) {
         sink.eline(&msg);
         return Util::Done(2);
     }
     let mut flags = HashSet::new();
+    let mut matcher: Option<char> = None;
+    let mut list_mode: Option<char> = None;
     let mut patterns: Vec<String> = Vec::new();
     let mut ops = Vec::new();
     let mut filter = GrepFilter::default();
     let mut context = GrepContext::default();
     let mut i = 0;
     let mut done = false;
+    let mut note_flag = |c: char| -> Result<(), &'static str> {
+        if matches!(c, 'E' | 'F' | 'G') {
+            if let Some(prev) = matcher {
+                if prev != c {
+                    return Err("grep: conflicting matchers specified");
+                }
+            }
+            matcher = Some(c);
+        } else if matches!(c, 'l' | 'L') {
+            list_mode = Some(c);
+        }
+        flags.insert(c);
+        Ok(())
+    };
     while i < args.len() {
         let a = &args[i];
         if !done && a == "--" {
@@ -14274,7 +15138,10 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 return Util::Done(2);
             }
         } else if let Some(flag) = grep_long_flag(a).filter(|_| !done) {
-            flags.insert(flag);
+            if let Err(msg) = note_flag(flag) {
+                sink.eline(msg);
+                return Util::Done(2);
+            }
         } else if !done && a == "-e" {
             match args.get(i + 1) {
                 Some(p) => patterns.push(p.clone()),
@@ -14309,7 +15176,12 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 Ok(parsed) => parsed,
                 Err(c) => return Util::DeclineFor(format!("-{c}")),
             };
-            flags.extend(plain);
+            for c in plain {
+                if let Err(msg) = note_flag(c) {
+                    sink.eline(msg);
+                    return Util::Done(2);
+                }
+            }
             for (kind, inline) in with_value {
                 let value = match inline {
                     Some(v) => v,
@@ -14346,8 +15218,10 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         patterns.push(ops.remove(0));
     }
     let f = |c| flags.contains(&c);
+    let list_with = list_mode == Some('l');
+    let list_without = list_mode == Some('L');
     // GNU stops before it reads anything for `-m 0` (except under `-L`).
-    if context.max == Some(0) && !f('L') {
+    if context.max == Some(0) && !list_without {
         return Util::Done(1);
     }
     let recursive = f('r') || f('R');
@@ -14387,18 +15261,18 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             bre_to_regex(p, f('i'))
         };
         let Some(mut r) = r else { return Util::Decline };
-        if f('w') {
-            r = format!("\\b(?:{r})\\b");
-        }
         if f('x') {
             r = format!("^(?:{r})$");
         }
         alts.push(format!("(?:{r})"));
     }
     // Case folding is in the translation (glibc folds with `towupper`, which
-    // the engine's own `(?i)` does not).
+    // the engine's own `(?i)` does not). `-w` is enforced via word-boundary
+    // checks (unless `-x` is set, where whole-line matches trivially satisfy
+    // `-w`), never by wrapping with `\b...\b`.
+    let word_match = f('w') && !f('x');
     let src = alts.join("|");
-    let Ok(re) = regex::bytes::Regex::new(&held_regex(&src)) else {
+    let Some(re) = PosixRegex::new("", &src) else {
         return Util::Decline;
     };
 
@@ -14486,7 +15360,7 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     // prints nothing (`-c -q -l -L`) or stops at the first match (`-m1`).
     let out_file = STDOUT_FILE.with(|s| s.borrow().clone());
     let guards_output =
-        !(f('c') || f('q') || f('l') || f('L')) && context.max.is_none_or(|m| m > 1);
+        !(f('c') || f('q') || list_with || list_without) && context.max.is_none_or(|m| m > 1);
     let mut next_note = 0;
     // Print the notes that come before target `upto` (all of them at the end).
     let mut emit_notes = |upto: usize, sink: &mut Sink, status_err: &mut bool| {
@@ -14506,8 +15380,8 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                     if !f('s') {
                         sink.eline(&format!("grep: {name}: Is a directory"));
                     }
-                    if f('q') || f('l') {
-                    } else if f('L') {
+                    if f('q') || list_with {
+                    } else if list_without {
                         sink.out.extend_from_slice(format!("{name}\n").as_bytes());
                     } else if f('c') {
                         let line = if prefix {
@@ -14624,12 +15498,13 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         let emit = |out: &mut Vec<u8>, n: usize, line: &[u8], sep: u8| {
             if only_matching {
                 // `-b` gives each match's own offset, as GNU does under `-o`.
-                for m in re.find_iter(line) {
-                    if m.as_bytes().is_empty() || !printable(m.as_bytes()) {
+                for (start, end) in re.find_all_matches(line, word_match) {
+                    let bytes = &line[start..end];
+                    if bytes.is_empty() || !printable(bytes) {
                         continue;
                     }
-                    out.extend_from_slice(&lead_of(n, sep, m.start()));
-                    out.extend_from_slice(m.as_bytes());
+                    out.extend_from_slice(&lead_of(n, sep, start));
+                    out.extend_from_slice(bytes);
                     out.push(b'\n');
                 }
             } else if printable(line) {
@@ -14638,7 +15513,7 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 out.push(b'\n');
             }
         };
-        let silent = f('q') || f('l') || f('L') || f('c') || binary;
+        let silent = f('q') || list_with || list_without || f('c') || binary;
         let mut last_printed: Option<usize> = None;
         let mut after_left = 0usize;
         // The last line `-m` selected, where a file used as standard input is
@@ -14656,7 +15531,7 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             if stopped && (silent || !with_context || after_left == 0) {
                 break;
             }
-            let hit = !stopped && re.is_match(line) != f('v');
+            let hit = !stopped && re.matches_line(line, word_match) != f('v');
             if !hit {
                 if with_context && after_left > 0 && !silent {
                     after_left -= 1;
@@ -14719,11 +15594,11 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             }
             continue;
         }
-        if f('l') {
+        if list_with {
             if count > 0 {
                 sink.out.extend_from_slice(format!("{name}\n").as_bytes());
             }
-        } else if f('L') {
+        } else if list_without {
             if count == 0 {
                 sink.out.extend_from_slice(format!("{name}\n").as_bytes());
             }
@@ -15693,6 +16568,7 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         return Util::Done(1);
     }
     let mut delim = b'\t';
+    let mut delim_specified = false;
     let mut fields = None;
     let mut chars = None;
     let mut only_delimited = false;
@@ -15721,8 +16597,17 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 args.get(*i).cloned()
             }
         };
-        if a.starts_with("-d") {
-            let d = take(&mut i, "-d").map(|d| shell_bytes(d.as_bytes()).into_owned());
+        if a.starts_with("-d") || a == "--delimiter" || a.starts_with("--delimiter=") {
+            delim_specified = true;
+            let raw = if let Some(v) = a.strip_prefix("--delimiter=") {
+                Some(v.to_string())
+            } else if a == "--delimiter" {
+                i += 1;
+                args.get(i).cloned()
+            } else {
+                take(&mut i, "-d")
+            };
+            let d = raw.map(|d| shell_bytes(d.as_bytes()).into_owned());
             // GNU cut takes one byte, so a multi-byte character is an error.
             if d.as_ref().is_some_and(|d| d.len() > 1) {
                 sink.eline("cut: the delimiter must be a single character\nTry 'cut --help' for more information.");
@@ -15784,7 +16669,14 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 }
             };
             match v {
-                Some(v) => out_delim = Some(shell_bytes(v.as_bytes()).into_owned()),
+                Some(v) => {
+                    // GNU cut treats `--output-delimiter=''` as NUL (`\0`).
+                    out_delim = Some(if v.is_empty() {
+                        vec![0]
+                    } else {
+                        shell_bytes(v.as_bytes()).into_owned()
+                    });
+                }
                 None => return Util::Decline,
             }
         } else if a.starts_with('-') && a != "-" {
@@ -15798,6 +16690,31 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         sink.eline("cut: you must specify a list of bytes, characters, or fields\nTry 'cut --help' for more information.");
         return Util::Done(1);
     }
+    if chars.is_some() {
+        if delim_specified {
+            sink.eline("cut: an input delimiter may be specified only when operating on fields\nTry 'cut --help' for more information.");
+            return Util::Done(1);
+        }
+        if only_delimited {
+            sink.eline("cut: suppressing non-delimited lines makes sense\n\tonly when operating on fields\nTry 'cut --help' for more information.");
+            return Util::Done(1);
+        }
+    }
+    // For `-b`/`-c`, GNU cut sorts ranges and merges only overlapping ranges
+    // (`next.lo <= cur.hi`), keeping adjacent disjoint ranges (`1-2,3-4`)
+    // separate so `--output-delimiter` is inserted between them.
+    let merged_chars: Option<Vec<(usize, usize)>> = chars.as_ref().map(|r| {
+        let mut sorted = r.clone();
+        sorted.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+        for (a, b) in sorted {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        merged
+    });
     let within =
         |ranges: &[(usize, usize)], n: usize| ranges.iter().any(|&(a, b)| a <= n && n <= b);
     let mut status = 0;
@@ -15825,15 +16742,22 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 lines_of(&data)
             };
             for line in records {
-                if let Some(r) = &chars {
+                if let Some(ranges) = &merged_chars {
                     // GNU cut counts bytes for `-c` as for `-b`, even in a UTF-8
                     // locale, and passes the chosen bytes through as they are.
-                    sink.out.extend(
-                        line.iter()
-                            .enumerate()
-                            .filter(|(k, _)| within(r, k + 1))
-                            .map(|(_, b)| *b),
-                    );
+                    let mut first = true;
+                    for &(a, b) in ranges {
+                        if a > line.len() {
+                            break;
+                        }
+                        if !first {
+                            if let Some(od) = out_delim.as_deref() {
+                                sink.out.extend_from_slice(od);
+                            }
+                        }
+                        sink.out.extend_from_slice(&line[a - 1..b.min(line.len())]);
+                        first = false;
+                    }
                     sink.out.push(b'\n');
                 } else if let Some(r) = &fields {
                     // The whole input is one record there, and its last newline
@@ -15874,7 +16798,7 @@ enum Addr {
     Last,
     /// `/re/`; `None` is the empty regex `//`, which stands for the last regex
     /// used when the program runs.
-    Re(Option<regex::bytes::Regex>),
+    Re(Option<PosixRegex>),
 }
 
 enum SedCmd {
@@ -15907,7 +16831,7 @@ enum SedCmd {
     Trans(Vec<(char, char)>),
     /// `s/re/rep/`: the regex (`None` for the empty regex, see [`Addr::Re`]),
     /// the replacement, and the `g`, `p` and occurrence-number flags.
-    Subst(Option<regex::bytes::Regex>, Vec<RepItem>, bool, bool, usize),
+    Subst(Option<PosixRegex>, Vec<RepItem>, bool, bool, usize),
     /// `{`: the index of its matching `}` in the program; an unselected block
     /// jumps there.
     Block(usize),
@@ -15930,13 +16854,20 @@ enum RepItem {
 }
 
 /// The text of one replacement: `items` with the match's groups filled in,
-/// and the case escapes applied as GNU sed applies them.
-fn expand_rep(items: &[RepItem], caps: &regex::bytes::Captures, out: &mut Vec<u8>) {
+/// and the case escapes applied as GNU sed applies them. `whole` is `&` / `\0`,
+/// which may differ from `caps.get(0)` when `caps` came from `ExactSpanMatcher`.
+fn expand_rep_whole(
+    items: &[RepItem],
+    whole: &[u8],
+    caps: &regex::bytes::Captures,
+    out: &mut Vec<u8>,
+) {
     let mut hold: Option<char> = None;
     let mut next: Option<char> = None;
     for item in items {
         let piece: &[u8] = match item {
             RepItem::Text(t) => t.as_slice(),
+            RepItem::Group(0) => whole,
             RepItem::Group(n) => caps.get(*n).map_or(&b""[..], |m| m.as_bytes()),
             RepItem::Case(c) => {
                 // `\L`, `\U` and `\E` also drop a `\u` or `\l` not yet applied.
@@ -15972,6 +16903,11 @@ fn expand_rep(items: &[RepItem], caps: &regex::bytes::Captures, out: &mut Vec<u8
             out.extend_from_slice(chunk.invalid());
         }
     }
+}
+
+fn expand_rep(items: &[RepItem], caps: &regex::bytes::Captures, out: &mut Vec<u8>) {
+    let whole = caps.get(0).map_or(&b""[..], |m| m.as_bytes());
+    expand_rep_whole(items, whole, caps, out);
 }
 
 struct SedLine {
@@ -16012,6 +16948,62 @@ fn unescape_delim(pat: &str, sep: char, ere: bool) -> String {
         }
     }
     out
+}
+
+/// `s/RE/REP/` with POSIX leftmost-longest alternation matching, honoring `g`
+/// and occurrence count `nth` and GNU sed's empty-match advancement rule.
+fn subst_longest(
+    re: &PosixRegex,
+    text: &[u8],
+    rep: &[RepItem],
+    global: bool,
+    nth: usize,
+) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut pos = 0usize;
+    let mut skip_empty_at: Option<usize> = None;
+    let mut matched = 0usize;
+    let mut replaced_any = false;
+    while pos <= text.len() {
+        let Some((start, end, caps)) = re.captures_longest_at(text, pos) else {
+            break;
+        };
+        if start == end && skip_empty_at == Some(start) {
+            if start >= text.len() {
+                break;
+            }
+            pos = next_char_pos(text, start);
+            skip_empty_at = None;
+            continue;
+        }
+        matched += 1;
+        let do_replace = if global {
+            matched >= nth
+        } else {
+            matched == nth
+        };
+        if do_replace {
+            out.extend_from_slice(&text[copied..start]);
+            expand_rep_whole(rep, &text[start..end], &caps, &mut out);
+            copied = end;
+            replaced_any = true;
+            if !global {
+                break;
+            }
+        }
+        if end > start {
+            pos = end;
+            skip_empty_at = Some(end);
+        } else if start < text.len() {
+            pos = next_char_pos(text, start);
+            skip_empty_at = None;
+        } else {
+            break;
+        }
+    }
+    out.extend_from_slice(&text[copied..]);
+    (out, replaced_any)
 }
 
 /// `sed` for the everyday scripts: `Np`, `a,bp`, `$p`, `/re/p`, `Nd`, `q`,
@@ -16164,7 +17156,7 @@ fn sed_in_place(
 fn sed_addr(
     c: &[char],
     k: &mut usize,
-    to_re: &dyn Fn(&str, bool, bool) -> Option<regex::bytes::Regex>,
+    to_re: &dyn Fn(&str, bool, bool) -> Option<PosixRegex>,
 ) -> Result<Option<Addr>, Option<&'static str>> {
     match c.get(*k) {
         Some(d) if d.is_ascii_digit() => {
@@ -16442,7 +17434,7 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
     // The message of a bracket expression glibc's regex refuses, for the caller
     // to report with the position GNU gives.
     let rx_err: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
-    let build = |p: &str, multiline: bool, icase: bool| -> Option<regex::bytes::Regex> {
+    let build = |p: &str, multiline: bool, icase: bool| -> Option<PosixRegex> {
         let p = sed_pattern_escapes(p)?;
         if let Some(e) = bracket::regex_error(&p, icase) {
             rx_err.set(Some(e.message()));
@@ -16467,7 +17459,7 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
         // matches a newline there.
         // With `M`, `^` and `$` also match at the line breaks inside it.
         let flags = if multiline { "(?sm)" } else { "(?s)" };
-        regex::bytes::Regex::new(&held_regex(&format!("{flags}{r}"))).ok()
+        PosixRegex::new(flags, &r)
     };
     let to_re = |p: &str, icase: bool, multi: bool| build(p, multi, icase);
     let c: Vec<char> = script.chars().collect();
@@ -16496,8 +17488,16 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
     let mut open: Vec<usize> = Vec::new();
     let mut k = 0;
     loop {
-        while k < c.len() && (c[k].is_whitespace() || c[k] == ';') {
-            k += 1;
+        while k < c.len() {
+            if c[k].is_whitespace() || c[k] == ';' {
+                k += 1;
+            } else if c[k] == '#' {
+                while k < c.len() && c[k] != '\n' {
+                    k += 1;
+                }
+            } else {
+                break;
+            }
         }
         if k >= c.len() {
             break;
@@ -16553,12 +17553,12 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
         }
         let at = k;
         k += 1;
-        // After `p`, `d`, `q`, `{` or `}` the command ends at a separator or a `}`.
+        // After `p`, `d`, `q`, `{` or `}` the command ends at a separator, `#`, or `}`.
         let ends_here = |k: &mut usize| -> bool {
             while matches!(c.get(*k), Some(' ' | '\t')) {
                 *k += 1;
             }
-            matches!(c.get(*k), None | Some(';' | '\n' | '}'))
+            matches!(c.get(*k), None | Some(';' | '\n' | '}' | '#'))
         };
         let cmd = match cc {
             '{' => {
@@ -16913,12 +17913,11 @@ fn sed_declines(args: &[String]) -> bool {
     let Ok(a) = sed_args(args) else {
         return true;
     };
-    if sed_scripts_decline(&a.scripts).is_some() {
+    if a.scripts.is_empty() || sed_scripts_decline(&a.scripts).is_some() {
         return true;
     }
     match sed_parse(&a.scripts.join("\n"), a.ere) {
-        Err(why) if !why.starts_with('\u{1}') => return true,
-        Ok(prog) if prog.is_empty() => return true,
+        Err(why) if !why.starts_with('\u{1}') && !why.starts_with('\u{2}') => return true,
         _ => {}
     }
     a.inplace.is_none() && a.separate && a.files.len() > 1
@@ -17017,10 +18016,16 @@ fn sed(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         Ok(a) => a,
         Err(why) => return Util::DeclineFor(why),
     };
+    if scripts.is_empty() {
+        return Util::Decline;
+    }
     if let Some(why) = sed_scripts_decline(&scripts) {
         return Util::DeclineFor(why);
     }
-    let mut prog = match sed_parse(&scripts.join("\n"), ere) {
+    let joined = scripts.join("\n");
+    // GNU sed treats `#n` at the very start of the script as `-n` (quiet).
+    let quiet = quiet || joined.starts_with("#n");
+    let mut prog = match sed_parse(&joined, ere) {
         Ok(prog) => prog,
         Err(why) => {
             // An error GNU sed reports itself: print it, as sed does.
@@ -17035,9 +18040,6 @@ fn sed(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             return Util::DeclineFor(why);
         }
     };
-    if prog.is_empty() {
-        return Util::Decline;
-    }
     if let Some(suffix) = inplace {
         return sed_in_place(&mut prog, quiet, &suffix, &files, sink);
     }
@@ -17173,9 +18175,9 @@ struct SedEnd {
 /// The regex a `/re/` or `s/re/` stands for: itself, which then becomes the
 /// last regex used, or for the empty regex that last one.
 fn sed_resolve<'a>(
-    r: &'a Option<regex::bytes::Regex>,
-    last: &'a mut Option<regex::bytes::Regex>,
-) -> Result<&'a regex::bytes::Regex, String> {
+    r: &'a Option<PosixRegex>,
+    last: &'a mut Option<PosixRegex>,
+) -> Result<&'a PosixRegex, String> {
     match r {
         Some(x) => {
             *last = Some(x.clone());
@@ -17221,7 +18223,7 @@ fn sed_run(
         };
     }
     // The last regex used, which an empty regex stands for.
-    let mut last: Option<regex::bytes::Regex> = None;
+    let mut last: Option<PosixRegex> = None;
     let unterminated = keep_missing_newline && !data.is_empty() && !data.ends_with(b"\n");
     // Set when the last line went out without its newline: the next output
     // starts with that newline.
@@ -17278,16 +18280,14 @@ fn sed_run(
         let mut pc = 0;
         while pc < prog.len() {
             let ln = next;
-            let hits = |a: &Addr,
-                        line: &[u8],
-                        last: &mut Option<regex::bytes::Regex>|
-             -> Result<bool, String> {
-                Ok(match a {
-                    Addr::Line(k) => *k == ln,
-                    Addr::Last => ln == n,
-                    Addr::Re(r) => sed_resolve(r, last)?.is_match(line),
-                })
-            };
+            let hits =
+                |a: &Addr, line: &[u8], last: &mut Option<PosixRegex>| -> Result<bool, String> {
+                    Ok(match a {
+                        Addr::Line(k) => *k == ln,
+                        Addr::Last => ln == n,
+                        Addr::Re(r) => sed_resolve(r, last)?.is_match(line),
+                    })
+                };
             let sl = &mut prog[pc];
             let matched = match (&sl.a1, &sl.a2) {
                 (None, _) => true,
@@ -17475,19 +18475,24 @@ fn sed_run(
                             "invalid reference \\{top} on `s' command's RHS"
                         )));
                     }
-                    let fill = |caps: &regex::bytes::Captures| {
-                        let mut out = Vec::new();
-                        expand_rep(rep, caps, &mut out);
-                        out
-                    };
-                    let replaced = if *nth > 1 {
-                        subst_nth(re, &pattern, rep, *global, *nth)
-                    } else if *global {
-                        re.replace_all(&pattern, fill).into_owned()
+                    let (replaced, changed) = if re.has_alt {
+                        subst_longest(re, &pattern, rep, *global, *nth)
                     } else {
-                        re.replace(&pattern, fill).into_owned()
+                        let fill = |caps: &regex::bytes::Captures| {
+                            let mut out = Vec::new();
+                            expand_rep(rep, caps, &mut out);
+                            out
+                        };
+                        let replaced = if *nth > 1 {
+                            subst_nth(&re.re, &pattern, rep, *global, *nth)
+                        } else if *global {
+                            re.re.replace_all(&pattern, fill).into_owned()
+                        } else {
+                            re.re.replace(&pattern, fill).into_owned()
+                        };
+                        let changed = replaced != pattern;
+                        (replaced, changed)
                     };
-                    let changed = replaced != pattern;
                     pattern = replaced;
                     if changed && *print {
                         emit(out, &mut missing, &pattern, chomped);

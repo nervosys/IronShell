@@ -435,10 +435,30 @@ pub(crate) fn scan_end(c: &[char], start: usize, delim: char) -> Option<usize> {
             '\\' if c.get(i + 1) == Some(&delim) => i += 2,
             '[' if matches!(c.get(i + 1), Some('.' | '=' | ':')) => {
                 let d = c[i + 1];
-                // `[:` with no `:]` after it never ends the bracket.
-                let j =
-                    (i + 2..c.len().saturating_sub(1)).find(|&j| c[j] == d && c[j + 1] == ']')?;
-                i = j + 2;
+                // GNU sed's `snarf_char_class` advances past the character
+                // after a non-closing `d` without re-testing it, so `[[===]]`,
+                // `[[...]]` and `[[:::]]` consume the closing `d` as lookahead
+                // and leave the bracket unterminated.
+                let mut j = i + 2;
+                let mut closed = false;
+                while j < c.len() && c[j] != '\n' {
+                    if c[j] == d {
+                        j += 1;
+                        if c.get(j) == Some(&']') {
+                            j += 1;
+                            closed = true;
+                            break;
+                        }
+                        if j >= c.len() || c[j] == '\n' {
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if !closed {
+                    return None;
+                }
+                i = j;
             }
             _ => i += 1,
         }
