@@ -209,18 +209,39 @@ fn method_dash_o_writes_nothing_outside_the_workspace() {
 
 #[test]
 fn a_legal_call_is_held_for_approval_and_writes_nothing() {
-    // A well-formed request in agent mode is not refused for its shape; it is
-    // held by the effect gate. The path is outside the workspace, so this also
-    // shows the gate ran before the spawn: no file appears.
+    // A well-formed public request in agent mode is not refused for its shape;
+    // it is held by the effect gate before anything is spawned.
     let server = start("legal_call", Some("agent"));
     let target = outside_path(&server, "held.txt");
+    // Passing `output` is refused up front (no token-then-deny) and writes nothing.
+    let (bad_status, bad_result) = call_tool(
+        &server,
+        "curl",
+        serde_json::json!({
+            "url": "https://example.invalid/x",
+            "method": "GET",
+            "output": target.to_string_lossy(),
+        }),
+    );
+    assert_eq!(bad_status, 400, "{bad_result}");
+    assert_eq!(
+        refusal_code(&bad_result).as_deref(),
+        Some("E_BAD_ARG"),
+        "unsupported curl output param must be refused before approval: {bad_result}"
+    );
+    assert!(
+        !target.exists(),
+        "a refused call still wrote {}",
+        target.display()
+    );
+
+    // A genuinely legal request is held by the effect gate.
     let (status, result) = call_tool(
         &server,
         "curl",
         serde_json::json!({
-            "url": format!("http://127.0.0.1:{}/x", server.port),
+            "url": "https://example.invalid/x",
             "method": "GET",
-            "output": target.to_string_lossy(),
         }),
     );
     assert_eq!(status, 400, "{result}");
@@ -228,11 +249,6 @@ fn a_legal_call_is_held_for_approval_and_writes_nothing() {
         refusal_code(&result).as_deref(),
         Some("E_NEEDS_APPROVAL"),
         "an agent-mode exec must return the approval error: {result}"
-    );
-    assert!(
-        !target.exists(),
-        "a held call still wrote {}",
-        target.display()
     );
     // The denial itself is audited under `.ironshell/`; nothing else may appear.
     let stray: Vec<String> = std::fs::read_dir(&server.workspace)
