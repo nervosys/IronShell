@@ -4050,6 +4050,17 @@ fn edit_distance_within(a: &str, b: &str, max: usize) -> Option<usize> {
     }
 }
 
+/// Every callable, discoverable builtin name across both `BUILTIN_LOOKUP` and
+/// `FALLBACK_BUILTINS`, omitting retired builtins and uncallable hyphenated
+/// aliases.
+fn discoverable_builtin_names<'a>() -> impl Iterator<Item = &'a str> {
+    BUILTIN_LOOKUP
+        .keys()
+        .copied()
+        .chain(FALLBACK_BUILTINS.iter().map(|(n, _)| *n))
+        .filter(|n| crate::signature::is_discoverable(n) && !n.contains('-'))
+}
+
 /// The nearest **real** builtin names to `name`, closest first (at most 3).
 ///
 /// Searched against the live `BUILTIN_LOOKUP` table rather than a hand-written
@@ -4092,15 +4103,7 @@ pub fn did_you_mean_among<'a>(name: &str, extra: impl Iterator<Item = &'a str>) 
             }
         }
     }
-    for near in nearest_names(
-        name,
-        extra.chain(
-            BUILTIN_LOOKUP
-                .keys()
-                .copied()
-                .filter(|n| crate::signature::is_discoverable(n) && !n.contains('-')),
-        ),
-    ) {
+    for near in nearest_names(name, extra.chain(discoverable_builtin_names())) {
         if out.len() == 3 {
             break;
         }
@@ -4403,10 +4406,7 @@ pub fn module_member_candidates(module: &str, field: &str, members: &[&str]) -> 
             out.push(spelled);
         }
     }
-    let mut globals: Vec<(usize, &str)> = BUILTIN_LOOKUP
-        .keys()
-        .copied()
-        .filter(|g| crate::signature::is_discoverable(g) && !g.contains('-'))
+    let mut globals: Vec<(usize, &str)> = discoverable_builtin_names()
         .filter_map(|g| {
             // `None` and `Some` are value constructors: `file.nope` is not a
             // slip of `None`, so a capitalised global is not offered for a
@@ -4430,6 +4430,7 @@ pub fn module_member_candidates(module: &str, field: &str, members: &[&str]) -> 
         })
         .collect();
     globals.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    globals.dedup_by(|a, b| a.1 == b.1);
     for (_, global) in globals {
         if out.len() == 3 {
             break;
@@ -30266,11 +30267,7 @@ fn bi_ontology_describe(args: Vec<Value>, _input: Option<Value>) -> Result<Value
         let candidates = if mapped.is_empty() {
             nearest_names(
                 q.trim(),
-                BUILTIN_LOOKUP
-                    .keys()
-                    .copied()
-                    .filter(|n| crate::signature::is_discoverable(n) && !n.contains('-'))
-                    .chain(categories.iter().map(String::as_str)),
+                discoverable_builtin_names().chain(categories.iter().map(String::as_str)),
             )
         } else {
             mapped
@@ -64169,6 +64166,13 @@ fn bi_config_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                             if list.is_empty() { "the top level" } else { &list }
                         ),
                         "edit the item with file.replace(path, old, new) or file_patch, or change the whole list in an editor; nothing was written",
+                    ));
+                }
+                crate::config_edit::Missing::UneditableInPlace(why) => {
+                    return Err(crate::safety::bad_state_with_hint(
+                        B,
+                        &format!("{path}: {why}"),
+                        "edit this value with file.replace, or rewrite it as one value on its line; nothing was written",
                     ));
                 }
                 crate::config_edit::Missing::JsonArrayIndex {

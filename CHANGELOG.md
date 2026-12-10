@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed (round 82b)
+
+- `config_edit` now returns `E_BAD_STATE` (exit 76) with a clear explanation
+  when an existing key cannot be edited in place (inside a YAML flow collection,
+  TOML inline table, TOML table header, or YAML merge/alias), instead of
+  returning a self-contradictory `E_NOT_FOUND` suggesting the same key; typo
+  suggestions never self-suggest the requested key, and JSON array-object
+  editing stays intact.
+- `config_edit` now validates TOML, YAML, and JSON syntax up front so
+  unparseable files consistently return `E_BAD_VALUE` without writing anything,
+  while valid multi-document YAML keeps its `E_BAD_STATE` refusal.
+- Unknown-builtin `did you mean:` hints across the CLI evaluator, `help()`,
+  module-member suggestions, and the Agent HTTP API now include discoverable
+  `FALLBACK_BUILTINS` (such as `from_json`, `to_json`, `from_yaml`, `to_yaml`,
+  `from_csv`, `to_csv`, `open`, `group_by`, `select`, `journal`, `sql_value`)
+  while continuing to omit duplicates, uncallable hyphenated aliases, and
+  retired builtins.
+- Updated `help("from_yaml")` documentation to accurately reflect supported
+  anchors (`&a`), aliases (`*a`), merge keys (`<<:`), and literal/folded block
+  scalars (with alias expansion capped by `E_BUDGET_EXCEEDED`), alongside
+  genuinely refused constructs.
+
 ### Security (round 80a)
 
 - **Fixed (`ish -b` secret env gating):** `State::get_var` now gates inherited

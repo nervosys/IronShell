@@ -111,20 +111,37 @@ pub fn edit(
         }
     }
     // A UTF-8 byte-order mark is not part of the document: edit the rest and
-    // keep the mark in the output. (JSON steps over it itself.)
-    if format != Format::Json {
-        if let Some(rest) = text.strip_prefix('\u{feff}') {
-            let edited = edit(rest, format, keys, value)?;
-            return Ok(Edited {
-                text: format!("\u{feff}{}", edited.text),
-                old: edited.old,
-            });
+    // keep the mark in the output.
+    let (bom, body) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", text),
+    };
+    let before = match parse(body, format) {
+        Ok(doc) => doc,
+        Err(e) => {
+            if format == Format::Yaml
+                && e.contains("multiple YAML documents")
+                && crate::yaml::parse_all(body).is_ok_and(|docs| docs.len() > 1)
+            {
+                return Err(EditError::Unsafe(
+                    "the file holds several YAML documents".to_string(),
+                ));
+            }
+            return Err(EditError::Parse(e));
         }
-    }
-    match format {
-        Format::Toml => toml_edit_value(text, keys, value),
-        Format::Yaml => yaml_edit_value(text, keys, value),
-        Format::Json => json_edit_value(text, keys, value),
+    };
+    let edited = match format {
+        Format::Toml => toml_edit_value(body, before, keys, value),
+        Format::Yaml => yaml_edit_value(body, before, keys, value),
+        Format::Json => json_edit_value(body, before, keys, value),
+    }?;
+    if bom.is_empty() {
+        Ok(edited)
+    } else {
+        Ok(Edited {
+            text: format!("{bom}{}", edited.text),
+            old: edited.old,
+        })
     }
 }
 
@@ -166,6 +183,53 @@ fn get_in<'a>(doc: &'a Value, keys: &[String]) -> Option<&'a Value> {
     Some(cur)
 }
 
+/// Walk `doc` through `Value::Record` nodes only (never descending into arrays).
+fn record_get_in<'a>(doc: &'a Value, keys: &[String]) -> Option<&'a Value> {
+    let mut cur = doc;
+    for k in keys {
+        cur = match cur {
+            Value::Record(r) => r.get(k)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+/// Explain why a key that exists in the parsed TOML/YAML document cannot be
+/// edited in place when the line-based locator did not find a plain scalar line.
+fn uneditable_reason(format: Format, keys: &[String], val: &Value) -> String {
+    let what = join_segments(keys);
+    match (format, val) {
+        (Format::Toml, Value::Record(_)) => {
+            format!("`{what}` is a table or inline table, not a single scalar value")
+        }
+        (Format::Toml, Value::Array(_)) => {
+            format!("`{what}` is an array, not a single scalar value")
+        }
+        (Format::Toml, _) => {
+            format!("`{what}` is inside an inline table, which config_edit cannot edit in place")
+        }
+        (Format::Yaml, Value::Record(_)) => {
+            format!(
+                "`{what}` is a mapping (or comes from a flow collection or merged mapping), not a single scalar value"
+            )
+        }
+        (Format::Yaml, Value::Array(_)) => {
+            format!(
+                "`{what}` is a list (or comes from a flow collection or merged mapping), not a single scalar value"
+            )
+        }
+        (Format::Yaml, _) => {
+            format!(
+                "`{what}` exists inside a flow collection, merged mapping, or alias, which config_edit cannot edit in place"
+            )
+        }
+        (Format::Json, _) => {
+            format!("`{what}` exists in the document, but config_edit cannot edit it in place")
+        }
+    }
+}
+
 /// Why a JSON array index segment failed to select an element.
 #[derive(Debug, PartialEq, Eq)]
 pub enum JsonIndexError {
@@ -185,6 +249,10 @@ pub enum JsonIndexError {
 pub enum Missing {
     /// The path enters the list at this key path (TOML/YAML).
     List(String),
+    /// The key exists in the parsed document (for example inside a YAML flow
+    /// collection, a TOML inline table, or a YAML merge/alias), so it is not
+    /// missing — it simply cannot be edited in place.
+    UneditableInPlace(String),
     /// A JSON array index failed to select an element of `array`.
     JsonArrayIndex {
         /// Key path to the array (empty when the document root is an array).
@@ -421,10 +489,13 @@ fn explain_missing_json(doc: &Value, keys: &[String], allow_expand: bool) -> Mis
         }
     }
 
+    let requested = join_segments(keys);
     let mut paths = Vec::new();
     leaf_paths(doc, "", true, &mut paths);
-    let near =
-        crate::builtins::nearest_names(&join_segments(keys), paths.iter().map(String::as_str));
+    let near = crate::builtins::nearest_names(
+        &requested,
+        paths.iter().map(String::as_str).filter(|p| *p != requested),
+    );
     if !near.is_empty() {
         return Missing::Typo(near);
     }
@@ -490,9 +561,16 @@ pub fn explain_missing(text: &str, format: Format, keys: &[String]) -> Missing {
             _ => break,
         }
     }
+    if let Some(val) = record_get_in(&doc, keys) {
+        return Missing::UneditableInPlace(uneditable_reason(format, keys, val));
+    }
+    let requested = join_segments(keys);
     let mut paths = Vec::new();
     leaf_paths(&doc, "", false, &mut paths);
-    let near = crate::builtins::nearest_names(&keys.join("."), paths.iter().map(String::as_str));
+    let near = crate::builtins::nearest_names(
+        &requested,
+        paths.iter().map(String::as_str).filter(|p| *p != requested),
+    );
     if near.is_empty() {
         Missing::Plain
     } else {
@@ -534,12 +612,12 @@ fn json_value(j: &serde_json::Value) -> Value {
 fn splice_checked(
     text: &str,
     format: Format,
+    before: Value,
     keys: &[String],
     value: &Value,
     span: (usize, usize),
     with: &str,
 ) -> Result<Edited, EditError> {
-    let before = parse(text, format).map_err(EditError::Parse)?;
     let old = get_in(&before, keys)
         .cloned()
         .ok_or_else(|| EditError::NotFound(keys.join(".")))?;
@@ -736,7 +814,12 @@ fn toml_continues(rest: &str, depth: &mut i32, in_ml: &mut Option<&'static str>)
     }
 }
 
-fn toml_edit_value(text: &str, keys: &[String], value: &Value) -> Result<Edited, EditError> {
+fn toml_edit_value(
+    text: &str,
+    before: Value,
+    keys: &[String],
+    value: &Value,
+) -> Result<Edited, EditError> {
     let mut table: Vec<String> = Vec::new();
     // Inside `[[a]]`: the keys of an array element, which a key path cannot name.
     let mut in_aot = false;
@@ -813,6 +896,13 @@ fn toml_edit_value(text: &str, keys: &[String], value: &Value) -> Result<Edited,
         toml_continues(value_text, &mut depth, &mut in_ml);
     }
     let Some((start, end, token)) = found else {
+        if let Some(val) = record_get_in(&before, keys) {
+            return Err(EditError::Unsafe(uneditable_reason(
+                Format::Toml,
+                keys,
+                val,
+            )));
+        }
         return Err(EditError::NotFound(keys.join(".")));
     };
     let with = match value {
@@ -832,7 +922,7 @@ fn toml_edit_value(text: &str, keys: &[String], value: &Value) -> Result<Edited,
         Value::Bool(b) => b.to_string(),
         _ => unreachable!("checked in edit()"),
     };
-    splice_checked(text, Format::Toml, keys, value, (start, end), &with)
+    splice_checked(text, Format::Toml, before, keys, value, (start, end), &with)
 }
 
 // ── YAML ────────────────────────────────────────────────────────────────
@@ -896,7 +986,12 @@ fn yaml_plain_ok(s: &str) -> bool {
     }
 }
 
-fn yaml_edit_value(text: &str, keys: &[String], value: &Value) -> Result<Edited, EditError> {
+fn yaml_edit_value(
+    text: &str,
+    before: Value,
+    keys: &[String],
+    value: &Value,
+) -> Result<Edited, EditError> {
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut found: Option<(usize, usize, String, usize)> = None;
     let mut offset = 0usize;
@@ -1006,6 +1101,13 @@ fn yaml_edit_value(text: &str, keys: &[String], value: &Value) -> Result<Edited,
         found = Some((at, at + token.len(), token.to_string(), indent));
     }
     let Some((start, end, token, _)) = found else {
+        if let Some(val) = record_get_in(&before, keys) {
+            return Err(EditError::Unsafe(uneditable_reason(
+                Format::Yaml,
+                keys,
+                val,
+            )));
+        }
         return Err(EditError::NotFound(keys.join(".")));
     };
     let with = match value {
@@ -1028,7 +1130,7 @@ fn yaml_edit_value(text: &str, keys: &[String], value: &Value) -> Result<Edited,
         Value::Null => "null".to_string(),
         _ => unreachable!("checked in edit()"),
     };
-    splice_checked(text, Format::Yaml, keys, value, (start, end), &with)
+    splice_checked(text, Format::Yaml, before, keys, value, (start, end), &with)
 }
 
 // ── JSON ────────────────────────────────────────────────────────────────
@@ -1124,15 +1226,18 @@ impl JsonScan<'_> {
     }
 }
 
-fn json_edit_value(text: &str, keys: &[String], value: &Value) -> Result<Edited, EditError> {
+fn json_edit_value(
+    text: &str,
+    before: Value,
+    keys: &[String],
+    value: &Value,
+) -> Result<Edited, EditError> {
     let mut scan = JsonScan {
         b: text.as_bytes(),
         keys,
         found: None,
     };
-    // A byte-order mark is not part of the document.
-    let start = if text.starts_with('\u{feff}') { 3 } else { 0 };
-    if scan.value(start, 0, true).is_none() {
+    if scan.value(0, 0, true).is_none() {
         return Err(EditError::Parse("the text is not JSON".to_string()));
     }
     let Some((s, e, first)) = scan.found else {
@@ -1152,13 +1257,7 @@ fn json_edit_value(text: &str, keys: &[String], value: &Value) -> Result<Edited,
         Value::Null => "null".to_string(),
         _ => unreachable!("checked in edit()"),
     };
-    let text_body = if start == 3 { &text[3..] } else { text };
-    let shifted = (s - start, e - start);
-    let edited = splice_checked(text_body, Format::Json, keys, value, shifted, &with)?;
-    Ok(Edited {
-        text: format!("{}{}", &text[..start], edited.text),
-        old: edited.old,
-    })
+    splice_checked(text, Format::Json, before, keys, value, (s, e), &with)
 }
 
 /// A unified-style diff of the lines that differ between `old` and `new`.
@@ -1387,5 +1486,106 @@ mod tests {
             explain_missing(toml, Format::Toml, &keys("project.dependencies[0]")),
             Missing::List("project.dependencies".to_string())
         );
+    }
+
+    #[test]
+    fn m1_uneditable_in_place_keys_are_unsafe_and_never_self_suggest() {
+        let yaml_flow = "flow: {k: 1}\n";
+        assert!(matches!(
+            edit(
+                yaml_flow,
+                Format::Yaml,
+                &keys("flow.k"),
+                &Value::Str("x".into())
+            ),
+            Err(EditError::Unsafe(_))
+        ));
+        assert!(matches!(
+            explain_missing(yaml_flow, Format::Yaml, &keys("flow.k")),
+            Missing::UneditableInPlace(_)
+        ));
+
+        let toml_inline = "inl = { a = 1, b = 2 }\n";
+        assert!(matches!(
+            edit(
+                toml_inline,
+                Format::Toml,
+                &keys("inl.a"),
+                &Value::Str("x".into())
+            ),
+            Err(EditError::Unsafe(_))
+        ));
+        assert!(matches!(
+            explain_missing(toml_inline, Format::Toml, &keys("inl.a")),
+            Missing::UneditableInPlace(_)
+        ));
+
+        let yaml_merge = "base: &b\n  x: 1\nderived:\n  <<: *b\n  y: 2\n";
+        assert!(matches!(
+            edit(
+                yaml_merge,
+                Format::Yaml,
+                &keys("derived.x"),
+                &Value::Int(99)
+            ),
+            Err(EditError::Unsafe(_))
+        ));
+        assert!(matches!(
+            explain_missing(yaml_merge, Format::Yaml, &keys("derived.x")),
+            Missing::UneditableInPlace(_)
+        ));
+
+        let toml_table = "[sec]\nx = 1\n";
+        assert!(matches!(
+            edit(toml_table, Format::Toml, &keys("sec"), &Value::Int(1)),
+            Err(EditError::Unsafe(_))
+        ));
+        assert!(matches!(
+            explain_missing(toml_table, Format::Toml, &keys("sec")),
+            Missing::UneditableInPlace(_)
+        ));
+    }
+
+    #[test]
+    fn l1_invalid_syntax_returns_parse_error_before_not_found_or_unsafe() {
+        let dup_toml = "[a]\n[a]\nx = 1\n";
+        assert!(matches!(
+            edit(dup_toml, Format::Toml, &keys("a.nope"), &Value::Int(2)),
+            Err(EditError::Parse(_))
+        ));
+        assert!(matches!(
+            edit(dup_toml, Format::Toml, &keys("a.x"), &Value::Int(2)),
+            Err(EditError::Parse(_))
+        ));
+
+        let broken_toml = "a = [1, 2\n";
+        assert!(matches!(
+            edit(broken_toml, Format::Toml, &keys("a"), &Value::Int(2)),
+            Err(EditError::Parse(_))
+        ));
+
+        let broken_yaml = "a: [1, 2\n";
+        assert!(matches!(
+            edit(broken_yaml, Format::Yaml, &keys("a"), &Value::Int(2)),
+            Err(EditError::Parse(_))
+        ));
+        let tab_yaml = "a:\n\tb: 1\n";
+        assert!(matches!(
+            edit(tab_yaml, Format::Yaml, &keys("a.b"), &Value::Int(2)),
+            Err(EditError::Parse(_))
+        ));
+
+        let bad_json = "{\"a\": tru}\n";
+        assert!(matches!(
+            edit(bad_json, Format::Json, &keys("b"), &Value::Int(2)),
+            Err(EditError::Parse(_))
+        ));
+
+        // Valid multi-document YAML keeps its Unsafe (E_BAD_STATE) refusal.
+        let multi_yaml = "a: 1\n---\nb: 2\n";
+        assert!(matches!(
+            edit(multi_yaml, Format::Yaml, &keys("a"), &Value::Int(2)),
+            Err(EditError::Unsafe(_))
+        ));
     }
 }
