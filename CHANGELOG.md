@@ -7,6 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### POSIX subset (round 82c)
+
+- **ERE backreferences (H1):** `ere_translate` declines any unescaped `\1`..`\9`
+  in `grep -E` and `sed -E` (while keeping `\\3` and `[\3]` as literals) so
+  external GNU `grep`/`sed` handles backreferences instead of silently matching
+  literal digits.
+- **IFS field splitting (H2):** Reworked word-splitting state tracking in
+  `Shell::splice` so non-whitespace IFS delimiters immediately after a quoted
+  prefix (`IFS=:; x=':a:'; "pre"$x"post"`, `IFS=' :'; x=' :a: '`) never emit
+  spurious empty fields while matching bash 5.2 across the full adjacency
+  matrix.
+- **Arithmetic compound assignment order (H3):** `ArithEval::assign` evaluates
+  the LHS variable before the RHS for all 10 compound operators (`+=`, `-=`,
+  `*=`, `/=`, `%=`, `<<=`, `>>=`, `&=`, `|=`, `^=`), matching bash 5.2
+  (`a=1; echo $((a += a += 1)) $a` prints `3 3`).
+- **BRE interval quantifiers after anchor/start (H4):** `grep` treats BRE
+  `\{m,n\}` at start of pattern or after `^`, `\(` or `\|` as literal `{m,n}`,
+  while `sed` rejects dangling BRE `\{` / `*` repetitions with status 1
+  (`Invalid preceding regular expression`), matching GNU grep 3.11 and GNU sed
+  4.9.
+- **Double-quoted `${var:-$'...'}` and `'...'` scanning (H5):** `scan_param_body`
+  no longer treats `\` as escaping `'` inside single quotes of `"${...}"`, and
+  double-quoted non-pattern `${var<op>...}` operands expand `$'...'` before
+  re-matching the closing `}` as bash 5.2 does.
+- **Command substitution comments (H6):** Unified `$(...)` scanning across
+  `dollar` and `skip_dollar_paren` so unquoted `#` at token start skips comments
+  until newline (`echo $(# comment )\necho hi)`).
+- **`unset IFS` (M1):** `IFS` is initialized in `Shell.vars` at startup rather
+  than synthesized on read, so `unset IFS` genuinely unsets `IFS` (`[ -v IFS ]`
+  false, `"$IFS"` empty, `${#IFS}` 0, `${IFS-UNSET}` `"UNSET"`) while splitting,
+  `read`, and `"$*"` continue using default `" \t\n"`.
+- **Double-quoted backticks (M2):** `` "`...`" `` unescapes `\"` (keeping `\"`
+  intact in unquoted backticks) per POSIX 2.6.3 / bash 5.2.
+- **`sed` newlines in `s///` and `a`/`i`/`c` backslashes (M3):** Unescaped
+  newlines in `s///` pattern or replacement (including `\\` followed by a
+  newline) exit 1 with GNU's `unterminated \`s' command`, and `a`/`i`/`c` match
+  GNU sed 4.9 backslash-newline handling (`1a\\` + newline + `hello` exits 1
+  with `extra characters after command`).
+- **`${#-}` and `${#!}` refusal (M4):** Rejected up front with status 77 like
+  `$-` and `$!` instead of falling through to `${#}` with `-`/`!` operator.
+- **Multi-redirection error ordering (M5):** When a later redirection fails
+  expansion or validation (`echo hi > f1 > "${u:?boom}"`, `> f1 > $x`), earlier
+  `>`/`>>` targets are created/truncated left to right before returning, while
+  preserving word-first expansion and workspace-jail checks.
+- **`touch -` / `touch -- -` (M6):** Treated as stdout like GNU coreutils
+  `touch`, never creating a literal `./-` file.
+- **`sed 'y'` escapes and errors (L1):** `sed 'y'` supports `\t` and standard
+  GNU sed escapes and reports unterminated or unequal-length `y` commands with
+  status 1 instead of declining with status 2.
+- **`grep -E` start-of-expression warnings (L2):** Emits GNU grep 3.11 stderr
+  warnings (`grep: warning: +/?/*/{...} at start of expression`) for quantifiers
+  after `^` or other leading zero-width anchors, and treats non-interval `{` and
+  unmatched `}` as literals in `grep -E`.
+
 ### Security (round 80a)
 
 - **Fixed (`ish -b` secret env gating):** `State::get_var` now gates inherited
