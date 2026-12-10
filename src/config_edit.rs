@@ -166,14 +166,40 @@ fn get_in<'a>(doc: &'a Value, keys: &[String]) -> Option<&'a Value> {
     Some(cur)
 }
 
+/// Why a JSON array index segment failed to select an element.
+#[derive(Debug, PartialEq, Eq)]
+pub enum JsonIndexError {
+    /// A canonical non-negative integer index that is `>= len`.
+    OutOfBounds,
+    /// A negative integer index (JSON array indices start at 0).
+    Negative,
+    /// A non-integer or non-canonical segment (e.g. `foo`, `01`).
+    NotInteger,
+}
+
 /// Why a key path that `edit` called `NotFound` is not editable: it runs
-/// through a list (list items are not addressable), or it is probably a typo
-/// of existing key paths, or nothing more is known.
+/// through a list (for TOML/YAML, where list items are not addressable), a
+/// JSON array index is out of bounds or invalid, it is probably a typo or
+/// missing key near existing key paths, or nothing more is known.
 #[derive(Debug, PartialEq)]
 pub enum Missing {
-    /// The path enters the list at this key path.
+    /// The path enters the list at this key path (TOML/YAML).
     List(String),
-    /// Nearest existing key paths.
+    /// A JSON array index failed to select an element of `array`.
+    JsonArrayIndex {
+        /// Key path to the array (empty when the document root is an array).
+        array: String,
+        /// The failing path segment.
+        segment: String,
+        /// Number of elements currently in the array.
+        len: usize,
+        /// Why the segment failed.
+        kind: JsonIndexError,
+        /// Suggested valid paths when the caller omitted an index (e.g.
+        /// `servers.host` -> `servers.0.host`) or used a non-canonical index.
+        did_you_mean: Vec<String>,
+    },
+    /// Nearest existing key paths (or editable keys in a reached object).
     Typo(Vec<String>),
     Plain,
 }
@@ -196,27 +222,262 @@ fn expand_indices(keys: &[String]) -> Vec<String> {
     out
 }
 
-fn leaf_paths(v: &Value, prefix: &str, out: &mut Vec<String>) {
-    if let Value::Record(r) = v {
-        for (k, child) in r {
-            let p = if prefix.is_empty() {
-                k.clone()
-            } else {
-                format!("{prefix}.{k}")
-            };
-            out.push(p.clone());
-            leaf_paths(child, &p, out);
+fn format_segment(seg: &str) -> String {
+    if seg.contains('.') || seg.contains('"') || seg.contains('\'') {
+        serde_json::to_string(seg).unwrap_or_else(|_| seg.to_string())
+    } else {
+        seg.to_string()
+    }
+}
+
+fn join_segments(segs: &[String]) -> String {
+    segs.iter()
+        .map(|s| format_segment(s))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn canonical_index(seg: &str) -> Option<usize> {
+    seg.parse::<usize>()
+        .ok()
+        .filter(|idx| idx.to_string() == seg)
+}
+
+fn json_get_in<'a>(doc: &'a Value, keys: &[String]) -> Option<&'a Value> {
+    let mut cur = doc;
+    for k in keys {
+        cur = match cur {
+            Value::Record(r) => r.get(k)?,
+            Value::Array(a) => a.get(canonical_index(k)?)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+const MAX_LEAF_PATHS: usize = 4096;
+
+fn leaf_paths(v: &Value, prefix: &str, include_arrays: bool, out: &mut Vec<String>) {
+    if out.len() >= MAX_LEAF_PATHS {
+        return;
+    }
+    match v {
+        Value::Record(r) => {
+            for (k, child) in r {
+                if out.len() >= MAX_LEAF_PATHS {
+                    break;
+                }
+                let seg = format_segment(k);
+                let p = if prefix.is_empty() {
+                    seg
+                } else {
+                    format!("{prefix}.{seg}")
+                };
+                out.push(p.clone());
+                leaf_paths(child, &p, include_arrays, out);
+            }
+        }
+        Value::Array(a) if include_arrays => {
+            for (i, child) in a.iter().enumerate() {
+                if out.len() >= MAX_LEAF_PATHS {
+                    break;
+                }
+                let p = if prefix.is_empty() {
+                    i.to_string()
+                } else {
+                    format!("{prefix}.{i}")
+                };
+                out.push(p.clone());
+                leaf_paths(child, &p, include_arrays, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scalar_paths(
+    v: &Value,
+    prefix: &str,
+    include_arrays: bool,
+    limit: usize,
+    out: &mut Vec<String>,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    match v {
+        Value::Record(r) => {
+            for (k, child) in r {
+                if out.len() >= limit {
+                    break;
+                }
+                let seg = format_segment(k);
+                let p = if prefix.is_empty() {
+                    seg
+                } else {
+                    format!("{prefix}.{seg}")
+                };
+                scalar_paths(child, &p, include_arrays, limit, out);
+            }
+        }
+        Value::Array(a) if include_arrays => {
+            for (i, child) in a.iter().enumerate() {
+                if out.len() >= limit {
+                    break;
+                }
+                let p = if prefix.is_empty() {
+                    i.to_string()
+                } else {
+                    format!("{prefix}.{i}")
+                };
+                scalar_paths(child, &p, include_arrays, limit, out);
+            }
+        }
+        _ => {
+            if !prefix.is_empty() {
+                out.push(prefix.to_string());
+            }
         }
     }
 }
 
+fn explain_missing_json(doc: &Value, keys: &[String], allow_expand: bool) -> Missing {
+    let mut cur = doc;
+    let mut stopped_at: Option<(usize, Option<&std::collections::BTreeMap<String, Value>>)> = None;
+    for (i, k) in keys.iter().enumerate() {
+        match cur {
+            Value::Record(r) => match r.get(k) {
+                Some(next) => cur = next,
+                None => {
+                    stopped_at = Some((i, Some(r)));
+                    break;
+                }
+            },
+            Value::Array(a) => {
+                if let Some(idx) = canonical_index(k) {
+                    if let Some(next) = a.get(idx) {
+                        cur = next;
+                        continue;
+                    }
+                    return Missing::JsonArrayIndex {
+                        array: join_segments(&keys[..i]),
+                        segment: k.clone(),
+                        len: a.len(),
+                        kind: JsonIndexError::OutOfBounds,
+                        did_you_mean: Vec::new(),
+                    };
+                }
+                let array = join_segments(&keys[..i]);
+                let mut did_you_mean = Vec::new();
+                let kind = if k.parse::<i64>().is_ok_and(|n| n < 0) {
+                    JsonIndexError::Negative
+                } else {
+                    let trimmed = k.strip_prefix('+').unwrap_or(k);
+                    if let Ok(idx) = trimmed.parse::<usize>() {
+                        if idx < a.len() {
+                            let mut fixed = keys.to_vec();
+                            fixed[i] = idx.to_string();
+                            if json_get_in(doc, &fixed).is_some() {
+                                did_you_mean.push(join_segments(&fixed));
+                            }
+                        }
+                    } else if let Some(first) = a.first() {
+                        // Caller omitted the index, e.g. `servers.host` -> `servers.0.host`.
+                        if json_get_in(first, &keys[i..]).is_some() {
+                            let mut with_zero = keys[..i].to_vec();
+                            with_zero.push("0".to_string());
+                            with_zero.extend_from_slice(&keys[i..]);
+                            did_you_mean.push(join_segments(&with_zero));
+                        }
+                    }
+                    JsonIndexError::NotInteger
+                };
+                return Missing::JsonArrayIndex {
+                    array,
+                    segment: k.clone(),
+                    len: a.len(),
+                    kind,
+                    did_you_mean,
+                };
+            }
+            _ => {
+                stopped_at = Some((i, None));
+                break;
+            }
+        }
+    }
+
+    // If the caller wrote bracket syntax (`servers[0].host`), prefer the dotted
+    // JSON path (`servers.0.host`) or diagnose the expanded index path.
+    if allow_expand {
+        let expanded = expand_indices(keys);
+        if expanded != keys {
+            if json_get_in(doc, &expanded).is_some() {
+                return Missing::Typo(vec![join_segments(&expanded)]);
+            }
+            if stopped_at.is_some_and(|(i, _)| keys[i].contains('[')) {
+                return explain_missing_json(doc, &expanded, false);
+            }
+        }
+    }
+
+    let mut paths = Vec::new();
+    leaf_paths(doc, "", true, &mut paths);
+    let near =
+        crate::builtins::nearest_names(&join_segments(keys), paths.iter().map(String::as_str));
+    if !near.is_empty() {
+        return Missing::Typo(near);
+    }
+
+    if let Some((i, parent_rec)) = stopped_at {
+        let prefix = join_segments(&keys[..i]);
+        if let Some(r) = parent_rec {
+            let near_seg = crate::builtins::nearest_names(&keys[i], r.keys().map(String::as_str));
+            if !near_seg.is_empty() {
+                let qualified: Vec<String> = near_seg
+                    .into_iter()
+                    .map(|k| {
+                        let seg = format_segment(&k);
+                        if prefix.is_empty() {
+                            seg
+                        } else {
+                            format!("{prefix}.{seg}")
+                        }
+                    })
+                    .collect();
+                return Missing::Typo(qualified);
+            }
+            if i > 0 {
+                let mut available = Vec::new();
+                scalar_paths(cur, &prefix, true, 3, &mut available);
+                if available.is_empty() {
+                    for k in r.keys().take(3) {
+                        available.push(format!("{prefix}.{}", format_segment(k)));
+                    }
+                }
+                if !available.is_empty() {
+                    return Missing::Typo(available);
+                }
+            }
+        } else if !prefix.is_empty() {
+            return Missing::Typo(vec![prefix]);
+        }
+    }
+
+    Missing::Plain
+}
+
 /// Explain a `NotFound`: read the document and say whether the path goes
-/// through a list, or which existing key paths it nearly spells.
+/// through a list (TOML/YAML), misses a JSON array index, or which existing
+/// key paths it nearly spells.
 pub fn explain_missing(text: &str, format: Format, keys: &[String]) -> Missing {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let Ok(doc) = parse(text, format) else {
         return Missing::Plain;
     };
+    if format == Format::Json {
+        return explain_missing_json(&doc, keys, true);
+    }
     let walk = expand_indices(keys);
     let mut cur = &doc;
     for (i, k) in walk.iter().enumerate() {
@@ -230,7 +491,7 @@ pub fn explain_missing(text: &str, format: Format, keys: &[String]) -> Missing {
         }
     }
     let mut paths = Vec::new();
-    leaf_paths(&doc, "", &mut paths);
+    leaf_paths(&doc, "", false, &mut paths);
     let near = crate::builtins::nearest_names(&keys.join("."), paths.iter().map(String::as_str));
     if near.is_empty() {
         Missing::Plain
@@ -1048,5 +1309,83 @@ mod tests {
             edit(t, Format::Json, &keys("deps"), &Value::Int(1)),
             Err(EditError::Unsafe(_))
         ));
+    }
+
+    #[test]
+    fn json_explain_missing_handles_arrays_without_list_refusal() {
+        let t = "{\"keywords\":[\"a\",\"b\"],\"servers\":[{\"host\":\"x\"}],\"empty\":[]}\n";
+        assert_eq!(
+            explain_missing(t, Format::Json, &keys("servers.0.missing_key")),
+            Missing::Typo(vec!["servers.0.host".to_string()])
+        );
+        assert_eq!(
+            explain_missing(t, Format::Json, &keys("servers.0.hoss")),
+            Missing::Typo(vec!["servers.0.host".to_string()])
+        );
+        assert_eq!(
+            explain_missing(t, Format::Json, &keys("keywords.99")),
+            Missing::JsonArrayIndex {
+                array: "keywords".to_string(),
+                segment: "99".to_string(),
+                len: 2,
+                kind: JsonIndexError::OutOfBounds,
+                did_you_mean: vec![],
+            }
+        );
+        assert_eq!(
+            explain_missing(t, Format::Json, &keys("keywords.-1")),
+            Missing::JsonArrayIndex {
+                array: "keywords".to_string(),
+                segment: "-1".to_string(),
+                len: 2,
+                kind: JsonIndexError::Negative,
+                did_you_mean: vec![],
+            }
+        );
+        assert_eq!(
+            explain_missing(t, Format::Json, &keys("keywords.foo")),
+            Missing::JsonArrayIndex {
+                array: "keywords".to_string(),
+                segment: "foo".to_string(),
+                len: 2,
+                kind: JsonIndexError::NotInteger,
+                did_you_mean: vec![],
+            }
+        );
+        assert_eq!(
+            explain_missing(t, Format::Json, &keys("servers.host")),
+            Missing::JsonArrayIndex {
+                array: "servers".to_string(),
+                segment: "host".to_string(),
+                len: 1,
+                kind: JsonIndexError::NotInteger,
+                did_you_mean: vec!["servers.0.host".to_string()],
+            }
+        );
+        assert_eq!(
+            explain_missing(t, Format::Json, &keys("servers[0].host")),
+            Missing::Typo(vec!["servers.0.host".to_string()])
+        );
+        assert_eq!(
+            explain_missing(t, Format::Json, &keys("empty.0")),
+            Missing::JsonArrayIndex {
+                array: "empty".to_string(),
+                segment: "0".to_string(),
+                len: 0,
+                kind: JsonIndexError::OutOfBounds,
+                did_you_mean: vec![],
+            }
+        );
+        // YAML and TOML still report Missing::List.
+        let yaml = "a:\n  - v: 1\n";
+        assert_eq!(
+            explain_missing(yaml, Format::Yaml, &keys("a.0.v")),
+            Missing::List("a".to_string())
+        );
+        let toml = "[project]\ndependencies = [\"a\"]\n";
+        assert_eq!(
+            explain_missing(toml, Format::Toml, &keys("project.dependencies[0]")),
+            Missing::List("project.dependencies".to_string())
+        );
     }
 }

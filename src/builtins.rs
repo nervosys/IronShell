@@ -4078,21 +4078,29 @@ pub fn did_you_mean_among<'a>(name: &str, extra: impl Iterator<Item = &'a str>) 
     // the module really has that member.
     if let Some((module, func)) = name.split_once('_') {
         let spelled = format!("{module}.{func}");
-        if crate::modules::is_module_member(module, func) && !out.contains(&spelled) {
+        if crate::modules::is_discoverable_module_member(module, func) && !out.contains(&spelled) {
             out.push(spelled);
         }
     }
     // A bare member name that exactly one module has (`csv_to_sqlite` is
     // `db.csv_to_sqlite`) names that member.
     if !name.contains('.') {
-        if let Some(module) = crate::modules::unique_module_for_member(name) {
+        if let Some(module) = crate::modules::unique_discoverable_module_for_member(name) {
             let spelled = format!("{module}.{name}");
             if !out.contains(&spelled) {
                 out.push(spelled);
             }
         }
     }
-    for near in nearest_names(name, extra.chain(BUILTIN_LOOKUP.keys().copied())) {
+    for near in nearest_names(
+        name,
+        extra.chain(
+            BUILTIN_LOOKUP
+                .keys()
+                .copied()
+                .filter(|n| crate::signature::is_discoverable(n) && !n.contains('-')),
+        ),
+    ) {
         if out.len() == 3 {
             break;
         }
@@ -4361,6 +4369,7 @@ pub fn module_member_candidates(module: &str, field: &str, members: &[&str]) -> 
     let budget = edit_budget(field);
     let mut near: Vec<(usize, &str)> = members
         .iter()
+        .filter(|m| crate::modules::is_discoverable_module_member(module, m))
         .filter_map(|m| {
             std::iter::once(*m)
                 .chain(m.split('_'))
@@ -4397,6 +4406,7 @@ pub fn module_member_candidates(module: &str, field: &str, members: &[&str]) -> 
     let mut globals: Vec<(usize, &str)> = BUILTIN_LOOKUP
         .keys()
         .copied()
+        .filter(|g| crate::signature::is_discoverable(g) && !g.contains('-'))
         .filter_map(|g| {
             // `None` and `Some` are value constructors: `file.nope` is not a
             // slip of `None`, so a capitalised global is not offered for a
@@ -14249,11 +14259,14 @@ fn bi_ai_explain(args: Vec<Value>, input: Option<Value>, _env: &mut Env) -> Resu
 /// at most 20.
 fn bi_ai_complete(args: Vec<Value>, input: Option<Value>, _env: &mut Env) -> Result<Value> {
     let partial = hint_subject("complete", &args, input)?;
+    let prefix = partial.trim();
     let mut names: Vec<&str> = BUILTIN_LOOKUP
         .keys()
         .copied()
         .chain(FALLBACK_BUILTINS.iter().map(|(n, _)| *n))
-        .filter(|n| n.starts_with(partial.trim()) && crate::signature::is_discoverable(n))
+        .filter(|n| {
+            !n.contains('-') && n.starts_with(prefix) && crate::signature::is_discoverable(n)
+        })
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -30219,7 +30232,11 @@ fn bi_ontology_describe(args: Vec<Value>, _input: Option<Value>) -> Result<Value
         // `math.ps_add` names a top-level builtin as a module member: the
         // error says so, as calling it does.
         if let Some((module, field)) = q.trim().split_once('.') {
-            if crate::modules::is_module_name(module) && is_dispatched(field) {
+            if crate::modules::is_module_name(module)
+                && is_dispatched(field)
+                && !field.contains('-')
+                && crate::signature::is_discoverable(field)
+            {
                 let members = crate::modules::module_member_names(module);
                 let candidates = module_member_candidates(module, field, &members);
                 let specific = format!(
@@ -30252,6 +30269,7 @@ fn bi_ontology_describe(args: Vec<Value>, _input: Option<Value>) -> Result<Value
                 BUILTIN_LOOKUP
                     .keys()
                     .copied()
+                    .filter(|n| crate::signature::is_discoverable(n) && !n.contains('-'))
                     .chain(categories.iter().map(String::as_str)),
             )
         } else {
@@ -64152,6 +64170,67 @@ fn bi_config_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                         ),
                         "edit the item with file.replace(path, old, new) or file_patch, or change the whole list in an editor; nothing was written",
                     ));
+                }
+                crate::config_edit::Missing::JsonArrayIndex {
+                    array,
+                    segment,
+                    len,
+                    kind,
+                    did_you_mean,
+                } => {
+                    let arr_name = if array.is_empty() {
+                        "the top-level array"
+                    } else {
+                        &array
+                    };
+                    let msg = match kind {
+                        crate::config_edit::JsonIndexError::OutOfBounds
+                        | crate::config_edit::JsonIndexError::Negative => format!(
+                            "{B}: index {segment} is out of bounds for {arr_name} in {path} (length {len})"
+                        ),
+                        crate::config_edit::JsonIndexError::NotInteger => format!(
+                            "{B}: '{segment}' is not a valid array index for {arr_name} in {path} (length {len})"
+                        ),
+                    };
+                    let range_hint = if len == 0 {
+                        format!("{arr_name} is empty (length 0)")
+                    } else if len == 1 {
+                        format!("only index 0 exists for {arr_name}")
+                    } else {
+                        format!(
+                            "valid indices for {arr_name} are 0..{len} (0 to {})",
+                            len - 1
+                        )
+                    };
+                    let hint = if !did_you_mean.is_empty() {
+                        format!(
+                            "use a 0-based integer index for JSON arrays; did you mean {}? Nothing was written.",
+                            did_you_mean.join(", ")
+                        )
+                    } else {
+                        match kind {
+                            crate::config_edit::JsonIndexError::OutOfBounds => {
+                                format!("{range_hint}; nothing was written.")
+                            }
+                            crate::config_edit::JsonIndexError::Negative => {
+                                format!(
+                                    "JSON array indices must be non-negative integers ({range_hint}); nothing was written."
+                                )
+                            }
+                            crate::config_edit::JsonIndexError::NotInteger => {
+                                format!(
+                                    "use a 0-based integer index for JSON arrays ({range_hint}); nothing was written."
+                                )
+                            }
+                        }
+                    };
+                    let mut e = crate::safety::edit_not_found(B, msg, &hint);
+                    if !did_you_mean.is_empty() {
+                        if let Some(se) = e.downcast_mut::<crate::safety::SafetyError>() {
+                            se.did_you_mean = did_you_mean;
+                        }
+                    }
+                    return Err(e);
                 }
                 crate::config_edit::Missing::Typo(near) => {
                     let mut e = crate::safety::edit_not_found(

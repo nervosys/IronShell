@@ -52,6 +52,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read jail before probing file existence so missing outside-workspace paths return
   `E_OUTSIDE_WORKSPACE` instead of leaking existence via `E_NOT_FOUND`.
 
+### Fixed (round 80b)
+
+- `config_edit` on JSON files now returns `E_NOT_FOUND` (exit 66) with key
+  suggestions when a key inside a JSON array object is missing, and
+  `E_NOT_FOUND` naming the array and its length when a JSON array index is out
+  of bounds, negative, or non-integer, instead of falsely reporting
+  `E_BAD_STATE` ("config_edit does not edit list items"). YAML and TOML keep
+  their `E_BAD_STATE` refusal for list paths.
+- Unknown-builtin and unknown-module-member `did you mean:` hints omit retired
+  unimplemented builtins and their aliases/module members (such as `sso.auth`,
+  `cloud_deploy`, `finetune_start`, `job_submit`, `workspace_sync`,
+  `repl_broadcast`, `sso_auth`), and `help("cloud")` / `help("repl")` now
+  describe only their discoverable members while direct `help(...)` and direct
+  calls keep their existing contracts.
+- `complete()` omits uncallable hyphenated aliases (such as `get-content`,
+  `get-files`, `ai-*`, `mcp-*`) so every returned completion is callable
+  IronShell syntax and resolves in `help()`.
+
 - **Renamed:** the library is `ironshell`, so Rust code that links it writes
   `use ironshell::...` (it was `iron_shell`). The language server crate, its
   folder and its binary are `ironshell-lsp` (`cargo build -p ironshell-lsp`),

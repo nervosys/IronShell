@@ -1415,7 +1415,7 @@ fn module_field_error(
             let candidates = builtins::module_member_candidates(name, field, &members);
             // `str.slice` names a builtin that is top-level, not a member: say
             // how to call it, since "did you mean: slice" does not.
-            if builtins::is_dispatched(field) {
+            if builtins::is_dispatched(field) && crate::signature::is_discoverable(field) {
                 let specific = format!(
                     "`{field}` is a top-level builtin, not a member of {name}: call {field}(s, ...) or s | {field}(...)"
                 );

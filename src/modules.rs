@@ -1500,6 +1500,23 @@ pub fn is_module_member(module: &str, func: &str) -> bool {
     })
 }
 
+/// Whether `module` has a member named `func` that is discoverable (a constant,
+/// or a builtin for which [`crate::signature::is_discoverable`] holds).
+/// Suggestions use this so retired builtins are never offered in hints.
+pub fn is_discoverable_module_member(module: &str, func: &str) -> bool {
+    module_table().iter().any(|(m, v)| {
+        *m == module
+            && matches!(
+                v,
+                Value::Record(members) if match members.get(func) {
+                    Some(Value::Builtin(b)) => crate::signature::is_discoverable(&b.name),
+                    Some(_) => true,
+                    None => false,
+                }
+            )
+    })
+}
+
 /// Whether `map` is the registered namespace `module` itself, with the same
 /// members. A lambda parameter or a variable named like a module is not, and a
 /// missing field on it keeps its record error.
@@ -1516,6 +1533,27 @@ pub fn unique_module_for_member(member: &str) -> Option<&'static str> {
     for (m, v) in module_table() {
         let Value::Record(members) = v else { continue };
         if !matches!(members.get(member), Some(Value::Builtin(_))) {
+            continue;
+        }
+        match found {
+            Some(f) if f != *m => return None,
+            _ => found = Some(*m),
+        }
+    }
+    found
+}
+
+/// The one module that has a discoverable builtin member named `member`, or
+/// `None` when none has one or several do. Retired builtins are skipped so
+/// unknown-name hints never suggest e.g. `sso.auth`.
+pub fn unique_discoverable_module_for_member(member: &str) -> Option<&'static str> {
+    let mut found: Option<&'static str> = None;
+    for (m, v) in module_table() {
+        let Value::Record(members) = v else { continue };
+        let Some(Value::Builtin(b)) = members.get(member) else {
+            continue;
+        };
+        if !crate::signature::is_discoverable(&b.name) {
             continue;
         }
         match found {
