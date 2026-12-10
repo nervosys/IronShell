@@ -1489,21 +1489,40 @@ pub struct McpClient {
 }
 
 impl McpClient {
-    /// Create a new MCP client
+    /// Create a new MCP client (automatic redirects disabled for SSRF safety)
     pub fn new(endpoint: &str) -> Self {
         crate::tls::install_provider();
         Self {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             client: reqwest::blocking::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("Failed to create HTTP client"),
         }
     }
 
+    fn read_json_capped<T: serde::de::DeserializeOwned>(
+        response: reqwest::blocking::Response,
+        label: &str,
+    ) -> Result<T> {
+        use crate::http_body::BlockingBodyExt;
+        response.json_capped().map_err(|e| {
+            if e.downcast_ref::<crate::safety::SafetyError>().is_some() {
+                return e;
+            }
+            mcp_coded(
+                crate::safety::ErrorCode::Io,
+                format!("Failed to parse {label}: {e}"),
+                MCP_REMOTE_BODY,
+            )
+        })
+    }
+
     /// Initialize connection to MCP server
     pub fn initialize(&self) -> Result<McpInitializeResult> {
         let url = format!("{}/mcp/v1/initialize", self.endpoint);
+        crate::security::validate_service_endpoint_url("mcp", &url)?;
         let response = self
             .client
             .post(&url)
@@ -1523,6 +1542,7 @@ impl McpClient {
                     MCP_REMOTE_UNREACHABLE,
                 )
             })?;
+        crate::security::refuse_http_redirect("mcp", &response)?;
 
         if !response.status().is_success() {
             return Err(mcp_coded(
@@ -1532,18 +1552,13 @@ impl McpClient {
             ));
         }
 
-        response.json().map_err(|e| {
-            mcp_coded(
-                crate::safety::ErrorCode::Io,
-                format!("Failed to parse response: {}", e),
-                MCP_REMOTE_BODY,
-            )
-        })
+        Self::read_json_capped(response, "response")
     }
 
     /// List tools from remote MCP server
     pub fn list_tools(&self) -> Result<Vec<McpTool>> {
         let url = format!("{}/mcp/v1/tools/list", self.endpoint);
+        crate::security::validate_service_endpoint_url("mcp", &url)?;
         let response = self.client.get(&url).send().map_err(|e| {
             mcp_coded(
                 crate::safety::ErrorCode::Io,
@@ -1551,6 +1566,7 @@ impl McpClient {
                 MCP_REMOTE_UNREACHABLE,
             )
         })?;
+        crate::security::refuse_http_redirect("mcp", &response)?;
 
         if !response.status().is_success() {
             return Err(mcp_coded(
@@ -1565,13 +1581,7 @@ impl McpClient {
             tools: Vec<McpTool>,
         }
 
-        let result: ToolsResponse = response.json().map_err(|e| {
-            mcp_coded(
-                crate::safety::ErrorCode::Io,
-                format!("Failed to parse tools: {}", e),
-                MCP_REMOTE_BODY,
-            )
-        })?;
+        let result: ToolsResponse = Self::read_json_capped(response, "tools")?;
 
         Ok(result.tools)
     }
@@ -1583,6 +1593,7 @@ impl McpClient {
         arguments: HashMap<String, JsonValue>,
     ) -> Result<McpToolResult> {
         let url = format!("{}/mcp/v1/tools/call", self.endpoint);
+        crate::security::validate_service_endpoint_url("mcp", &url)?;
         let response = self
             .client
             .post(&url)
@@ -1598,6 +1609,7 @@ impl McpClient {
                     MCP_REMOTE_UNREACHABLE,
                 )
             })?;
+        crate::security::refuse_http_redirect("mcp", &response)?;
 
         if !response.status().is_success() {
             return Err(mcp_coded(
@@ -1607,18 +1619,13 @@ impl McpClient {
             ));
         }
 
-        response.json().map_err(|e| {
-            mcp_coded(
-                crate::safety::ErrorCode::Io,
-                format!("Failed to parse result: {}", e),
-                MCP_REMOTE_BODY,
-            )
-        })
+        Self::read_json_capped(response, "result")
     }
 
     /// List resources from remote MCP server
     pub fn list_resources(&self) -> Result<Vec<McpResource>> {
         let url = format!("{}/mcp/v1/resources/list", self.endpoint);
+        crate::security::validate_service_endpoint_url("mcp", &url)?;
         let response = self.client.get(&url).send().map_err(|e| {
             mcp_coded(
                 crate::safety::ErrorCode::Io,
@@ -1626,6 +1633,7 @@ impl McpClient {
                 MCP_REMOTE_UNREACHABLE,
             )
         })?;
+        crate::security::refuse_http_redirect("mcp", &response)?;
 
         if !response.status().is_success() {
             return Err(mcp_coded(
@@ -1640,13 +1648,7 @@ impl McpClient {
             resources: Vec<McpResource>,
         }
 
-        let result: ResourcesResponse = response.json().map_err(|e| {
-            mcp_coded(
-                crate::safety::ErrorCode::Io,
-                format!("Failed to parse resources: {}", e),
-                MCP_REMOTE_BODY,
-            )
-        })?;
+        let result: ResourcesResponse = Self::read_json_capped(response, "resources")?;
 
         Ok(result.resources)
     }
@@ -1654,6 +1656,7 @@ impl McpClient {
     /// Read a resource from remote MCP server
     pub fn read_resource(&self, uri: &str) -> Result<Vec<McpContent>> {
         let url = format!("{}/mcp/v1/resources/read", self.endpoint);
+        crate::security::validate_service_endpoint_url("mcp", &url)?;
         let response = self
             .client
             .post(&url)
@@ -1666,6 +1669,7 @@ impl McpClient {
                     MCP_REMOTE_UNREACHABLE,
                 )
             })?;
+        crate::security::refuse_http_redirect("mcp", &response)?;
 
         if !response.status().is_success() {
             return Err(mcp_coded(
@@ -1680,13 +1684,7 @@ impl McpClient {
             contents: Vec<McpContent>,
         }
 
-        let result: ReadResponse = response.json().map_err(|e| {
-            mcp_coded(
-                crate::safety::ErrorCode::Io,
-                format!("Failed to parse resource: {}", e),
-                MCP_REMOTE_BODY,
-            )
-        })?;
+        let result: ReadResponse = Self::read_json_capped(response, "resource")?;
 
         Ok(result.contents)
     }

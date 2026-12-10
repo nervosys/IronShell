@@ -578,17 +578,18 @@ impl MultiModalLlmBackend for OpenAiMultiModalBackend {
             .ok_or_else(|| anyhow!("OpenAI API key not configured for multimodal"))?;
 
         // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
+        crate::security::validate_service_endpoint_url("ai", &url)?;
         let client = crate::security::create_secure_http_client()
             .context("Failed to create secure HTTP client")?;
 
-        let v: J = client
+        let resp = client
             .post(&url)
             .header(AUTHORIZATION, auth_header.as_str())
             .header(CONTENT_TYPE, "application/json")
             .json(&body)
-            .send()?
-            .error_for_status()?
-            .json_capped()?;
+            .send()?;
+        crate::security::refuse_http_redirect("ai", &resp)?;
+        let v: J = resp.error_for_status()?.json_capped()?;
 
         Ok(v["choices"][0]["message"]["content"]
             .as_str()
@@ -918,10 +919,12 @@ fn complete_via_compat(
 
     // A completion may take as long as the providers allow one (120 s), but an
     // endpoint that never answers must not hang the shell.
+    crate::security::validate_service_endpoint_url("ai", &url)?;
     crate::tls::install_provider();
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| anyhow!("HTTP client for {} could not be built: {}", url, e))?;
     let mut req = client
@@ -936,6 +939,7 @@ fn complete_via_compat(
     let resp = req
         .send()
         .map_err(|e| anyhow!("HTTP request to {} failed: {}", url, e))?;
+    crate::security::refuse_http_redirect("ai", &resp)?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -1120,17 +1124,18 @@ pub mod openai {
             .ok_or_else(|| anyhow!("OpenAI API key not configured"))?;
 
         // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
+        crate::security::validate_service_endpoint_url("ai", &url)?;
         let client = crate::security::create_secure_http_client()
             .context("Failed to create secure HTTP client")?;
 
-        let v: J = client
+        let resp = client
             .post(&url)
             .header(AUTHORIZATION, auth_header.as_str())
             .header(CONTENT_TYPE, "application/json")
             .json(&body)
-            .send()?
-            .error_for_status()?
-            .json_capped()?;
+            .send()?;
+        crate::security::refuse_http_redirect("ai", &resp)?;
+        let v: J = resp.error_for_status()?.json_capped()?;
         Ok(v["choices"][0]["message"]["content"]
             .as_str()
             .unwrap_or("")
@@ -1147,15 +1152,13 @@ pub mod ollama {
         let body = json!({"model": model, "prompt": prompt, "stream": false});
 
         // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
+        crate::security::validate_service_endpoint_url("ai", &url)?;
         let client = crate::security::create_secure_http_client()
             .context("Failed to create secure HTTP client")?;
 
-        let v: J = client
-            .post(&url)
-            .json(&body)
-            .send()?
-            .error_for_status()?
-            .json_capped()?;
+        let resp = client.post(&url).json(&body).send()?;
+        crate::security::refuse_http_redirect("ai", &resp)?;
+        let v: J = resp.error_for_status()?.json_capped()?;
         Ok(v["response"].as_str().unwrap_or("").to_string())
     }
 }
@@ -1178,16 +1181,17 @@ pub mod openai_compat {
         });
 
         // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
+        crate::security::validate_service_endpoint_url("ai", &url)?;
         let client = crate::security::create_secure_http_client()
             .context("Failed to create secure HTTP client")?;
 
-        let v: J = client
+        let resp = client
             .post(&url)
             .header(CONTENT_TYPE, "application/json")
             .json(&body)
-            .send()?
-            .error_for_status()?
-            .json_capped()?;
+            .send()?;
+        crate::security::refuse_http_redirect("ai", &resp)?;
+        let v: J = resp.error_for_status()?.json_capped()?;
         Ok(v["choices"][0]["message"]["content"]
             .as_str()
             .unwrap_or("")
@@ -1212,17 +1216,19 @@ pub mod tgi {
         };
 
         // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
+        crate::security::validate_service_endpoint_url("ai", &url)?;
         let client = crate::security::create_secure_http_client()
             .context("Failed to create secure HTTP client")?;
 
-        let r = client
+        let resp = client
             .post(&url)
             .header(CONTENT_TYPE, "application/json")
             .json(&body)
-            .send()?
-            .error_for_status()?;
+            .send()?;
+        crate::security::refuse_http_redirect("ai", &resp)?;
+        let r = resp.error_for_status()?;
         // Some TGI variants return a single object, others an array of objects.
-        match r.json::<J>()? {
+        match r.json_capped::<J>()? {
             J::Object(m) => Ok(m
                 .get("generated_text")
                 .and_then(|s| s.as_str())
@@ -1379,16 +1385,19 @@ impl LlmBackend for OpenAiBackend {
             .ok_or_else(|| anyhow!("OpenAI API key not configured"))?;
 
         // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
+        crate::security::validate_service_endpoint_url("ai", &url)?;
         let client = crate::security::create_secure_http_client()
             .context("Failed to create secure HTTP client")?;
 
-        let v: J = client
+        let resp = client
             .post(&url)
             .header(AUTHORIZATION, auth_header.as_str())
             .header(CONTENT_TYPE, "application/json")
             .json(&body)
             .send()
-            .context("Failed to send request to OpenAI")?
+            .context("Failed to send request to OpenAI")?;
+        crate::security::refuse_http_redirect("ai", &resp)?;
+        let v: J = resp
             .error_for_status()
             .context("OpenAI API returned error status")?
             .json_capped()
@@ -1419,16 +1428,17 @@ impl LlmBackend for OpenAiCompatBackend {
         let body = json!({ "model": model, "messages": messages, "temperature": 0.2 });
 
         // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
+        crate::security::validate_service_endpoint_url("ai", &url)?;
         let client = crate::security::create_secure_http_client()
             .context("Failed to create secure HTTP client")?;
 
-        let v: J = client
+        let resp = client
             .post(&url)
             .header(CONTENT_TYPE, "application/json")
             .json(&body)
-            .send()?
-            .error_for_status()?
-            .json_capped()?;
+            .send()?;
+        crate::security::refuse_http_redirect("ai", &resp)?;
+        let v: J = resp.error_for_status()?.json_capped()?;
         let content = v["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| anyhow!("OpenAI-compatible API response missing content field"))?
@@ -1444,16 +1454,17 @@ impl LlmBackend for TgiBackend {
         let body = json!({"inputs": render_prompt(messages), "parameters": {"temperature": 0.2}});
 
         // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
+        crate::security::validate_service_endpoint_url("ai", &url)?;
         let client = crate::security::create_secure_http_client()
             .context("Failed to create secure HTTP client")?;
 
-        let v: J = client
+        let resp = client
             .post(&url)
             .header(CONTENT_TYPE, "application/json")
             .json(&body)
-            .send()?
-            .error_for_status()?
-            .json_capped()?;
+            .send()?;
+        crate::security::refuse_http_redirect("ai", &resp)?;
+        let v: J = resp.error_for_status()?.json_capped()?;
         let s = v
             .get("generated_text")
             .and_then(|x| x.as_str())
@@ -1484,6 +1495,7 @@ impl LlmBackend for IronGateBackend {
         let url = format!("{}/chat/completions", base.trim_end_matches('/'));
         let body = json!({ "model": self.model, "messages": messages, "temperature": 0.2 });
 
+        crate::security::validate_service_endpoint_url("ai", &url)?;
         let client = crate::security::create_secure_http_client()
             .context("Failed to create secure HTTP client")?;
 
@@ -1501,6 +1513,7 @@ impl LlmBackend for IronGateBackend {
                 base
             )
         })?;
+        crate::security::refuse_http_redirect("ai", &resp)?;
 
         // Read the routing evidence before consuming the body.
         let target = resp
@@ -1543,16 +1556,17 @@ impl LlmBackend for VLlmBackend {
         let body = json!({ "model": model, "messages": messages, "temperature": 0.2 });
 
         // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
+        crate::security::validate_service_endpoint_url("ai", &url)?;
         let client = crate::security::create_secure_http_client()
             .context("Failed to create secure HTTP client")?;
 
-        let v: J = client
+        let resp = client
             .post(&url)
             .header(CONTENT_TYPE, "application/json")
             .json(&body)
-            .send()?
-            .error_for_status()?
-            .json_capped()?;
+            .send()?;
+        crate::security::refuse_http_redirect("ai", &resp)?;
+        let v: J = resp.error_for_status()?.json_capped()?;
         let content = v["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| anyhow!("vLLM response missing content field"))?
@@ -1572,16 +1586,17 @@ impl LlmBackend for LlamaCppBackend {
         let body = json!({ "model": model, "messages": messages, "temperature": 0.2 });
 
         // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
+        crate::security::validate_service_endpoint_url("ai", &url)?;
         let client = crate::security::create_secure_http_client()
             .context("Failed to create secure HTTP client")?;
 
-        let v: J = client
+        let resp = client
             .post(&url)
             .header(CONTENT_TYPE, "application/json")
             .json(&body)
-            .send()?
-            .error_for_status()?
-            .json_capped()?;
+            .send()?;
+        crate::security::refuse_http_redirect("ai", &resp)?;
+        let v: J = resp.error_for_status()?.json_capped()?;
         let content = v["choices"][0]["message"]["content"]
             .as_str()
             .ok_or_else(|| anyhow!("llama.cpp response missing content field"))?
@@ -1681,18 +1696,24 @@ fn detect_irongate() -> Result<BackendInfo> {
 fn detect_ollama() -> Result<BackendInfo> {
     let endpoint = std::env::var("OLLAMA_HOST").unwrap_or_else(|_| "http://localhost:11434".into());
     let url = format!("{}/api/tags", endpoint.trim_end_matches('/'));
+    crate::security::validate_service_endpoint_url("ai_backends", &url)?;
     charge_probe(&url)?;
 
-    // Use a simple blocking client with short timeout for detection
+    // Use a simple blocking client with short timeout and redirects disabled for detection
     crate::tls::install_provider();
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let response = client.get(&url).send();
 
     match response {
-        Ok(resp) if resp.status().is_success() => {
-            let models = if let Ok(json) = resp.json::<J>() {
+        Ok(resp) => {
+            crate::security::refuse_http_redirect("ai_backends", &resp)?;
+            if !resp.status().is_success() {
+                return Err(anyhow!("Ollama not available"));
+            }
+            let models = if let Ok(json) = resp.json_capped::<J>() {
                 json["models"]
                     .as_array()
                     .map(|arr| {
@@ -1713,25 +1734,31 @@ fn detect_ollama() -> Result<BackendInfo> {
                 models,
             })
         }
-        _ => Err(anyhow!("Ollama not available")),
+        Err(_) => Err(anyhow!("Ollama not available")),
     }
 }
 
 fn detect_vllm() -> Result<BackendInfo> {
     let endpoint = std::env::var("VLLM_URL").unwrap_or_else(|_| "http://localhost:8000/v1".into());
     let url = format!("{}/models", endpoint.trim_end_matches('/'));
+    crate::security::validate_service_endpoint_url("ai_backends", &url)?;
     charge_probe(&url)?;
 
-    // Use a simple blocking client with short timeout for detection
+    // Use a simple blocking client with short timeout and redirects disabled for detection
     crate::tls::install_provider();
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let response = client.get(&url).send();
 
     match response {
-        Ok(resp) if resp.status().is_success() => {
-            let models = if let Ok(json) = resp.json::<J>() {
+        Ok(resp) => {
+            crate::security::refuse_http_redirect("ai_backends", &resp)?;
+            if !resp.status().is_success() {
+                return Err(anyhow!("vLLM not available"));
+            }
+            let models = if let Ok(json) = resp.json_capped::<J>() {
                 json["data"]
                     .as_array()
                     .map(|arr| {
@@ -1752,7 +1779,7 @@ fn detect_vllm() -> Result<BackendInfo> {
                 models,
             })
         }
-        _ => Err(anyhow!("vLLM not available")),
+        Err(_) => Err(anyhow!("vLLM not available")),
     }
 }
 
@@ -1760,18 +1787,24 @@ fn detect_llamacpp() -> Result<BackendInfo> {
     let endpoint =
         std::env::var("LLAMACPP_URL").unwrap_or_else(|_| "http://localhost:8080/v1".into());
     let url = format!("{}/models", endpoint.trim_end_matches('/'));
+    crate::security::validate_service_endpoint_url("ai_backends", &url)?;
     charge_probe(&url)?;
 
-    // Use a simple blocking client with short timeout for detection
+    // Use a simple blocking client with short timeout and redirects disabled for detection
     crate::tls::install_provider();
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let response = client.get(&url).send();
 
     match response {
-        Ok(resp) if resp.status().is_success() => {
-            let models = if let Ok(json) = resp.json::<J>() {
+        Ok(resp) => {
+            crate::security::refuse_http_redirect("ai_backends", &resp)?;
+            if !resp.status().is_success() {
+                return Err(anyhow!("llama.cpp not available"));
+            }
+            let models = if let Ok(json) = resp.json_capped::<J>() {
                 json["data"]
                     .as_array()
                     .map(|arr| {
@@ -1792,31 +1825,39 @@ fn detect_llamacpp() -> Result<BackendInfo> {
                 models,
             })
         }
-        _ => Err(anyhow!("llama.cpp not available")),
+        Err(_) => Err(anyhow!("llama.cpp not available")),
     }
 }
 
 fn detect_tgi() -> Result<BackendInfo> {
     let endpoint = std::env::var("TGI_URL").unwrap_or_else(|_| "http://localhost:8080".into());
     let url = format!("{}/health", endpoint.trim_end_matches('/'));
+    crate::security::validate_service_endpoint_url("ai_backends", &url)?;
     charge_probe(&url)?;
 
-    // Use a simple blocking client with short timeout for detection
+    // Use a simple blocking client with short timeout and redirects disabled for detection
     crate::tls::install_provider();
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let response = client.get(&url).send();
 
     match response {
-        Ok(resp) if resp.status().is_success() => Ok(BackendInfo {
-            name: "Text Generation Inference (TGI)".to_string(),
-            provider: Provider::Tgi,
-            endpoint,
-            available: true,
-            models: vec![], // TGI typically serves one model
-        }),
-        _ => Err(anyhow!("TGI not available")),
+        Ok(resp) => {
+            crate::security::refuse_http_redirect("ai_backends", &resp)?;
+            if !resp.status().is_success() {
+                return Err(anyhow!("TGI not available"));
+            }
+            Ok(BackendInfo {
+                name: "Text Generation Inference (TGI)".to_string(),
+                provider: Provider::Tgi,
+                endpoint,
+                available: true,
+                models: vec![], // TGI typically serves one model
+            })
+        }
+        Err(_) => Err(anyhow!("TGI not available")),
     }
 }
 
@@ -1854,6 +1895,7 @@ fn detect_lmstudio() -> Result<BackendInfo> {
     crate::tls::install_provider();
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
 
     // LM Studio exposes OpenAI-compatible API on :1234
@@ -1861,6 +1903,7 @@ fn detect_lmstudio() -> Result<BackendInfo> {
         .get("http://localhost:1234/v1/models")
         .send()
         .map_err(|_| anyhow!("LM Studio not reachable"))?;
+    crate::security::refuse_http_redirect("ai_backends", &resp)?;
 
     if resp.status().is_success() {
         // A /v1/models body we cannot read is not "LM Studio with no models": report
@@ -1940,6 +1983,7 @@ lazy_static::lazy_static! {
             .timeout(Duration::from_secs(2))
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("FATAL: Failed to create HTTP client - this indicates a critical system configuration issue")
     };
@@ -2965,8 +3009,10 @@ pub mod mcp {
             // SECURITY FIX (LOW-002): Use secure HTTP client with proper error handling
             crate::tls::install_provider();
             let client = crate::security::create_secure_http_client().unwrap_or_else(|_| {
-                // Fallback to default client if secure client creation fails
-                reqwest::blocking::Client::new()
+                reqwest::blocking::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("Failed to create no-redirect HTTP client")
             });
 
             Self {
@@ -2979,9 +3025,11 @@ pub mod mcp {
         /// Discover available tools from MCP server
         pub fn discover_tools(&self) -> Result<Vec<McpToolSchema>> {
             let url = format!("{}/mcp/v1/tools", self.endpoint.trim_end_matches('/'));
+            crate::security::validate_service_endpoint_url("mcp", &url)?;
 
             match self.client.get(&url).send() {
                 Ok(response) => {
+                    crate::security::refuse_http_redirect("mcp", &response)?;
                     if response.status().is_success() {
                         let tools = tools_from_discovery(response.json_capped())?;
 
@@ -3031,6 +3079,7 @@ pub mod mcp {
                 self.endpoint.trim_end_matches('/'),
                 name
             );
+            crate::security::validate_service_endpoint_url("mcp", &url)?;
 
             // Parse input as JSON
             let input_json: J =
@@ -3042,6 +3091,7 @@ pub mod mcp {
                 .header(CONTENT_TYPE, "application/json")
                 .json(&input_json)
                 .send()?;
+            crate::security::refuse_http_redirect("mcp", &response)?;
 
             if !response.status().is_success() {
                 return Err(anyhow!("MCP tool execution failed: {}", response.status()));

@@ -7,6 +7,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (round 82a)
+
+- **Fixed (`marketplace_publish` / upload archive key scanner hardening):**
+  Refactored `refuse_private_key_in_archive` into a recursive, budget- and
+  depth-bounded scanner (`max depth 4`, shared byte and entry budget) covering
+  nested `.tar.gz`/`.gz`/`.tar`/`.zip` archives, trailing concatenated gzip
+  members after tar EOF blocks, uncompressed V7/old-GNU tars verified by header
+  checksum, prepended-prefix/SFX `.zip` files detected via EOCD (`PK\x05\x06`),
+  and fail-closed (`E_POLICY_DENY`) handling of encrypted or unreadable zip and
+  tar members.
+- **Fixed (`web_upload_file`, `scp_upload`, and `guard_local_read` read jail &
+  key protection):** Enforced workspace read-jail containment, hard-link
+  refusal, private-key denial, and archive key scanning in `read_jail_dispatch`
+  (covering `Effect::Network` declared path parameters and `marketplace_publish`
+  before approval tokens are issued) as well as directly in `bi_web_upload_file`,
+  `bi_scp_upload`, and `guard_local_read`, closing the outside-workspace
+  existence oracle and token-then-deny traps.
+- **Fixed (`plugin_load` read jail, piped path subjects, and TOML error
+  sanitization):** `load_plugin_from_manifest` now resolves and enforces
+  `check_read_jail` and `refuse_private_key_read` before reading metadata or
+  file contents, and formats TOML parse errors with only the message and
+  line/column without echoing raw source lines; `read_jail_dispatch` now accepts
+  piped `input` and centrally jails `PATH_SUBJECT` builtins (`plugin_load`,
+  `file_backup`, `gzip_read`, `file_exists`) and direct `wc(path)`.
+- **Fixed (HTTP redirect SSRF, endpoint validation, and response body caps):**
+  Disabled automatic redirects (`redirect::Policy::none()`) on
+  `create_secure_*_client`, `model_plane::probe_client`, `ai.rs` backend
+  detectors/`HTTP_CLIENT`/`complete_via_compat`, `McpClient`, and async provider
+  clients; 3xx redirects and cloud-metadata/link-local/reserved endpoints return
+  `E_POLICY_DENY` without dialing redirect targets, and `model_plane`/`mcp` JSON
+  responses enforce `AI_BODY_MAX` via `json_capped()`.
+- **Fixed (steering env var blocklist):** Added `AGENT_ALLOW_CMDS`, `VLLM_URL`,
+  `LLAMACPP_URL`, `LLAMA_CPP_URL`, `TGI_URL`, `OPENAI_MODEL`, and prefixes
+  `IRONVAULT_`, `IRONWORKS_`, `VLLM_`, `LLAMACPP_`, `LLAMA_CPP_`, `LMSTUDIO_`,
+  `SGLANG_`, and `TENSORRT_LLM_` to `env_name_steers_children`.
+- **Fixed (escaped, split, and base64 `age` secret keys & KeePass `.kdbx`):**
+  Extended `normalized_view_holds_key`, `normalize_key_text`, and base64 key
+  scanning/redaction to catch escaped, split-literal, and 3-alignment
+  base64-encoded `AGE-SECRET-KEY-` / `age-secret-key-` identities, and added
+  KeePass `.kdbx`/`.kdb` vault detection (`ProtectedContent::KeePassVault`) to
+  `binary_protected_kind`.
+- **Fixed (`csv_columns`, `gui_find_image`, `gui_ocr`, `marketplace_search`,
+  `marketplace_info`, `monitor_perf_record`, and `<workspace>/.ironshell/`):**
+  `csv_columns` now enforces `check_read_jail("csv_columns", ...)` (blocking
+  private keys); `gui_find_image` and `gui_ocr` are registered in
+  `EXTRA_PATH_PARAMS` and check the read jail before probing existence;
+  `marketplace_search` and `marketplace_info` propagate `E_POLICY_DENY`,
+  `E_OUTSIDE_WORKSPACE`, and `E_BUDGET_EXCEEDED` instead of falling back to
+  local cache; `monitor_perf_record` returns `E_UNIMPLEMENTED` on non-Linux
+  platforms before `guard_exec_env` under its canonical name; and
+  `is_governance_file` unconditionally protects `<workspace>/.ironshell/`
+  (excluding `.ironshell/tmp/`) even when `IRONSHELL_RBAC_CONFIG` or
+  `IRONSHELL_AUDIT_LOG` point elsewhere.
+- **Fixed (atomic `zip_extract`/`tar_extract` and bounded gzip inflation):**
+  `tar_list`, `tar_extract`, and `read_tar_entries` now wrap `MultiGzDecoder` in
+  a byte-capped `LimitedReader` and enforce `check_archive_budget` mid-stream
+  so gzip bombs stop immediately with `E_BUDGET_EXCEEDED`, while `zip_extract`
+  and `tar_extract` stage extraction in a private temporary directory and commit
+  transactionally so failures never clobber pre-existing files.
+
 ### Security (round 80a)
 
 - **Fixed (`ish -b` secret env gating):** `State::get_var` now gates inherited

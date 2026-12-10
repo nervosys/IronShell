@@ -2042,7 +2042,10 @@ fn parse_manifest_builtins(table: &toml::Value) -> Result<Vec<(String, crate::as
 pub fn load_plugin_from_manifest(path: &str) -> Result<Value> {
     // A manifest is metadata. Anything larger than this is not one.
     const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
-    let manifest_path = std::path::Path::new(path);
+    let resolved = crate::safety::resolve_path_str(path);
+    crate::security::check_read_jail("plugin_load", &resolved)?;
+    crate::security::refuse_private_key_read("plugin_load", &resolved)?;
+    let manifest_path = std::path::Path::new(&resolved);
 
     let meta = std::fs::metadata(manifest_path)
         .map_err(|e| crate::safety::fs_error("plugin_load", manifest_path, &e))?;
@@ -2065,10 +2068,24 @@ pub fn load_plugin_from_manifest(path: &str) -> Result<Value> {
         .map_err(|e| crate::safety::fs_error("plugin_load", manifest_path, &e))?;
 
     let manifest: toml::Value = toml::from_str(&content).map_err(|e| {
+        // Format only the error message and optional line/column without
+        // echoing raw source lines from arbitrary files.
+        let loc = e
+            .span()
+            .map(|span| {
+                let prefix = content.get(..span.start).unwrap_or("");
+                let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+                let col = prefix
+                    .rsplit('\n')
+                    .next()
+                    .map_or(1, |l| l.chars().count() + 1);
+                format!(" at line {line}, column {col}")
+            })
+            .unwrap_or_default();
         crate::safety::bad_arg(
             "plugin_load",
             "a TOML plugin manifest",
-            &format!("unparseable: {e}"),
+            &format!("unparseable{loc}: {}", e.message()),
         )
     })?;
 

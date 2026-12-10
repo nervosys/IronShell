@@ -158,8 +158,12 @@ impl AIModelAPI {
         let mut detected = Vec::new();
         // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
         crate::tls::install_provider();
-        let client = crate::security::create_secure_async_client()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let client = crate::security::create_secure_async_client().unwrap_or_else(|_| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("Failed to create no-redirect HTTP client")
+        });
 
         for (name, endpoint) in endpoints {
             let mut is_available = false;

@@ -4926,15 +4926,18 @@ pub fn is_governance_file(path: &str) -> bool {
         let forms = audit_forms(target);
         candidates.iter().any(|c| forms.contains(c)) || same_existing_file(Path::new(path), target)
     };
-    let mut files = Vec::new();
-    match std::env::var_os("IRONSHELL_RBAC_CONFIG") {
-        Some(config) if !config.is_empty() => files.push(PathBuf::from(config)),
-        _ => {
-            let dir = workspace_root().join(".ironshell");
-            if in_guarded_dir(&candidates, &dir) {
-                return true;
-            }
-            files.push(dir.join("rbac.toml"));
+    // Always protect `<workspace>/.ironshell/` (except `.ironshell/tmp/`), even
+    // when `IRONSHELL_RBAC_CONFIG` or `IRONSHELL_AUDIT_LOG` point elsewhere: a
+    // subsequent session without those overrides reads governance and audit
+    // state from `<workspace>/.ironshell/`.
+    let ws_dir = workspace_root().join(".ironshell");
+    if in_guarded_dir(&candidates, &ws_dir) {
+        return true;
+    }
+    let mut files = vec![ws_dir.join("rbac.toml")];
+    if let Some(config) = std::env::var_os("IRONSHELL_RBAC_CONFIG") {
+        if !config.is_empty() {
+            files.push(PathBuf::from(config));
         }
     }
     if let Some(key) = std::env::var_os("IRONSHELL_AUDIT_KEY_FILE") {
@@ -11616,10 +11619,25 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "PGOPTIONS",
         "PGDATABASE",
         "PGUSER",
+        // Round 82a: command allowlist and self-hosted AI backend URL/model overrides.
+        "AGENT_ALLOW_CMDS",
+        "VLLM_URL",
+        "LLAMACPP_URL",
+        "LLAMA_CPP_URL",
+        "TGI_URL",
+        "OPENAI_MODEL",
     ];
     const PREFIXES: &[&str] = &[
         "IRONSHELL_",
         "IRONGATE_",
+        "IRONVAULT_",
+        "IRONWORKS_",
+        "VLLM_",
+        "LLAMACPP_",
+        "LLAMA_CPP_",
+        "LMSTUDIO_",
+        "SGLANG_",
+        "TENSORRT_LLM_",
         // Round 71: `HF_HUB_CACHE`, `HF_MODULES_CACHE`, `HF_ENDPOINT` and the
         // rest of the Hugging Face family pick where models and remote code
         // are loaded from.

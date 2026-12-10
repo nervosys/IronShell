@@ -4750,7 +4750,7 @@ fn call_with_input_inner(
     // `rm` removes a link itself and never follows it, so for its duration a
     // link is judged by where it sits (see `safety::within_workspace`).
     let _link_scope = (name == "rm").then(crate::safety::link_leaf_scope);
-    crate::security::read_jail_dispatch(name, &args, input.is_some())?;
+    crate::security::read_jail_dispatch(name, &args, input.as_ref())?;
     crate::security::refuse_key_edit_dispatch(name, &args, input.as_ref())?;
     crate::safety::guard_dispatch(name, &args)?;
 
@@ -13376,7 +13376,7 @@ fn bi_csv_columns(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let probed = !crate::safety::names_a_remote_share(&subject);
     // A directory is not a CSV file, and its name is not CSV text either.
     if probed && std::path::Path::new(&subject).is_dir() {
-        validate_read_path(&subject)?;
+        crate::security::check_read_jail("csv_columns", &subject)?;
         return Err(crate::safety::bad_arg_in(
             "csv_columns",
             format!("csv_columns: '{subject}' names a directory, not a CSV file"),
@@ -13385,6 +13385,7 @@ fn bi_csv_columns(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     }
     let is_file = probed && std::path::Path::new(&subject).is_file();
     if is_file {
+        crate::security::check_read_jail("csv_columns", &subject)?;
         let validated = validate_read_path(&subject)?;
         let file = std::fs::File::open(&validated)
             .map_err(|e| crate::safety::fs_error("csv_columns", &validated, &e))?;
@@ -13397,6 +13398,7 @@ fn bi_csv_columns(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         .iter()
         .any(|ext| lower.ends_with(ext));
     if names_a_file && !subject.contains(['\n', '\r']) {
+        crate::security::check_read_jail("csv_columns", &subject)?;
         return Err(crate::safety::not_found_with(
             "csv_columns",
             format!("csv_columns: no file at {subject}"),
@@ -15217,6 +15219,7 @@ fn bi_ai_gateway(input: Option<Value>) -> Result<Value> {
 
     let health = match crate::model_plane::gate_health() {
         Ok(h) => h,
+        Err(e) if e.downcast_ref::<crate::safety::SafetyError>().is_some() => return Err(e),
         Err(e) => {
             // An unreachable gateway is an answer, not an error: the caller
             // asked about the gateway's state and "down" is a state. Returning
@@ -15241,7 +15244,8 @@ fn bi_ai_gateway(input: Option<Value>) -> Result<Value> {
     // Per-target circuit state. Best-effort: /status is a richer endpoint than
     // /health and a gateway can be serving with it unavailable. When it is
     // unavailable the targets are unknown, and the reason is reported as
-    // targets_error rather than presented as an empty list.
+    // targets_error rather than presented as an empty list. Security/budget
+    // denials (redirect SSRF, metadata host, oversized response) propagate.
     let targets = match crate::model_plane::gate_status() {
         Ok(status) => status
             .get("targets")
@@ -15254,6 +15258,7 @@ fn bi_ai_gateway(input: Option<Value>) -> Result<Value> {
                     .collect::<Vec<Value>>()
             })
             .unwrap_or_default(),
+        Err(e) if e.downcast_ref::<crate::safety::SafetyError>().is_some() => return Err(e),
         Err(e) => {
             rec.insert("targets_error".to_string(), Value::Str(e.to_string()));
             vec![]
@@ -44637,6 +44642,235 @@ fn tar_given_a_zip(builtin: &str, archive: &str) -> anyhow::Error {
 /// in-process through its decompressor; where that program is not installed,
 /// only its member names are checked, as `tar -tf` lists them, and no size is
 /// known, so the declared total for that case is 0.
+/// Marker raised by [`LimitedReader`] so callers turn it into `E_BUDGET_EXCEEDED`
+/// instead of a generic archive-corruption error.
+const ARCHIVE_INFLATE_CAP_MARK: &str = "archive inflation cap reached";
+
+/// A reader that refuses to produce more than `limit` bytes, stopping a gzip
+/// decompression bomb mid-stream before it can exhaust CPU or memory.
+struct LimitedReader<R: std::io::Read> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R: std::io::Read> LimitedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            read: 0,
+            limit,
+        }
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let room = self.limit.saturating_sub(self.read);
+        let max_take = room.saturating_add(1).min(buf.len() as u64) as usize;
+        let n = self.inner.read(&mut buf[..max_take])?;
+        self.read = self.read.saturating_add(n as u64);
+        if self.read > self.limit {
+            return Err(std::io::Error::other(ARCHIVE_INFLATE_CAP_MARK));
+        }
+        Ok(n)
+    }
+}
+
+/// Byte cap on an inflated tar stream: `archive_max_bytes()` plus bounded
+/// framing slack for 512-byte tar headers, block padding and EOF blocks.
+fn tar_inflate_cap() -> u64 {
+    let max_payload = archive_max_bytes();
+    let slack = (max_payload / 4).clamp(64 * 1024, 16 * 1024 * 1024);
+    max_payload.saturating_add(slack)
+}
+
+/// Whether an I/O error (or any source in its error chain) was raised by
+/// [`LimitedReader`] hitting the inflation cap.
+fn is_inflate_cap_error(e: &std::io::Error) -> bool {
+    if e.to_string().contains(ARCHIVE_INFLATE_CAP_MARK) {
+        return true;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
+    while let Some(src) = cur {
+        if src.to_string().contains(ARCHIVE_INFLATE_CAP_MARK) {
+            return true;
+        }
+        cur = src.source();
+    }
+    false
+}
+
+/// Temporary staging workspace inside `dest` so an archive extraction never
+/// clobbers pre-existing files in `dest` if any entry fails mid-extraction.
+/// Dropping the guard always removes the temporary wrapper directory.
+struct StagedExtractDir {
+    wrapper: std::path::PathBuf,
+    stage: std::path::PathBuf,
+    backup: std::path::PathBuf,
+}
+
+impl StagedExtractDir {
+    fn new(builtin: &str, dest: &std::path::Path) -> Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        std::fs::create_dir_all(dest)
+            .map_err(|e| crate::safety::fs_write_error(builtin, dest, &e))?;
+        let pid = std::process::id();
+        let wrapper = loop {
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let candidate = dest.join(format!(".ish-extract-{pid}-{seq}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(crate::safety::fs_write_error(builtin, &candidate, &e)),
+            }
+        };
+        let stage = wrapper.join("stage");
+        let backup = wrapper.join("bak");
+        if let Err(e) = std::fs::create_dir(&stage).and_then(|_| std::fs::create_dir(&backup)) {
+            let _ = std::fs::remove_dir_all(&wrapper);
+            return Err(crate::safety::fs_write_error(builtin, &wrapper, &e));
+        }
+        Ok(Self {
+            wrapper,
+            stage,
+            backup,
+        })
+    }
+
+    fn stage_dir(&self) -> &std::path::Path {
+        &self.stage
+    }
+
+    /// Move every extracted entry from the staging directory into `dest`,
+    /// backing up any overwritten files and restoring them if any move fails.
+    fn commit_into(self, builtin: &str, dest: &std::path::Path) -> Result<()> {
+        let mut backups: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+        let mut created: Vec<std::path::PathBuf> = Vec::new();
+        let mut seq: usize = 0;
+        let res = Self::commit_dir(
+            builtin,
+            &self.stage,
+            dest,
+            &self.backup,
+            &mut backups,
+            &mut created,
+            &mut seq,
+        );
+        if res.is_err() {
+            for p in created.iter().rev() {
+                match std::fs::symlink_metadata(p) {
+                    Ok(m) if m.is_dir() => {
+                        let _ = std::fs::remove_dir_all(p);
+                    }
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(p).or_else(|_| std::fs::remove_dir(p));
+                    }
+                    Err(_) => {}
+                }
+            }
+            for (bak, orig) in backups.iter().rev() {
+                if let Ok(m) = std::fs::symlink_metadata(orig) {
+                    if m.is_dir() {
+                        let _ = std::fs::remove_dir_all(orig);
+                    } else {
+                        let _ = std::fs::remove_file(orig);
+                    }
+                }
+                let _ = std::fs::rename(bak, orig);
+            }
+        }
+        res
+    }
+
+    fn commit_dir(
+        builtin: &str,
+        src_dir: &std::path::Path,
+        dst_dir: &std::path::Path,
+        backup_dir: &std::path::Path,
+        backups: &mut Vec<(std::path::PathBuf, std::path::PathBuf)>,
+        created: &mut Vec<std::path::PathBuf>,
+        seq: &mut usize,
+    ) -> Result<()> {
+        let entries = std::fs::read_dir(src_dir)
+            .map_err(|e| crate::safety::fs_error(builtin, src_dir, &e))?;
+        for ent in entries {
+            let ent = ent.map_err(|e| crate::safety::fs_error(builtin, src_dir, &e))?;
+            let src_path = ent.path();
+            let dst_path = dst_dir.join(ent.file_name());
+            let src_meta = std::fs::symlink_metadata(&src_path)
+                .map_err(|e| crate::safety::fs_error(builtin, &src_path, &e))?;
+            if src_meta.is_dir() {
+                match std::fs::symlink_metadata(&dst_path) {
+                    Ok(dst_meta) if dst_meta.is_dir() => {
+                        Self::commit_dir(
+                            builtin, &src_path, &dst_path, backup_dir, backups, created, seq,
+                        )?;
+                    }
+                    Ok(_) => {
+                        let bak = backup_dir.join(format!("b{}", *seq));
+                        *seq += 1;
+                        std::fs::rename(&dst_path, &bak)
+                            .map_err(|e| crate::safety::fs_write_error(builtin, &dst_path, &e))?;
+                        backups.push((bak, dst_path.clone()));
+                        std::fs::rename(&src_path, &dst_path)
+                            .map_err(|e| crate::safety::fs_write_error(builtin, &dst_path, &e))?;
+                        created.push(dst_path);
+                    }
+                    Err(_) => {
+                        if std::fs::rename(&src_path, &dst_path).is_ok() {
+                            created.push(dst_path);
+                        } else {
+                            std::fs::create_dir_all(&dst_path).map_err(|e| {
+                                crate::safety::fs_write_error(builtin, &dst_path, &e)
+                            })?;
+                            created.push(dst_path.clone());
+                            Self::commit_dir(
+                                builtin, &src_path, &dst_path, backup_dir, backups, created, seq,
+                            )?;
+                        }
+                    }
+                }
+            } else {
+                match std::fs::symlink_metadata(&dst_path) {
+                    Ok(dst_meta) if dst_meta.is_dir() => {
+                        let err = std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "cannot overwrite existing directory with file",
+                        );
+                        return Err(crate::safety::fs_write_error(builtin, &dst_path, &err));
+                    }
+                    Ok(_) => {
+                        let bak = backup_dir.join(format!("b{}", *seq));
+                        *seq += 1;
+                        std::fs::rename(&dst_path, &bak)
+                            .map_err(|e| crate::safety::fs_write_error(builtin, &dst_path, &e))?;
+                        backups.push((bak, dst_path.clone()));
+                        std::fs::rename(&src_path, &dst_path)
+                            .map_err(|e| crate::safety::fs_write_error(builtin, &dst_path, &e))?;
+                    }
+                    Err(_) => {
+                        std::fs::rename(&src_path, &dst_path)
+                            .map_err(|e| crate::safety::fs_write_error(builtin, &dst_path, &e))?;
+                        created.push(dst_path);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedExtractDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.wrapper);
+    }
+}
+
 fn tar_archive_listing(
     builtin: &str,
     archive: &str,
@@ -44652,7 +44886,10 @@ fn tar_archive_listing(
     file.seek(SeekFrom::Start(0))
         .map_err(|e| crate::safety::fs_error(builtin, archive, &e))?;
     let reader: Box<dyn Read> = if n == 2 && magic == [0x1f, 0x8b] {
-        Box::new(flate2::read::MultiGzDecoder::new(file))
+        Box::new(LimitedReader::new(
+            flate2::read::MultiGzDecoder::new(file),
+            tar_inflate_cap(),
+        ))
     } else if let Some(tool) = tar_stream_decompressor(magic).filter(|_| n == 2) {
         drop(file);
         if let Some(listed) = tar_decompressed_entries(builtin, archive, tool)? {
@@ -44671,15 +44908,20 @@ fn tar_archive_listing(
 }
 
 /// Every entry of an uncompressed tar stream, with the target of each symlink
-/// and hard link.
+/// and hard link. Enforces both the entry-count and byte budgets while reading
+/// so a decompression bomb stops at the first oversized header or stream cap.
 fn read_tar_entries<R: std::io::Read>(
     builtin: &str,
     reader: R,
 ) -> Result<(Vec<(String, Option<String>)>, u64)> {
     let mut ar = tar::Archive::new(reader);
-    let entries = ar
-        .entries()
-        .map_err(|e| archive_read_error(builtin, "tar", &format!("not a tar archive: {e}")))?;
+    let entries = ar.entries().map_err(|e| {
+        if is_inflate_cap_error(&e) {
+            return check_archive_budget(builtin, archive_max_bytes().saturating_add(1))
+                .unwrap_err();
+        }
+        archive_read_error(builtin, "tar", &format!("not a tar archive: {e}"))
+    })?;
     let mut out = Vec::new();
     let mut declared: u64 = 0;
     for entry in entries {
@@ -44687,9 +44929,16 @@ fn read_tar_entries<R: std::io::Read>(
         if out.len() >= WALK_MAX_ENTRIES {
             return Err(walk_over(builtin, WALK_MAX_ENTRIES));
         }
-        let entry = entry
-            .map_err(|e| archive_read_error(builtin, "tar", &format!("unreadable entry: {e}")))?;
+        let entry = entry.map_err(|e| {
+            if is_inflate_cap_error(&e) {
+                return check_archive_budget(builtin, archive_max_bytes().saturating_add(1))
+                    .unwrap_err();
+            }
+            archive_read_error(builtin, "tar", &format!("unreadable entry: {e}"))
+        })?;
+        check_archive_entry_count(builtin, out.len() + 1)?;
         declared = declared.saturating_add(entry.size());
+        check_archive_budget(builtin, declared)?;
         let name = entry
             .path()
             .map_err(|e| crate::safety::tool_failed(builtin, "tar", None, &e.to_string()))?
@@ -44810,77 +45059,86 @@ fn zip_extract_in_process(archive: &str, dest: &str) -> Result<()> {
         );
     }
     std::fs::create_dir_all(root).map_err(|e| crate::safety::fs_write_error(B, dest, &e))?;
-    let mut written: usize = 0;
-    let mut links: usize = 0;
-    let mut total: u64 = 0;
-    for i in 0..zip.len() {
-        crate::safety::check_deadline_now()?;
-        let mut entry = zip
-            .by_index(i)
-            .map_err(|e| zip_not_an_archive(B, archive, e))?;
-        let name = entry
-            .name()
-            .map(|n| n.into_owned())
-            .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()).into_owned());
-        if archive_entry_escapes(&name) {
-            return Err(refuse_archive_entry(B, &name));
-        }
-        let parts: Vec<&str> = name
-            .split(['/', '\\'])
-            .filter(|p| !p.is_empty() && *p != ".")
-            .collect();
-        if cfg!(target_os = "windows") && parts.iter().any(|p| p.contains(':')) {
-            return Err(refuse_archive_entry(B, &name));
-        }
-        if parts.is_empty() {
-            continue;
-        }
-        let mut target = root.to_path_buf();
-        for p in &parts {
-            target.push(p);
-        }
-        if entry.is_dir() || name.ends_with('/') || name.ends_with('\\') {
-            std::fs::create_dir_all(&target)
-                .map_err(|e| crate::safety::fs_write_error(B, &target, &e))?;
+    // Stage extraction into a private temporary directory inside `root` so any
+    // mid-extraction error (CRC mismatch, truncated stream, budget overflow)
+    // leaves pre-existing files in `dest` completely untouched.
+    let stage = StagedExtractDir::new(B, root)?;
+    {
+        let stage_root = stage.stage_dir();
+        let mut written: usize = 0;
+        let mut links: usize = 0;
+        let mut total: u64 = 0;
+        for i in 0..zip.len() {
+            crate::safety::check_deadline_now()?;
+            let mut entry = zip
+                .by_index(i)
+                .map_err(|e| zip_not_an_archive(B, archive, e))?;
+            let name = entry
+                .name()
+                .map(|n| n.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(entry.name_raw()).into_owned());
+            if archive_entry_escapes(&name) {
+                return Err(refuse_archive_entry(B, &name));
+            }
+            let parts: Vec<&str> = name
+                .split(['/', '\\'])
+                .filter(|p| !p.is_empty() && *p != ".")
+                .collect();
+            if cfg!(target_os = "windows") && parts.iter().any(|p| p.contains(':')) {
+                return Err(refuse_archive_entry(B, &name));
+            }
+            if parts.is_empty() {
+                continue;
+            }
+            let mut target = stage_root.to_path_buf();
+            for p in &parts {
+                target.push(p);
+            }
+            if entry.is_dir() || name.ends_with('/') || name.ends_with('\\') {
+                std::fs::create_dir_all(&target)
+                    .map_err(|e| crate::safety::fs_write_error(B, &target, &e))?;
+                written += 1;
+                continue;
+            }
+            if entry.is_symlink() {
+                links += 1;
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| crate::safety::fs_write_error(B, parent, &e))?;
+            }
+            let shown = target.to_string_lossy().into_owned();
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&target)
+                .map_err(|e| crate::safety::fs_write_error(B, &shown, &e))?;
+            // What is written is counted, whatever the header said.
+            let room = archive_max_bytes().saturating_sub(total);
+            let n = std::io::copy(&mut (&mut entry).take(room.saturating_add(1)), &mut out)
+                .map_err(|e| zip_not_an_archive(B, archive, e))?;
+            total = total.saturating_add(n);
+            check_archive_budget(B, total)?;
+            // The stored time (UTC, as zip_create writes it) goes back on the file,
+            // as tar_extract restores a tar member's. A failure to set it is not
+            // an error: the content is already written.
+            if let Some(t) = entry.last_modified().and_then(zip_stored_time) {
+                let _ = out.set_modified(t);
+            }
             written += 1;
-            continue;
         }
-        if entry.is_symlink() {
-            links += 1;
-            continue;
+        if written == 0 && links > 0 {
+            return Err(crate::safety::bad_state_with_hint(
+                B,
+                "the archive holds only symbolic links, which are not extracted",
+                "nothing was written; extract it with tar or unzip if links are wanted",
+            ));
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| crate::safety::fs_write_error(B, parent, &e))?;
-        }
-        let shown = target.to_string_lossy().into_owned();
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&target)
-            .map_err(|e| crate::safety::fs_write_error(B, &shown, &e))?;
-        // What is written is counted, whatever the header said.
-        let room = archive_max_bytes().saturating_sub(total);
-        let n = std::io::copy(&mut (&mut entry).take(room.saturating_add(1)), &mut out)
-            .map_err(|e| zip_not_an_archive(B, archive, e))?;
-        total = total.saturating_add(n);
-        check_archive_budget(B, total)?;
-        // The stored time (UTC, as zip_create writes it) goes back on the file,
-        // as tar_extract restores a tar member's. A failure to set it is not
-        // an error: the content is already written.
-        if let Some(t) = entry.last_modified().and_then(zip_stored_time) {
-            let _ = out.set_modified(t);
-        }
-        written += 1;
     }
-    if written == 0 && links > 0 {
-        return Err(crate::safety::bad_state_with_hint(
-            B,
-            "the archive holds only symbolic links, which are not extracted",
-            "nothing was written; extract it with tar or unzip if links are wanted",
-        ));
-    }
+    drop(zip);
+    stage.commit_into(B, root)?;
     Ok(())
 }
 
@@ -45561,7 +45819,6 @@ fn bi_tar_extract(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             trail.undo();
             return Err(crate::safety::fs_write_error("tar_extract", &d, &e));
         }
-        cmd.args(["-C", &d]);
         extract_root = d;
     } else {
         check_archive_protected("tar_extract", ".", &members)?;
@@ -45573,10 +45830,14 @@ fn bi_tar_extract(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
         // A plain or gzip tar is extracted in-process (the tar crate), after the
         // checks above: the system tar (bsdtar on Windows) fails partway on a
         // valid archive with a non-ASCII member name. A bzip2, xz or zstd stream
-        // still goes to the tar program.
+        // still goes to the tar program, staged first so pre-existing files are
+        // never clobbered on failure or sparse-file overflow.
         if tar_extract_in_process(&archive, &extract_root)? {
             return Ok(Value::Bool(true));
         }
+        let stage = StagedExtractDir::new("tar_extract", std::path::Path::new(&extract_root))?;
+        let stage_str = stage.stage_dir().to_string_lossy().into_owned();
+        cmd.args(["-C", &stage_str]);
         // Archives can be large; extraction is bounded by the long deadline.
         let output = bounded_cmd_output("tar_extract", "tar", cmd, TOOL_LONG_DEADLINE_SECS)?;
         if !output.status.success() {
@@ -45588,11 +45849,12 @@ fn bi_tar_extract(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             ));
         }
         // A sparse entry declares its stored size, not the size it expands to,
-        // and an external tar writes the expanded file. Count what was written;
-        // past the limit the caller removes it (the `trail` below).
-        if written_bytes_over(&extract_root, &members, archive_max_bytes())?.is_some() {
+        // and an external tar writes the expanded file. Count what was written
+        // inside staging before committing anything into `extract_root`.
+        if written_bytes_over(&stage_str, &members, archive_max_bytes())?.is_some() {
             check_archive_budget("tar_extract", archive_max_bytes().saturating_add(1))?;
         }
+        stage.commit_into("tar_extract", std::path::Path::new(&extract_root))?;
         Ok(Value::Bool(true))
     })();
     // A failed extraction leaves nothing it made: the files and folders that were
@@ -45637,7 +45899,10 @@ fn tar_extract_in_process(archive: &str, root: &str) -> Result<bool> {
     file.seek(SeekFrom::Start(0))
         .map_err(|e| crate::safety::fs_error(B, archive, &e))?;
     let reader: Box<dyn Read> = if n == 2 && magic == [0x1f, 0x8b] {
-        Box::new(flate2::read::MultiGzDecoder::new(file))
+        Box::new(LimitedReader::new(
+            flate2::read::MultiGzDecoder::new(file),
+            tar_inflate_cap(),
+        ))
     } else if n == 2 && tar_stream_decompressor(magic).is_some() {
         return Ok(false);
     } else if n == 2 && &magic == b"PK" {
@@ -45645,63 +45910,83 @@ fn tar_extract_in_process(archive: &str, root: &str) -> Result<bool> {
     } else {
         Box::new(file)
     };
-    std::fs::create_dir_all(root).map_err(|e| crate::safety::fs_write_error(B, root, &e))?;
-    let mut ar = tar::Archive::new(reader);
-    let entries = ar
-        .entries()
-        .map_err(|e| archive_read_error(B, "tar", &format!("not a tar archive: {e}")))?;
-    let mut count: usize = 0;
-    let mut total: u64 = 0;
+    let root_path = std::path::Path::new(root);
+    let stage = StagedExtractDir::new(B, root_path)?;
     let mut extracted: usize = 0;
     let mut skipped_links: usize = 0;
     // Links Windows would not create as symbolic links: made as junctions or
-    // copies once every entry is written (see `windows_link_fallback`).
+    // copies inside `root` once staged entries are committed.
     let mut deferred: Vec<(std::path::PathBuf, String)> = Vec::new();
-    let mut fallback_made: usize = 0;
-    for entry in entries {
-        crate::safety::check_deadline_now()?;
-        let mut entry =
-            entry.map_err(|e| archive_read_error(B, "tar", &format!("unreadable entry: {e}")))?;
-        count += 1;
-        check_archive_entry_count(B, count)?;
-        total = total.saturating_add(entry.size());
-        check_archive_budget(B, total)?;
-        let name = entry
-            .path()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let is_symlink = entry.header().entry_type().is_symlink();
-        let link_text = if is_symlink {
-            entry
-                .link_name()
-                .ok()
-                .flatten()
-                .map(|p| p.to_string_lossy().into_owned())
-        } else {
-            None
-        };
-        let unpacked = match entry.unpack_in(root) {
-            Ok(done) => done,
-            // On Windows a symbolic link needs a privilege most sessions lack.
-            // The link is made after the other entries as a junction (a link
-            // to a folder) or a copy (a link to a file); one that cannot be
-            // made is skipped, rather than failing after earlier entries were
-            // written.
-            Err(_) if cfg!(windows) && is_symlink && link_text.is_some() => {
-                let entry_name = name.trim_end_matches('/');
-                deferred.push((
-                    std::path::Path::new(root).join(entry_name),
-                    link_text.unwrap_or_default(),
-                ));
-                continue;
+    {
+        let stage_root = stage.stage_dir();
+        let mut ar = tar::Archive::new(reader);
+        let entries = ar.entries().map_err(|e| {
+            if is_inflate_cap_error(&e) {
+                return check_archive_budget(B, archive_max_bytes().saturating_add(1)).unwrap_err();
             }
-            Err(e) => return Err(crate::safety::fs_write_error(B, root, &e)),
-        };
-        if !unpacked {
-            return Err(refuse_archive_entry(B, &name));
+            archive_read_error(B, "tar", &format!("not a tar archive: {e}"))
+        })?;
+        let mut count: usize = 0;
+        let mut total: u64 = 0;
+        for entry in entries {
+            crate::safety::check_deadline_now()?;
+            let mut entry = entry.map_err(|e| {
+                if is_inflate_cap_error(&e) {
+                    return check_archive_budget(B, archive_max_bytes().saturating_add(1))
+                        .unwrap_err();
+                }
+                archive_read_error(B, "tar", &format!("unreadable entry: {e}"))
+            })?;
+            count += 1;
+            check_archive_entry_count(B, count)?;
+            total = total.saturating_add(entry.size());
+            check_archive_budget(B, total)?;
+            let name = entry
+                .path()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let is_symlink = entry.header().entry_type().is_symlink();
+            let link_text = if is_symlink {
+                entry
+                    .link_name()
+                    .ok()
+                    .flatten()
+                    .map(|p| p.to_string_lossy().into_owned())
+            } else {
+                None
+            };
+            let unpacked = match entry.unpack_in(stage_root) {
+                Ok(done) => done,
+                // On Windows a symbolic link needs a privilege most sessions lack.
+                // The link is made after the other entries are committed as a
+                // junction (a link to a folder) or a copy (a link to a file).
+                Err(_) if cfg!(windows) && is_symlink && link_text.is_some() => {
+                    let entry_name = name.trim_end_matches('/');
+                    deferred.push((root_path.join(entry_name), link_text.unwrap_or_default()));
+                    continue;
+                }
+                Err(e) if is_inflate_cap_error(&e) => {
+                    return Err(
+                        check_archive_budget(B, archive_max_bytes().saturating_add(1)).unwrap_err(),
+                    );
+                }
+                Err(e) => return Err(crate::safety::fs_write_error(B, root, &e)),
+            };
+            if !unpacked {
+                return Err(refuse_archive_entry(B, &name));
+            }
+            extracted += 1;
         }
-        extracted += 1;
     }
+    if extracted == 0 && deferred.is_empty() && skipped_links > 0 {
+        return Err(crate::safety::bad_state_with_hint(
+            B,
+            "the archive holds only symbolic links, which this session may not create",
+            "nothing was written; enable Developer Mode or the symbolic-link privilege, or extract it elsewhere",
+        ));
+    }
+    stage.commit_into(B, root_path)?;
+    let mut fallback_made: usize = 0;
     for (link, target) in &deferred {
         if windows_link_fallback(root, link, target) {
             fallback_made += 1;
@@ -45812,17 +46097,32 @@ fn archive_corrupt(builtin: &str, path: &str, e: impl std::fmt::Display) -> anyh
 fn tar_entries(builtin: &str, path: &str, gz: bool) -> Result<Vec<Value>> {
     let f = archive_open(builtin, path)?;
     let reader: Box<dyn std::io::Read> = if gz {
-        Box::new(flate2::read::MultiGzDecoder::new(f))
+        Box::new(LimitedReader::new(
+            flate2::read::MultiGzDecoder::new(f),
+            tar_inflate_cap(),
+        ))
     } else {
         Box::new(f)
     };
     let mut ar = tar::Archive::new(reader);
     let mut out = Vec::new();
-    for entry in ar
-        .entries()
-        .map_err(|e| archive_corrupt(builtin, path, e))?
-    {
-        let entry = entry.map_err(|e| archive_corrupt(builtin, path, e))?;
+    let mut declared: u64 = 0;
+    for entry in ar.entries().map_err(|e| {
+        if is_inflate_cap_error(&e) {
+            return check_archive_budget(builtin, archive_max_bytes().saturating_add(1))
+                .unwrap_err();
+        }
+        archive_corrupt(builtin, path, e)
+    })? {
+        crate::safety::check_deadline_now()?;
+        let entry = entry.map_err(|e| {
+            if is_inflate_cap_error(&e) {
+                return check_archive_budget(builtin, archive_max_bytes().saturating_add(1))
+                    .unwrap_err();
+            }
+            archive_corrupt(builtin, path, e)
+        })?;
+        check_archive_entry_count(builtin, out.len() + 1)?;
         let h = entry.header();
         // A header or name that cannot be read used to become an entry with an
         // empty path and size 0. The archive is refused instead.
@@ -45832,6 +46132,8 @@ fn tar_entries(builtin: &str, path: &str, gz: bool) -> Result<Vec<Value>> {
             .to_string_lossy()
             .to_string();
         let size = h.size().map_err(|e| archive_corrupt(builtin, path, e))?;
+        declared = declared.saturating_add(size);
+        check_archive_budget(builtin, declared)?;
         let mut r = BTreeMap::new();
         r.insert("path".to_string(), Value::Str(entry_path));
         r.insert("size".to_string(), Value::Int(size as i64));
@@ -51522,6 +51824,7 @@ fn find_image_options(value: Option<&Value>) -> Result<FindImageOptions> {
 /// only its header. Returns the validated path and its (width, height).
 #[cfg(feature = "native")]
 fn find_image_header(path: &str) -> Result<(std::path::PathBuf, u32, u32)> {
+    crate::security::check_read_jail("gui_find_image", path)?;
     if !std::path::Path::new(path).exists() {
         return Err(crate::safety::not_found("gui_find_image", "file", path));
     }
@@ -53154,10 +53457,13 @@ fn bi_web_upload_file(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             ))
         }
     };
-    guard_network("web_upload_file", &url)?;
-    // The upload reads a local file, so it goes through the read guard that
-    // `file_read` uses. The read is unjailed by design, as it is for `file_read`.
+    // Enforce the workspace read jail, private-key denial, and archive key scan
+    // BEFORE `guard_network`, so an outside-workspace path or secret file is
+    // refused immediately without issuing an approval token.
     let local = guard_local_read("web_upload_file", path)?;
+    crate::security::refuse_private_key_read("web_upload_file", &local)?;
+    crate::security::refuse_private_key_in_archive("web_upload_file", &local)?;
+    guard_network("web_upload_file", &url)?;
     let form = format!("{field}=@{local}");
     let run = web_curl(
         "web_upload_file",
@@ -71341,10 +71647,12 @@ fn container_run_flags(builtin: &str, flags: &BTreeMap<String, Value>) -> Result
 }
 
 /// A local path the builtin will read: refused if option-like, then resolved
-/// against the workspace and guarded as a read, the same as `bat`.
+/// against the workspace, checked against the read jail (workspace containment,
+/// hard-link refusal, and private-key rules), and guarded as a read.
 fn guard_local_read(builtin: &str, path: &str) -> Result<String> {
     crate::safety::reject_option_like(builtin, &[path.to_string()])?;
     let path = crate::safety::resolve_path_str(path);
+    crate::security::check_read_jail(builtin, &path)?;
     crate::safety::guard(crate::safety::GuardCtx {
         builtin,
         effect: crate::safety::Effect::ReadLocal,
@@ -77765,6 +78073,9 @@ fn bi_scp_upload(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     crate::safety::check_egress("scp_upload", &[egress_host])?;
     let local_path = crate::safety::resolve_path_str(&local_path);
     scp_local_arg("scp_upload", &local_path)?;
+    crate::security::check_read_jail("scp_upload", &local_path)?;
+    crate::security::refuse_private_key_read("scp_upload", &local_path)?;
+    crate::security::refuse_private_key_in_archive("scp_upload", &local_path)?;
     regular_file_arg("scp_upload", &local_path)?;
     let mut cmd = crate::safety::child_command("scp");
     cmd.args(SCP_OPTS);
@@ -79867,29 +80178,45 @@ fn bi_perf_stat(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 // 1028: bi_perf_record — Performance recording info (Linux only)
 // ---------------------------------------------------------------------------
 fn bi_perf_record(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
-    linux_diagnostics::no_pipeline_input("perf_record", &input)?;
+    linux_diagnostics::no_pipeline_input("monitor_perf_record", &input)?;
     if args.is_empty() || args.len() > 2 {
         return Err(crate::safety::arg_err(
-            "perf_record: expected an argv array and optionally an output path, e.g. perf_record([\"/usr/bin/true\"], \"/tmp/x.data\")",
+            "monitor_perf_record: expected an argv array and optionally an output path, e.g. monitor_perf_record([\"/usr/bin/true\"], \"/tmp/x.data\")",
         ));
     }
-    let argv = linux_diagnostics::argv_arg("perf_record", &args[0])?;
+    let argv = linux_diagnostics::argv_arg("monitor_perf_record", &args[0])?;
     let output_file = match args.get(1) {
         None => "perf.data".to_string(),
         Some(Value::Str(s)) => s.clone(),
         Some(other) => {
             return Err(crate::safety::bad_arg(
-                "perf_record",
+                "monitor_perf_record",
                 "an output path String",
                 other.type_name(),
             ))
         }
     };
-    linux_diagnostics::output_path("perf_record", &output_file)?;
-    let command = argv.join(" ");
-    crate::safety::guard_exec_env("monitor_perf_record", command.clone(), &argv, &[], &[], &[])?;
+    linux_diagnostics::output_path("monitor_perf_record", &output_file)?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (argv, output_file);
+        Err(crate::safety::unimplemented(
+            "monitor_perf_record",
+            "perf record is Linux only; NOTHING WAS RUN on this operating system",
+            "run it on Linux",
+        ))
+    }
     #[cfg(target_os = "linux")]
     {
+        let command = argv.join(" ");
+        crate::safety::guard_exec_env(
+            "monitor_perf_record",
+            command.clone(),
+            &argv,
+            &[],
+            &[],
+            &[],
+        )?;
         let limit = std::time::Duration::from_secs(120);
         let mut pargs = vec![
             "record".to_string(),
@@ -79898,13 +80225,14 @@ fn bi_perf_record(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             "--".to_string(),
         ];
         pargs.extend(argv.iter().cloned());
-        let run = linux_diagnostics::run_bounded("perf_record", "perf", "perf", &pargs, limit)?;
-        linux_diagnostics::require_success("perf_record", "perf record", &run, limit)?;
+        let run =
+            linux_diagnostics::run_bounded("monitor_perf_record", "perf", "perf", &pargs, limit)?;
+        linux_diagnostics::require_success("monitor_perf_record", "perf record", &run, limit)?;
         let bytes = match std::fs::metadata(&output_file) {
             Ok(meta) => meta.len(),
             Err(_) => {
                 return Err(crate::safety::tool_failed(
-                    "perf_record",
+                    "monitor_perf_record",
                     "perf record",
                     Some(0),
                     &format!("perf exited 0 but wrote no file at {output_file}"),
@@ -79927,15 +80255,6 @@ fn bi_perf_record(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             )),
         );
         Ok(Value::Record(rec))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (command, output_file);
-        Err(crate::safety::unimplemented(
-            "perf_record",
-            "perf record is Linux only; NOTHING WAS RUN on this operating system",
-            "run it on Linux",
-        ))
     }
 }
 // ---------------------------------------------------------------------------
@@ -81953,6 +82272,18 @@ fn registry_failure(builtin: &str, e: &anyhow::Error) -> anyhow::Error {
     )
 }
 
+/// Whether a registry error is a security/policy/budget refusal that must be
+/// propagated directly instead of silently falling back to the local cache.
+fn is_security_registry_error(e: &anyhow::Error) -> bool {
+    use crate::safety::{ErrorCode, SafetyError};
+    e.downcast_ref::<SafetyError>().is_some_and(|s| {
+        matches!(
+            s.code,
+            ErrorCode::PolicyDeny | ErrorCode::OutsideWorkspace | ErrorCode::BudgetExceeded
+        )
+    })
+}
+
 /// Whether a registry error says the package does not exist, as opposed to
 /// the registry being unreachable or refusing the request.
 fn registry_says_absent(e: &anyhow::Error) -> bool {
@@ -82235,6 +82566,9 @@ fn bi_marketplace_search(args: Vec<Value>, _input: Option<Value>) -> Result<Valu
             return Ok(Value::Array(results));
         }
         Ok(_) => None,
+        Err(e) if is_security_registry_error(&e) => {
+            return Err(registry_failure("marketplace_search", &e));
+        }
         Err(e) => Some(e),
     };
 
@@ -82484,6 +82818,9 @@ fn bi_marketplace_info(args: Vec<Value>, _input: Option<Value>) -> Result<Value>
             ))
         }
         Err(e) if registry_says_absent(&e) => None,
+        Err(e) if is_security_registry_error(&e) => {
+            return Err(registry_failure("marketplace_info", &e));
+        }
         Err(e) => Some(e),
     };
 

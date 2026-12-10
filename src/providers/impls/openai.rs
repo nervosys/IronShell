@@ -25,7 +25,12 @@ impl OpenAIProvider {
         crate::tls::install_provider();
         Self {
             config,
-            client: Client::new(),
+            client: crate::security::create_secure_async_client().unwrap_or_else(|_| {
+                Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .expect("Failed to create no-redirect HTTP client")
+            }),
         }
     }
 

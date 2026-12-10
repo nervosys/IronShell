@@ -10,7 +10,12 @@ use std::collections::HashMap;
 // SECURITY FIX (LOW-002): Helper to create secure HTTP clients with timeouts
 fn create_secure_client() -> Client {
     crate::tls::install_provider();
-    crate::security::create_secure_async_client().unwrap_or_else(|_| Client::new())
+    crate::security::create_secure_async_client().unwrap_or_else(|_| {
+        Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("Failed to create no-redirect HTTP client")
+    })
 }
 
 /// Trait for AI model providers
@@ -875,7 +880,7 @@ impl LocalProvider {
 
         crate::tls::install_provider();
         Self {
-            client: Client::new(),
+            client: create_secure_client(),
             model_dirs,
             llama_cpp_url,
         }

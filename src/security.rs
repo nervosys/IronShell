@@ -665,23 +665,29 @@ pub(crate) fn names_a_path_param(name: &str) -> bool {
 /// each argument that names an existing path judged, as the dispatcher's write
 /// jail does. Classes that touch files or run programs are judged; `Pure` and
 /// `Network` are not.
-pub fn read_jail_dispatch(builtin: &str, args: &[crate::value::Value], piped: bool) -> Result<()> {
+pub fn read_jail_dispatch(
+    builtin: &str,
+    args: &[crate::value::Value],
+    input: Option<&crate::value::Value>,
+) -> Result<()> {
     use crate::safety::Effect;
     use crate::value::Value;
     if !crate::safety::jail_enforced(crate::safety::current_mode()) {
         return Ok(());
     }
+    let effect = crate::safety::effect_of(builtin);
     if !matches!(
-        crate::safety::effect_of(builtin),
-        Effect::ReadLocal | Effect::WriteLocal | Effect::Destructive | Effect::Exec
+        effect,
+        Effect::ReadLocal
+            | Effect::WriteLocal
+            | Effect::Destructive
+            | Effect::Exec
+            | Effect::Network
     ) {
         return Ok(());
     }
     // A builtin that writes says "write" when it refuses a name, not "read".
-    let writes = matches!(
-        crate::safety::effect_of(builtin),
-        Effect::WriteLocal | Effect::Destructive
-    );
+    let writes = matches!(effect, Effect::WriteLocal | Effect::Destructive);
     let judge = |s: &str| -> Result<()> {
         // Empty and NUL-containing strings name no file. Other declared paths
         // still need a containment check before the builtin can use them.
@@ -723,9 +729,31 @@ pub fn read_jail_dispatch(builtin: &str, args: &[crate::value::Value], piped: bo
         // workspace's when the jail is on, as `resolve_path_str` places it.
         check_read_jail(builtin, &resolved)
             .map_err(|e| crate::safety::with_link_hint(builtin, &resolved, e))
-            .map_err(|e| as_given_if_extraction(builtin, s, e))
+            .map_err(|e| as_given_if_extraction(builtin, s, e))?;
+        // Upload builtins exfiltrate a local file off the machine: enforce
+        // private-key and archive-key denials here too, before the approval
+        // gate can issue a token for a blocked upload.
+        if matches!(
+            builtin,
+            "scp_upload" | "web_upload_file" | "marketplace_publish"
+        ) {
+            refuse_private_key_read(builtin, &resolved)?;
+            refuse_private_key_in_archive(builtin, &resolved)?;
+        }
+        Ok(())
     };
+    if builtin == "marketplace_publish" {
+        if let Some(Value::Record(opts)) = args.first() {
+            if let Some(Value::Str(p)) = opts.get("path") {
+                judge(p)?;
+            }
+        }
+        return Ok(());
+    }
     let Some(sig) = crate::signature::signature_of(builtin) else {
+        if effect == Effect::Network {
+            return Ok(());
+        }
         for s in args.iter().filter_map(|a| match a {
             Value::Str(s) => Some(s.as_str()),
             _ => None,
@@ -736,11 +764,18 @@ pub fn read_jail_dispatch(builtin: &str, args: &[crate::value::Value], piped: bo
         }
         return Ok(());
     };
+    let piped = input.is_some();
     // Called directly, a builtin with a subject takes it as its first argument.
     let offset = usize::from(sig.subject.is_some() && !piped);
-    if offset == 1 && PATH_SUBJECT.contains(&sig.name) {
-        if let Some(Value::Str(s)) = args.first() {
+    if PATH_SUBJECT.contains(&sig.name) {
+        if let Some(Value::Str(s)) = if piped { input } else { args.first() } {
             judge(s)?;
+        }
+    } else if !piped && sig.name == "wc" {
+        if let Some(Value::Str(s)) = args.first() {
+            if !s.starts_with('-') {
+                judge(s)?;
+            }
         }
     }
     for (i, p) in sig.params.iter().enumerate() {
@@ -971,13 +1006,17 @@ const EXTRA_PATH_PARAMS: &[(&str, &str)] = &[
     ("file_diff", "path1"),
     ("file_diff", "path2"),
     ("fs_glob", "pattern"),
+    // Image paths read by GUI template-matching and OCR builtins.
+    ("gui_find_image", "haystack"),
+    ("gui_find_image", "needle"),
+    ("gui_ocr", "image"),
     // The files a tar is made from, read by the run: a member that is a link out
     // of the workspace is refused, so `--explain` judges them as the run does.
     ("tar_create", "members"),
 ];
 
-/// Builtins whose subject, the first argument of a direct call, is a path.
-const PATH_SUBJECT: &[&str] = &["file_exists"];
+/// Builtins whose subject (direct first argument or piped input) is always a path.
+const PATH_SUBJECT: &[&str] = &["file_exists", "file_backup", "gzip_read", "plugin_load"];
 
 /// Whether `name`, a parameter of `builtin`, takes a file-system path.
 fn is_path_param(builtin: &str, name: &str) -> bool {
@@ -1563,7 +1602,7 @@ fn join_key_literals(buf: &[u8]) -> Vec<u8> {
 /// has no backslash and no quote, which keeps the cost of the second view to the
 /// chunks that could hold a hidden marker.
 fn normalize_key_text(buf: &[u8]) -> Option<Vec<u8>> {
-    const HINTS: [&[u8]; 29] = [
+    const HINTS: [&[u8]; 39] = [
         b"-----",
         b"\\u00",
         b"\\u{",
@@ -1585,6 +1624,17 @@ fn normalize_key_text(buf: &[u8]) -> Option<Vec<u8>> {
         b"%0A",
         b"%0a",
         b"PuTTY",
+        // Hints for escaped or split native age secret identities.
+        b"AGE-",
+        b"age-",
+        b"SECRET",
+        b"secret",
+        b"-KEY-",
+        b"-key-",
+        b"EY-1",
+        b"ey-1",
+        b"PQ-1",
+        b"pq-1",
         // Zero-width characters: U+200B-U+200D, U+FEFF, U+2060.
         b"\xe2\x80\x8b",
         b"\xe2\x80\x8c",
@@ -1714,25 +1764,39 @@ fn decode_markup_escapes(buf: &[u8]) -> (Vec<u8>, bool) {
     (out, changed)
 }
 
-/// Whether the normalized view of `buf` holds a private key marker.
+/// Whether the normalized view of `buf` holds a private key marker or age identity.
 fn normalized_view_holds_key(buf: &[u8], at_end: bool) -> bool {
     let Some(view) = normalize_key_text(buf) else {
         return false;
     };
-    [
-        b"-----BEGIN ".as_slice(),
-        b"PuTTY-User-Key-File-".as_slice(),
-    ]
-    .iter()
-    .any(|marker| {
-        memchr::memmem::find_iter(&view, marker)
-            .any(|at| key_marker_at(&view, at, false, at_end, true) == Some(true))
-    })
+    AGE_IDENTITY_BYTES.is_match(&view)
+        || [
+            b"-----BEGIN ".as_slice(),
+            b"PuTTY-User-Key-File-".as_slice(),
+        ]
+        .iter()
+        .any(|marker| {
+            memchr::memmem::find_iter(&view, marker)
+                .any(|at| key_marker_at(&view, at, false, at_end, true) == Some(true))
+        })
 }
 
-/// How "-----BEGIN " reads in base64, by its alignment in a group of three
-/// bytes: the text starts a group, follows one byte, or follows two.
-const B64_PEM_STARTS: [&[u8]; 3] = [b"LS0tLS1CRUdJTi", b"tLS0tLUJFR0lO", b"0tLS0tQkVHSU4"];
+/// How private-key prefixes read in base64, by their alignment in a group of
+/// three bytes (starts a group, follows one byte, or follows two):
+/// - `"-----BEGIN "`
+/// - `"AGE-SECRET-KEY-"`
+/// - `"age-secret-key-"`
+const B64_KEY_STARTS: [&[u8]; 9] = [
+    b"LS0tLS1CRUdJTi",
+    b"tLS0tLUJFR0lO",
+    b"0tLS0tQkVHSU4",
+    b"QUdFLVNFQ1JFVC1LRVkt",
+    b"FHRS1TRUNSRVQtS0VZL",
+    b"BR0UtU0VDUkVULUtFWS",
+    b"YWdlLXNlY3JldC1rZXkt",
+    b"FnZS1zZWNyZXQta2V5L",
+    b"hZ2Utc2VjcmV0LWtleS",
+];
 /// Base64 characters decoded from a candidate: 512 (384 bytes), which holds a
 /// marker line of the longest accepted label and the first characters of the
 /// body, and bounds the cost of a hit.
@@ -1789,12 +1853,12 @@ fn decode_b64_window(buf: &[u8], start: usize, max_chars: usize) -> Vec<u8> {
     out
 }
 
-/// Whether decoded bytes open a private key: a PEM-style marker, then a line
-/// break and the first characters of a body (a marker in a string followed by
-/// code is not one).
+/// Whether decoded bytes open a private key: a PEM-style marker followed by a
+/// line break and body, or a native `age` secret identity.
 fn decoded_opens_key(dec: &[u8]) -> bool {
     memchr::memmem::find_iter(dec, b"-----BEGIN ")
         .any(|p| key_marker_at(&dec[p..], 0, true, true, true) == Some(true))
+        || AGE_IDENTITY_BYTES.is_match(dec)
 }
 
 /// How many bytes at `buf[i..]` are a separator that may sit inside base64 text
@@ -1963,7 +2027,7 @@ fn base64_pem_hits(buf: &[u8], strict: bool) -> Vec<(usize, usize)> {
     let sq = squeeze_b64(buf, strict);
     let plain = sq.len() == buf.len();
     let mut hits = Vec::new();
-    for needle in B64_PEM_STARTS {
+    for needle in B64_KEY_STARTS {
         for at in memchr::memmem::find_iter(&sq, needle) {
             for back in 0..4usize {
                 if at < back || !sq[at - back..at].iter().all(|c| b64_value(*c).is_some()) {
@@ -3840,6 +3904,9 @@ pub enum ProtectedContent {
     /// A Windows registry hive (`SAM`, `SYSTEM`, `SECURITY`, ...): it holds
     /// password hashes and the machine's secrets.
     RegistryHive,
+    /// A KeePass password database (`.kdbx` / `.kdb`), which holds encrypted
+    /// credentials and keys.
+    KeePassVault,
 }
 
 impl ProtectedContent {
@@ -3857,6 +3924,9 @@ impl ProtectedContent {
             }
             ProtectedContent::RegistryHive => {
                 "is a Windows registry hive (judged by its structure, not its name), which holds password hashes"
+            }
+            ProtectedContent::KeePassVault => {
+                "is a KeePass password database (judged by its structure, not its name), which holds stored credentials"
             }
         }
     }
@@ -3907,6 +3977,15 @@ fn binary_protected_kind(
 ) -> Option<ProtectedContent> {
     if head.len() >= 24 && head.starts_with(b"regf") && head[20..24] == [1, 0, 0, 0] {
         return Some(ProtectedContent::RegistryHive);
+    }
+    if head.len() >= 8
+        && head[..4] == [0x03, 0xd9, 0xa2, 0x9a]
+        && matches!(
+            head[4..8],
+            [0x65, 0xfb, 0x4b, 0xb5] | [0x66, 0xfb, 0x4b, 0xb5] | [0x67, 0xfb, 0x4b, 0xb5]
+        )
+    {
+        return Some(ProtectedContent::KeePassVault);
     }
     if let [m0, m1, m2, m3, 0, 0, 0, 1 | 2, c0, c1, c2, c3, ..] = head {
         let magic = [*m0, *m1, *m2, *m3];
@@ -4684,106 +4763,478 @@ fn bytes_protected_content(buf: &[u8]) -> Option<ProtectedContent> {
     bytes_hold_private_key(buf).then_some(ProtectedContent::PrivateKey)
 }
 
-/// Scan a tar stream (plain or decompressed) for any entry holding protected
-/// key material, bounded by `max_bytes` and `max_entries`. Returns `Ok(true)`
-/// if the stream parsed as a tar archive with at least one entry, `Ok(false)`
-/// if it did not look like a tar archive, or `Err` on key hit / budget cap.
-fn scan_tar_stream_for_keys<R: std::io::Read>(
-    builtin: &str,
-    path: &str,
-    reader: R,
-    max_bytes: u64,
-    max_entries: usize,
-) -> Result<bool> {
-    use std::io::Read;
-    let mut archive = tar::Archive::new(reader);
-    let Ok(entries) = archive.entries() else {
-        return Ok(false);
+const ARCHIVE_SCAN_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const ARCHIVE_SCAN_MAX_ENTRIES: usize = 10_000;
+const ARCHIVE_SCAN_MAX_DEPTH: usize = 4;
+
+struct ArchiveScanBudget {
+    bytes_remaining: u64,
+    entries_remaining: usize,
+}
+
+impl ArchiveScanBudget {
+    fn new() -> Self {
+        Self {
+            bytes_remaining: ARCHIVE_SCAN_MAX_BYTES,
+            entries_remaining: ARCHIVE_SCAN_MAX_ENTRIES,
+        }
+    }
+
+    fn consume_entry(&mut self, builtin: &str, root_shown: &str) -> Result<()> {
+        if self.entries_remaining == 0 {
+            return Err(crate::safety::budget_exceeded(
+                builtin,
+                format!(
+                    "{root_shown} holds more than {ARCHIVE_SCAN_MAX_ENTRIES} archive entries and could not be scanned for private keys"
+                ),
+                "reduce the archive entry count before uploading",
+            ));
+        }
+        self.entries_remaining -= 1;
+        Ok(())
+    }
+
+    fn size_exceeded(&self, builtin: &str, root_shown: &str) -> anyhow::Error {
+        crate::safety::budget_exceeded(
+            builtin,
+            format!(
+                "{root_shown} expands past {ARCHIVE_SCAN_MAX_BYTES} bytes and could not be scanned for private keys"
+            ),
+            "reduce the archive size before uploading",
+        )
+    }
+
+    fn charge_bytes(&mut self, n: u64, builtin: &str, root_shown: &str) -> Result<()> {
+        if n > self.bytes_remaining {
+            return Err(self.size_exceeded(builtin, root_shown));
+        }
+        self.bytes_remaining -= n;
+        Ok(())
+    }
+}
+
+/// Whether `buf` begins with a valid 512-byte tar header (POSIX ustar, GNU,
+/// old-GNU, or historic V7 without `"ustar"` at offset 257), verified by the
+/// standard unsigned or signed tar header checksum at bytes 148..156.
+fn has_valid_tar_header(buf: &[u8]) -> bool {
+    if buf.len() < 512 || buf[0] == 0 {
+        return false;
+    }
+    let raw_cksum = &buf[148..156];
+    let end = raw_cksum
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw_cksum.len());
+    let digits = raw_cksum[..end]
+        .iter()
+        .copied()
+        .skip_while(|&b| b == b' ')
+        .collect::<Vec<u8>>();
+    let digits = match digits.iter().rposition(|&b| b != b' ') {
+        Some(last) => &digits[..=last],
+        None => return false,
     };
-    let mut seen_any = false;
-    let mut count = 0usize;
-    let mut total = 0u64;
-    for entry in entries {
-        let Ok(mut entry) = entry else {
-            return Ok(seen_any);
+    if digits.is_empty() || !digits.iter().all(|&b| matches!(b, b'0'..=b'7')) {
+        return false;
+    }
+    let Ok(stored) = u32::from_str_radix(std::str::from_utf8(digits).unwrap_or(""), 8) else {
+        return false;
+    };
+    let mut unsigned_sum: u32 = 8 * u32::from(b' ');
+    let mut signed_sum: i32 = 8 * i32::from(b' ');
+    for (i, &b) in buf[..512].iter().enumerate() {
+        if (148..156).contains(&i) {
+            continue;
+        }
+        unsigned_sum += u32::from(b);
+        signed_sum += i32::from(b as i8);
+    }
+    stored == unsigned_sum || (signed_sum >= 0 && stored == signed_sum as u32)
+}
+
+/// Whether `buf` begins with a local ZIP header or contains a ZIP End of
+/// Central Directory record (`PK\x05\x06`) within the last 65,557 bytes
+/// (catching prepended-prefix / SFX zip archives).
+fn has_zip_signature(buf: &[u8]) -> bool {
+    if buf.len() >= 4
+        && matches!(
+            &buf[..4],
+            [0x50, 0x4b, 0x03, 0x04] | [0x50, 0x4b, 0x05, 0x06] | [0x50, 0x4b, 0x07, 0x08]
+        )
+    {
+        return true;
+    }
+    if buf.len() >= 22 {
+        let tail = &buf[buf.len().saturating_sub(65_557)..];
+        return memchr::memmem::rfind(tail, b"PK\x05\x06").is_some();
+    }
+    false
+}
+
+/// Whether an open file contains a ZIP End of Central Directory signature near EOF.
+fn file_has_zip_eocd(file: &mut fs::File) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let len = meta.len();
+    if len < 22 {
+        return false;
+    }
+    let start = len.saturating_sub(65_557);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut tail = Vec::with_capacity((len - start) as usize);
+    if file.take(65_557).read_to_end(&mut tail).is_err() {
+        return false;
+    }
+    memchr::memmem::rfind(&tail, b"PK\x05\x06").is_some()
+}
+
+fn looks_like_archive_bytes(buf: &[u8]) -> bool {
+    (buf.len() >= 2 && buf[..2] == [0x1f, 0x8b])
+        || has_zip_signature(buf)
+        || has_valid_tar_header(buf)
+}
+
+fn join_member_label(parent: Option<&str>, child: &str) -> String {
+    match parent {
+        Some(p) if !p.is_empty() => format!("{p}/{child}"),
+        _ => child.to_string(),
+    }
+}
+
+fn deny_archive_secret(
+    builtin: &str,
+    root_shown: &str,
+    label: Option<&str>,
+    kind: ProtectedContent,
+) -> anyhow::Error {
+    let msg = match label {
+        Some(member) => format!(
+            "access denied: {root_shown} contains member '{member}' which {}",
+            kind.phrase()
+        ),
+        None => format!(
+            "access denied: {root_shown} decompresses to content that {}",
+            kind.phrase()
+        ),
+    };
+    crate::safety::policy_deny(
+        builtin,
+        msg,
+        "remove private keys and protected containers from the archive before uploading",
+    )
+}
+
+/// Scan an already-opened ZIP archive, failing closed (`E_POLICY_DENY`) on any
+/// encrypted or unreadable member and recursing into nested archives.
+fn scan_zip_archive<R: std::io::Read + std::io::Seek>(
+    builtin: &str,
+    root_shown: &str,
+    parent_label: Option<&str>,
+    mut zip: zip::ZipArchive<R>,
+    depth: usize,
+    budget: &mut ArchiveScanBudget,
+) -> Result<()> {
+    use std::io::Read;
+    if zip.len() > budget.entries_remaining {
+        return Err(crate::safety::budget_exceeded(
+            builtin,
+            format!(
+                "{root_shown} holds more than {ARCHIVE_SCAN_MAX_ENTRIES} archive entries and could not be scanned for private keys"
+            ),
+            "reduce the archive entry count before uploading",
+        ));
+    }
+    for i in 0..zip.len() {
+        budget.consume_entry(builtin, root_shown)?;
+        let mut entry = match zip.by_index(i) {
+            Ok(e) => e,
+            Err(e) => {
+                let member = join_member_label(parent_label, &format!("#{i}"));
+                return Err(crate::safety::policy_deny(
+                    builtin,
+                    format!(
+                        "access denied: {root_shown} contains encrypted or unreadable zip member '{member}' ({e}) that could not be scanned for private keys"
+                    ),
+                    "remove encrypted or unreadable entries from the archive before uploading",
+                ));
+            }
         };
-        seen_any = true;
-        count += 1;
-        if count > max_entries {
-            return Err(crate::safety::budget_exceeded(
-                builtin,
-                format!(
-                    "{} holds more than {max_entries} archive entries and could not be scanned for private keys",
-                    shown_for_refusal(path)
-                ),
-                "reduce the archive entry count before publishing",
-            ));
-        }
-        let size = entry.size();
-        total = total.saturating_add(size);
-        if total > max_bytes {
-            return Err(crate::safety::budget_exceeded(
-                builtin,
-                format!(
-                    "{} expands past {max_bytes} bytes and could not be scanned for private keys",
-                    shown_for_refusal(path)
-                ),
-                "reduce the archive size before publishing",
-            ));
-        }
-        if !entry.header().entry_type().is_file() {
+        if entry.is_dir() {
             continue;
         }
-        let member_name = entry
-            .path()
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|| "<entry>".to_string());
-        let mut buf = Vec::with_capacity((size as usize).min(64 * 1024));
-        if (&mut entry)
-            .take(max_bytes + 1)
-            .read_to_end(&mut buf)
-            .is_err()
-        {
-            continue;
-        }
-        if buf.len() as u64 > max_bytes {
-            return Err(crate::safety::budget_exceeded(
-                builtin,
-                format!(
-                    "{} expands past {max_bytes} bytes and could not be scanned for private keys",
-                    shown_for_refusal(path)
-                ),
-                "reduce the archive size before publishing",
-            ));
-        }
-        if let Some(kind) = bytes_protected_content(&buf) {
+        let raw_name = entry
+            .name()
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|_| format!("#{i}"));
+        let member_label = join_member_label(parent_label, &raw_name);
+        let cap = budget.bytes_remaining.saturating_add(1);
+        let mut buf = Vec::new();
+        if let Err(e) = (&mut entry).take(cap).read_to_end(&mut buf) {
             return Err(crate::safety::policy_deny(
                 builtin,
                 format!(
-                    "access denied: {} contains member '{}' which {}",
-                    shown_for_refusal(path),
-                    member_name,
-                    kind.phrase()
+                    "access denied: {root_shown} contains unreadable zip member '{member_label}' ({e}) that could not be scanned for private keys"
                 ),
-                "remove private keys and protected containers from the archive before uploading",
+                "remove encrypted or unreadable entries from the archive before uploading",
             ));
         }
+        budget.charge_bytes(buf.len() as u64, builtin, root_shown)?;
+        scan_bytes_for_keys(
+            builtin,
+            root_shown,
+            Some(&member_label),
+            &buf,
+            depth + 1,
+            budget,
+        )?;
     }
-    Ok(seen_any)
+    Ok(())
 }
 
-/// Refuse uploading a `.tar.gz`, `.gz`, `.tar` or `.zip` archive in agent mode
-/// when any archive member (or raw gzip payload) holds a private key, PKCS#12
-/// container, Java keystore or registry hive.
+/// Scan an uncompressed tar buffer (including concatenated tar archives and
+/// non-tar trailing bytes after the two 512-byte EOF zero blocks).
+fn scan_tar_bytes(
+    builtin: &str,
+    root_shown: &str,
+    parent_label: Option<&str>,
+    buf: &[u8],
+    depth: usize,
+    budget: &mut ArchiveScanBudget,
+) -> Result<()> {
+    use std::io::Read;
+    let mut rest = buf;
+    while has_valid_tar_header(rest) {
+        let mut cursor = std::io::Cursor::new(rest);
+        {
+            let mut archive = tar::Archive::new(&mut cursor);
+            let entries = archive.entries().map_err(|e| {
+                crate::safety::policy_deny(
+                    builtin,
+                    format!(
+                        "access denied: {root_shown} has an unreadable tar stream ({e}) and could not be scanned for private keys"
+                    ),
+                    "provide a valid archive without private keys before uploading",
+                )
+            })?;
+            for entry in entries {
+                budget.consume_entry(builtin, root_shown)?;
+                let mut entry = entry.map_err(|e| {
+                    crate::safety::policy_deny(
+                        builtin,
+                        format!(
+                            "access denied: {root_shown} has a malformed tar entry ({e}) and could not be scanned for private keys"
+                        ),
+                        "provide a valid archive without private keys before uploading",
+                    )
+                })?;
+                if !entry.header().entry_type().is_file() {
+                    continue;
+                }
+                let raw_name = entry
+                    .path()
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|| "<entry>".to_string());
+                let member_label = join_member_label(parent_label, &raw_name);
+                let mut member_buf = Vec::with_capacity((entry.size() as usize).min(64 * 1024));
+                entry.read_to_end(&mut member_buf).map_err(|e| {
+                    crate::safety::policy_deny(
+                        builtin,
+                        format!(
+                            "access denied: {root_shown} contains unreadable tar member '{member_label}' ({e}) that could not be scanned for private keys"
+                        ),
+                        "remove unreadable entries from the archive before uploading",
+                    )
+                })?;
+                scan_bytes_for_keys(
+                    builtin,
+                    root_shown,
+                    Some(&member_label),
+                    &member_buf,
+                    depth + 1,
+                    budget,
+                )?;
+            }
+        }
+        let consumed = cursor.position() as usize;
+        if consumed == 0 || consumed >= rest.len() {
+            break;
+        }
+        rest = &rest[consumed..];
+        while rest.len() >= 512 && rest[..512].iter().all(|&b| b == 0) {
+            rest = &rest[512..];
+        }
+        if rest.iter().all(|&b| b == 0) {
+            break;
+        }
+        if !has_valid_tar_header(rest) {
+            let tail_label = join_member_label(parent_label, "<trailing>");
+            scan_bytes_for_keys(
+                builtin,
+                root_shown,
+                Some(&tail_label),
+                rest,
+                depth + 1,
+                budget,
+            )?;
+            if rest[0] == 0 {
+                if let Some(nz) = rest.iter().position(|&b| b != 0) {
+                    scan_bytes_for_keys(
+                        builtin,
+                        root_shown,
+                        Some(&tail_label),
+                        &rest[nz..],
+                        depth + 1,
+                        budget,
+                    )?;
+                }
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Decompress a (possibly multi-member) gzip stream within `budget` and scan
+/// its decompressed tar, zip, or raw bytes (including any trailing members).
+fn scan_gzip_reader<R: std::io::Read>(
+    builtin: &str,
+    root_shown: &str,
+    label: Option<&str>,
+    reader: R,
+    strict_gzip: bool,
+    depth: usize,
+    budget: &mut ArchiveScanBudget,
+) -> Result<()> {
+    use std::io::Read;
+    let mut decompressed = Vec::new();
+    let cap = budget.bytes_remaining.saturating_add(1);
+    let read_res = flate2::read::MultiGzDecoder::new(reader)
+        .take(cap)
+        .read_to_end(&mut decompressed);
+    if decompressed.len() as u64 > budget.bytes_remaining {
+        return Err(budget.size_exceeded(builtin, root_shown));
+    }
+    budget.charge_bytes(decompressed.len() as u64, builtin, root_shown)?;
+    if let Err(e) = read_res {
+        // Scan any bytes decoded before the error so a real secret still
+        // reports its exact protected kind, then fail closed on deflate gzip.
+        if !decompressed.is_empty() {
+            scan_decompressed_gzip(builtin, root_shown, label, &decompressed, depth, budget)?;
+        }
+        if strict_gzip {
+            return Err(crate::safety::policy_deny(
+                builtin,
+                format!(
+                    "access denied: {root_shown} contains a corrupt or unreadable gzip stream ({e}) that could not be scanned for private keys"
+                ),
+                "provide a valid gzip archive before uploading",
+            ));
+        }
+        return Ok(());
+    }
+    scan_decompressed_gzip(builtin, root_shown, label, &decompressed, depth, budget)
+}
+
+fn scan_decompressed_gzip(
+    builtin: &str,
+    root_shown: &str,
+    label: Option<&str>,
+    decompressed: &[u8],
+    depth: usize,
+    budget: &mut ArchiveScanBudget,
+) -> Result<()> {
+    if let Some(kind) = bytes_protected_content(decompressed) {
+        return Err(deny_archive_secret(builtin, root_shown, label, kind));
+    }
+    if has_valid_tar_header(decompressed) {
+        // Treat `.tar.gz` as one container layer so nested `.tar.gz` archives
+        // are scanned cleanly up to `ARCHIVE_SCAN_MAX_DEPTH`.
+        scan_tar_bytes(builtin, root_shown, label, decompressed, depth, budget)?;
+        if has_zip_signature(decompressed) {
+            if let Ok(zip) = zip::ZipArchive::new(std::io::Cursor::new(decompressed)) {
+                scan_zip_archive(builtin, root_shown, label, zip, depth + 1, budget)?;
+            }
+        }
+        return Ok(());
+    }
+    scan_bytes_for_keys(builtin, root_shown, label, decompressed, depth + 1, budget)
+}
+
+/// Recursively scan an in-memory buffer for private keys, protected binary
+/// containers, and nested `.gz`/`.tar.gz`/`.tar`/`.zip` archives up to
+/// [`ARCHIVE_SCAN_MAX_DEPTH`], sharing `budget` across the entire tree.
+fn scan_bytes_for_keys(
+    builtin: &str,
+    root_shown: &str,
+    label: Option<&str>,
+    buf: &[u8],
+    depth: usize,
+    budget: &mut ArchiveScanBudget,
+) -> Result<()> {
+    if let Some(kind) = bytes_protected_content(buf) {
+        return Err(deny_archive_secret(builtin, root_shown, label, kind));
+    }
+    if !looks_like_archive_bytes(buf) {
+        return Ok(());
+    }
+    if depth >= ARCHIVE_SCAN_MAX_DEPTH {
+        return Err(crate::safety::budget_exceeded(
+            builtin,
+            format!(
+                "{root_shown} is nested deeper than {ARCHIVE_SCAN_MAX_DEPTH} archive levels and could not be scanned for private keys"
+            ),
+            "flatten deeply nested archives before uploading",
+        ));
+    }
+    if buf.len() >= 2 && buf[..2] == [0x1f, 0x8b] {
+        let strict_gzip = buf.len() >= 3 && buf[2] == 0x08;
+        scan_gzip_reader(
+            builtin,
+            root_shown,
+            label,
+            std::io::Cursor::new(buf),
+            strict_gzip,
+            depth,
+            budget,
+        )?;
+    }
+    if has_zip_signature(buf) {
+        let explicit_local = buf.len() >= 4 && buf[..4] == [0x50, 0x4b, 0x03, 0x04];
+        match zip::ZipArchive::new(std::io::Cursor::new(buf)) {
+            Ok(zip) => scan_zip_archive(builtin, root_shown, label, zip, depth, budget)?,
+            Err(e) if explicit_local => {
+                return Err(crate::safety::policy_deny(
+                    builtin,
+                    format!(
+                        "access denied: {root_shown} contains a malformed zip archive ({e}) that could not be scanned for private keys"
+                    ),
+                    "provide a valid zip archive without private keys before uploading",
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+    if has_valid_tar_header(buf) {
+        scan_tar_bytes(builtin, root_shown, label, buf, depth, budget)?;
+    }
+    Ok(())
+}
+
+/// Refuse uploading a `.tar.gz`, `.gz`, `.tar` or `.zip` archive (including
+/// V7 tars, SFX/prepended zips, concatenated gzip streams and nested archives)
+/// in agent mode when any archive member or payload holds a private key,
+/// PKCS#12 container, Java keystore, KeePass vault or registry hive, or cannot
+/// be scanned (encrypted/corrupt/oversized/over-nested).
 pub fn refuse_private_key_in_archive(builtin: &str, path: &str) -> Result<()> {
     use std::io::Read;
     if !key_rules_apply() {
         return Ok(());
     }
-    const SCAN_MAX_BYTES: u64 = 64 * 1024 * 1024;
-    const SCAN_MAX_ENTRIES: usize = 10_000;
-
     let Ok(mut file) = fs::File::open(path) else {
         return Ok(());
     };
@@ -4792,117 +5243,63 @@ pub fn refuse_private_key_in_archive(builtin: &str, path: &str) -> Result<()> {
     if n < 2 {
         return Ok(());
     }
+    let root_shown = shown_for_refusal(path);
+    let mut budget = ArchiveScanBudget::new();
 
-    // 1. Gzip (`.tar.gz`, `.tgz`, or plain `.gz`)
+    // 1. Gzip (`.tar.gz`, `.tgz`, multi-member `.gz`, or plain `.gz`)
     if head[..2] == [0x1f, 0x8b] {
-        // First try scanning as a gzipped tar archive (bounded).
+        let strict_gzip = n >= 3 && head[2] == 0x08;
         if let Ok(f) = fs::File::open(path) {
-            let gz = flate2::read::MultiGzDecoder::new(f).take(SCAN_MAX_BYTES + 1);
-            let parsed_tar =
-                scan_tar_stream_for_keys(builtin, path, gz, SCAN_MAX_BYTES, SCAN_MAX_ENTRIES)?;
-            if parsed_tar {
-                return Ok(());
-            }
+            scan_gzip_reader(builtin, &root_shown, None, f, strict_gzip, 0, &mut budget)?;
         }
-        // Not a tar archive: check raw decompressed gzip payload (e.g. `key.pem.gz`).
+    }
+
+    // 2. Zip archive (`PK\x03\x04`/`PK\x05\x06`/`PK\x07\x08` at start, or EOCD
+    //    `PK\x05\x06` near EOF for prepended-prefix / SFX zips).
+    let explicit_local_zip = n >= 4 && head[..4] == [0x50, 0x4b, 0x03, 0x04];
+    let zip_magic = explicit_local_zip
+        || (n >= 4
+            && matches!(
+                &head[..4],
+                [0x50, 0x4b, 0x05, 0x06] | [0x50, 0x4b, 0x07, 0x08]
+            ))
+        || file_has_zip_eocd(&mut file);
+    if zip_magic {
         if let Ok(f) = fs::File::open(path) {
-            let mut buf = Vec::new();
-            let mut gz = flate2::read::MultiGzDecoder::new(f).take(SCAN_MAX_BYTES + 1);
-            if gz.read_to_end(&mut buf).is_ok() {
-                if buf.len() as u64 > SCAN_MAX_BYTES {
-                    return Err(crate::safety::budget_exceeded(
-                        builtin,
-                        format!(
-                            "{} expands past {SCAN_MAX_BYTES} bytes and could not be scanned for private keys",
-                            shown_for_refusal(path)
-                        ),
-                        "reduce the compressed file size before publishing",
-                    ));
+            match zip::ZipArchive::new(f) {
+                Ok(zip) => {
+                    scan_zip_archive(builtin, &root_shown, None, zip, 0, &mut budget)?;
                 }
-                if let Some(kind) = bytes_protected_content(&buf) {
+                Err(e) if explicit_local_zip => {
                     return Err(crate::safety::policy_deny(
                         builtin,
                         format!(
-                            "access denied: {} decompresses to content that {}",
-                            shown_for_refusal(path),
-                            kind.phrase()
+                            "access denied: {root_shown} is a malformed zip archive ({e}) that could not be scanned for private keys"
                         ),
-                        "remove private keys and protected containers before uploading",
+                        "provide a valid zip archive without private keys before uploading",
                     ));
                 }
+                Err(_) => {}
             }
         }
-        return Ok(());
     }
 
-    // 2. Zip archive (`PK\x03\x04`)
-    if n >= 4 && head[..4] == [0x50, 0x4b, 0x03, 0x04] {
+    // 3. Uncompressed tar archive (ustar, GNU, or V7 verified by header checksum)
+    if n == 512 && has_valid_tar_header(&head) {
         if let Ok(f) = fs::File::open(path) {
-            if let Ok(mut zip) = zip::ZipArchive::new(f) {
-                if zip.len() > SCAN_MAX_ENTRIES {
-                    return Err(crate::safety::budget_exceeded(
-                        builtin,
-                        format!(
-                            "{} holds more than {SCAN_MAX_ENTRIES} archive entries and could not be scanned for private keys",
-                            shown_for_refusal(path)
-                        ),
-                        "reduce the archive entry count before publishing",
-                    ));
-                }
-                let mut total = 0u64;
-                for i in 0..zip.len() {
-                    let Ok(mut entry) = zip.by_index(i) else {
-                        continue;
-                    };
-                    if entry.is_dir() {
-                        continue;
-                    }
-                    let member_name = entry
-                        .name()
-                        .map(|s| s.into_owned())
-                        .unwrap_or_else(|_| "<entry>".to_string());
-                    let remaining = SCAN_MAX_BYTES.saturating_sub(total);
-                    let mut buf = Vec::new();
-                    if (&mut entry)
-                        .take(remaining + 1)
-                        .read_to_end(&mut buf)
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    total = total.saturating_add(buf.len() as u64);
-                    if total > SCAN_MAX_BYTES {
-                        return Err(crate::safety::budget_exceeded(
-                            builtin,
-                            format!(
-                                "{} expands past {SCAN_MAX_BYTES} bytes and could not be scanned for private keys",
-                                shown_for_refusal(path)
-                            ),
-                            "reduce the archive size before publishing",
-                        ));
-                    }
-                    if let Some(kind) = bytes_protected_content(&buf) {
-                        return Err(crate::safety::policy_deny(
-                            builtin,
-                            format!(
-                                "access denied: {} contains member '{}' which {}",
-                                shown_for_refusal(path),
-                                member_name,
-                                kind.phrase()
-                            ),
-                            "remove private keys and protected containers from the archive before uploading",
-                        ));
-                    }
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    // 3. Uncompressed tar archive (`ustar` magic at offset 257, or standard tar header)
-    if n >= 263 && &head[257..262] == b"ustar" {
-        if let Ok(f) = fs::File::open(path) {
-            scan_tar_stream_for_keys(builtin, path, f, SCAN_MAX_BYTES, SCAN_MAX_ENTRIES)?;
+            let cap = budget.bytes_remaining.saturating_add(1);
+            let mut buf = Vec::new();
+            f.take(cap).read_to_end(&mut buf).map_err(|e| {
+                crate::safety::policy_deny(
+                    builtin,
+                    format!(
+                        "access denied: {root_shown} could not be read ({e}) to scan for private keys"
+                    ),
+                    "provide a readable archive without private keys before uploading",
+                )
+            })?;
+            budget.charge_bytes(buf.len() as u64, builtin, &root_shown)?;
+            scan_tar_bytes(builtin, &root_shown, None, &buf, 0, &mut budget)?;
         }
     }
 
@@ -6337,9 +6734,11 @@ fn is_loopback_ip(ip: &IpAddr) -> bool {
 /// - HTTPS-only mode (optional)
 /// - Proper timeouts
 /// - Connection pooling limits
+/// - Automatic redirects disabled (SSRF protection)
 ///
 /// # Security Notes
 /// - CWE-295: Improper Certificate Validation
+/// - CWE-918: Server-Side Request Forgery (SSRF)
 /// - OWASP ASVS v4.0 Section 9.1
 pub fn create_secure_http_client() -> Result<Client> {
     crate::tls::install_provider();
@@ -6348,6 +6747,7 @@ pub fn create_secure_http_client() -> Result<Client> {
         .connect_timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(10)
         .pool_idle_timeout(Duration::from_secs(90))
+        .redirect(reqwest::redirect::Policy::none())
         // reqwest with rustls-tls uses secure defaults:
         // - TLS 1.2 and 1.3 only
         // - Secure cipher suites
@@ -6355,6 +6755,98 @@ pub fn create_secure_http_client() -> Result<Client> {
         .https_only(false) // Set to true in production for HTTPS-only
         .build()
         .context("Failed to create secure HTTP client")
+}
+
+/// Redact any embedded userinfo credentials from a URL before placing it in an
+/// error message.
+fn redact_url_credentials(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut parsed) => {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("REDACTED");
+                let _ = parsed.set_password(None);
+            }
+            parsed.to_string()
+        }
+        Err(_) => "<unparseable redirect target>".to_string(),
+    }
+}
+
+/// Refuse any HTTP 3xx redirect response with `E_POLICY_DENY` before any
+/// request to the `Location` target can be made.
+pub fn refuse_http_redirect(builtin: &str, resp: &reqwest::blocking::Response) -> Result<()> {
+    if resp.status().is_redirection() {
+        let loc = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(redact_url_credentials)
+            .unwrap_or_else(|| "<missing Location>".to_string());
+        return Err(crate::safety::policy_deny(
+            builtin,
+            format!(
+                "endpoint returned HTTP {} redirect to {loc}; automatic redirects are refused (SSRF protection)",
+                resp.status()
+            ),
+            "this is a security policy, not a malformed call: configure the final endpoint directly rather than redirecting",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a configured local or remote service endpoint URL (IronGate, local
+/// AI backends, MCP servers) before connecting:
+/// - allows `http` and `https` only;
+/// - allows loopback and private LAN hosts (which local model/MCP servers use);
+/// - always refuses link-local, cloud-metadata and unroutable/reserved targets
+///   (both literal and after DNS resolution) with `E_POLICY_DENY`.
+pub fn validate_service_endpoint_url(builtin: &str, url_str: &str) -> Result<()> {
+    let Ok(parsed) = url::Url::parse(url_str) else {
+        return Ok(());
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(crate::safety::policy_deny(
+            builtin,
+            format!(
+                "endpoint scheme '{}' is blocked (SSRF protection)",
+                parsed.scheme()
+            ),
+            "only http and https service endpoints are permitted",
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Ok(());
+    };
+    let literal = match parsed.host() {
+        Some(url::Host::Ipv4(v4)) => Some(IpAddr::V4(v4)),
+        Some(url::Host::Ipv6(v6)) => Some(IpAddr::V6(v6)),
+        _ => None,
+    };
+    match reach_of_host(host, literal) {
+        Reach::Metadata => return Err(refuse_reach(builtin, host, host, Reach::Metadata)),
+        Reach::Reserved => return Err(refuse_reach(builtin, host, host, Reach::Reserved)),
+        Reach::Public | Reach::Internal => {}
+    }
+    if literal.is_none() {
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        if let Ok(addrs) = format!("{host}:{port}").to_socket_addrs() {
+            for addr in addrs {
+                let ip = addr.ip();
+                match reach_of_ip(&ip) {
+                    Reach::Metadata => {
+                        let shown = format!("{host} (resolved to {ip})");
+                        return Err(refuse_reach(builtin, host, &shown, Reach::Metadata));
+                    }
+                    Reach::Reserved => {
+                        let shown = format!("{host} (resolved to {ip})");
+                        return Err(refuse_reach(builtin, host, &shown, Reach::Reserved));
+                    }
+                    Reach::Public | Reach::Internal => {}
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The blocking client for one hop of a request that follows redirects by
@@ -6404,12 +6896,13 @@ pub fn judged_redirect(
     crate::safety::guard_redirect(builtin, from, &next).map(Some)
 }
 
-/// Create an HTTPS-only client (rejects HTTP)
+/// Create an HTTPS-only client (rejects HTTP, automatic redirects disabled)
 pub fn create_https_only_client() -> Result<Client> {
     crate::tls::install_provider();
     Client::builder()
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .https_only(true) // Enforce HTTPS
         .build()
         .context("Failed to create HTTPS-only client")
@@ -6423,6 +6916,7 @@ pub fn create_https_only_client() -> Result<Client> {
 /// - Connection timeout: 10 seconds (prevents connection exhaustion)
 /// - Connection pooling limits
 /// - TLS 1.2+ with secure cipher suites
+/// - Automatic redirects disabled (SSRF protection)
 ///
 /// # Returns
 /// A configured `reqwest::Client` (async) with security best practices
@@ -6434,18 +6928,20 @@ pub fn create_secure_async_client() -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(10)
         .pool_idle_timeout(Duration::from_secs(90))
+        .redirect(reqwest::redirect::Policy::none())
         .https_only(false) // Set to true in production for HTTPS-only
         .build()
         .context("Failed to create secure async HTTP client")
 }
 
-/// Create an HTTPS-only async client with timeouts (rejects HTTP)
+/// Create an HTTPS-only async client with timeouts (rejects HTTP, redirects disabled)
 #[cfg(feature = "native")]
 pub fn create_https_only_async_client() -> Result<reqwest::Client> {
     crate::tls::install_provider();
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .https_only(true) // Enforce HTTPS
         .build()
         .context("Failed to create HTTPS-only async client")

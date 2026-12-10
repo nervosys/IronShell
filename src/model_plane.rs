@@ -97,8 +97,22 @@ fn probe_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
     crate::tls::install_provider();
     reqwest::blocking::Client::builder()
         .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("building HTTP client")
+}
+
+fn read_json_capped<T: serde::de::DeserializeOwned>(
+    resp: reqwest::blocking::Response,
+    msg: &'static str,
+) -> Result<T> {
+    use crate::http_body::BlockingBodyExt;
+    resp.json_capped().map_err(|e| {
+        if e.downcast_ref::<crate::safety::SafetyError>().is_some() {
+            return e;
+        }
+        e.context(msg)
+    })
 }
 
 /// Ask the gateway whether it is up, and what it will route.
@@ -107,13 +121,15 @@ fn probe_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
 /// fail fast enough to fall through to something else, not stall the shell.
 pub fn gate_health() -> Result<GateHealth> {
     let url = format!("{}/health", gate_root());
+    crate::security::validate_service_endpoint_url("ai_gateway", &url)?;
     let client = probe_client(Duration::from_secs(2))?;
     let resp = client
         .get(&url)
         .send()
-        .with_context(|| format!("IronGate not reachable at {url}"))?
-        .error_for_status()?;
-    let body: Json = resp.json().context("IronGate /health returned non-JSON")?;
+        .with_context(|| format!("IronGate not reachable at {url}"))?;
+    crate::security::refuse_http_redirect("ai_gateway", &resp)?;
+    let resp = resp.error_for_status()?;
+    let body: Json = read_json_capped(resp, "IronGate /health returned non-JSON")?;
 
     Ok(GateHealth {
         providers: body["providers"].as_u64().unwrap_or(0),
@@ -135,13 +151,15 @@ pub fn gate_health() -> Result<GateHealth> {
 /// reports it; it does not act on it.
 pub fn gate_status() -> Result<Json> {
     let url = format!("{}/status", gate_root());
+    crate::security::validate_service_endpoint_url("ai_gateway", &url)?;
     let client = probe_client(Duration::from_secs(2))?;
     let resp = client
         .get(&url)
         .send()
-        .with_context(|| format!("IronGate not reachable at {url}"))?
-        .error_for_status()?;
-    resp.json().context("IronGate /status returned non-JSON")
+        .with_context(|| format!("IronGate not reachable at {url}"))?;
+    crate::security::refuse_http_redirect("ai_gateway", &resp)?;
+    let resp = resp.error_for_status()?;
+    read_json_capped(resp, "IronGate /status returned non-JSON")
 }
 
 /// Is the gateway reachable right now?
@@ -173,6 +191,7 @@ pub struct GateCompletion {
 pub fn gate_complete(model: &str, prompt: &str, max_tokens: Option<u32>) -> Result<GateCompletion> {
     let base = gate_url();
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
+    crate::security::validate_service_endpoint_url("ai", &url)?;
 
     let mut body = serde_json::json!({
         "model": model,
@@ -193,6 +212,7 @@ pub fn gate_complete(model: &str, prompt: &str, max_tokens: Option<u32>) -> Resu
     let resp = req.send().with_context(|| {
         format!("IronGate not reachable at {base}. Start it, or set IRONGATE_URL.")
     })?;
+    crate::security::refuse_http_redirect("ai", &resp)?;
 
     let header = |name: &str| {
         resp.headers()
@@ -204,7 +224,7 @@ pub fn gate_complete(model: &str, prompt: &str, max_tokens: Option<u32>) -> Resu
     let difficulty = header("x-irongate-difficulty");
 
     let resp = resp.error_for_status()?;
-    let v: Json = resp.json().context("IronGate returned non-JSON")?;
+    let v: Json = read_json_capped(resp, "IronGate returned non-JSON")?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let text = v["choices"][0]["message"]["content"]

@@ -544,7 +544,7 @@ fn compliance_scope_is_all_or_refused_direct_and_piped() {
 fn plugin_load_registers_metadata_only_and_refuses_builtins_it_cannot_run() {
     let w = world("plugin_load");
     let meta = manifest(
-        &w.root.join("meta.plugin.toml"),
+        &w.root.join("ws").join("meta.plugin.toml"),
         "[plugin]\nid = \"gov-plugin\"\nname = \"Gov\"\nversion = \"1.0.0\"\n",
     );
     let loaded = call_v("plugin_load", vec![s(&meta)]).expect("metadata-only manifest");
@@ -554,7 +554,7 @@ fn plugin_load_registers_metadata_only_and_refuses_builtins_it_cannot_run() {
     assert_eq!(field(&unloaded, "status"), Some(s("unloaded")));
 
     let code = manifest(
-        &w.root.join("code.plugin.toml"),
+        &w.root.join("ws").join("code.plugin.toml"),
         "[plugin]\nid = \"gov-plugin-code\"\n\n[builtins]\nf = \"1 + 1\"\n",
     );
     refused_with(call_v("plugin_load", vec![s(&code)]), "E_BAD_ARG");
@@ -565,12 +565,12 @@ fn plugin_load_refuses_option_like_and_path_like_ids_and_oversized_manifests() {
     let w = world("plugin_ids");
     for (i, id) in ["--evil", "../escape", "a/b", ""].iter().enumerate() {
         let p = manifest(
-            &w.root.join(format!("bad{i}.plugin.toml")),
+            &w.root.join("ws").join(format!("bad{i}.plugin.toml")),
             &format!("[plugin]\nid = \"{id}\"\n"),
         );
         refused_with(call_v("plugin_load", vec![s(&p)]), "E_BAD_ARG");
     }
-    let big = w.root.join("big.plugin.toml");
+    let big = w.root.join("ws").join("big.plugin.toml");
     let body = format!(
         "[plugin]\nid = \"gov-big\"\n# {}\n",
         "x".repeat(2 * 1024 * 1024)

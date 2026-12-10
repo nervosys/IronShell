@@ -646,6 +646,17 @@ pub(crate) fn sha256_matches(bytes: &[u8], expected: &str) -> Result<bool> {
 #[cfg(not(target_arch = "wasm32"))]
 fn read_body_limited(resp: reqwest::blocking::Response, max: u64) -> Result<Vec<u8>> {
     use std::io::Read;
+    if let Some(len) = resp.content_length() {
+        if len > max {
+            return Err(crate::safety::budget_exceeded(
+                BUILTIN,
+                format!(
+                    "registry response declares {len} bytes, larger than {max} bytes; refusing it"
+                ),
+                "the registry sent more than this client accepts; the response was not buffered",
+            ));
+        }
+    }
     let mut buf = Vec::new();
     resp.take(max + 1)
         .read_to_end(&mut buf)

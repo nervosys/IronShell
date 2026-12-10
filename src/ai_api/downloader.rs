@@ -82,8 +82,12 @@ impl ModelDownloader {
 
         // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
         crate::tls::install_provider();
-        let client =
-            crate::security::create_secure_async_client().unwrap_or_else(|_| Client::new());
+        let client = crate::security::create_secure_async_client().unwrap_or_else(|_| {
+            Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("Failed to create no-redirect HTTP client")
+        });
 
         Ok(Self {
             client,
