@@ -688,18 +688,38 @@ pub fn read_jail_dispatch(
     }
     // A builtin that writes says "write" when it refuses a name, not "read".
     let writes = matches!(effect, Effect::WriteLocal | Effect::Destructive);
-    let judge = |s: &str| -> Result<()> {
+    let judge = |s: &str, is_write_target: bool, is_upload_source: bool| -> Result<()> {
         // Empty and NUL-containing strings name no file. Other declared paths
         // still need a containment check before the builtin can use them.
         if s.is_empty() || s.contains('\0') {
             return Ok(());
         }
-        // A builtin that takes a remote location is not reading a local file
-        // when given one (`rsync://host/mod`, `host:/dir`). Only those: to any
-        // other builtin, `http://x/../../etc` is a relative path on Unix.
-        if TAKES_REMOTE.contains(&builtin) && (is_url(s) || is_remote_spec(s)) {
-            return Ok(());
-        }
+        // `skopeo_copy` and `skopeo_inspect` take `<transport>:<ref>`: unwrap
+        // local transports (`dir:`, `oci:`, `docker-archive:`, `oci-archive:`,
+        // `tarball:`) so the path itself is judged (never mistaking `dir:src`
+        // for a Windows NTFS alternate data stream), and skip remote/daemon
+        // transports (`docker://`, `docker-daemon:`, `containers-storage:`).
+        let s = if matches!(builtin, "skopeo_copy" | "skopeo_inspect") {
+            match skopeo_local_path(s) {
+                Some(local) => local,
+                None => return Ok(()),
+            }
+        } else if builtin == "buildah_build" && s.contains("://") {
+            // `buildah_build` refuses URL/git build contexts as `E_BAD_ARG`
+            // (matching `ops_local_path`), before the jail or approval gate.
+            return Err(crate::safety::arg_err(format!(
+                "{builtin}: context {s:?} is a URL; name a local path inside the workspace"
+            )));
+        } else {
+            // A builtin that takes a remote location is not reading a local file
+            // when given one (`rsync://host/mod`, `host:/dir`, `oci://...`). Only
+            // those: to any other builtin, `http://x/../../etc` is a relative path
+            // on Unix.
+            if TAKES_REMOTE.contains(&builtin) && (is_url(s) || is_remote_spec(s)) {
+                return Ok(());
+            }
+            s
+        };
         // A name Windows would not keep as written is refused as such, before
         // the jail: `NUL` resolves to `\\.\NUL` and `bad<name` cannot be
         // resolved at all, so the jail would call both outside the workspace,
@@ -708,8 +728,9 @@ pub fn read_jail_dispatch(
         // that makes `a.txt.` open `a.txt`. A `:` stream name is left to the
         // write guard, which refuses it for a write and lets a read name one.
         if cfg!(windows) {
-            if let Some(e) = crate::safety::windows_param_name_refusal(builtin, s, writes)
-                .or_else(|| crate::safety::windows_trailing_separator_refusal(builtin, s))
+            if let Some(e) =
+                crate::safety::windows_param_name_refusal(builtin, s, writes || is_write_target)
+                    .or_else(|| crate::safety::windows_trailing_separator_refusal(builtin, s))
             {
                 return Err(e.into());
             }
@@ -730,22 +751,96 @@ pub fn read_jail_dispatch(
         check_read_jail(builtin, &resolved)
             .map_err(|e| crate::safety::with_link_hint(builtin, &resolved, e))
             .map_err(|e| as_given_if_extraction(builtin, s, e))?;
-        // Upload builtins exfiltrate a local file off the machine: enforce
-        // private-key and archive-key denials here too, before the approval
-        // gate can issue a token for a blocked upload.
-        if matches!(
-            builtin,
-            "scp_upload" | "web_upload_file" | "marketplace_publish"
-        ) {
-            refuse_private_key_read(builtin, &resolved)?;
-            refuse_private_key_in_archive(builtin, &resolved)?;
+        // Declared write targets must pass the write jail (including
+        // `.ironshell/` governance files, audit log, and `.git` control paths)
+        // before any approval token is issued, even when the destination does
+        // not yet exist on disk.
+        if is_write_target {
+            crate::safety::check_write_jail_target(builtin, effect, &resolved)?;
+        }
+        // Upload / exfiltration builtins send local files off the machine:
+        // enforce private-key and archive-key denials here too, before the
+        // approval gate can issue a token for a blocked upload.
+        if is_upload_source {
+            refuse_private_key_in_path_or_dir(builtin, &resolved)?;
         }
         Ok(())
     };
     if builtin == "marketplace_publish" {
         if let Some(Value::Record(opts)) = args.first() {
             if let Some(Value::Str(p)) = opts.get("path") {
-                judge(p)?;
+                judge(p, false, true)?;
+            }
+        }
+        return Ok(());
+    }
+    if builtin == "ai" {
+        // `ai(prompt, {images?, audio?, video?})` reads local media files and
+        // sends them base64-encoded to the configured AI provider.
+        let cfg = if input.is_some() {
+            args.first().or_else(|| args.get(1))
+        } else {
+            args.get(1)
+        };
+        if let Some(Value::Record(opts)) = cfg {
+            for field in ["images", "audio", "video"] {
+                match opts.get(field) {
+                    Some(Value::Array(items)) => {
+                        for item in items {
+                            if let Value::Str(p) = item {
+                                judge(p, false, true)?;
+                            }
+                        }
+                    }
+                    Some(Value::Str(p)) => judge(p, false, true)?,
+                    _ => {}
+                }
+            }
+        }
+        return Ok(());
+    }
+    if matches!(builtin, "vault_convert" | "vault-convert") {
+        if let Some(Value::Record(opts)) = args.first() {
+            if let Some(Value::Str(out)) = opts.get("output") {
+                judge(out, true, false)?;
+            }
+        }
+        return Ok(());
+    }
+    if builtin == "plan_diff" {
+        if let Some(Value::Array(ops)) = args.first() {
+            for op in ops {
+                if let Value::Record(rec) = op {
+                    if let Some(Value::Str(p)) = rec.get("path") {
+                        judge(p, false, false)?;
+                    }
+                    if let Some(Value::Str(d)) = rec.get("dest") {
+                        judge(d, false, false)?;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    if builtin == "make_run" {
+        if let Some(Value::Record(opts)) = args.get(1) {
+            let dir = match opts.get("dir") {
+                Some(Value::Str(d)) => {
+                    judge(d, false, false)?;
+                    Some(d.as_str())
+                }
+                _ => None,
+            };
+            if let Some(Value::Str(f)) = opts.get("file") {
+                if !f.is_empty() && !f.contains('\0') {
+                    let combined = match dir {
+                        Some(d) if !Path::new(f).is_absolute() => {
+                            Path::new(d).join(f).to_string_lossy().into_owned()
+                        }
+                        _ => f.clone(),
+                    };
+                    judge(&combined, false, false)?;
+                }
             }
         }
         return Ok(());
@@ -759,7 +854,7 @@ pub fn read_jail_dispatch(
             _ => None,
         }) {
             if !crate::safety::existing_paths(&[s.to_string()]).is_empty() {
-                judge(s)?;
+                judge(s, writes, false)?;
             }
         }
         return Ok(());
@@ -769,12 +864,12 @@ pub fn read_jail_dispatch(
     let offset = usize::from(sig.subject.is_some() && !piped);
     if PATH_SUBJECT.contains(&sig.name) {
         if let Some(Value::Str(s)) = if piped { input } else { args.first() } {
-            judge(s)?;
+            judge(s, writes, false)?;
         }
     } else if !piped && sig.name == "wc" {
         if let Some(Value::Str(s)) = args.first() {
             if !s.starts_with('-') {
-                judge(s)?;
+                judge(s, false, false)?;
             }
         }
     }
@@ -785,12 +880,14 @@ pub fn read_jail_dispatch(
         let Some(arg) = args.get(i + offset) else {
             continue;
         };
+        let is_write_target = is_write_path_param(sig.name, effect, p.name);
+        let is_upload_source = is_upload_source_param(sig.name, p.name);
         match arg {
-            Value::Str(s) => judge(s)?,
+            Value::Str(s) => judge(s, is_write_target, is_upload_source)?,
             Value::Array(items) => {
                 for item in items {
                     if let Value::Str(s) = item {
-                        judge(s)?;
+                        judge(s, is_write_target, is_upload_source)?;
                     }
                 }
             }
@@ -798,6 +895,85 @@ pub fn read_jail_dispatch(
         }
     }
     Ok(())
+}
+
+/// Whether `param` of `builtin` is a local write target whose destination must
+/// pass the write jail (including `.ironshell/` governance files, audit log, and
+/// `.git` control paths) before approval.
+fn is_write_path_param(builtin: &str, effect: crate::safety::Effect, param: &str) -> bool {
+    use crate::safety::Effect;
+    if matches!(
+        (builtin, param),
+        ("rsync_sync", "destination")
+            | ("scp_download", "local_path")
+            | ("web_download", "path")
+            | ("wget_download", "output")
+            | ("skopeo_copy", "dst")
+            | ("vault_convert", "output")
+            | ("vault-convert", "output")
+    ) {
+        return true;
+    }
+    if !matches!(effect, Effect::WriteLocal | Effect::Destructive) {
+        return false;
+    }
+    let moves_source = matches!(
+        builtin,
+        "file_move" | "move_file" | "file_rename" | "mv" | "refactor_rename_file"
+    );
+    let reads_archive = matches!(builtin, "tar_extract" | "zip_extract" | "unzip");
+    if !moves_source
+        && matches!(
+            param,
+            "src" | "source" | "source_dir" | "members" | "input" | "files"
+        )
+    {
+        return false;
+    }
+    if reads_archive && param == "archive" {
+        return false;
+    }
+    true
+}
+
+/// Whether `param` of `builtin` reads a local file or directory to transmit it
+/// off-machine, requiring private-key and archive-key refusal before approval.
+fn is_upload_source_param(builtin: &str, param: &str) -> bool {
+    matches!(
+        builtin,
+        "scp_upload" | "web_upload_file" | "marketplace_publish"
+    ) || matches!(
+        (builtin, param),
+        ("rsync_sync", "source") | ("skopeo_copy", "src")
+    )
+}
+
+/// Unwrap a local skopeo transport (`dir:`, `oci:`, `docker-archive:`,
+/// `oci-archive:`, `tarball:`) to its local filesystem path, stripping an
+/// optional `:tag` suffix after a drive letter (matching `ops_transport`).
+/// Returns `None` for remote/daemon transports (`docker://`, `docker-daemon:`,
+/// `containers-storage:`) and strings without a local transport prefix.
+pub(crate) fn skopeo_local_path(s: &str) -> Option<&str> {
+    const PREFIXES: &[&str] = &[
+        "docker-archive:",
+        "oci-archive:",
+        "oci:",
+        "dir:",
+        "tarball:",
+    ];
+    let prefix = PREFIXES.iter().find(|p| s.starts_with(**p))?;
+    let rest = &s[prefix.len()..];
+    let path = match rest.rfind(':') {
+        Some(at) if at > 1 => &rest[..at],
+        _ => rest,
+    };
+    (!path.is_empty()).then_some(path)
+}
+
+/// Whether `s` is a remote location argument (URL or scp/rsync host spec) for a
+/// builtin that accepts remote operands.
+pub(crate) fn is_remote_arg(builtin: &str, s: &str) -> bool {
+    TAKES_REMOTE.contains(&builtin) && (is_url(s) || is_remote_spec(s))
 }
 
 /// How `--explain` names where a literal String argument sits in a call.
@@ -891,25 +1067,28 @@ pub fn judged_path_literals(
     candidates
         .into_iter()
         .filter(|s| !s.is_empty() && !s.contains('\0'))
-        .filter(|s| !(TAKES_REMOTE.contains(&builtin) && (is_url(s) || is_remote_spec(s))))
-        .cloned()
+        .filter_map(|s| {
+            if matches!(builtin, "skopeo_copy" | "skopeo_inspect") {
+                skopeo_local_path(s).map(str::to_string)
+            } else if TAKES_REMOTE.contains(&builtin) && (is_url(s) || is_remote_spec(s)) {
+                None
+            } else {
+                Some(s.clone())
+            }
+        })
         .collect()
 }
 
-/// The literal String arguments of a `WriteLocal` or `Destructive` call that
-/// name paths written, edited or removed by the call (excluding read-only
-/// source arguments of copy/compress/archive builtins). Used by `--explain` to
-/// predict `.git`, audit-log and governance write denials before anything runs.
+/// The literal String arguments of a call that name paths written, edited or
+/// removed by the call (excluding read-only source arguments of
+/// copy/compress/archive builtins). Used by `--explain` to predict `.git`,
+/// audit-log and governance write denials before anything runs.
 pub fn write_path_literals(
     builtin: &str,
     literals: &[(LiteralSlot, String)],
     piped: bool,
 ) -> Vec<String> {
-    let moves_source = matches!(
-        builtin,
-        "file_move" | "move_file" | "file_rename" | "mv" | "refactor_rename_file"
-    );
-    let reads_archive = matches!(builtin, "tar_extract" | "zip_extract" | "unzip");
+    let effect = crate::safety::effect_of(builtin);
     let candidates: Vec<&String> = match crate::signature::signature_of(builtin) {
         Some(sig) => {
             let offset = usize::from(sig.subject.is_some() && !piped);
@@ -931,18 +1110,7 @@ pub fn write_path_literals(
                     if !is_path_param(builtin, name) {
                         return false;
                     }
-                    if !moves_source
-                        && matches!(
-                            name,
-                            "src" | "source" | "source_dir" | "members" | "input" | "files"
-                        )
-                    {
-                        return false;
-                    }
-                    if reads_archive && name == "archive" {
-                        return false;
-                    }
-                    true
+                    is_write_path_param(sig.name, effect, name)
                 })
                 .map(|(_, s)| s)
                 .collect()
@@ -958,8 +1126,15 @@ pub fn write_path_literals(
     candidates
         .into_iter()
         .filter(|s| !s.is_empty() && !s.contains('\0'))
-        .filter(|s| !(TAKES_REMOTE.contains(&builtin) && (is_url(s) || is_remote_spec(s))))
-        .cloned()
+        .filter_map(|s| {
+            if matches!(builtin, "skopeo_copy" | "skopeo_inspect") {
+                skopeo_local_path(s).map(str::to_string)
+            } else if TAKES_REMOTE.contains(&builtin) && (is_url(s) || is_remote_spec(s)) {
+                None
+            } else {
+                Some(s.clone())
+            }
+        })
         .collect()
 }
 
@@ -1013,6 +1188,29 @@ const EXTRA_PATH_PARAMS: &[(&str, &str)] = &[
     // The files a tar is made from, read by the run: a member that is a link out
     // of the workspace is refused, so `--explain` judges them as the run does.
     ("tar_create", "members"),
+    // Round 84a: ops, debug, import, download, skopeo and record-field path params.
+    ("db_csv_to_sqlite", "csv"),
+    ("lldb_run", "program"),
+    ("gdb_bt", "program"),
+    ("ansible_playbook", "playbook"),
+    ("ansible_playbook", "inventory"),
+    ("ansible_inventory", "inventory"),
+    ("buildah_build", "context"),
+    ("helm_install", "chart"),
+    ("helm_upgrade", "chart"),
+    ("skopeo_copy", "dst"),
+    ("skopeo_inspect", "image"),
+    ("wget_download", "output"),
+    // Record-field paths surfaced as Named slots by `--explain`.
+    ("ai", "images"),
+    ("ai", "audio"),
+    ("ai", "video"),
+    ("vault_convert", "output"),
+    ("marketplace_publish", "path"),
+    ("make_run", "dir"),
+    ("make_run", "file"),
+    ("plan_diff", "path"),
+    ("plan_diff", "dest"),
 ];
 
 /// Builtins whose subject (direct first argument or piped input) is always a path.
@@ -1043,8 +1241,8 @@ const TAKES_REMOTE: &[&str] = &[
     "rsync_sync",
     "scp_download",
     "scp_upload",
-    "skopeo_copy",
-    "skopeo_inspect",
+    "helm_install",
+    "helm_upgrade",
     "wget_download",
     "git_remote",
     "http_get",
@@ -1474,6 +1672,27 @@ fn decode_key_escapes(buf: &[u8]) -> (Vec<u8>, bool) {
             out.push(s);
             i += 2;
             changed = true;
+        } else if matches!(n, b' ' | b'\t' | b'\r' | b'\n')
+            && buf[i + 1..]
+                .iter()
+                .take_while(|b| matches!(**b, b' ' | b'\t'))
+                .count()
+                .checked_add(i + 1)
+                .and_then(|pos| buf.get(pos))
+                .is_some_and(|b| matches!(*b, b'\r' | b'\n'))
+        {
+            // Line-ending backslash continuation (TOML `"""...\ \n  ..."""`,
+            // YAML `"...\ \n  ..."`): strip trailing horizontal whitespace,
+            // the line break(s), and leading indentation on the continuation.
+            let mut k = i + 1;
+            while k < buf.len() && matches!(buf[k], b' ' | b'\t') {
+                k += 1;
+            }
+            while k < buf.len() && matches!(buf[k], b' ' | b'\t' | b'\r' | b'\n') {
+                k += 1;
+            }
+            i = k;
+            changed = true;
         } else if n == b'u'
             && buf.get(i + 2) == Some(&b'{')
             && buf[i + 3..buf.len().min(i + 11)]
@@ -1604,7 +1823,7 @@ fn join_key_literals(buf: &[u8]) -> Vec<u8> {
 /// has no backslash and no quote, which keeps the cost of the second view to the
 /// chunks that could hold a hidden marker.
 fn normalize_key_text(buf: &[u8]) -> Option<Vec<u8>> {
-    const HINTS: [&[u8]; 39] = [
+    const HINTS: [&[u8]; 41] = [
         b"-----",
         b"\\u00",
         b"\\u{",
@@ -1618,6 +1837,8 @@ fn normalize_key_text(buf: &[u8]) -> Option<Vec<u8>> {
         b"\\6",
         b"\\7",
         b"\\U",
+        b"\\\n",
+        b"\\\r\n",
         b"&#",
         b"&dash;",
         b"&hyphen;",
@@ -1649,9 +1870,12 @@ fn normalize_key_text(buf: &[u8]) -> Option<Vec<u8>> {
     ];
     let hint = HINTS.iter().any(|h| memchr::memmem::find(buf, h).is_some());
     if !hint
-        || !buf
-            .iter()
-            .any(|c| matches!(*c, b'\\' | b'"' | b'\'' | b'&' | b'%' | b'<' | 0xE2 | 0xEF))
+        || !buf.iter().any(|c| {
+            matches!(
+                *c,
+                b'\\' | b'"' | b'\'' | b'&' | b'%' | b'<' | b'>' | 0xE2 | 0xEF
+            )
+        })
     {
         return None;
     }
@@ -1766,12 +1990,63 @@ fn decode_markup_escapes(buf: &[u8]) -> (Vec<u8>, bool) {
     (out, changed)
 }
 
+/// Collapse single YAML folded-scalar line breaks (`\r?\n[ \t]+`) between
+/// ASCII alphanumeric/`-` characters so multi-line folded YAML scalars such as
+/// `val: >-\n  AGE-SECRET-KEY-\n  1QQQ...` match [`AGE_IDENTITY_BYTES`].
+fn folded_view_holds_age_key(buf: &[u8]) -> bool {
+    if !buf.contains(&b'\n') {
+        return false;
+    }
+    // Fast pre-check: must hold a case-insensitive `age-` or `-key-` / `secret`.
+    let has_age_hint = buf.windows(4).any(|w| {
+        w.eq_ignore_ascii_case(b"age-")
+            || w.eq_ignore_ascii_case(b"key-")
+            || w.eq_ignore_ascii_case(b"ey-1")
+    });
+    if !has_age_hint {
+        return false;
+    }
+    let mut folded = Vec::with_capacity(buf.len());
+    let mut i = 0usize;
+    while i < buf.len() {
+        let mut nl = i;
+        if buf[nl] == b'\r' && buf.get(nl + 1) == Some(&b'\n') {
+            nl += 2;
+        } else if buf[nl] == b'\n' {
+            nl += 1;
+        }
+        if nl > i {
+            let mut indent_end = nl;
+            while indent_end < buf.len() && matches!(buf[indent_end], b' ' | b'\t') {
+                indent_end += 1;
+            }
+            let prev_is_key_char = folded
+                .last()
+                .is_some_and(|c: &u8| c.is_ascii_alphanumeric() || *c == b'-');
+            let next_is_key_char = buf
+                .get(indent_end)
+                .is_some_and(|c: &u8| c.is_ascii_alphanumeric() || *c == b'-');
+            if indent_end > nl && prev_is_key_char && next_is_key_char {
+                i = indent_end;
+                continue;
+            }
+        }
+        folded.push(buf[i]);
+        i += 1;
+    }
+    AGE_IDENTITY_BYTES.is_match(&folded)
+}
+
 /// Whether the normalized view of `buf` holds a private key marker or age identity.
 fn normalized_view_holds_key(buf: &[u8], at_end: bool) -> bool {
+    if folded_view_holds_age_key(buf) {
+        return true;
+    }
     let Some(view) = normalize_key_text(buf) else {
         return false;
     };
     AGE_IDENTITY_BYTES.is_match(&view)
+        || folded_view_holds_age_key(&view)
         || [
             b"-----BEGIN ".as_slice(),
             b"PuTTY-User-Key-File-".as_slice(),
@@ -1783,22 +2058,59 @@ fn normalized_view_holds_key(buf: &[u8], at_end: bool) -> bool {
         })
 }
 
-/// How private-key prefixes read in base64, by their alignment in a group of
-/// three bytes (starts a group, follows one byte, or follows two):
-/// - `"-----BEGIN "`
-/// - `"AGE-SECRET-KEY-"`
-/// - `"age-secret-key-"`
-const B64_KEY_STARTS: [&[u8]; 9] = [
-    b"LS0tLS1CRUdJTi",
-    b"tLS0tLUJFR0lO",
-    b"0tLS0tQkVHSU4",
-    b"QUdFLVNFQ1JFVC1LRVkt",
-    b"FHRS1TRUNSRVQtS0VZL",
-    b"BR0UtU0VDUkVULUtFWS",
-    b"YWdlLXNlY3JldC1rZXkt",
-    b"FnZS1zZWNyZXQta2V5L",
-    b"hZ2Utc2VjcmV0LWtleS",
-];
+/// How PEM private-key prefixes (`"-----BEGIN "`) read in base64, by their
+/// alignment in a group of three bytes (starts a group, follows one byte, or
+/// follows two). Case-insensitive base64 `age-secret-key-` prefixes are
+/// located via [`push_b64_age_candidates`].
+const B64_KEY_STARTS: [&[u8]; 3] = [b"LS0tLS1CRUdJTi", b"tLS0tLUJFR0lO", b"0tLS0tQkVHSU4"];
+
+/// Find every candidate offset in base64 stream `sq` that could begin any of
+/// the 4,096 ASCII case variations of `"age-secret-key-"` (including mixed-case
+/// `"Age-Secret-Key-"`) at any of the three base64 byte alignments.
+///
+/// Because toggling ASCII case only flips bit 5 (`0x20`) of letters while
+/// keeping hyphens (`0x2D`) and all other bits fixed, every alignment has
+/// exact case-invariant bytes in its base64 encoding. Each candidate is still
+/// decoded and verified against [`AGE_IDENTITY_BYTES`], preventing false positives.
+fn push_b64_age_candidates(sq: &[u8], out: &mut Vec<usize>) {
+    // Alignment 0 (group start): `..d.L.N...J..C1...kt`
+    for pos in memchr::memmem::find_iter(sq, b"C1") {
+        if pos >= 13
+            && sq.get(pos + 5..pos + 7) == Some(b"kt")
+            && sq[pos - 11] == b'd'
+            && sq[pos - 9] == b'L'
+            && sq[pos - 7] == b'N'
+            && sq[pos - 3] == b'J'
+        {
+            out.push(pos - 13);
+        }
+    }
+    // Alignment 1 (2 chars into group): `F..S1...N...Qt..V.L`
+    for pos in memchr::memmem::find_iter(sq, b"Qt") {
+        if pos >= 12
+            && sq[pos - 12] == b'F'
+            && &sq[pos - 9..pos - 7] == b"S1"
+            && sq[pos - 4] == b'N'
+            && sq.get(pos + 4) == Some(&b'V')
+            && sq.get(pos + 6) == Some(&b'L')
+        {
+            out.push(pos - 12);
+        }
+    }
+    // Alignment 2 (3 chars into group): `[Bh]..Ut..V...V.L.t..S`
+    for pos in memchr::memmem::find_iter(sq, b"Ut") {
+        if pos >= 3
+            && matches!(sq[pos - 3], b'B' | b'h')
+            && sq.get(pos + 4) == Some(&b'V')
+            && sq.get(pos + 8) == Some(&b'V')
+            && sq.get(pos + 10) == Some(&b'L')
+            && sq.get(pos + 12) == Some(&b't')
+            && sq.get(pos + 15) == Some(&b'S')
+        {
+            out.push(pos - 3);
+        }
+    }
+}
 /// Base64 characters decoded from a candidate: 512 (384 bytes), which holds a
 /// marker line of the longest accepted label and the first characters of the
 /// body, and bounds the cost of a hit.
@@ -2028,18 +2340,23 @@ fn unsqueezed_pos(buf: &[u8], target: usize, strict: bool) -> usize {
 fn base64_pem_hits(buf: &[u8], strict: bool) -> Vec<(usize, usize)> {
     let sq = squeeze_b64(buf, strict);
     let plain = sq.len() == buf.len();
-    let mut hits = Vec::new();
+    let mut candidates = Vec::new();
     for needle in B64_KEY_STARTS {
-        for at in memchr::memmem::find_iter(&sq, needle) {
-            for back in 0..4usize {
-                if at < back || !sq[at - back..at].iter().all(|c| b64_value(*c).is_some()) {
-                    continue;
-                }
-                let dec = decode_b64_window(&sq, at - back, B64_PEM_WINDOW);
-                if decoded_opens_key(&dec) {
-                    hits.push((at, at - back));
-                    break;
-                }
+        candidates.extend(memchr::memmem::find_iter(&sq, needle));
+    }
+    push_b64_age_candidates(&sq, &mut candidates);
+    candidates.sort_unstable();
+    candidates.dedup();
+    let mut hits = Vec::new();
+    for at in candidates {
+        for back in 0..4usize {
+            if at < back || !sq[at - back..at].iter().all(|c| b64_value(*c).is_some()) {
+                continue;
+            }
+            let dec = decode_b64_window(&sq, at - back, B64_PEM_WINDOW);
+            if decoded_opens_key(&dec) {
+                hits.push((at, at - back));
+                break;
             }
         }
     }
@@ -2052,6 +2369,7 @@ fn base64_pem_hits(buf: &[u8], strict: bool) -> Vec<(usize, usize)> {
         }
     }
     hits.sort_unstable();
+    hits.dedup();
     hits
 }
 
@@ -3848,6 +4166,10 @@ pub(crate) const AGE_IDENTITY_PATTERN: &str =
 static AGE_IDENTITY_BYTES: std::sync::LazyLock<regex::bytes::Regex> =
     std::sync::LazyLock::new(|| regex::bytes::Regex::new(AGE_IDENTITY_PATTERN).unwrap());
 
+pub(crate) fn age_identity_bytes_regex() -> &'static regex::bytes::Regex {
+    &AGE_IDENTITY_BYTES
+}
+
 /// Every private-key rule on one buffer: the marker at a line start or before a
 /// body, the normalized view (escapes, markup, joined literals), base64 of a
 /// PEM, and a JWK private member.
@@ -4755,6 +5077,10 @@ pub fn refuse_private_key_read(builtin: &str, path: &str) -> Result<()> {
 
 /// Whether in-memory bytes hold a protected secret (binary container / DER key,
 /// or text private key / age identity / JWK / base64 PEM).
+pub(crate) fn bytes_hold_protected_content(buf: &[u8]) -> bool {
+    bytes_protected_content(buf).is_some()
+}
+
 fn bytes_protected_content(buf: &[u8]) -> Option<ProtectedContent> {
     if let Some(kind) = binary_protected_kind(buf, buf.len() as u64, |offset| {
         buf.get(offset as usize..)
@@ -4894,10 +5220,51 @@ fn file_has_zip_eocd(file: &mut fs::File) -> bool {
     memchr::memmem::rfind(&tail, b"PK\x05\x06").is_some()
 }
 
+/// Detect compressed archive formats the in-process scanner cannot unpack
+/// (bzip2, xz, zstd, 7z) so upload/exfil gates fail closed rather than letting
+/// an opaque compressed container slip past private-key inspection.
+fn unsupported_archive_format(buf: &[u8]) -> Option<&'static str> {
+    if buf.len() >= 4 && &buf[..3] == b"BZh" && (b'1'..=b'9').contains(&buf[3]) {
+        return Some("bzip2 (.bz2)");
+    }
+    if buf.len() >= 6 && &buf[..6] == b"\xfd7zXZ\x00" {
+        return Some("xz (.xz)");
+    }
+    if buf.len() >= 4 && buf[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+        return Some("zstd (.zst)");
+    }
+    if buf.len() >= 6 && buf[..6] == [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c] {
+        return Some("7z (.7z)");
+    }
+    None
+}
+
+fn deny_unsupported_archive(
+    builtin: &str,
+    root_shown: &str,
+    label: Option<&str>,
+    format: &str,
+) -> anyhow::Error {
+    let msg = match label {
+        Some(member) => format!(
+            "access denied: {root_shown} contains member '{member}' using unsupported {format} compression that cannot be inspected for private keys in agent mode"
+        ),
+        None => format!(
+            "access denied: {root_shown} uses unsupported {format} compression that cannot be inspected for private keys in agent mode"
+        ),
+    };
+    crate::safety::policy_deny(
+        builtin,
+        msg,
+        "unpack or recompress the archive as .tar.gz or .zip so it can be scanned, or set IRONSHELL_SECRETS=allow",
+    )
+}
+
 fn looks_like_archive_bytes(buf: &[u8]) -> bool {
     (buf.len() >= 2 && buf[..2] == [0x1f, 0x8b])
         || has_zip_signature(buf)
         || has_valid_tar_header(buf)
+        || unsupported_archive_format(buf).is_some()
 }
 
 fn join_member_label(parent: Option<&str>, child: &str) -> String {
@@ -5158,8 +5525,17 @@ fn scan_decompressed_gzip(
         // are scanned cleanly up to `ARCHIVE_SCAN_MAX_DEPTH`.
         scan_tar_bytes(builtin, root_shown, label, decompressed, depth, budget)?;
         if has_zip_signature(decompressed) {
-            if let Ok(zip) = zip::ZipArchive::new(std::io::Cursor::new(decompressed)) {
-                scan_zip_archive(builtin, root_shown, label, zip, depth + 1, budget)?;
+            match zip::ZipArchive::new(std::io::Cursor::new(decompressed)) {
+                Ok(zip) => scan_zip_archive(builtin, root_shown, label, zip, depth + 1, budget)?,
+                Err(e) => {
+                    return Err(crate::safety::policy_deny(
+                        builtin,
+                        format!(
+                            "access denied: {root_shown} contains a malformed zip archive ({e}) that could not be scanned for private keys"
+                        ),
+                        "provide a valid zip archive without private keys before uploading",
+                    ));
+                }
             }
         }
         return Ok(());
@@ -5180,6 +5556,9 @@ fn scan_bytes_for_keys(
 ) -> Result<()> {
     if let Some(kind) = bytes_protected_content(buf) {
         return Err(deny_archive_secret(builtin, root_shown, label, kind));
+    }
+    if let Some(fmt) = unsupported_archive_format(buf) {
+        return Err(deny_unsupported_archive(builtin, root_shown, label, fmt));
     }
     if !looks_like_archive_bytes(buf) {
         return Ok(());
@@ -5206,10 +5585,9 @@ fn scan_bytes_for_keys(
         )?;
     }
     if has_zip_signature(buf) {
-        let explicit_local = buf.len() >= 4 && buf[..4] == [0x50, 0x4b, 0x03, 0x04];
         match zip::ZipArchive::new(std::io::Cursor::new(buf)) {
             Ok(zip) => scan_zip_archive(builtin, root_shown, label, zip, depth, budget)?,
-            Err(e) if explicit_local => {
+            Err(e) => {
                 return Err(crate::safety::policy_deny(
                     builtin,
                     format!(
@@ -5218,7 +5596,6 @@ fn scan_bytes_for_keys(
                     "provide a valid zip archive without private keys before uploading",
                 ));
             }
-            Err(_) => {}
         }
     }
     if has_valid_tar_header(buf) {
@@ -5231,7 +5608,7 @@ fn scan_bytes_for_keys(
 /// V7 tars, SFX/prepended zips, concatenated gzip streams and nested archives)
 /// in agent mode when any archive member or payload holds a private key,
 /// PKCS#12 container, Java keystore, KeePass vault or registry hive, or cannot
-/// be scanned (encrypted/corrupt/oversized/over-nested).
+/// be scanned (unsupported compression, encrypted/corrupt/oversized/over-nested).
 pub fn refuse_private_key_in_archive(builtin: &str, path: &str) -> Result<()> {
     use std::io::Read;
     if !key_rules_apply() {
@@ -5246,6 +5623,9 @@ pub fn refuse_private_key_in_archive(builtin: &str, path: &str) -> Result<()> {
         return Ok(());
     }
     let root_shown = shown_for_refusal(path);
+    if let Some(fmt) = unsupported_archive_format(&head[..n]) {
+        return Err(deny_unsupported_archive(builtin, &root_shown, None, fmt));
+    }
     let mut budget = ArchiveScanBudget::new();
 
     // 1. Gzip (`.tar.gz`, `.tgz`, multi-member `.gz`, or plain `.gz`)
@@ -5257,14 +5637,13 @@ pub fn refuse_private_key_in_archive(builtin: &str, path: &str) -> Result<()> {
     }
 
     // 2. Zip archive (`PK\x03\x04`/`PK\x05\x06`/`PK\x07\x08` at start, or EOCD
-    //    `PK\x05\x06` near EOF for prepended-prefix / SFX zips).
-    let explicit_local_zip = n >= 4 && head[..4] == [0x50, 0x4b, 0x03, 0x04];
-    let zip_magic = explicit_local_zip
-        || (n >= 4
-            && matches!(
-                &head[..4],
-                [0x50, 0x4b, 0x05, 0x06] | [0x50, 0x4b, 0x07, 0x08]
-            ))
+    //    `PK\x05\x06` near EOF for prepended-prefix / SFX zips). Always fail
+    //    closed when a zip signature is present and the archive cannot be read.
+    let zip_magic = (n >= 4
+        && matches!(
+            &head[..4],
+            [0x50, 0x4b, 0x03, 0x04] | [0x50, 0x4b, 0x05, 0x06] | [0x50, 0x4b, 0x07, 0x08]
+        ))
         || file_has_zip_eocd(&mut file);
     if zip_magic {
         if let Ok(f) = fs::File::open(path) {
@@ -5272,7 +5651,7 @@ pub fn refuse_private_key_in_archive(builtin: &str, path: &str) -> Result<()> {
                 Ok(zip) => {
                     scan_zip_archive(builtin, &root_shown, None, zip, 0, &mut budget)?;
                 }
-                Err(e) if explicit_local_zip => {
+                Err(e) => {
                     return Err(crate::safety::policy_deny(
                         builtin,
                         format!(
@@ -5281,7 +5660,6 @@ pub fn refuse_private_key_in_archive(builtin: &str, path: &str) -> Result<()> {
                         "provide a valid zip archive without private keys before uploading",
                     ));
                 }
-                Err(_) => {}
             }
         }
     }
@@ -5308,8 +5686,61 @@ pub fn refuse_private_key_in_archive(builtin: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// Check a file or (bounded) directory tree for private keys and protected
+/// archives before transmitting it off-machine (`scp_upload`, `web_upload_file`,
+/// `marketplace_publish`, `ai`, `rsync_sync`, `skopeo_copy`).
+pub fn refuse_private_key_in_path_or_dir(builtin: &str, path: &str) -> Result<()> {
+    if !key_rules_apply() {
+        return Ok(());
+    }
+    let p = Path::new(path);
+    if p.is_dir() {
+        let mut seen = 0usize;
+        let mut stack = vec![p.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                seen += 1;
+                if seen > 10_000 {
+                    return Err(crate::safety::budget_exceeded(
+                        builtin,
+                        format!(
+                            "{} holds more than 10000 entries and could not be scanned for private keys",
+                            shown_for_refusal(path)
+                        ),
+                        "sync or copy a narrower directory without private keys",
+                    ));
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                let ep = entry.path();
+                if ft.is_dir() {
+                    if entry.file_name() != ".ironshell" {
+                        stack.push(ep);
+                    }
+                } else if ft.is_file() || ft.is_symlink() {
+                    let child = ep.to_string_lossy();
+                    refuse_private_key_read(builtin, &child)?;
+                    refuse_private_key_in_archive(builtin, &child)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    refuse_private_key_read(builtin, path)?;
+    refuse_private_key_in_archive(builtin, path)?;
+    Ok(())
+}
+
 /// Whether the private-key rules apply now: agent mode, and neither
 /// `IRONSHELL_SECRETS=allow` nor the permissive policy lifts them.
+pub(crate) fn key_rules_active() -> bool {
+    key_rules_apply()
+}
+
 fn key_rules_apply() -> bool {
     crate::safety::current_mode() == crate::safety::Mode::Agent && !key_rules_lifted()
 }
@@ -5499,16 +5930,31 @@ pub fn explain_key_refusal(
         matches!(effect, Effect::ReadLocal) && !reads_no_content(builtin) && reads_text(builtin);
     let edits =
         matches!(effect, Effect::WriteLocal | Effect::Destructive) && !key_edit_exempt(builtin);
-    if !reads && !edits {
+    let uploads = matches!(
+        builtin,
+        "ai" | "scp_upload"
+            | "web_upload_file"
+            | "marketplace_publish"
+            | "skopeo_copy"
+            | "rsync_sync"
+    );
+    if !reads && !edits && !uploads {
         return None;
     }
     let resolved = crate::safety::resolve_path_str(path);
     let p = Path::new(&resolved);
     let walks = matches!(
         builtin,
-        "tar_create" | "zip_create" | "zip_add" | "file_copy" | "copy_file" | "cp"
+        "tar_create"
+            | "zip_create"
+            | "zip_add"
+            | "file_copy"
+            | "copy_file"
+            | "cp"
+            | "skopeo_copy"
+            | "rsync_sync"
     );
-    if p.is_dir() && edits && walks {
+    if p.is_dir() && (edits || uploads) && walks {
         let mut seen = 0usize;
         let mut stack = vec![p.to_path_buf()];
         while let Some(dir) = stack.pop() {
@@ -5533,6 +5979,11 @@ pub fn explain_key_refusal(
                             kind.phrase()
                         ));
                     }
+                    if uploads {
+                        if let Err(err) = refuse_private_key_in_archive_always(builtin, &s) {
+                            return Some(format!("{err}"));
+                        }
+                    }
                 }
             }
         }
@@ -5541,12 +5992,80 @@ pub fn explain_key_refusal(
     if !p.is_file() {
         return None;
     }
-    let kind = protected_content(&resolved)?;
-    Some(format!(
-        "{} {}, so the run refuses it with E_POLICY_DENY",
-        shown_for_refusal(&resolved),
-        kind.phrase()
-    ))
+    if let Some(kind) = protected_content(&resolved) {
+        return Some(format!(
+            "{} {}, so the run refuses it with E_POLICY_DENY",
+            shown_for_refusal(&resolved),
+            kind.phrase()
+        ));
+    }
+    if uploads {
+        if let Err(err) = refuse_private_key_in_archive_always(builtin, &resolved) {
+            return Some(format!("{err}"));
+        }
+    }
+    None
+}
+
+/// Like [`refuse_private_key_in_archive`], but judged as agent mode would
+/// (ignoring current process mode, still respecting `IRONSHELL_SECRETS=allow`),
+/// for `--explain` parity.
+fn refuse_private_key_in_archive_always(builtin: &str, path: &str) -> Result<()> {
+    use std::io::Read;
+    if key_rules_lifted() {
+        return Ok(());
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return Ok(());
+    };
+    let mut head = [0u8; 512];
+    let n = file.read(&mut head).unwrap_or(0);
+    if n < 2 {
+        return Ok(());
+    }
+    let root_shown = shown_for_refusal(path);
+    if let Some(fmt) = unsupported_archive_format(&head[..n]) {
+        return Err(deny_unsupported_archive(builtin, &root_shown, None, fmt));
+    }
+    let mut budget = ArchiveScanBudget::new();
+    if head[..2] == [0x1f, 0x8b] {
+        let strict_gzip = n >= 3 && head[2] == 0x08;
+        if let Ok(f) = fs::File::open(path) {
+            scan_gzip_reader(builtin, &root_shown, None, f, strict_gzip, 0, &mut budget)?;
+        }
+    }
+    let zip_magic = (n >= 4
+        && matches!(
+            &head[..4],
+            [0x50, 0x4b, 0x03, 0x04] | [0x50, 0x4b, 0x05, 0x06] | [0x50, 0x4b, 0x07, 0x08]
+        ))
+        || file_has_zip_eocd(&mut file);
+    if zip_magic {
+        if let Ok(f) = fs::File::open(path) {
+            match zip::ZipArchive::new(f) {
+                Ok(zip) => scan_zip_archive(builtin, &root_shown, None, zip, 0, &mut budget)?,
+                Err(e) => {
+                    return Err(crate::safety::policy_deny(
+                        builtin,
+                        format!(
+                            "access denied: {root_shown} is a malformed zip archive ({e}) that could not be scanned for private keys"
+                        ),
+                        "provide a valid zip archive without private keys before uploading",
+                    ));
+                }
+            }
+        }
+    }
+    if n == 512 && has_valid_tar_header(&head) {
+        if let Ok(f) = fs::File::open(path) {
+            let cap = budget.bytes_remaining.saturating_add(1);
+            let mut buf = Vec::new();
+            f.take(cap).read_to_end(&mut buf)?;
+            budget.charge_bytes(buf.len() as u64, builtin, &root_shown)?;
+            scan_tar_bytes(builtin, &root_shown, None, &buf, 0, &mut budget)?;
+        }
+    }
+    Ok(())
 }
 
 /// [`refuse_key_edit`] at the dispatcher, before a writing builtin's body runs:
@@ -5695,9 +6214,18 @@ fn canonical_for_missing_within(absolute: &Path, links_left: u32) -> Option<Path
 /// Validate a path for read operations (less strict)
 ///
 /// The jail is checked first, so the answer for a path outside the workspace is
-/// the same whether or not the path exists.
+/// the same whether or not the path exists. Enforces private-key read refusal
+/// by default; metadata-only builtins (`ls`, `find`, `crypto_hash_file`) call
+/// [`validate_read_path_for`] with their own builtin name.
 pub fn validate_read_path(path: &str) -> Result<PathBuf> {
-    check_read_jail("", path)?;
+    validate_read_path_for("read_text", path)
+}
+
+/// [`validate_read_path`] attributed to a specific `builtin`, so metadata-only
+/// builtins listed in `reads_no_content` (`ls`, `find`, `crypto_hash_file`)
+/// remain permitted on private-key files while content readers refuse them.
+pub fn validate_read_path_for(builtin: &str, path: &str) -> Result<PathBuf> {
+    check_read_jail(builtin, path)?;
     validate_safe_path(path)
 }
 

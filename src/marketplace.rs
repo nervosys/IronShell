@@ -326,6 +326,11 @@ impl RegistryClient {
         })
     }
 
+    /// The configured registry base URL.
+    pub fn registry_url(&self) -> &str {
+        &self.registry_url
+    }
+
     /// Search for agents in the registry
     pub async fn search(&self, query: SearchQuery) -> Result<SearchResults> {
         let client = registry_client(30)?;

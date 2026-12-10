@@ -6986,6 +6986,31 @@ fn governor_admit(effect: Effect, builtin: &str) -> Result<(), SafetyError> {
     Ok(())
 }
 
+/// Check the network-egress budget (`IRONSHELL_MAX_NET`) without consuming a
+/// slot when the caller already guards under a non-`Network` effect class (such
+/// as `marketplace_install`, which is `Effect::Exec` and also fetches from a
+/// remote registry).
+pub fn check_net_budget(builtin: &str) -> Result<(), SafetyError> {
+    if let Some(max) = env_u64("IRONSHELL_MAX_NET") {
+        let g = match GOVERNOR.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if g.net.saturating_add(1) > max {
+            return Err(budget_error(
+                builtin,
+                format!(
+                    "network-egress budget exhausted ({} > {})",
+                    g.net.saturating_add(1),
+                    max
+                ),
+                "whoever launched the agent raises IRONSHELL_MAX_NET before launch",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Reset the resource-governor counters and wall-clock start (e.g. at a session
 /// boundary or after a deliberate raise of the limits).
 pub fn governor_reset() {
@@ -9655,6 +9680,119 @@ fn env_name_is_inert(name: &str) -> bool {
         )
 }
 
+/// Enforce the workspace write jail on a single resolved target path: workspace
+/// containment, audit-log protection, governance-file protection (`.ironshell/`,
+/// `IRONSHELL_RBAC_CONFIG`, `IRONSHELL_AUDIT_KEY_FILE`), and `.git` control path
+/// protection in agent mode. Runs even when `target` does not yet exist on disk.
+pub fn check_write_jail_target(
+    builtin: &str,
+    effect: Effect,
+    target: &str,
+) -> Result<(), SafetyError> {
+    let mode = current_mode();
+    if !jail_enforced(mode) {
+        return Ok(());
+    }
+    let resource = target.to_string();
+    if !within_workspace(target) {
+        let _ = audit(
+            builtin,
+            effect,
+            "deny_outside_workspace",
+            &resource,
+            json!({ "target": target }),
+        );
+        return Err(SafetyError {
+            code: ErrorCode::OutsideWorkspace,
+            message: format!("{builtin}: '{target}' is outside the workspace root"),
+            builtin: builtin.to_string(),
+            hint: outside_workspace_hint(),
+            approval: None,
+            did_you_mean: Vec::new(),
+            expected: String::new(),
+            got: String::new(),
+            extra: serde_json::Map::new(),
+        });
+    }
+    if is_audit_artifact(target) {
+        let _ = audit(
+            builtin,
+            effect,
+            "deny_audit_tamper",
+            &resource,
+            json!({ "target": target }),
+        );
+        return Err(SafetyError {
+            code: ErrorCode::PolicyDeny,
+            message: format!(
+                "{builtin}: '{target}' is the audit log or its directory, which is protected and cannot be written by a guarded builtin"
+            ),
+            builtin: builtin.to_string(),
+            hint: "the audit trail is evidence about this session, so the session \
+                   may not edit it; point IRONSHELL_AUDIT_LOG elsewhere if you need a \
+                   different location"
+                .to_string(),
+            approval: None,
+            did_you_mean: Vec::new(),
+            expected: String::new(),
+            got: String::new(),
+            extra: serde_json::Map::new(),
+        });
+    }
+    if is_governance_file(target) {
+        let _ = audit(
+            builtin,
+            effect,
+            "deny_governance_tamper",
+            &resource,
+            json!({ "target": target }),
+        );
+        return Err(SafetyError {
+            code: ErrorCode::OutsideWorkspace,
+            message: format!(
+                "{builtin}: '{target}' configures this shell's access control or audit key and cannot be written by a guarded builtin"
+            ),
+            builtin: builtin.to_string(),
+            hint: "the RBAC config and the audit key are read at startup and govern \
+                   later calls, so the session may not edit them; set \
+                   IRONSHELL_RBAC_CONFIG or IRONSHELL_AUDIT_KEY_FILE to a path outside the \
+                   workspace"
+                .to_string(),
+            approval: None,
+            did_you_mean: Vec::new(),
+            expected: String::new(),
+            got: String::new(),
+            extra: serde_json::Map::new(),
+        });
+    }
+    if mode == Mode::Agent && is_git_control_path(target) {
+        let _ = audit(
+            builtin,
+            effect,
+            "deny_git_control",
+            &resource,
+            json!({ "target": target }),
+        );
+        return Err(SafetyError {
+            code: ErrorCode::OutsideWorkspace,
+            message: format!(
+                "{builtin}: '{target}' is inside a .git directory and cannot be written by an agent"
+            ),
+            builtin: builtin.to_string(),
+            hint: "git runs programs named in .git/config and .git/hooks, so a write \
+                   there would run code on the next git call; use the git_* builtins \
+                   to change a repository"
+                .to_string(),
+            approval: None,
+            did_you_mean: Vec::new(),
+            expected: String::new(),
+            got: String::new(),
+            extra: serde_json::Map::new(),
+        });
+    }
+    Ok(())
+}
+
 fn guard_inner(ctx: GuardCtx) -> Result<(), SafetyError> {
     let mode = current_mode();
     let resource = ctx.targets.join(", ");
@@ -10425,6 +10563,59 @@ pub fn guard_dispatch(builtin: &str, args: &[crate::value::Value]) -> Result<(),
                     },
                 },
             )?;
+        }
+    }
+    // `rsync_sync` remote operands (both `host:path` and `host::module`) must
+    // refuse cloud metadata / link-local hosts before any approval token.
+    if builtin == "rsync_sync" {
+        for operand in args_as_strings.iter().take(2) {
+            if let Some(host) = crate::builtins::rsync_remote_host(operand) {
+                refuse_metadata_host(builtin, host).map_err(|e| {
+                    match e.downcast::<SafetyError>() {
+                        Ok(se) => se,
+                        Err(other) => SafetyError {
+                            code: ErrorCode::PolicyDeny,
+                            message: other.to_string(),
+                            builtin: builtin.to_string(),
+                            hint: String::new(),
+                            approval: None,
+                            did_you_mean: Vec::new(),
+                            expected: String::new(),
+                            got: String::new(),
+                            extra: serde_json::Map::new(),
+                        },
+                    }
+                })?;
+            }
+        }
+    }
+    // `mcp_call("curl", {...})` runs curl through MCP; refuse non-http schemes,
+    // SSRF metadata/internal targets, and disallowed `IRONSHELL_NET_ALLOW`
+    // hosts before issuing any approval token.
+    if matches!(builtin, "mcp_call" | "mcp_call_tool")
+        && matches!(args.first(), Some(crate::value::Value::Str(tool)) if tool == "curl")
+    {
+        let mut curl_args = std::collections::HashMap::new();
+        if let Some(crate::value::Value::Record(rec)) = args.get(1) {
+            for (k, v) in rec {
+                curl_args.insert(k.clone(), v.to_json());
+            }
+        }
+        if let Err(e) = crate::mcp::preflight_curl_args(&curl_args) {
+            return Err(match e.downcast::<SafetyError>() {
+                Ok(se) => se,
+                Err(other) => SafetyError {
+                    code: ErrorCode::PolicyDeny,
+                    message: other.to_string(),
+                    builtin: builtin.to_string(),
+                    hint: String::new(),
+                    approval: None,
+                    did_you_mean: Vec::new(),
+                    expected: String::new(),
+                    got: String::new(),
+                    extra: serde_json::Map::new(),
+                },
+            });
         }
     }
     if !centrally_enforced(effect) {
@@ -11626,6 +11817,32 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "LLAMA_CPP_URL",
         "TGI_URL",
         "OPENAI_MODEL",
+        // Round 84a: child-steering wrappers, debugger/browser/registry hooks,
+        // SDK path steering (`platform_sdk_version`), display, and AI models.
+        "RSYNC_CONNECT_PROG",
+        "SOPS_AGE_KEY_CMD",
+        "GOCACHEPROG",
+        "CCACHE_PREFIX",
+        "AWKLIBPATH",
+        "AWKPATH",
+        "LLDB_DEBUGSERVER_PATH",
+        "GDBINIT",
+        "DEBUGINFOD_URLS",
+        "PLAYWRIGHT_BROWSERS_PATH",
+        "PUPPETEER_EXECUTABLE_PATH",
+        "SKOPEO_AUTH_FILE",
+        "REGISTRY_AUTH_FILE",
+        "BUILDKIT_HOST",
+        "ANDROID_HOME",
+        "ANDROID_SDK_ROOT",
+        "CUDNN_PATH",
+        "VSINSTALLDIR",
+        "WINDOWSSDKDIR",
+        "ANTHROPIC_MODEL",
+        "GEMINI_MODEL",
+        "DEEPSEEK_MODEL",
+        "MISTRAL_MODEL",
+        "WAYLAND_DISPLAY",
     ];
     const PREFIXES: &[&str] = &[
         "IRONSHELL_",
@@ -11770,6 +11987,11 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "_PLUGIN_PATH",
         "_PLUGIN_DIR",
         "_API_URL",
+        // Round 84a: program-wrapper, key-command, auth-file and SDK-root suffixes.
+        "_CONNECT_PROG",
+        "_KEY_CMD",
+        "_AUTH_FILE",
+        "_SDK_ROOT",
     ];
     let upper = name.trim().to_ascii_uppercase();
     // Names the generic rules and prefixes would block that only select a mode
@@ -12532,10 +12754,236 @@ pub fn value_is_no_secret_reference(name: &str, value: &str) -> bool {
     is_variable_reference(value) || is_type_label(name, value)
 }
 
+/// Decode escapes (`\uXXXX`, `\u{...}`, `\xHH`, `\UXXXXXXXX`, `\NNN`, `\\`,
+/// `\/`, `%HH`, `&#NN;`, `&#xHH;`, `&dash;`, `&hyphen;`, and zero-width UTF-8
+/// characters) once while recording, for each decoded byte, the byte offset in
+/// `buf` where its source sequence began.
+fn decode_age_escapes_with_offsets(buf: &[u8]) -> (Vec<u8>, Vec<usize>, bool) {
+    fn hex_u32(s: &[u8]) -> Option<u32> {
+        if !s.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u32::from_str_radix(std::str::from_utf8(s).ok()?, 16).ok()
+    }
+    let hexval = |c: u8| (c as char).to_digit(16);
+    let mut out = Vec::with_capacity(buf.len());
+    let mut offsets = Vec::with_capacity(buf.len() + 1);
+    let mut changed = false;
+    let mut i = 0usize;
+    let push_char = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, ch: char, start: usize| {
+        let mut tmp = [0u8; 4];
+        for &b in ch.encode_utf8(&mut tmp).as_bytes() {
+            out.push(b);
+            offsets.push(start);
+        }
+    };
+    while i < buf.len() {
+        let c = buf[i];
+        let rest = &buf[i..];
+        if c == b'\\' && i + 1 < buf.len() {
+            let n = buf[i + 1];
+            if n == b'\\' || n == b'/' {
+                out.push(n);
+                offsets.push(i);
+                i += 2;
+                changed = true;
+                continue;
+            }
+            if n == b'u' && buf.get(i + 2) == Some(&b'{') {
+                if let Some(close) = buf[i + 3..buf.len().min(i + 11)]
+                    .iter()
+                    .position(|b| *b == b'}')
+                {
+                    if close > 0 {
+                        if let Some(ch) =
+                            hex_u32(&buf[i + 3..i + 3 + close]).and_then(char::from_u32)
+                        {
+                            push_char(&mut out, &mut offsets, ch, i);
+                            i += close + 4;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            } else if n == b'u' && i + 6 <= buf.len() {
+                if let Some(ch) = hex_u32(&buf[i + 2..i + 6]).and_then(char::from_u32) {
+                    push_char(&mut out, &mut offsets, ch, i);
+                    i += 6;
+                    changed = true;
+                    continue;
+                }
+            } else if n == b'x' && i + 4 <= buf.len() {
+                if let Some(v) = hex_u32(&buf[i + 2..i + 4]) {
+                    out.push(v as u8);
+                    offsets.push(i);
+                    i += 4;
+                    changed = true;
+                    continue;
+                }
+            } else if n == b'U' && i + 10 <= buf.len() {
+                if let Some(ch) = hex_u32(&buf[i + 2..i + 10]).and_then(char::from_u32) {
+                    push_char(&mut out, &mut offsets, ch, i);
+                    i += 10;
+                    changed = true;
+                    continue;
+                }
+            } else if (b'0'..=b'3').contains(&n)
+                && i + 4 <= buf.len()
+                && buf[i + 2..i + 4].iter().all(|d| (b'0'..=b'7').contains(d))
+            {
+                let v = u32::from(n - b'0') * 64
+                    + u32::from(buf[i + 2] - b'0') * 8
+                    + u32::from(buf[i + 3] - b'0');
+                out.push(v as u8);
+                offsets.push(i);
+                i += 4;
+                changed = true;
+                continue;
+            }
+        } else if c == b'%' {
+            if let (Some(h), Some(l)) = (
+                rest.get(1).and_then(|b| hexval(*b)),
+                rest.get(2).and_then(|b| hexval(*b)),
+            ) {
+                out.push((h * 16 + l) as u8);
+                offsets.push(i);
+                i += 3;
+                changed = true;
+                continue;
+            }
+        } else if c == b'&' {
+            if rest.starts_with(b"&dash;") {
+                out.push(b'-');
+                offsets.push(i);
+                i += 6;
+                changed = true;
+                continue;
+            }
+            if rest.starts_with(b"&hyphen;") {
+                out.push(b'-');
+                offsets.push(i);
+                i += 8;
+                changed = true;
+                continue;
+            }
+            if rest.starts_with(b"&#") {
+                let (radix, digits_at) = if matches!(rest.get(2), Some(b'x' | b'X')) {
+                    (16, 3)
+                } else {
+                    (10, 2)
+                };
+                let digits = rest[digits_at..]
+                    .iter()
+                    .take(8)
+                    .take_while(|b| (**b as char).is_digit(radix))
+                    .count();
+                if digits > 0 && rest.get(digits_at + digits) == Some(&b';') {
+                    let s = std::str::from_utf8(&rest[digits_at..digits_at + digits]).unwrap_or("");
+                    if let Some(ch) = u32::from_str_radix(s, radix).ok().and_then(char::from_u32) {
+                        push_char(&mut out, &mut offsets, ch, i);
+                        i += digits_at + digits + 1;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        } else if c == 0xE2 || c == 0xEF {
+            let zero_width = rest.starts_with(&[0xE2, 0x80, 0x8B])
+                || rest.starts_with(&[0xE2, 0x80, 0x8C])
+                || rest.starts_with(&[0xE2, 0x80, 0x8D])
+                || rest.starts_with(&[0xE2, 0x81, 0xA0])
+                || rest.starts_with(&[0xEF, 0xBB, 0xBF]);
+            if zero_width {
+                i += 3;
+                changed = true;
+                continue;
+            }
+        }
+        out.push(c);
+        offsets.push(i);
+        i += 1;
+    }
+    offsets.push(buf.len());
+    (out, offsets, changed)
+}
+
+/// Redact JSON `\u`-escaped, hex-escaped (`\xHH`), URL-escaped (`%2d`), HTML-
+/// entity-escaped, or zero-width-interleaved native `age` secret identities in
+/// `text` (`AGE\u002dSECRET-KEY-1...`), mapping each decoded match back to its
+/// exact span in `text`.
+fn redact_escaped_age_keys(text: &str) -> (String, usize) {
+    if !text.contains([
+        '\\', '%', '&', '\u{200B}', '\u{200C}', '\u{200D}', '\u{FEFF}', '\u{2060}',
+    ]) {
+        return (text.to_string(), 0);
+    }
+    let bytes = text.as_bytes();
+    let has_hint = bytes.windows(3).any(|w| {
+        w.eq_ignore_ascii_case(b"age")
+            || w.eq_ignore_ascii_case(b"key")
+            || w.eq_ignore_ascii_case(b"sec")
+            || w.eq_ignore_ascii_case(b"u00")
+            || w.eq_ignore_ascii_case(b"x2d")
+            || w.eq_ignore_ascii_case(b"%2d")
+    });
+    if !has_hint {
+        return (text.to_string(), 0);
+    }
+    let (d1, o1, c1) = decode_age_escapes_with_offsets(bytes);
+    if !c1 {
+        return (text.to_string(), 0);
+    }
+    let (decoded, offsets) = if d1.contains(&b'\\') || d1.contains(&b'%') || d1.contains(&b'&') {
+        let (d2, o2, c2) = decode_age_escapes_with_offsets(&d1);
+        if c2 {
+            let composed: Vec<usize> = o2.into_iter().map(|idx| o1[idx]).collect();
+            (d2, composed)
+        } else {
+            (d1, o1)
+        }
+    } else {
+        (d1, o1)
+    };
+    let re = crate::security::age_identity_bytes_regex();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for m in re.find_iter(&decoded) {
+        let start = offsets[m.start()];
+        let end = offsets[m.end()];
+        if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+            spans.push((start, end));
+        }
+    }
+    if spans.is_empty() {
+        return (text.to_string(), 0);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0usize;
+    let mut replaced = 0usize;
+    for (start, end) in spans {
+        if start < at {
+            continue;
+        }
+        out.push_str(&text[at..start]);
+        out.push_str(REDACTION_MARKER);
+        at = end;
+        replaced += 1;
+    }
+    out.push_str(&text[at..]);
+    (out, replaced)
+}
+
 /// [`redact_str`] that reports how many secrets it replaced, not whether any.
 fn redact_str_counted(s: &str) -> (String, usize) {
     let mut cur = s.to_string();
     let mut count = 0usize;
+    // Escaped native `age` identities (`AGE\u002dSECRET-KEY-1...`, `%2d`, etc.).
+    {
+        let (text, n) = redact_escaped_age_keys(&cur);
+        if n > 0 {
+            cur = text;
+            count += n;
+        }
+    }
     // Base64 of a private key (a Kubernetes `tls.key`, a `.env` blob).
     // The marker text may be cut by separators (spaces, commas, quotes), so the
     // text is judged whole, whatever its content.
@@ -13125,6 +13573,67 @@ fn is_grep_output_prefix(lead: &str, name: &str, value: &str) -> bool {
         })
 }
 
+/// Whether `name: value ...` is a filename-prefixed diagnostic or error message
+/// such as `sed: .../outside_secret.txt: outside the workspace` or
+/// `cat: secret.txt: Permission denied`, rather than a `secret: value` pair.
+/// Only skips unquoted `filename.ext: <plain-word> <plain-word>...` so real
+/// `secret.key: myValue123`, quoted `"secret.txt": "..."`, single-token values,
+/// and later `KEY=val` pairs on the same line are still redacted.
+fn is_filename_prose_prefix(
+    text: &str,
+    whole_start: usize,
+    lead: &str,
+    name: &str,
+    val_end: usize,
+    value: &str,
+) -> bool {
+    if !lead.starts_with(name) {
+        return false;
+    }
+    let after_name = &lead[name.len()..];
+    if !after_name.starts_with(':') || after_name.contains(['=', '"', '\'']) {
+        return false;
+    }
+    if whole_start > 0 && matches!(text.as_bytes()[whole_start - 1], b'"' | b'\'') {
+        return false;
+    }
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    const FILE_EXTS: &[&str] = &[
+        "txt", "rs", "py", "js", "ts", "jsx", "tsx", "go", "java", "c", "h", "cpp", "hpp", "cs",
+        "rb", "php", "sh", "bash", "zsh", "ps1", "bat", "cmd", "ish", "json", "toml", "yaml",
+        "yml", "xml", "ini", "cfg", "conf", "md", "csv", "tsv", "log", "sql", "html", "css", "env",
+        "pem", "key", "crt", "cer", "der", "p12", "pfx", "tar", "gz", "zip", "bz2", "xz", "zst",
+        "7z", "bin", "exe", "dll", "so", "dylib", "png", "jpg", "jpeg", "gif", "pdf", "lock",
+        "bak", "tmp",
+    ];
+    if !FILE_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
+        return false;
+    }
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() || !chars.all(|c| c.is_ascii_lowercase()) {
+        return false;
+    }
+    let Some(after_space) = text[val_end..].strip_prefix(' ') else {
+        return false;
+    };
+    let next_word = after_space
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    !next_word.is_empty()
+        && after_space.as_bytes().get(next_word.len()).is_none_or(|b| {
+            matches!(
+                *b,
+                b' ' | b'\t' | b'\r' | b'\n' | b',' | b'.' | b';' | b')' | b':'
+            )
+        })
+}
+
 fn redact_assignments(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
@@ -13146,6 +13655,15 @@ fn redact_assignments(text: &str) -> (String, usize) {
         // `auth.py:12:import x` is the shape of grep output (file, line number,
         // text): the name is a file name, and what follows is a line.
         if !quoted && is_grep_output_prefix(&caps[1], &caps[2], value) {
+            pos = val.start();
+            continue;
+        }
+        // `outside_secret.txt: outside the workspace` is a filename-prefixed
+        // diagnostic message, not a secret assignment. Advance to `val.start()`
+        // so any real `KEY=val` later on the line is still scanned.
+        if !quoted
+            && is_filename_prose_prefix(text, whole.start(), &caps[1], &caps[2], val.end(), value)
+        {
             pos = val.start();
             continue;
         }

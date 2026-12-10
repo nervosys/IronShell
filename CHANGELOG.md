@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (round 84a)
+
+- **Fixed (`POST /api/v1/stream/eval` secret redaction & `/api/v1/marketplace/*`
+  safety gating):** `stream_eval_events` now scrubs emitted SSE values through
+  `redact_for_agent` and error strings through `safety::redact_str` in agent
+  mode (and `stream_pipeline_events` scrubs error strings too);
+  `/api/v1/marketplace/{search,install,uninstall}` now enforce `safety::guard`,
+  literal SSRF checks, `IRONSHELL_NET_ALLOW`, and `IRONSHELL_MAX_NET` with
+  coded `E_*` responses; and `ish agent serve` now requires
+  `IRONSHELL_ALLOW_REMOTE_BIND=true` to bind non-loopback addresses.
+- **Fixed (`dd_copy`, `rsync_sync`, `vault_convert`, `scp_download`,
+  `web_download`, and non-existent protected write targets):** Added
+  `safety::check_write_jail_target` and enforced declared write-target jailing
+  (workspace containment, `.ironshell/` governance files, audit log, and `.git`
+  control paths) in `read_jail_dispatch` before approval tokens are issued even
+  when the target does not yet exist, as well as in `bi_dd_copy`,
+  `bi_rsync_sync`, `bi_vault_convert` (`config.output`), `bi_scp_download`, and
+  `bi_web_download` (write jail before network approval).
+- **Fixed (`ai` multimodal media exfiltration & `validate_read_path` blind spot):**
+  `read_jail_dispatch`, `--explain`, and `bi_ai` now enforce `check_read_jail`,
+  `refuse_private_key_read`, and `refuse_private_key_in_archive` on
+  `images`/`audio`/`video` paths before issuing approval tokens;
+  `validate_read_path` now attributes reads to `"read_text"` by default so
+  private keys are refused unless a metadata-only builtin calls
+  `validate_read_path_for`.
+- **Fixed (`mcp_call("curl", ...)` & `ish mcp serve` SSRF, `IRONSHELL_NET_ALLOW`,
+  and output redaction):** Added `mcp::preflight_curl_args` before approval in
+  both `guard_dispatch` and `McpServer::execute_tool`, pinned `curl` with
+  `--proto =http,https` and `--resolve` after `check_http_url`, and applied
+  `safety::redact_str` to `McpServer::call_tool` outputs and errors in agent
+  mode.
+- **Fixed (`git_diff`, `git_diff_staged`, and `git_show` private-key leak):**
+  In agent mode (unless `IRONSHELL_SECRETS=allow`), diff hunks for files whose
+  working-tree contents or reconstructed hunk lines hold protected key material
+  (and direct `git_show("HEAD:key")` blob views) are replaced with
+  `[REDACTED: private key file]` while preserving `diff --git` headers.
+- **Fixed (upload archive scanner fail-closed hardening & `skopeo`/`rsync`
+  exfiltration):** `refuse_private_key_in_archive` and `scan_bytes_for_keys`
+  now fail closed (`E_POLICY_DENY`) on unsupported compressed formats (`.bz2`,
+  `.xz`, `.zst`, `.7z`, top-level or nested) and on any corrupt/unreadable ZIP
+  carrying a ZIP header or EOCD signature (including SFX ZIPs);
+  `skopeo_copy`/`skopeo_inspect` unwrap local transports via
+  `skopeo_local_path` without triggering Windows ADS false positives and scan
+  local files/archives/directories for private keys; and `rsync_sync` scans
+  local sources/directories for private keys/archives and refuses metadata
+  hosts (`169.254.169.254`) in both `host:path` and `host::module` forms before
+  approval.
+- **Fixed (TOML/YAML continuations, folded YAML, mixed-case base64 `age`, and
+  escaped `age` output redaction):** Extended `decode_key_escapes` for
+  line-ending backslash continuations, added folded YAML scalar detection for
+  `age` identities, replaced fixed-case base64 `age` needles with exact
+  case-invariant 3-alignment detection, and added offset-mapped escaped `age`
+  redaction in `redact_str_counted`.
+- **Fixed (child-steering env denylist, existence oracles, ops/explain parity,
+  and filename diagnostic redactor FP):** Blocked 24 additional steering,
+  debugger, browser, SDK-path, and AI-model environment variables in
+  `env_name_steers_children`; closed outside-workspace existence oracles and
+  aligned `--explain` parity across `plan_diff`, `from_json`,
+  `db_csv_to_sqlite`, `lldb_run`, `gdb_bt`, `ansible_*`, `buildah_build`,
+  `helm_install`/`helm_upgrade`, and `make_run`; skipped Windows ADS checks on
+  `TAKES_REMOTE` remote specs in `explain::name_refusal`; and prevented
+  `redact_assignments` from redacting filename-prefixed diagnostic prose such
+  as `outside_secret.txt: outside the workspace`.
+
 ### Security (round 82a)
 
 - **Fixed (`marketplace_publish` / upload archive key scanner hardening):**

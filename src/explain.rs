@@ -235,6 +235,115 @@ fn literal_args(
     out
 }
 
+/// Like [`literal_args`], also extracting known path fields inside Record (or
+/// Array-of-Record) arguments for builtins whose paths live inside an options
+/// object (`ai`, `vault_convert`, `marketplace_publish`, `make_run`, `plan_diff`).
+fn literal_args_for(
+    builtin: Option<&str>,
+    consts: &HashMap<String, String>,
+    args: &[Expr],
+    named: &[(String, Expr)],
+) -> Vec<(LiteralSlot, String)> {
+    let mut out = literal_args(consts, args, named);
+    let one = |a: &Expr| -> Option<String> {
+        match const_str(consts, a) {
+            Some(v) => Some(v),
+            None => match a {
+                Expr::LitStr(s) => Some(s.clone()),
+                _ => None,
+            },
+        }
+    };
+    let push_field = |out: &mut Vec<(LiteralSlot, String)>, key: &str, expr: &Expr| match expr {
+        Expr::Array(items) => {
+            for it in items {
+                if let Some(s) = one(it) {
+                    out.push((LiteralSlot::Named(key.to_string()), s));
+                }
+            }
+        }
+        _ => {
+            if let Some(s) = one(expr) {
+                out.push((LiteralSlot::Named(key.to_string()), s));
+            }
+        }
+    };
+    match builtin {
+        Some("ai") => {
+            for a in args {
+                if let Expr::Record(fields) = a {
+                    for (k, v) in fields {
+                        if matches!(k.as_str(), "images" | "audio" | "video") {
+                            push_field(&mut out, k, v);
+                        }
+                    }
+                }
+            }
+        }
+        Some("vault_convert" | "vault-convert") => {
+            if let Some(Expr::Record(fields)) = args.first() {
+                for (k, v) in fields {
+                    if k == "output" {
+                        push_field(&mut out, k, v);
+                    }
+                }
+            }
+        }
+        Some("marketplace_publish") => {
+            if let Some(Expr::Record(fields)) = args.first() {
+                for (k, v) in fields {
+                    if k == "path" {
+                        push_field(&mut out, k, v);
+                    }
+                }
+            }
+        }
+        Some("make_run") => {
+            if let Some(Expr::Record(fields)) = args.get(1) {
+                let mut dir: Option<String> = None;
+                let mut file: Option<String> = None;
+                for (k, v) in fields {
+                    if k == "dir" {
+                        dir = one(v);
+                    } else if k == "file" {
+                        file = one(v);
+                    }
+                }
+                if let Some(ref d) = dir {
+                    out.push((LiteralSlot::Named("dir".to_string()), d.clone()));
+                }
+                if let Some(f) = file {
+                    let combined = match &dir {
+                        Some(d) if !std::path::Path::new(&f).is_absolute() => {
+                            std::path::Path::new(d)
+                                .join(&f)
+                                .to_string_lossy()
+                                .into_owned()
+                        }
+                        _ => f,
+                    };
+                    out.push((LiteralSlot::Named("file".to_string()), combined));
+                }
+            }
+        }
+        Some("plan_diff") => {
+            if let Some(Expr::Array(items)) = args.first() {
+                for item in items {
+                    if let Expr::Record(fields) = item {
+                        for (k, v) in fields {
+                            if matches!(k.as_str(), "path" | "dest") {
+                                push_field(&mut out, k, v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// The names a match pattern binds.
 fn pattern_names(p: &crate::ast::Pattern, out: &mut Vec<String>) {
     use crate::ast::Pattern;
@@ -395,8 +504,10 @@ impl Walk<'_> {
                     self.calls.len() - 1,
                     positional_literals(&self.consts, rest),
                 );
-                self.literals
-                    .push((false, literal_args(&self.consts, rest, &[])));
+                self.literals.push((
+                    false,
+                    literal_args_for(Some(n.as_str()), &self.consts, rest, &[]),
+                ));
                 if n == "call" {
                     self.call_by_name(rest);
                 } else {
@@ -617,8 +728,10 @@ impl Walk<'_> {
                     self.calls.len() - 1,
                     positional_literals(&self.consts, args),
                 );
-                self.literals
-                    .push((piped, literal_args(&self.consts, args, named)));
+                self.literals.push((
+                    piped,
+                    literal_args_for(target.as_deref(), &self.consts, args, named),
+                ));
                 if !matches!(callee.as_ref(), Expr::Ident(_) | Expr::MemberAccess { .. }) {
                     self.expr(callee);
                 }
@@ -775,7 +888,11 @@ fn jail_refusal(
 ) -> Option<String> {
     if !matches!(
         effect,
-        Effect::ReadLocal | Effect::WriteLocal | Effect::Destructive | Effect::Exec
+        Effect::ReadLocal
+            | Effect::WriteLocal
+            | Effect::Destructive
+            | Effect::Exec
+            | Effect::Network
     ) {
         return None;
     }
@@ -802,7 +919,18 @@ fn protected_write_refusal(
     literals: &[(LiteralSlot, String)],
     piped: bool,
 ) -> Option<String> {
-    if !matches!(effect, Effect::WriteLocal | Effect::Destructive) {
+    if !matches!(effect, Effect::WriteLocal | Effect::Destructive)
+        && !matches!(
+            builtin,
+            "rsync_sync"
+                | "scp_download"
+                | "web_download"
+                | "wget_download"
+                | "vault_convert"
+                | "vault-convert"
+                | "skopeo_copy"
+        )
+    {
         return None;
     }
     let _link_scope = (builtin == "rm").then(crate::safety::link_leaf_scope);
@@ -848,6 +976,16 @@ fn name_refusal(
         {
             continue;
         }
+        let s = if matches!(builtin, "skopeo_copy" | "skopeo_inspect") {
+            match crate::security::skopeo_local_path(s) {
+                Some(local) => local,
+                None => continue,
+            }
+        } else if crate::security::is_remote_arg(builtin, s) {
+            continue;
+        } else {
+            s.as_str()
+        };
         if let Some(e) = crate::safety::windows_param_name_refusal(builtin, s, writes) {
             return Some(e.message);
         }

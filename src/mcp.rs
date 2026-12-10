@@ -160,6 +160,23 @@ fn curl_argv(args: &HashMap<String, JsonValue>) -> Result<Vec<String>> {
     Ok(argv)
 }
 
+/// Pre-approval validation for the MCP `curl` OS tool: validates argument shapes
+/// via [`curl_argv`], enforces URL syntax and SSRF literal-host policy
+/// (`169.254.169.254` / metadata / private-in-agent-mode), and enforces
+/// `IRONSHELL_NET_ALLOW` egress policy before any approval token is issued.
+pub(crate) fn preflight_curl_args(args: &HashMap<String, JsonValue>) -> Result<String> {
+    let argv = curl_argv(args)?;
+    let url = argv
+        .last()
+        .cloned()
+        .ok_or_else(|| curl_refusal("url", "is required"))?;
+    url::Url::parse(&url)
+        .map_err(|e| crate::safety::bad_arg("curl", "an absolute http(s) URL", &e.to_string()))?;
+    crate::security::refuse_literal_internal_url("curl", &url)?;
+    crate::safety::check_egress("curl", std::slice::from_ref(&url))?;
+    Ok(url)
+}
+
 fn curl_refusal(param: &str, why: &str) -> anyhow::Error {
     mcp_coded(
         crate::safety::ErrorCode::BadArg,
@@ -1156,16 +1173,27 @@ impl McpServer {
             };
         }
 
-        // Execute the tool
+        // Execute the tool, scrubbing secrets from output and errors in agent mode.
+        let redact = |text: String| {
+            if crate::safety::current_mode() == crate::safety::Mode::Agent
+                && crate::safety::redaction_enabled()
+            {
+                crate::safety::redact_str(&text).0
+            } else {
+                text
+            }
+        };
         match self.execute_tool(tool, &call.arguments) {
             Ok(output) => McpToolResult {
-                content: vec![McpContent::Text { text: output }],
+                content: vec![McpContent::Text {
+                    text: redact(output),
+                }],
                 is_error: Some(false),
                 structured_content: None,
             },
             Err(e) => McpToolResult {
                 content: vec![McpContent::Text {
-                    text: format!("Tool execution failed: {}", e),
+                    text: redact(format!("Tool execution failed: {}", e)),
                 }],
                 is_error: Some(true),
                 structured_content: None,
@@ -1183,6 +1211,13 @@ impl McpServer {
         // Malformed input is refused first, so a bad call never reaches the
         // approval step.
         validate_tool_args(tool, args)?;
+        // For `curl`, enforce scheme, SSRF literal-host policy, and
+        // `IRONSHELL_NET_ALLOW` before issuing any approval token.
+        let curl_url = if tool.name == "curl" {
+            Some(preflight_curl_args(args)?)
+        } else {
+            None
+        };
 
         // The effect gate every program-running builtin passes (see
         // `safety::guard_exec`). The targets are the program and the caller's
@@ -1212,7 +1247,14 @@ impl McpServer {
         // Build command
         let mut cmd = crate::safety::child_command(&cmd_name);
 
-        if tool.name == "curl" {
+        if let Some(url) = curl_url {
+            // Re-check DNS + IP reachability right before spawn and pin curl's
+            // protocol and DNS resolution, matching `web_curl_once`.
+            let checked = crate::security::check_http_url("curl", &url)?;
+            cmd.args(["--proto", "=http,https"]);
+            if let Some(pin) = checked.curl_resolve() {
+                cmd.args(["--resolve", &pin]);
+            }
             // curl's declared parameters map to its own flags; see `curl_argv`.
             for arg in curl_argv(args)? {
                 cmd.arg(arg);

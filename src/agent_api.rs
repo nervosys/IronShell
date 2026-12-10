@@ -6194,6 +6194,29 @@ pub mod server {
             )
         })?;
 
+        if !addr.ip().is_loopback()
+            && !matches!(
+                std::env::var("IRONSHELL_ALLOW_REMOTE_BIND").as_deref(),
+                Ok("1") | Ok("true")
+            )
+        {
+            return Err(crate::safety::policy_deny(
+                "agent_api",
+                format!(
+                    concat!(
+                        "refusing to bind {} - this API evaluates arbitrary code over ",
+                        "plaintext HTTP, so binding beyond loopback exposes both code ",
+                        "execution and the bearer token to anything that can route here. ",
+                        "If that is genuinely intended, set ",
+                        "IRONSHELL_ALLOW_REMOTE_BIND=true; prefer an SSH tunnel or a ",
+                        "reverse proxy terminating TLS."
+                    ),
+                    addr.ip()
+                ),
+                "bind to 127.0.0.1, or set IRONSHELL_ALLOW_REMOTE_BIND=true if this exposure is intended",
+            ));
+        }
+
         if !addr.ip().is_loopback() {
             println!(
                 "⚠  Binding {} — this API evaluates arbitrary code, so it is now\n\
@@ -6556,7 +6579,7 @@ pub mod server {
             }
             Err(failure) => {
                 let code = failure.code;
-                let message = match failure.step {
+                let raw_message = match failure.step {
                     Some(i) => format!(
                         "Step {}/{} ({}) failed: {}",
                         i + 1,
@@ -6565,6 +6588,13 @@ pub mod server {
                         failure.message
                     ),
                     None => failure.message,
+                };
+                let message = if crate::safety::current_mode() == crate::safety::Mode::Agent
+                    && crate::safety::redaction_enabled()
+                {
+                    crate::safety::redact_str(&raw_message).0
+                } else {
+                    raw_message
                 };
                 events.push(StreamEvent::failure(&message, Some(code.as_str()), None));
             }
@@ -6616,7 +6646,7 @@ pub mod server {
         let mut items: Vec<JsonValue> = Vec::new();
         let started = std::time::Instant::now();
         let result = {
-            let mut emit = |v: crate::value::Value| items.push(v.to_json());
+            let mut emit = |v: crate::value::Value| items.push(redact_for_agent(v).to_json());
             crate::eval::eval_stream(code, &mut env, &mut emit)
         };
         crate::record::note(
@@ -6637,11 +6667,15 @@ pub mod server {
             }
             Err(e) => {
                 let code = crate::safety::code_of(&e);
-                events.push(StreamEvent::failure(
-                    &format!("{}", e),
-                    Some(code.as_str()),
-                    None,
-                ));
+                let raw = format!("{}", e);
+                let msg = if crate::safety::current_mode() == crate::safety::Mode::Agent
+                    && crate::safety::redaction_enabled()
+                {
+                    crate::safety::redact_str(&raw).0
+                } else {
+                    raw
+                };
+                events.push(StreamEvent::failure(&msg, Some(code.as_str()), None));
             }
         }
         events
@@ -7420,6 +7454,40 @@ pub mod server {
         )
     }
 
+    /// Convert a `SafetyError` into an HTTP response carrying its coded `E_*`
+    /// error code, hint, and optional approval metadata.
+    fn safety_error_response(se: crate::safety::SafetyError) -> (StatusCode, Json<JsonValue>) {
+        let status = match se.code {
+            crate::safety::ErrorCode::NeedsApproval
+            | crate::safety::ErrorCode::PolicyDeny
+            | crate::safety::ErrorCode::OutsideWorkspace => StatusCode::FORBIDDEN,
+            crate::safety::ErrorCode::BudgetExceeded => StatusCode::TOO_MANY_REQUESTS,
+            crate::safety::ErrorCode::BadArg
+            | crate::safety::ErrorCode::BadValue
+            | crate::safety::ErrorCode::BadState => StatusCode::BAD_REQUEST,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        let raw_msg = se.to_string();
+        let message = if crate::safety::current_mode() == crate::safety::Mode::Agent
+            && crate::safety::redaction_enabled()
+        {
+            crate::safety::redact_str(&raw_msg).0
+        } else {
+            raw_msg
+        };
+        let mut body = serde_json::Map::new();
+        body.insert("success".to_string(), json!(false));
+        body.insert("code".to_string(), json!(se.code.as_str()));
+        body.insert("error".to_string(), json!(message));
+        if !se.hint.is_empty() {
+            body.insert("hint".to_string(), json!(se.hint));
+        }
+        if let Some(approval) = se.approval {
+            body.insert("approval".to_string(), json!(approval));
+        }
+        (status, Json(JsonValue::Object(body)))
+    }
+
     async fn handle_marketplace_search(
         axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
         state: Arc<OrchestratorState>,
@@ -7439,6 +7507,41 @@ pub mod server {
         // Try registry search first
         let marketplace = state.marketplace.read().await;
         if let Some(client) = marketplace.as_ref() {
+            let registry_url = client.registry_url().to_string();
+            if let Err(e) =
+                crate::security::refuse_literal_internal_url("marketplace_search", &registry_url)
+            {
+                let se = match e.downcast::<crate::safety::SafetyError>() {
+                    Ok(se) => se,
+                    Err(other) => crate::safety::SafetyError {
+                        code: crate::safety::ErrorCode::PolicyDeny,
+                        message: other.to_string(),
+                        builtin: "marketplace_search".to_string(),
+                        hint: String::new(),
+                        approval: None,
+                        did_you_mean: Vec::new(),
+                        expected: String::new(),
+                        got: String::new(),
+                        extra: serde_json::Map::new(),
+                    },
+                };
+                return safety_error_response(se);
+            }
+            if let Err(se) = crate::safety::guard(crate::safety::GuardCtx {
+                builtin: "marketplace_search",
+                effect: crate::safety::Effect::Network,
+                what: "request",
+                targets: vec![registry_url.clone()],
+                blast_radius: json!({
+                    "url": registry_url,
+                    "query": query_str,
+                    "category": category,
+                }),
+                reversible: true,
+                fs_paths: false,
+            }) {
+                return safety_error_response(se);
+            }
             let search_query = SearchQuery {
                 query: if query_str.is_empty() {
                     None
@@ -7475,15 +7578,18 @@ pub mod server {
                         })
                         .collect();
 
-                    return Json(json!({
-                        "success": true,
-                        "query": query_str,
-                        "category": category,
-                        "agents": agents,
-                        "total": results.total,
-                        "page": results.page,
-                        "per_page": results.per_page,
-                    }));
+                    return (
+                        StatusCode::OK,
+                        Json(json!({
+                            "success": true,
+                            "query": query_str,
+                            "category": category,
+                            "agents": agents,
+                            "total": results.total,
+                            "page": results.page,
+                            "per_page": results.per_page,
+                        })),
+                    );
                 }
                 Err(e) => {
                     // Fall through to the local-only response, which carries the error
@@ -7516,17 +7622,20 @@ pub mod server {
                 .collect()
         };
 
-        Json(json!({
-            "success": true,
-            "query": query_str,
-            "category": category,
-            "agents": filtered,
-            "total": filtered.len(),
-            "page": 1,
-            "per_page": 20,
-            "source": "local",
-            "registry_error": registry_error,
-        }))
+        (
+            StatusCode::OK,
+            Json(json!({
+                "success": true,
+                "query": query_str,
+                "category": category,
+                "agents": filtered,
+                "total": filtered.len(),
+                "page": 1,
+                "per_page": 20,
+                "source": "local",
+                "registry_error": registry_error,
+            })),
+        )
     }
 
     async fn handle_marketplace_list(state: Arc<OrchestratorState>) -> impl IntoResponse {
@@ -7588,6 +7697,53 @@ pub mod server {
         }
 
         let mut marketplace = state.marketplace.write().await;
+        let registry_url = marketplace
+            .as_ref()
+            .map(|c| c.registry_url().to_string())
+            .unwrap_or_else(|| "https://registry.ironshell.dev".to_string());
+        if let Err(e) =
+            crate::security::refuse_literal_internal_url("marketplace_install", &registry_url)
+        {
+            let se = match e.downcast::<crate::safety::SafetyError>() {
+                Ok(se) => se,
+                Err(other) => crate::safety::SafetyError {
+                    code: crate::safety::ErrorCode::PolicyDeny,
+                    message: other.to_string(),
+                    builtin: "marketplace_install".to_string(),
+                    hint: String::new(),
+                    approval: None,
+                    did_you_mean: Vec::new(),
+                    expected: String::new(),
+                    got: String::new(),
+                    extra: serde_json::Map::new(),
+                },
+            };
+            return safety_error_response(se);
+        }
+        if let Err(se) =
+            crate::safety::check_egress("marketplace_install", std::slice::from_ref(&registry_url))
+        {
+            return safety_error_response(se);
+        }
+        if let Err(se) = crate::safety::check_net_budget("marketplace_install") {
+            return safety_error_response(se);
+        }
+        if let Err(se) = crate::safety::guard(crate::safety::GuardCtx {
+            builtin: "marketplace_install",
+            effect: crate::safety::Effect::Exec,
+            what: "install",
+            targets: vec![name.clone(), registry_url.clone()],
+            blast_radius: json!({
+                "name": name,
+                "version": version,
+                "url": registry_url,
+            }),
+            reversible: false,
+            fs_paths: false,
+        }) {
+            return safety_error_response(se);
+        }
+
         let client = match marketplace.as_mut() {
             Some(c) => c,
             None => {
@@ -7659,6 +7815,18 @@ pub mod server {
         };
         if let Some(refusal) = marketplace_name_refusal(&name, None) {
             return refusal;
+        }
+
+        if let Err(se) = crate::safety::guard(crate::safety::GuardCtx {
+            builtin: "marketplace_uninstall",
+            effect: crate::safety::Effect::Destructive,
+            what: "uninstall",
+            targets: vec![name.clone()],
+            blast_radius: json!({ "name": name }),
+            reversible: false,
+            fs_paths: false,
+        }) {
+            return safety_error_response(se);
         }
 
         let mut marketplace = state.marketplace.write().await;
