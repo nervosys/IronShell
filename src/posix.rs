@@ -50,6 +50,10 @@ enum Part {
     /// `$((…))`: the expression as a word (its `$` expansions come first), and
     /// whether quoted.
     Arith(Vec<Part>, bool),
+    /// A parameter expansion whose ANSI-C-expanded body holds an unbalanced
+    /// quote (`"${u:-$'a\'b'}"`), deferred to runtime as bash 5.2's `bad
+    /// substitution: no closing \`}' in ...` error (status 1).
+    BadSubst(String),
 }
 
 type Word = Vec<Part>;
@@ -204,27 +208,6 @@ struct Lexer<'a> {
 /// The part that separates the offset from the length in the word of a
 /// `${name:offset:length}`.
 const SUBSTRING_SPLIT: &str = "\u{1}";
-
-fn skip_blanks(c: &[char], i: &mut usize) {
-    while c.get(*i).is_some_and(|x| x.is_whitespace()) {
-        *i += 1;
-    }
-}
-
-/// A C integer constant as bash's arithmetic reads it: decimal, `0x` hex or a
-/// leading `0` for octal.
-fn parse_c_integer(token: &str) -> Option<i64> {
-    if let Some(h) = token
-        .strip_prefix("0x")
-        .or_else(|| token.strip_prefix("0X"))
-    {
-        i64::from_str_radix(h, 16).ok()
-    } else if token.len() > 1 && token.starts_with('0') {
-        i64::from_str_radix(&token[1..], 8).ok()
-    } else {
-        token.parse().ok()
-    }
-}
 
 /// `chars` lexed as the inside of a double-quoted word, appended to `w`.
 fn lex_quoted(chars: &[char], w: &mut Word) -> PResult<()> {
@@ -470,6 +453,11 @@ fn strip_inner_quotes(inner: &[char]) -> Vec<char> {
                     }
                     i += 1;
                 }
+            }
+            '$' if inner.get(i + 1) == Some(&'"') => {
+                // `$"..."` inside a double-quoted parameter operand is locale
+                // double-quoting: both `$` and `"` drop out like inner `"`.
+                i += 1;
             }
             '"' => {}
             c => out.push(c),
@@ -756,6 +744,13 @@ impl<'a> Lexer<'a> {
                     self.i += 2;
                     let q = self.ansi_c_quoted(open)?;
                     parts.push(Part::Lit(q, true));
+                }
+                '$' if self.peek_at(1) == Some('"') => {
+                    // `$"..."` locale-translation quoting: equivalent to
+                    // double-quoted text in the C.UTF-8 locale.
+                    flush(&mut lit, &mut parts);
+                    self.i += 2;
+                    self.double_quoted(&mut parts)?;
                 }
                 '$' => {
                     flush(&mut lit, &mut parts);
@@ -1221,7 +1216,8 @@ impl<'a> Lexer<'a> {
                     Some(c)
                         if op == ":"
                             && (c.is_ascii_alphanumeric()
-                                || matches!(c, '_' | ' ' | '\t' | '$' | '(')) => {}
+                                || matches!(c, '_' | ' ' | '\t' | '$' | '(' | ':' | '!' | '~')) => {
+                    }
                     // `${x` with the text ending, or a blank, before any `}`.
                     Some(c) if c.is_whitespace() && !self.s[self.i..].contains(&'}') => {
                         return unterminated("unterminated ${", dollar_at, "a `}`");
@@ -1251,29 +1247,57 @@ impl<'a> Lexer<'a> {
                     if had_ansi {
                         expanded.push('}');
                         let mut rescan = Lexer { s: &expanded, i: 0 };
-                        inner = rescan
-                            .scan_param_body(dollar_at)
-                            .map_err(|e| relocate(e, start, dollar_at))?;
-                        if rescan.i < expanded.len() {
-                            dq_tail = expanded[rescan.i..].to_vec();
+                        match rescan.scan_param_body(dollar_at) {
+                            Ok(rescanned) => {
+                                inner = rescanned;
+                                if rescan.i < expanded.len() {
+                                    dq_tail = expanded[rescan.i..].to_vec();
+                                }
+                            }
+                            Err(_) => {
+                                // In bash 5.2, when `$'...'` inside a
+                                // double-quoted `${var<op>...}` expands to an
+                                // unbalanced quote (`$'a\'b'`, `$'a\"b'`), the
+                                // script still parses and runs earlier
+                                // commands; this expansion fails at runtime
+                                // with `bad substitution: no closing `}' in …`
+                                // (status 1).
+                                let shown: String = expanded.iter().collect();
+                                parts.push(Part::BadSubst(format!("${{{name}{op}{shown}")));
+                                return Ok(());
+                            }
                         }
                     }
                 }
                 let word = if op == ":" {
                     // The offset, then (after a marker part) the length, each
                     // read as double-quoted text so `$n` and blanks work.
+                    // Track ternary `?` ... `:` pairs at depth 0 so
+                    // `${x:1?2:3:2}` splits at the outer colon, not the ternary.
                     let mut depth = 0i32;
+                    let mut ternary_depth = 0usize;
                     let mut colon = None;
-                    for (k, c) in inner.iter().enumerate() {
-                        match c {
+                    let mut k = 0usize;
+                    while k < inner.len() {
+                        match inner[k] {
+                            '\\' => {
+                                k += 2;
+                                continue;
+                            }
                             '{' | '(' => depth += 1,
                             '}' | ')' => depth -= 1,
+                            '?' if depth == 0 => ternary_depth += 1,
                             ':' if depth == 0 => {
-                                colon = Some(k);
-                                break;
+                                if ternary_depth > 0 {
+                                    ternary_depth -= 1;
+                                } else {
+                                    colon = Some(k);
+                                    break;
+                                }
                             }
                             _ => {}
                         }
+                        k += 1;
                     }
                     let (offset, length) = match colon {
                         Some(k) => (&inner[..k], Some(&inner[k + 1..])),
@@ -1696,6 +1720,7 @@ fn token_text(t: &Tok) -> String {
                 Part::Len(name) => format!("${{#{name}}}"),
                 Part::Cmd(..) => "$(...)".to_string(),
                 Part::Arith(..) => "$((...))".to_string(),
+                Part::BadSubst(detail) => detail.clone(),
             })
             .collect(),
         Tok::Pipe => "|".into(),
@@ -1958,9 +1983,30 @@ impl Parser {
     fn pipeline(&mut self) -> PResult<Pipeline> {
         let line = self.line_of(self.offset());
         let mut negate = false;
-        if self.peek_keyword() == Some("!") {
-            negate = true;
+        let mut had_bang = false;
+        while self.peek_keyword() == Some("!") {
+            negate = !negate;
+            had_bang = true;
             self.i += 1;
+        }
+        // Bare `!` (or `! !`, `! ! !`) with no command negates status 0, as in
+        // bash 5.2 (`!` -> 1, `! !` -> 0).
+        if had_bang
+            && (matches!(self.peek(), None | Some(Tok::Nl | Tok::Semi))
+                || matches!(
+                    self.peek_keyword(),
+                    Some("then" | "else" | "elif" | "fi" | "do" | "done" | "}")
+                ))
+        {
+            return Ok(Pipeline {
+                negate,
+                cmds: vec![Cmd::Simple {
+                    assigns: Vec::new(),
+                    words: Vec::new(),
+                    redirs: Vec::new(),
+                }],
+                line,
+            });
         }
         let mut cmds = vec![self.command()?];
         while matches!(self.peek(), Some(Tok::Pipe)) {
@@ -2748,6 +2794,7 @@ struct SubshellState {
     positional: Vec<String>,
     options: (bool, bool, bool),
     cwd: Option<std::path::PathBuf>,
+    loop_depth: u32,
 }
 
 /// Where a descriptor of a redirected command points.
@@ -2890,6 +2937,7 @@ fn word_source(w: &Word) -> String {
             Part::Len(n) => format!("${{#{n}}}"),
             Part::Cmd(..) => "$(...)".to_string(),
             Part::Arith(..) => "$((...))".to_string(),
+            Part::BadSubst(detail) => detail.clone(),
         })
         .collect()
 }
@@ -3546,6 +3594,10 @@ enum Flow {
     Next(i32),
     Break(u32),
     Continue(u32),
+    /// Invalid loop count (`break 0`, `continue -1`, etc.) when errexit does
+    /// not immediately abort: breaks out of all enclosing loops with status 1,
+    /// matching bash 5.2.
+    BreakFail,
     Exit(i32),
 }
 
@@ -3706,6 +3758,13 @@ struct Shell {
     /// How many command substitutions are running: a fatal expansion error in
     /// one ends it with status 1, where the main shell's `-c` string gives 127.
     subst_depth: u32,
+    /// How many enclosing `for`/`while`/`until` loops are currently active
+    /// (reset to 0 in subshells), for `break` and `continue`.
+    loop_depth: u32,
+    /// Exit status of the last command substitution that actually executed
+    /// during the current command's assignments (including inside `${...}` or
+    /// `$((...))`), or `None` when none ran.
+    cmd_sub_status: Option<i32>,
 }
 
 const SHELL_NAME: &str = "ish";
@@ -3739,30 +3798,36 @@ impl Shell {
         if let Some(v) = self.vars.get(name) {
             return Some(v.clone());
         }
+        // A variable the script unset stays unset, whatever the environment
+        // this process started with holds and whatever default this shell
+        // synthesizes (HOME on Windows, PWD, USER, SHELL, RANDOM, LINENO,
+        // HOSTNAME, OSTYPE, BASH_VERSION, HOSTTYPE, MACHTYPE, BASHPID,
+        // SECONDS, OPTIND).
+        if self.unset_env.iter().any(|n| n == name) {
+            return None;
+        }
+        let folded = crate::safety::fold_env_name(name);
+        let was_unset_env = self
+            .unset_env
+            .iter()
+            .any(|n| crate::safety::fold_env_name(n) == folded);
         // `$RANDOM` is a new number each time it is read, whatever the
         // environment holds.
-        if name == "RANDOM" && !self.vars.contains_key(name) {
+        if name == "RANDOM" {
             return Some(next_random().to_string());
         }
         // The line of the command now running, as bash numbers it.
         if name == "LINENO" {
             return Some(self.line.to_string());
         }
-        // A variable the script unset stays unset, whatever the environment
-        // this process started with holds.
-        let folded = crate::safety::fold_env_name(name);
-        let was_unset = self
-            .unset_env
-            .iter()
-            .any(|n| crate::safety::fold_env_name(n) == folded);
         // The PWD this process inherited is trusted only while it names the
         // directory it is in, as bash checks it at start-up: a parent that
         // `cd`ed first and a stale PWD in the environment gave `$PWD/bin` the
         // wrong place.
-        if name == "PWD" && !was_unset {
+        if name == "PWD" {
             return Some(logical_pwd());
         }
-        match std::env::var(name).ok().filter(|_| !was_unset) {
+        match std::env::var(name).ok().filter(|_| !was_unset_env) {
             // In agent mode, inherited secret-named env vars are gated the same
             // way `env(name)` gates them (`[REDACTED:NAME]`), so `$DB_PASSWORD`
             // and `${OPENAI_API_KEY:0:2}` cannot read or exfiltrate raw secrets.
@@ -3774,9 +3839,7 @@ impl Shell {
             Some(v) => Some(v),
             // Windows has no HOME; the platform's home directory stands in for it
             // (only here, the process environment is left alone).
-            None if name == "HOME" && !was_unset => {
-                dirs::home_dir().map(|p| posix_path(&p.to_string_lossy()))
-            }
+            None if name == "HOME" => dirs::home_dir().map(|p| posix_path(&p.to_string_lossy())),
             // The variables a bash always has, which a Windows environment
             // lacks or spells differently. `OLDPWD` stays unset until a `cd`.
             None if name == "PWD" => Some(logical_pwd()),
@@ -3850,6 +3913,14 @@ impl Shell {
         // check is made where a value reaches a child: `export`, a prefix
         // assignment on a command (see `run_simple` and `refuse_steering`).
         self.vars.insert(name.to_string(), value);
+        // If `name` was not inherited from the process environment, clear any
+        // prior `unset` marker now that it is assigned again. (An inherited
+        // env var keeps its `unset_env` marker until re-exported so an
+        // unexported local assignment does not leak the old inherited value to
+        // child processes.)
+        if std::env::var_os(name).is_none() {
+            self.unset_env.retain(|n| n != name);
+        }
         // PATH comes from the environment, so a plain assignment changes what
         // programs inherit (bash's variables of that kind stay exported). Not
         // in agent mode, where it steers programs and is refused if exported.
@@ -3881,6 +3952,22 @@ impl Shell {
     /// An expansion error in bash's shape: `script: line N: NAME: text`.
     fn expansion_message(&self, name: &str, text: &str) -> String {
         format!("{}: line {}: {name}: {text}", self.script_name, self.line)
+    }
+
+    /// Note a deferred `bad substitution` from an unbalanced quote expanded
+    /// inside a double-quoted `${var<op>...}`. Fails the command with status 1
+    /// and discards the rest of the line, continuing on the next line unless
+    /// `set -e` is active (matching bash 5.2).
+    fn note_bad_subst(&mut self, detail: &str) {
+        if self.unbound.is_none() {
+            self.unbound = Some(self.expansion_message(
+                "bad substitution",
+                &format!("no closing `}}' in \"{detail}\""),
+            ));
+            if !self.errexit || self.errexit_off > 0 {
+                self.arith_failed = true;
+            }
+        }
     }
 
     /// The exit for a command whose expansion failed (see [`Shell::note_unbound`]):
@@ -4078,6 +4165,9 @@ impl Shell {
                         &mut have,
                         &mut pending_ws,
                     );
+                }
+                Part::BadSubst(detail) => {
+                    self.note_bad_subst(detail);
                 }
             }
         }
@@ -4367,7 +4457,7 @@ impl Shell {
     /// and a negative length stops that many characters before the end. An
     /// offset outside the value gives nothing; a negative length that ends
     /// before the offset is bash's "substring expression < 0" error. Offset and
-    /// length are sums of integers and variable names, as bash reads them.
+    /// length are full arithmetic expressions (empty/whitespace evaluates to 0).
     fn substring(&mut self, name: &str, value: String, word: &Word, stdin: &mut Input) -> String {
         let split = word
             .iter()
@@ -4377,20 +4467,48 @@ impl Shell {
             None => (word.clone(), None),
         };
         let offset_text = self.expand_assign(&offset_word, stdin);
-        let length_text = length_word.map(|w| self.expand_assign(&w, stdin));
-        let Some(offset) = self.arith_eval(&offset_text) else {
-            self.arith_error(name, &offset_text);
+        if self.unbound.is_some() {
             return String::new();
+        }
+        let offset = match arith_eval(self, &offset_text) {
+            Ok(n) => n,
+            Err(why) => {
+                if self.unbound.is_none() {
+                    let shown: String = offset_text.trim().chars().take(200).collect();
+                    self.unbound = Some(self.expansion_message(&format!("{name}: {shown}"), &why));
+                    self.arith_failed = true;
+                }
+                return String::new();
+            }
         };
-        let length = match &length_text {
-            None => None,
-            Some(t) => match self.arith_eval(t) {
-                Some(n) => Some(n),
-                None => {
-                    self.arith_error(name, t);
+        if self.unbound.is_some() {
+            return String::new();
+        }
+        let (length, length_text) = match length_word {
+            None => (None, None),
+            Some(w) => {
+                let t = self.expand_assign(&w, stdin);
+                if self.unbound.is_some() {
                     return String::new();
                 }
-            },
+                match arith_eval(self, &t) {
+                    Ok(n) => {
+                        if self.unbound.is_some() {
+                            return String::new();
+                        }
+                        (Some(n), Some(t))
+                    }
+                    Err(why) => {
+                        if self.unbound.is_none() {
+                            let shown: String = t.trim().chars().take(200).collect();
+                            self.unbound =
+                                Some(self.expansion_message(&format!("{name}: {shown}"), &why));
+                            self.arith_failed = true;
+                        }
+                        return String::new();
+                    }
+                }
+            }
         };
         let chars: Vec<char> = value.chars().collect();
         let n = chars.len() as i64;
@@ -4420,94 +4538,6 @@ impl Shell {
             return String::new();
         }
         chars[start as usize..end as usize].iter().collect()
-    }
-
-    /// Note an offset or length that is not arithmetic this shell reads.
-    fn arith_error(&mut self, name: &str, text: &str) {
-        if self.unbound.is_none() {
-            self.unbound = Some(self.expansion_message(
-                &format!("{name}: {}", text.trim()),
-                "syntax error: operand expected",
-            ));
-            self.arith_failed = true;
-        }
-    }
-
-    /// The value of `text` as the integer expression of a substring offset: a
-    /// sum or difference of integers (decimal, `0x` hex, `0` octal), variable
-    /// names (an unset one is 0) and parentheses, with unary `+` and `-`.
-    fn arith_eval(&self, text: &str) -> Option<i64> {
-        let c: Vec<char> = text.chars().collect();
-        let mut i = 0;
-        let v = self.arith_sum(&c, &mut i)?;
-        skip_blanks(&c, &mut i);
-        (i == c.len()).then_some(v)
-    }
-
-    fn arith_sum(&self, c: &[char], i: &mut usize) -> Option<i64> {
-        let mut v = self.arith_term(c, i)?;
-        loop {
-            skip_blanks(c, i);
-            match c.get(*i) {
-                Some('+') => {
-                    *i += 1;
-                    v = v.checked_add(self.arith_term(c, i)?)?;
-                }
-                Some('-') => {
-                    *i += 1;
-                    v = v.checked_sub(self.arith_term(c, i)?)?;
-                }
-                _ => return Some(v),
-            }
-        }
-    }
-
-    fn arith_term(&self, c: &[char], i: &mut usize) -> Option<i64> {
-        skip_blanks(c, i);
-        match *c.get(*i)? {
-            '-' => {
-                *i += 1;
-                self.arith_term(c, i)?.checked_neg()
-            }
-            '+' => {
-                *i += 1;
-                self.arith_term(c, i)
-            }
-            '(' => {
-                *i += 1;
-                let v = self.arith_sum(c, i)?;
-                skip_blanks(c, i);
-                if c.get(*i) == Some(&')') {
-                    *i += 1;
-                    Some(v)
-                } else {
-                    None
-                }
-            }
-            d if d.is_ascii_digit() => {
-                let from = *i;
-                while c.get(*i).is_some_and(|x| x.is_ascii_alphanumeric()) {
-                    *i += 1;
-                }
-                let token: String = c[from..*i].iter().collect();
-                parse_c_integer(&token)
-            }
-            n if is_name_start(n) => {
-                let from = *i;
-                while c.get(*i).is_some_and(|x| is_name_char(*x)) {
-                    *i += 1;
-                }
-                let name: String = c[from..*i].iter().collect();
-                let value = self.var(&name).unwrap_or_default();
-                let value = value.trim();
-                if value.is_empty() {
-                    Some(0)
-                } else {
-                    Some(parse_c_integer(value).unwrap_or(0))
-                }
-            }
-            _ => None,
-        }
     }
 
     /// The glob pattern of a `${name%pat}`-style operand. Literal text quoted
@@ -4554,6 +4584,9 @@ impl Shell {
                 Part::Len(_) => {
                     let text = self.expand_assign(&vec![part.clone()], stdin);
                     out.push_str(&text);
+                }
+                Part::BadSubst(detail) => {
+                    self.note_bad_subst(detail);
                 }
             }
         }
@@ -4608,6 +4641,7 @@ impl Shell {
         let clock = bash_time::now();
         let value = self.substitute_inner(body, stdin);
         bash_time::set(clock + bash_time::SUBST);
+        self.cmd_sub_status = Some(self.last);
         value
     }
 
@@ -4642,6 +4676,7 @@ impl Shell {
         // A command substitution is a subshell: what it assigns, exports,
         // unsets, `cd`s into or `shift`s is gone when it ends.
         let saved = self.subshell_state();
+        self.loop_depth = 0;
         let errexit = std::mem::replace(&mut self.errexit, false);
         let unbound = self.unbound.take();
         let arith_failed = std::mem::take(&mut self.arith_failed);
@@ -4664,6 +4699,7 @@ impl Shell {
         self.line = line;
         self.last = match flow {
             Flow::Next(c) | Flow::Exit(c) => c,
+            Flow::BreakFail => 1,
             _ => 0,
         };
         let mut out = std::mem::take(&mut sink.out);
@@ -4805,6 +4841,9 @@ impl Shell {
                     let value = self.arith_expand(expr, stdin);
                     out.push_str(&value);
                 }
+                Part::BadSubst(detail) => {
+                    self.note_bad_subst(detail);
+                }
             }
         }
         rejoin_held(out)
@@ -4922,6 +4961,7 @@ impl Shell {
             positional: self.positional.clone(),
             options: (self.errexit, self.nounset, self.pipefail),
             cwd: std::env::current_dir().ok(),
+            loop_depth: self.loop_depth,
         }
     }
 
@@ -4931,6 +4971,7 @@ impl Shell {
         self.unset_env = s.unset_env;
         self.positional = s.positional;
         (self.errexit, self.nounset, self.pipefail) = s.options;
+        self.loop_depth = s.loop_depth;
         if let Some(dir) = s.cwd {
             if std::env::current_dir().ok().as_ref() != Some(&dir) {
                 let _ = std::env::set_current_dir(dir);
@@ -5164,6 +5205,7 @@ impl Shell {
                 // sets, an option it changes or a directory it enters is gone
                 // when it ends (`echo x | read v` leaves `v` as it was).
                 let saved = self.subshell_state();
+                self.loop_depth = 0;
                 // A failed `${x:?}` in the last stage, when it is a plain
                 // command, ends with the status the main shell gives it
                 // (127 in a `-c` string); in any other stage it is 1.
@@ -5182,6 +5224,7 @@ impl Shell {
                 };
                 let c = match self.run_cmd(cmd, input, &mut stage) {
                     Flow::Next(c) | Flow::Exit(c) => c,
+                    Flow::BreakFail => 1,
                     _ => 0,
                 };
                 STDOUT_FILE.with(|s| *s.borrow_mut() = piped_file);
@@ -5923,9 +5966,12 @@ impl Shell {
                     return flow;
                 }
                 let mut status = 0;
+                self.loop_depth += 1;
+                let mut out_flow = None;
                 for v in values {
                     if let Some(flow) = self.deadline_stop(sink) {
-                        return flow;
+                        out_flow = Some(flow);
+                        break;
                     }
                     self.set_var(var, v);
                     match self.run_list(body, stdin, sink) {
@@ -5933,36 +5979,54 @@ impl Shell {
                         // `break` and `continue` are commands that succeed, and
                         // the loop's status is that of the last command it ran.
                         Flow::Break(n) => {
-                            if n > 1 {
-                                return Flow::Break(n - 1);
+                            if n > 1 && self.loop_depth > 1 {
+                                out_flow = Some(Flow::Break(n - 1));
+                                break;
                             }
                             status = 0;
                             break;
                         }
                         Flow::Continue(n) => {
-                            if n > 1 {
-                                return Flow::Continue(n - 1);
+                            if n > 1 && self.loop_depth > 1 {
+                                out_flow = Some(Flow::Continue(n - 1));
+                                break;
                             }
                             status = 0;
                         }
-                        Flow::Exit(c) => return Flow::Exit(c),
+                        Flow::BreakFail => {
+                            if self.loop_depth > 1 {
+                                out_flow = Some(Flow::BreakFail);
+                                break;
+                            }
+                            status = 1;
+                            break;
+                        }
+                        Flow::Exit(c) => {
+                            out_flow = Some(Flow::Exit(c));
+                            break;
+                        }
                     }
                 }
-                Flow::Next(status)
+                self.loop_depth -= 1;
+                out_flow.unwrap_or(Flow::Next(status))
             }
             Cmd::While {
                 until, cond, body, ..
             } => {
                 let mut status = 0;
                 let mut guard = 0u64;
+                self.loop_depth += 1;
+                let mut out_flow = None;
                 loop {
                     guard += 1;
                     if let Some(flow) = self.deadline_stop(sink) {
-                        return flow;
+                        out_flow = Some(flow);
+                        break;
                     }
                     if guard > 10_000_000 {
                         sink.eline(&format!("{SHELL_NAME}: loop ran 10,000,000 times; stopped"));
-                        return Flow::Next(1);
+                        out_flow = Some(Flow::Next(1));
+                        break;
                     }
                     // The condition is exempt from errexit.
                     self.errexit_off += 1;
@@ -5970,7 +6034,34 @@ impl Shell {
                     self.errexit_off -= 1;
                     let c = match flow {
                         Flow::Next(c) => c,
-                        other => return other,
+                        Flow::Break(n) => {
+                            if n > 1 && self.loop_depth > 1 {
+                                out_flow = Some(Flow::Break(n - 1));
+                                break;
+                            }
+                            status = 0;
+                            break;
+                        }
+                        Flow::Continue(n) => {
+                            if n > 1 && self.loop_depth > 1 {
+                                out_flow = Some(Flow::Continue(n - 1));
+                                break;
+                            }
+                            status = 0;
+                            continue;
+                        }
+                        Flow::BreakFail => {
+                            if self.loop_depth > 1 {
+                                out_flow = Some(Flow::BreakFail);
+                                break;
+                            }
+                            status = 1;
+                            break;
+                        }
+                        Flow::Exit(c) => {
+                            out_flow = Some(Flow::Exit(c));
+                            break;
+                        }
                     };
                     if (c == 0) == *until {
                         break;
@@ -5980,22 +6071,36 @@ impl Shell {
                         // `break` and `continue` are commands that succeed, and
                         // the loop's status is that of the last command it ran.
                         Flow::Break(n) => {
-                            if n > 1 {
-                                return Flow::Break(n - 1);
+                            if n > 1 && self.loop_depth > 1 {
+                                out_flow = Some(Flow::Break(n - 1));
+                                break;
                             }
                             status = 0;
                             break;
                         }
                         Flow::Continue(n) => {
-                            if n > 1 {
-                                return Flow::Continue(n - 1);
+                            if n > 1 && self.loop_depth > 1 {
+                                out_flow = Some(Flow::Continue(n - 1));
+                                break;
                             }
                             status = 0;
                         }
-                        Flow::Exit(c) => return Flow::Exit(c),
+                        Flow::BreakFail => {
+                            if self.loop_depth > 1 {
+                                out_flow = Some(Flow::BreakFail);
+                                break;
+                            }
+                            status = 1;
+                            break;
+                        }
+                        Flow::Exit(c) => {
+                            out_flow = Some(Flow::Exit(c));
+                            break;
+                        }
                     }
                 }
-                Flow::Next(status)
+                self.loop_depth -= 1;
+                out_flow.unwrap_or(Flow::Next(status))
             }
             Cmd::Group { body, .. } => self.run_list(body, stdin, sink),
         }
@@ -6038,6 +6143,7 @@ impl Shell {
             argv.extend(self.expand(w, stdin));
         }
         let mut env_overrides = Vec::new();
+        self.cmd_sub_status = None;
         for (name, w) in assigns {
             let (name, append) = match name.strip_suffix('+') {
                 Some(base) => (base.to_string(), true),
@@ -6085,11 +6191,10 @@ impl Shell {
             }
         }
         if argv.is_empty() {
-            // `$(cmd)` in an assignment leaves its status; a bare assignment 0.
-            let has_subst = assigns
-                .iter()
-                .any(|(_, w)| w.iter().any(|p| matches!(p, Part::Cmd(..))));
-            let c = if has_subst { self.last } else { 0 };
+            // Any command substitution that actually executed during the
+            // assignments (top-level or nested inside `${...}` / `$((...))`)
+            // sets the status; otherwise a bare assignment exits 0.
+            let c = self.cmd_sub_status.unwrap_or(0);
             self.last = c;
             return Flow::Next(c);
         }
@@ -6114,10 +6219,16 @@ impl Shell {
             "true" | ":" => return Flow::Next(0),
             "false" => return Flow::Next(1),
             "exit" => {
-                // As bash reads it: a number (blanks and a sign allowed) taken
-                // modulo 256; anything else ends the shell with status 2, and
-                // a second operand is an error that does not end it.
-                let Some(a) = args.first() else {
+                // As bash reads it: an optional leading `--`, then a number
+                // (blanks and a sign allowed) taken modulo 256; anything else
+                // ends the shell with status 2, and a second operand is an
+                // error.
+                let rest = if args.first().map(String::as_str) == Some("--") {
+                    &args[1..]
+                } else {
+                    args
+                };
+                let Some(a) = rest.first() else {
                     return Flow::Exit(self.last);
                 };
                 return match a.trim().parse::<i64>() {
@@ -6127,7 +6238,7 @@ impl Shell {
                         ));
                         Flow::Exit(2)
                     }
-                    Ok(_) if args.len() > 1 => {
+                    Ok(_) if rest.len() > 1 => {
                         sink.eline(&format!("{SHELL_NAME}: exit: too many arguments"));
                         Flow::Exit(1)
                     }
@@ -6135,11 +6246,42 @@ impl Shell {
                 };
             }
             "break" | "continue" => {
-                let n = args
-                    .first()
-                    .and_then(|a| a.parse().ok())
-                    .unwrap_or(1u32)
-                    .max(1);
+                if self.loop_depth == 0 {
+                    sink.eline(&format!(
+                        "{SHELL_NAME}: {name}: only meaningful in a `for', `while', or `until' loop"
+                    ));
+                    return Flow::Next(0);
+                }
+                let rest = if args.first().map(String::as_str) == Some("--") {
+                    &args[1..]
+                } else {
+                    args
+                };
+                if rest.len() > 1 {
+                    sink.eline(&format!("{SHELL_NAME}: {name}: too many arguments"));
+                    return Flow::Exit(1);
+                }
+                let n = match rest.first() {
+                    None => 1u32,
+                    Some(a) => match a.trim().parse::<i64>() {
+                        Err(_) => {
+                            sink.eline(&format!(
+                                "{SHELL_NAME}: {name}: {a}: numeric argument required"
+                            ));
+                            return Flow::Exit(128);
+                        }
+                        Ok(k) if k <= 0 => {
+                            sink.eline(&format!(
+                                "{SHELL_NAME}: {name}: {a}: loop count out of range"
+                            ));
+                            if self.errexit && self.errexit_off == 0 {
+                                return Flow::Exit(1);
+                            }
+                            return Flow::BreakFail;
+                        }
+                        Ok(k) => u32::try_from(k).unwrap_or(u32::MAX),
+                    },
+                };
                 return if name == "break" {
                     Flow::Break(n)
                 } else {
@@ -6181,7 +6323,71 @@ impl Shell {
                 return Flow::Next(status);
             }
             "unset" => {
-                for a in args {
+                // Options: `-f` (functions), `-v` (variables), `-n` (namerefs),
+                // and `--` to end options. Combining `-f` and `-v` is an error
+                // in bash 5.2; any other flag is an invalid option (status 2).
+                let mut unset_func = false;
+                let mut unset_var = false;
+                let mut unset_nameref = false;
+                let mut rest: &[String] = args;
+                while let Some(a) = rest.first() {
+                    if a == "--" {
+                        rest = &rest[1..];
+                        break;
+                    }
+                    if a.len() > 1 && a.starts_with('-') {
+                        for c in a[1..].chars() {
+                            match c {
+                                'f' => unset_func = true,
+                                'v' => unset_var = true,
+                                'n' => unset_nameref = true,
+                                bad => {
+                                    sink.eline(&format!(
+                                        "{SHELL_NAME}: unset: -{bad}: invalid option"
+                                    ));
+                                    sink.eline("unset: usage: unset [-f] [-v] [-n] [name ...]");
+                                    return Flow::Next(2);
+                                }
+                            }
+                        }
+                        rest = &rest[1..];
+                        continue;
+                    }
+                    break;
+                }
+                if unset_func && unset_var {
+                    sink.eline(&format!(
+                        "{SHELL_NAME}: unset: cannot simultaneously unset a function and a variable"
+                    ));
+                    return Flow::Next(1);
+                }
+                // This subset has neither shell functions nor namerefs, so `-f`
+                // and `-n` never destroy variables.
+                if unset_func || unset_nameref {
+                    return Flow::Next(0);
+                }
+                let mut status = 0;
+                for a in rest {
+                    if !valid_name(a) {
+                        // With explicit `-v`, an invalid identifier is an error
+                        // (status 1); without `-v`, bash falls back to trying a
+                        // function of that name and succeeds silently.
+                        if unset_var {
+                            sink.eline(&format!(
+                                "{SHELL_NAME}: unset: `{a}': not a valid identifier"
+                            ));
+                            status = 1;
+                        }
+                        continue;
+                    }
+                    // Bash marks UID, EUID and PPID read-only at start-up.
+                    if matches!(a.as_str(), "UID" | "EUID" | "PPID") {
+                        sink.eline(&format!(
+                            "{SHELL_NAME}: unset: {a}: cannot unset: readonly variable"
+                        ));
+                        status = 1;
+                        continue;
+                    }
                     // Removing a variable the operator set (`HTTPS_PROXY`,
                     // `GIT_CONFIG_GLOBAL`) changes what children get, so an
                     // agent may no more unset a steering name than export one.
@@ -6190,15 +6396,14 @@ impl Shell {
                     }
                     self.vars.remove(a);
                     self.exported.retain(|n| n != a);
-                    // An inherited variable is removed from what children get.
-                    if !a.is_empty() && !a.contains(['=', '\0']) && std::env::var_os(a).is_some() {
-                        let folded = crate::safety::fold_env_name(a);
-                        self.unset_env
-                            .retain(|n| crate::safety::fold_env_name(n) != folded);
-                        self.unset_env.push(a.clone());
-                    }
+                    // Record every unset variable so inherited env vars are
+                    // removed from children AND synthesized shell variables
+                    // (HOME on Windows, PWD, USER, SHELL, RANDOM, LINENO, etc.)
+                    // stay genuinely unset.
+                    self.unset_env.retain(|n| n != a);
+                    self.unset_env.push(a.clone());
                 }
-                return Flow::Next(0);
+                return Flow::Next(status);
             }
             // `set -e`, `-u`, `-o pipefail` and their `+` forms switch options;
             // `set -- a b` replaces the positional parameters, `set --` clears
@@ -6228,15 +6433,26 @@ impl Shell {
             // `shift [N]` drops the first N positional parameters (1 by default).
             // A count past the last parameter changes nothing and fails, as bash.
             "shift" => {
+                let rest = if args.first().map(String::as_str) == Some("--") {
+                    &args[1..]
+                } else {
+                    args
+                };
                 // More than one operand ends the script, as in bash.
-                if args.len() > 1 {
+                if rest.len() > 1 {
                     sink.eline(&format!("{SHELL_NAME}: shift: too many arguments"));
                     return Flow::Exit(1);
                 }
-                let n = match args.first() {
-                    None => 1,
-                    Some(a) => match a.parse::<usize>() {
-                        Ok(n) => n,
+                let n = match rest.first() {
+                    None => 1usize,
+                    Some(a) => match a.trim().parse::<i64>() {
+                        Ok(k) if k < 0 => {
+                            sink.eline(&format!(
+                                "{SHELL_NAME}: shift: {a}: shift count out of range"
+                            ));
+                            return Flow::Next(1);
+                        }
+                        Ok(k) => usize::try_from(k).unwrap_or(usize::MAX),
                         Err(_) => {
                             sink.eline(&format!(
                                 "{SHELL_NAME}: shift: {a}: numeric argument required"
@@ -6278,8 +6494,18 @@ impl Shell {
                     sink.eline(&format!("{SHELL_NAME}: cd: too many arguments"));
                     return Flow::Next(1);
                 }
-                let target = match rest.first() {
-                    Some(t) if t == "-" => match self.var("OLDPWD").filter(|d| !d.is_empty()) {
+                // Prefix assignments (`HOME=sub cd`, `OLDPWD=sub cd -`,
+                // `CDPATH=d1 cd target`) override shell variables for this `cd`
+                // call only (last assignment wins).
+                let cd_var = |key: &str| -> Option<String> {
+                    if let Some((_, v)) = env.iter().rev().find(|(k, _)| k == key) {
+                        return Some(v.clone());
+                    }
+                    self.var(key)
+                };
+                let dash = rest.first().is_some_and(|t| t == "-");
+                let raw_target = match rest.first() {
+                    Some(t) if t == "-" => match cd_var("OLDPWD") {
                         Some(d) => d,
                         None => {
                             sink.eline(&format!("{SHELL_NAME}: cd: OLDPWD not set"));
@@ -6287,7 +6513,7 @@ impl Shell {
                         }
                     },
                     Some(t) => t.clone(),
-                    None => match self.var("HOME") {
+                    None => match cd_var("HOME") {
                         Some(h) => h,
                         None => {
                             sink.eline(&format!("{SHELL_NAME}: cd: HOME not set"));
@@ -6295,11 +6521,12 @@ impl Shell {
                         }
                     },
                 };
+                let target_was_empty = raw_target.is_empty();
                 // An empty directory name is the current directory, as in bash.
-                let target = if target.is_empty() {
+                let target = if target_was_empty {
                     ".".to_string()
                 } else {
-                    target
+                    raw_target
                 };
                 // CDPATH: a relative name that does not start with `./` or
                 // `../` is looked for under each directory of it, in order (an
@@ -6308,7 +6535,7 @@ impl Shell {
                 // it was found under a named entry. In agent mode CDPATH
                 // steers the shell and is not read.
                 let mut cdpath_print = false;
-                let target = match (rest.first(), self.var("CDPATH")) {
+                let target = match (rest.first(), cd_var("CDPATH")) {
                     (Some(t), Some(cdpath))
                         if t != "-"
                             && !t.is_empty()
@@ -6367,9 +6594,13 @@ impl Shell {
                         if let Ok(d) = std::env::current_dir() {
                             self.set_var("PWD", posix_path(&d.to_string_lossy()));
                         }
-                        // `cd -` says where it went, as bash does.
-                        if cdpath_print || rest.first().map(|t| t == "-").unwrap_or(false) {
-                            sink.out.extend_from_slice(logical_pwd().as_bytes());
+                        // `cd -` says where it went, as bash does. When OLDPWD
+                        // was set to the empty string, bash stays in cwd and
+                        // prints a blank line.
+                        if cdpath_print || dash {
+                            if !(dash && target_was_empty) {
+                                sink.out.extend_from_slice(logical_pwd().as_bytes());
+                            }
                             sink.out.push(b'\n');
                         }
                         Flow::Next(0)
@@ -7040,6 +7271,7 @@ impl Shell {
         let mut removed: Vec<String> = self
             .unset_env
             .iter()
+            .filter(|n| std::env::var_os(n).is_some())
             .filter(|n| {
                 let folded = crate::safety::fold_env_name(n);
                 !pairs
@@ -7049,6 +7281,7 @@ impl Shell {
             .map(|n| crate::safety::fold_env_name(n))
             .collect();
         removed.sort();
+        removed.dedup();
         removed
     }
 
@@ -10141,23 +10374,44 @@ fn expand_pattern(
 /// the JSON error every refusal uses. `None` when the jail lets the read
 /// through, which it always does outside agent mode with no workspace set.
 /// The bytes a utility prints, with secret shapes redacted when ish redacts
-/// builtin output (`safety::redaction_enabled`), as `file.read` output is. Bytes
-/// that are not UTF-8 are passed through: the redaction works on text.
+/// builtin output (`safety::redaction_enabled`), as `file.read` output is.
+/// When the buffer holds invalid UTF-8 bytes, each valid UTF-8 chunk is still
+/// redacted while invalid raw byte slices are preserved verbatim.
 fn redacted(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if !crate::safety::redaction_enabled() {
         return std::borrow::Cow::Borrowed(bytes);
     }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return std::borrow::Cow::Borrowed(bytes);
-    };
     let _ = crate::safety::take_redaction_count();
-    let (out, _) = crate::safety::redact_str(text);
-    // The utility's output is printed as it runs, so the note is too.
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let (out, changed) = crate::safety::redact_str(text);
+        // The utility's output is printed as it runs, so the note is too.
+        crate::safety::note_redactions_on_stderr();
+        return if changed {
+            std::borrow::Cow::Owned(out.into_bytes())
+        } else {
+            std::borrow::Cow::Borrowed(bytes)
+        };
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut any_changed = false;
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid();
+        if !valid.is_empty() {
+            let (scrubbed, changed) = crate::safety::redact_str(valid);
+            if changed {
+                any_changed = true;
+                out.extend_from_slice(scrubbed.as_bytes());
+            } else {
+                out.extend_from_slice(valid.as_bytes());
+            }
+        }
+        out.extend_from_slice(chunk.invalid());
+    }
     crate::safety::note_redactions_on_stderr();
-    if out == text {
-        std::borrow::Cow::Borrowed(bytes)
+    if any_changed {
+        std::borrow::Cow::Owned(out)
     } else {
-        std::borrow::Cow::Owned(out.into_bytes())
+        std::borrow::Cow::Borrowed(bytes)
     }
 }
 
@@ -19588,6 +19842,8 @@ fn run_named(src: &str, script_name: &str, args: &[String]) -> Option<i32> {
         discarded: false,
         line: 1,
         subst_depth: 0,
+        loop_depth: 0,
+        cmd_sub_status: None,
     };
     let mut stdin = Input::real();
     let mut sink = Sink::new(ErrMode::Real);
@@ -19632,6 +19888,7 @@ fn run_named(src: &str, script_name: &str, args: &[String]) -> Option<i32> {
             Flow::Next(c) => status = c,
             Flow::Exit(c) => return Some(if write_failed && c == 0 { 1 } else { c }),
             Flow::Break(_) | Flow::Continue(_) => {}
+            Flow::BreakFail => status = 1,
         }
         if write_failed && status == 0 {
             status = 1;
@@ -20621,7 +20878,7 @@ impl ArithEval<'_> {
         if !first {
             self.dead += 1;
         }
-        let a = self.nested(|s| s.assign());
+        let a = self.nested(|s| s.comma());
         if !first {
             self.dead -= 1;
         }
@@ -20998,6 +21255,8 @@ mod tests {
             discarded: false,
             line: 1,
             subst_depth: 0,
+            loop_depth: 0,
+            cmd_sub_status: None,
         };
         let mut stdin = Input::buf(Vec::new());
         let mut sink = Sink::new(ErrMode::Null);

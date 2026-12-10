@@ -94,6 +94,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or both occur in a macro or non-doc attribute instead of blaming `"old name"`
   when only `new` appears in a macro.
 
+### POSIX subset (round 84c)
+
+- **Fixed (non-UTF-8 secret redaction bypass in `ish -b`):** `redacted()` in
+  `src/posix.rs` now iterates `bytes.utf8_chunks()` when stdout or stderr
+  contains invalid UTF-8 bytes (`\xff`, `\x80`, etc.), redacting every valid
+  UTF-8 chunk with accurate redaction counts while preserving raw non-UTF-8
+  bytes verbatim.
+- **Fixed (`unset` on `HOME` and synthesized shell variables, options, and
+  readonly protection):** `unset` now always records unset variable names so
+  `HOME` (including on Windows when absent from the host environment) and all
+  synthesized bash variables (`PWD`, `USER`, `SHELL`, `HOSTNAME`, `OSTYPE`,
+  `BASH_VERSION`, `HOSTTYPE`, `MACHTYPE`, `OPTIND`, `SECONDS`, `RANDOM`,
+  `LINENO`, `BASHPID`) stay genuinely unset until re-assigned; `unset` also
+  parses `-f`, `-v`, `-n`, and `--`, rejects invalid options (status 2) and
+  combined `-f`/`-v` (status 1), validates identifiers under `-v`, and protects
+  readonly `UID`, `EUID`, and `PPID`.
+- **Fixed (bare assignments with nested `$(...)`):** Bare variable assignments
+  now track whether any command substitution actually executed (including inside
+  `${...}` and `$((...))`) so its exit status propagates (and triggers
+  `set -e`) while unexecuted branches leave status 0.
+- **Fixed (`cd` prefix environment overrides and empty `OLDPWD`):** `cd` now
+  honors scoped prefix assignments (`HOME=... cd`, `OLDPWD=... cd -`,
+  `CDPATH=... cd target`) without overwriting shell variables, and
+  `OLDPWD=""; cd -` stays in the current directory, prints a blank line, and
+  exits 0.
+- **Fixed (`break`/`continue`, repeated `!`, `$"..."`, substring arithmetic,
+  ternary comma, `exit --`/`shift --`, and deferred bad substitution):**
+  Validated `break`/`continue` counts (`0`/`-1` out of range, non-numeric exit
+  128, too many arguments exit 1) and warned outside loops (status 0); allowed
+  repeated pipeline negation (`! ! false`, `! ! ! true`) and bare `!`; added
+  `$"..."` locale-translation quoting; routed `${x:offset:length}` through the
+  full `$((...))` arithmetic evaluator with empty offset/length defaulting to 0
+  (`${x:2:}`, `${x: :2}`, `${x::2}`); enabled comma expressions in the middle
+  branch of arithmetic `?:`; supported `--` and whitespace-padded counts in
+  `exit` and `shift`; and deferred unbalanced quotes expanded from `$'...'`
+  inside `"${...}"` to runtime `bad substitution` errors (status 1) matching
+  GNU bash 5.2.
+
 ### Security (round 82a)
 
 - **Fixed (`marketplace_publish` / upload archive key scanner hardening):**
