@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (round 80a)
+
+- **Fixed (`ish -b` secret env gating):** `State::get_var` now gates inherited
+  secret-named process environment variables via `safety::env_secret_gated` in
+  `--agent` mode, returning `[REDACTED:<NAME>]` (matching `env()`) so `$DB_PASSWORD`,
+  `${OPENAI_API_KEY:0:2}`, and redirected writes cannot exfiltrate raw secrets while
+  human mode and script-assigned variables keep working normally.
+- **Fixed (`RegistryClient` redirect SSRF, `download_url` SSRF, and credential
+  redaction):** All `RegistryClient` HTTP calls disable redirects
+  (`redirect::Policy::none()`) and refuse any 3xx redirect with `E_POLICY_DENY`
+  before dialing the redirect target; `checked_download_link` and registry URL
+  validation enforce `IRONSHELL_NET_ALLOW`, block link-local/cloud-metadata/reserved
+  addresses everywhere, restrict non-same-origin `download_url`s to public `https://`
+  targets with DNS pinning, and strip embedded URL userinfo from error messages.
+- **Fixed (`marketplace_publish` private-key exfiltration):** In `--agent` mode,
+  `marketplace_publish` now enforces hard-link refusal, `refuse_private_key_read`,
+  and bounded archive member scanning (`.tar.gz`, `.gz`, `.tar`, `.zip`) before
+  reading or uploading workspace files, and both `marketplace_install` and
+  `marketplace_publish` check `IRONSHELL_NET_ALLOW` against the configured registry
+  URL.
+- **Fixed (package archive bombs and atomic extraction):** `RegistryClient::extract_tarball`
+  and `download_package` enforce decompressed byte limits (mid-stream via a
+  byte-counting gzip reader) and entry-count limits (`E_BUDGET_EXCEEDED`), and
+  stage archives and unpacked files in a temporary directory cleaned up on error so
+  failed or hostile downloads leave zero partial files or tarballs on disk.
+- **Fixed (`age` identity and DER private-key detection):** `AGE_IDENTITY_PATTERN`
+  now matches case-insensitively, without `\b` word boundaries around `_`, and with
+  post-quantum Bech32 payloads longer than 58 characters in both key detection and
+  `redact_str`; DER private-key detection allows trailing ASCII whitespace/NUL
+  padding (including keys larger than 1 KiB).
+- **Fixed (`*_KEYGEN` redaction scope):** Narrowed the `_KEY` redaction exemption
+  from all `*_KEYGEN` names to only the exact tool names `SSH_KEYGEN` and
+  `AGE_KEYGEN`, so names like `SIGNING_KEYGEN`, `ENCRYPTION_KEYGEN`, `MASTER_KEYGEN`,
+  `APP_KEYGEN`, and `DB_KEYGEN` remain redacted.
+- **Fixed (`monitor_perf_stat` / `monitor_perf_record` approval binding):** Listed
+  `monitor_perf_stat` and `monitor_perf_record` under their dispatched names in
+  `SELF_GUARDED` and guarded via `guard_exec_env` with structured `argv`, eliminating
+  the double-approval deadlock and preventing `argv.join(" ")` token collisions.
+- **Fixed (`--explain` protected path parity):** `--explain` (IronShell and `-b`
+  modes) now evaluates `.git` control paths, `.ironshell/audit.log`, and governance
+  files as agent mode does so write/delete predictions match runtime denials.
+- **Fixed (`ssh_copy_id` workspace containment order):** `ssh_copy_id` checks the
+  read jail before probing file existence so missing outside-workspace paths return
+  `E_OUTSIDE_WORKSPACE` instead of leaking existence via `E_NOT_FOUND`.
+
 - **Renamed:** the library is `ironshell`, so Rust code that links it writes
   `use ironshell::...` (it was `iron_shell`). The language server crate, its
   folder and its binary are `ironshell-lsp` (`cargo build -p ironshell-lsp`),

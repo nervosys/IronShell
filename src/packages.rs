@@ -446,6 +446,161 @@ const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Default maximum uncompressed bytes accepted when unpacking a package
+/// tarball (256 MiB). `IRONSHELL_EXTRACT_MAX_BYTES` overrides it.
+const DEFAULT_MAX_EXTRACT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Default maximum archive entries accepted when unpacking a package tarball.
+/// `IRONSHELL_EXTRACT_MAX_ENTRIES` overrides it.
+const DEFAULT_MAX_EXTRACT_ENTRIES: usize = 10_000;
+
+fn extract_max_bytes() -> u64 {
+    std::env::var("IRONSHELL_EXTRACT_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MAX_EXTRACT_BYTES)
+}
+
+fn extract_max_entries() -> usize {
+    std::env::var("IRONSHELL_EXTRACT_MAX_ENTRIES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_EXTRACT_ENTRIES)
+}
+
+/// Format a URL for an error message without ever echoing embedded userinfo
+/// (`user:pass@host` or `user@host`).
+#[cfg(not(target_arch = "wasm32"))]
+fn redact_url_for_error(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut u) if !u.username().is_empty() || u.password().is_some() => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            format!("{:?} (credentials omitted)", u.as_str())
+        }
+        Ok(_) => format!("{raw:?}"),
+        Err(_) if raw.contains('@') => "a malformed URL with credentials".to_string(),
+        Err(_) => format!("{raw:?}"),
+    }
+}
+
+/// A validated registry or archive download URL with optional DNS pinning
+/// (present for domain hosts so reqwest cannot rebind DNS between validation
+/// and connection).
+#[cfg(not(target_arch = "wasm32"))]
+struct PinnedUrl {
+    url: url::Url,
+    pin: Option<(String, Vec<std::net::SocketAddr>)>,
+}
+
+/// RAII staging directory that deletes itself on drop unless disarmed.
+struct StagingDir(Option<PathBuf>);
+
+impl StagingDir {
+    fn new(parent: &Path, label: &str) -> Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        fs::create_dir_all(parent).context("failed to create staging parent directory")?;
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = parent.join(format!(
+            ".ironshell-stage-{label}-{}-{nanos}-{n}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).context("failed to create staging directory")?;
+        Ok(Self(Some(path)))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("staging dir already disarmed")
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
+/// Byte-counting wrapper around a decompressor so a gzip bomb is stopped
+/// mid-stream before inflating gigabytes into RAM or disk.
+struct LimitedReader<R> {
+    inner: R,
+    limit: u64,
+    read: u64,
+    exceeded: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl<R: std::io::Read> std::io::Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.read >= self.limit {
+            let mut extra = [0u8; 1];
+            match self.inner.read(&mut extra)? {
+                0 => return Ok(0),
+                _ => {
+                    self.exceeded.set(true);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "archive decompressed stream exceeded byte limit",
+                    ));
+                }
+            }
+        }
+        let remaining = (self.limit - self.read).min(buf.len() as u64) as usize;
+        let n = self.inner.read(&mut buf[..remaining])?;
+        self.read = self.read.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+/// Move every top-level entry from `src` into `dst`, merging subdirectories
+/// cleanly on both Unix and Windows.
+fn move_dir_contents(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst).context("failed to create destination directory")?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if to.exists() {
+            if from.is_dir() && to.is_dir() {
+                move_dir_contents(&from, &to)?;
+                let _ = fs::remove_dir(&from);
+                continue;
+            }
+            if to.is_dir() {
+                fs::remove_dir_all(&to)?;
+            } else {
+                fs::remove_file(&to)?;
+            }
+        }
+        fs::rename(&from, &to)?;
+    }
+    Ok(())
+}
+
+/// Atomically replace `dest` with `staged` (both on the same filesystem).
+/// If `dest` already exists (re-install), it is parked at `backup` during the
+/// rename and restored if the rename fails.
+#[cfg(not(target_arch = "wasm32"))]
+fn replace_dir_atomically(staged: &Path, dest: &Path, backup: &Path) -> Result<()> {
+    let had_existing = dest.exists();
+    if had_existing {
+        fs::rename(dest, backup).context("failed to back up existing cached package")?;
+    }
+    if let Err(e) = fs::rename(staged, dest) {
+        if had_existing {
+            let _ = fs::rename(backup, dest);
+        }
+        return Err(e).context("failed to install staged package directory");
+    }
+    Ok(())
+}
+
 /// One path segment: non-empty, not `.` or `..`, and no separator or drive
 /// colon, so that joining it onto a directory stays inside that directory.
 #[cfg(not(target_arch = "wasm32"))]
@@ -518,6 +673,201 @@ impl RegistryClient {
             .ok()
     }
 
+    /// Build a blocking HTTP client with strict timeouts, redirects disabled,
+    /// and optional DNS pinning to the validated IP addresses.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_http_client(
+        timeout_secs: u64,
+        pin: Option<&(String, Vec<std::net::SocketAddr>)>,
+    ) -> Result<reqwest::blocking::Client> {
+        crate::tls::install_provider();
+        let mut builder = reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(timeout_secs))
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some((host, addrs)) = pin {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+        Ok(builder.build()?)
+    }
+
+    /// Refuse any HTTP 3xx redirect with `E_POLICY_DENY` before any request to
+    /// the redirect target can be made (redacting credentials in `Location`).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_not_redirect(resp: &reqwest::blocking::Response) -> Result<()> {
+        if resp.status().is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(redact_url_for_error)
+                .unwrap_or_else(|| "<missing Location>".to_string());
+            return Err(crate::safety::policy_deny(
+                BUILTIN,
+                format!(
+                    "registry returned HTTP {} redirect to {loc}; redirects are refused",
+                    resp.status()
+                ),
+                "package registry requests do not follow HTTP redirects; nothing was downloaded or sent",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate a registry or archive download URL before any request:
+    /// - rejects control chars and embedded credentials (never echoing creds);
+    /// - requires `https`, or same-origin loopback `http` with `self.base_url`;
+    /// - enforces `IRONSHELL_NET_ALLOW` whenever set;
+    /// - always blocks link-local, cloud-metadata and reserved addresses (even
+    ///   for same-origin URLs);
+    /// - for non-same-origin URLs, blocks loopback/private addresses both
+    ///   literally and after DNS resolution, and pins the resolved addresses.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn validate_url(&self, raw: &str, allow_same_origin: bool) -> Result<PinnedUrl> {
+        let shown = redact_url_for_error(raw);
+        let refused_scheme = || {
+            crate::safety::policy_deny(
+                BUILTIN,
+                format!("the registry gave a download link that is not allowed: {shown}"),
+                "a package archive is fetched over https (with no embedded credentials), or from the registry itself; nothing was downloaded",
+            )
+        };
+        if raw.chars().any(char::is_control) {
+            return Err(refused_scheme());
+        }
+        let url = url::Url::parse(raw).map_err(|_| refused_scheme())?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(refused_scheme());
+        }
+        let base = url::Url::parse(&self.base_url).map_err(|_| refused_scheme())?;
+        let same_origin = url.scheme() == base.scheme()
+            && url.host_str().map(str::to_ascii_lowercase)
+                == base.host_str().map(str::to_ascii_lowercase)
+            && url.port_or_known_default() == base.port_or_known_default();
+        let loopback_host = match url.host() {
+            Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        let scheme_ok = match url.scheme() {
+            "https" => url.host().is_some(),
+            "http" => allow_same_origin && same_origin && loopback_host,
+            _ => false,
+        };
+        if !scheme_ok {
+            return Err(refused_scheme());
+        }
+        let shown = redact_url_for_error(url.as_str());
+        if !crate::safety::policy_permissive() {
+            if let Some(allow) = crate::safety::net_allowlist() {
+                if let Err(detail) =
+                    crate::safety::egress_permitted(&[url.as_str().to_string()], &allow)
+                {
+                    return Err(crate::safety::policy_deny(
+                        BUILTIN,
+                        format!("registry URL {shown} denied by IRONSHELL_NET_ALLOW: {detail}"),
+                        &format!(
+                            "IRONSHELL_NET_ALLOW permits only: {allow}; nothing was downloaded"
+                        ),
+                    ));
+                }
+            }
+        }
+        match crate::security::reach_of_url(url.as_str()) {
+            crate::security::Reach::Public => {}
+            crate::security::Reach::Internal if allow_same_origin && same_origin => {}
+            crate::security::Reach::Metadata => {
+                return Err(crate::safety::policy_deny(
+                    BUILTIN,
+                    format!(
+                        "refused registry URL {shown}: link-local or cloud-metadata address (SSRF protection)"
+                    ),
+                    "link-local and cloud-metadata addresses are refused in every mode; nothing was downloaded",
+                ));
+            }
+            crate::security::Reach::Reserved => {
+                return Err(crate::safety::policy_deny(
+                    BUILTIN,
+                    format!(
+                        "refused registry URL {shown}: non-routable reserved address (SSRF protection)"
+                    ),
+                    "reserved and unroutable addresses are refused in every mode; nothing was downloaded",
+                ));
+            }
+            crate::security::Reach::Internal => {
+                return Err(crate::safety::policy_deny(
+                    BUILTIN,
+                    format!(
+                        "refused cross-origin download URL {shown}: loopback or private address (SSRF protection)"
+                    ),
+                    "a cross-origin package download URL must target a public address; nothing was downloaded",
+                ));
+            }
+        }
+        let pin = if let Some(url::Host::Domain(domain)) = url.host() {
+            use std::net::ToSocketAddrs;
+            let host = domain.to_string();
+            let port = url.port_or_known_default().unwrap_or(443);
+            let addrs: Vec<std::net::SocketAddr> = format!("{host}:{port}")
+                .to_socket_addrs()
+                .map_err(|e| {
+                    registry_refused(format!("could not resolve registry host {host}: {e}"))
+                })?
+                .collect();
+            if addrs.is_empty() {
+                return Err(registry_refused(format!(
+                    "registry host {host} resolved to no addresses"
+                )));
+            }
+            for addr in &addrs {
+                let ip = addr.ip();
+                match crate::security::reach_of_ip(&ip) {
+                    crate::security::Reach::Public => {}
+                    crate::security::Reach::Internal if allow_same_origin && same_origin => {}
+                    crate::security::Reach::Metadata => {
+                        return Err(crate::safety::policy_deny(
+                            BUILTIN,
+                            format!(
+                                "refused registry URL {shown}: host {host} resolved to link-local or metadata address {ip} (SSRF protection)"
+                            ),
+                            "link-local and cloud-metadata addresses are refused in every mode; nothing was downloaded",
+                        ));
+                    }
+                    crate::security::Reach::Reserved => {
+                        return Err(crate::safety::policy_deny(
+                            BUILTIN,
+                            format!(
+                                "refused registry URL {shown}: host {host} resolved to reserved address {ip} (SSRF protection)"
+                            ),
+                            "reserved and unroutable addresses are refused in every mode; nothing was downloaded",
+                        ));
+                    }
+                    crate::security::Reach::Internal => {
+                        return Err(crate::safety::policy_deny(
+                            BUILTIN,
+                            format!(
+                                "refused cross-origin download URL {shown}: host {host} resolved to loopback or private address {ip} (SSRF protection)"
+                            ),
+                            "a cross-origin package download URL must resolve to a public address; nothing was downloaded",
+                        ));
+                    }
+                }
+            }
+            let mut unique: Vec<std::net::SocketAddr> = Vec::with_capacity(addrs.len());
+            for addr in addrs {
+                if !unique.contains(&addr) {
+                    unique.push(addr);
+                }
+            }
+            unique.sort_by_key(|a| a.ip().is_ipv6());
+            Some((host, unique))
+        } else {
+            None
+        };
+        Ok(PinnedUrl { url, pin })
+    }
+
     /// Search packages on the remote registry
     #[cfg(not(target_arch = "wasm32"))]
     pub fn search(&self, query: &str, category: Option<&str>) -> Result<Vec<RegistryPackage>> {
@@ -527,16 +877,15 @@ impl RegistryClient {
             url.push_str(&format!("&category={}", urlencoding::encode(cat)));
         }
 
-        crate::tls::install_provider();
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()?;
+        let target = self.validate_url(&url, true)?;
+        let client = Self::build_http_client(15, target.pin.as_ref())?;
 
         let resp = client
-            .get(&url)
+            .get(target.url)
             .header("User-Agent", "IronShell/1.5.0")
             .send()
             .context("failed to connect to package registry")?;
+        Self::check_not_redirect(&resp)?;
 
         if resp.status().is_success() {
             let body: RegistrySearchResponse =
@@ -562,16 +911,15 @@ impl RegistryClient {
     pub fn list_remote(&self) -> Result<Vec<RegistryPackage>> {
         let url = self.api_url("/packages");
 
-        crate::tls::install_provider();
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()?;
+        let target = self.validate_url(&url, true)?;
+        let client = Self::build_http_client(15, target.pin.as_ref())?;
 
         let resp = client
-            .get(&url)
+            .get(target.url)
             .header("User-Agent", "IronShell/1.5.0")
             .send()
             .context("failed to connect to package registry")?;
+        Self::check_not_redirect(&resp)?;
 
         if resp.status().is_success() {
             let body: RegistryListResponse =
@@ -595,16 +943,15 @@ impl RegistryClient {
     pub fn get_package(&self, name: &str) -> Result<RegistryPackage> {
         let url = self.api_url(&format!("/packages/{}", urlencoding::encode(name)));
 
-        crate::tls::install_provider();
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()?;
+        let target = self.validate_url(&url, true)?;
+        let client = Self::build_http_client(15, target.pin.as_ref())?;
 
         let resp = client
-            .get(&url)
+            .get(target.url)
             .header("User-Agent", "IronShell/1.5.0")
             .send()
             .context("failed to connect to package registry")?;
+        Self::check_not_redirect(&resp)?;
 
         if resp.status().is_success() {
             let pkg: RegistryPackage =
@@ -672,16 +1019,15 @@ impl RegistryClient {
             urlencoding::encode(version)
         ));
 
-        crate::tls::install_provider();
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(120))
-            .build()?;
+        let target = self.validate_url(&url, true)?;
+        let client = Self::build_http_client(120, target.pin.as_ref())?;
 
         let resp = client
-            .get(&url)
+            .get(target.url)
             .header("User-Agent", "IronShell/1.5.0")
             .send()
             .context("failed to download package from registry")?;
+        Self::check_not_redirect(&resp)?;
 
         if !resp.status().is_success() {
             return Err(registry_refused(format!(
@@ -709,12 +1055,14 @@ impl RegistryClient {
                         "download of {name}@{version} answered JSON without a download_url"
                     ))
                 })?;
-            let link = self.checked_download_link(&link)?;
-            let resp = client
-                .get(link)
+            let pinned_link = self.checked_download_link(&link)?;
+            let dl_client = Self::build_http_client(120, pinned_link.pin.as_ref())?;
+            let resp = dl_client
+                .get(pinned_link.url)
                 .header("User-Agent", "IronShell/1.5.0")
                 .send()
                 .context("failed to download package archive")?;
+            Self::check_not_redirect(&resp)?;
             if !resp.status().is_success() {
                 return Err(registry_refused(format!(
                     "download failed for {}@{}: HTTP {}",
@@ -735,61 +1083,104 @@ impl RegistryClient {
             ));
         }
 
-        // Create cache directory: {cache_dir}/{name}/{version}/
-        let pkg_dir = self.cache_dir.join(name).join(version);
-        fs::create_dir_all(&pkg_dir).context("failed to create package cache directory")?;
+        // Stage the tarball and its unpacked files inside a unique directory
+        // under `cache_dir` so any extraction failure (gzip bomb, link entry,
+        // escaping path, I/O error) cleans up completely and leaves nothing in
+        // `{cache_dir}/{name}/{version}`.
+        let stage = StagingDir::new(&self.cache_dir, "pkg")?;
+        let tarball_name = format!("{}-{}.tar.gz", name, version);
+        let staged_tarball = stage.path().join(&tarball_name);
+        fs::write(&staged_tarball, &bytes).context("failed to write package archive")?;
+        let unpacked_dir = stage.path().join("unpacked");
+        fs::create_dir_all(&unpacked_dir).context("failed to create staging unpack directory")?;
+        self.extract_tarball_into_empty(&staged_tarball, &unpacked_dir)?;
+        fs::rename(&staged_tarball, unpacked_dir.join(&tarball_name))
+            .context("failed to move package archive into staged directory")?;
 
-        // Save tarball
-        let tarball_path = pkg_dir.join(format!("{}-{}.tar.gz", name, version));
-        fs::write(&tarball_path, &bytes).context("failed to write package archive")?;
-
-        // Extract tarball
-        self.extract_tarball(&tarball_path, &pkg_dir)?;
+        let pkg_parent = self.cache_dir.join(name);
+        fs::create_dir_all(&pkg_parent).context("failed to create package cache directory")?;
+        let pkg_dir = pkg_parent.join(version);
+        let backup_dir = stage.path().join("prev");
+        replace_dir_atomically(&unpacked_dir, &pkg_dir, &backup_dir)?;
 
         Ok(pkg_dir)
     }
 
-    /// A `download_url` the registry gave: https, or the registry's own scheme,
-    /// host and port (a loopback test registry speaks http), with no user or
-    /// password. The archive it names is still checked against the digest.
+    /// A `download_url` the registry gave: public https (with SSRF checks, DNS
+    /// pinning and `IRONSHELL_NET_ALLOW`), or the registry's own scheme, host
+    /// and port (still subject to metadata SSRF and `IRONSHELL_NET_ALLOW`),
+    /// with no user or password. Embedded credentials are never echoed.
     #[cfg(not(target_arch = "wasm32"))]
-    fn checked_download_link(&self, link: &str) -> Result<url::Url> {
-        let refused = || {
-            crate::safety::policy_deny(
-                BUILTIN,
-                format!("the registry gave a download link that is not https: {link:?}"),
-                "a package archive is fetched over https, or from the registry itself; nothing was downloaded",
-            )
-        };
-        let url = url::Url::parse(link).map_err(|_| refused())?;
-        let base = url::Url::parse(&self.base_url).map_err(|_| refused())?;
-        let same_origin = url.scheme() == base.scheme()
-            && url.host_str() == base.host_str()
-            && url.port_or_known_default() == base.port_or_known_default();
-        if (url.scheme() != "https" && !same_origin)
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            return Err(refused());
-        }
-        Ok(url)
+    fn checked_download_link(&self, link: &str) -> Result<PinnedUrl> {
+        self.validate_url(link, true)
     }
 
-    /// Extract a .tar.gz archive into a directory.
+    /// Extract a .tar.gz archive into a directory atomically and safely.
     ///
-    /// Links are refused outright: a symlink in the archive can point anywhere,
-    /// and a later entry written through it would land outside `dest`. Every
-    /// other entry goes through `unpack_in`, which refuses any path that
-    /// escapes `dest`.
+    /// Unpacks into a unique staging directory first, enforcing entry count,
+    /// decompressed byte caps (stopping gzip bombs mid-stream), and refusing
+    /// links/special nodes and escaping paths. Only after every entry succeeds
+    /// are the files moved into `dest`; on any failure the staging directory is
+    /// removed so zero partial files remain.
     pub fn extract_tarball(&self, tarball: &Path, dest: &Path) -> Result<()> {
+        let stage_parent = dest.parent().unwrap_or(dest);
+        let stage = StagingDir::new(stage_parent, "extract")?;
+        self.extract_tarball_into_empty(tarball, stage.path())?;
+        move_dir_contents(stage.path(), dest)?;
+        Ok(())
+    }
+
+    fn extract_tarball_into_empty(&self, tarball: &Path, dest: &Path) -> Result<()> {
+        let max_bytes = extract_max_bytes();
+        let max_entries = extract_max_entries();
+        let overhead = (max_bytes / 4).clamp(64 * 1024, 16 * 1024 * 1024);
+        let stream_limit = max_bytes.saturating_add(overhead);
+        let exceeded = std::rc::Rc::new(std::cell::Cell::new(false));
+        let budget_err = |msg: String| {
+            crate::safety::budget_exceeded(
+                BUILTIN,
+                msg,
+                "the package archive exceeds extraction safety limits; nothing was installed (raise IRONSHELL_EXTRACT_MAX_BYTES or IRONSHELL_EXTRACT_MAX_ENTRIES if legitimate)",
+            )
+        };
+
         let file = fs::File::open(tarball)?;
         let gz = flate2::read::MultiGzDecoder::new(file);
-        let mut archive = tar::Archive::new(gz);
-        for entry in archive
-            .entries()
-            .context("failed to read package archive")?
-        {
-            let mut entry = entry.context("failed to read package archive entry")?;
+        let limited = LimitedReader {
+            inner: gz,
+            limit: stream_limit,
+            read: 0,
+            exceeded: std::rc::Rc::clone(&exceeded),
+        };
+        let mut archive = tar::Archive::new(limited);
+        let entries = archive.entries().map_err(|e| {
+            if exceeded.get() {
+                budget_err(format!(
+                    "package archive decompressed stream exceeded {max_bytes} bytes; refusing it"
+                ))
+            } else {
+                anyhow::Error::new(e).context("failed to read package archive")
+            }
+        })?;
+
+        let mut count: usize = 0;
+        let mut total_bytes: u64 = 0;
+        for entry in entries {
+            let mut entry = entry.map_err(|e| {
+                if exceeded.get() {
+                    budget_err(format!(
+                        "package archive decompressed stream exceeded {max_bytes} bytes; refusing it"
+                    ))
+                } else {
+                    anyhow::Error::new(e).context("failed to read package archive entry")
+                }
+            })?;
+            count += 1;
+            if count > max_entries {
+                return Err(budget_err(format!(
+                    "package archive holds more than {max_entries} entries; refusing to unpack it"
+                )));
+            }
             let kind = entry.header().entry_type();
             // Device nodes and FIFOs are not package content, and creating
             // them would need the same trust as a link.
@@ -811,11 +1202,29 @@ impl RegistryClient {
                     "a link in a package archive can point outside the cache; the archive was not unpacked",
                 ));
             }
+            let entry_size = entry.size();
+            if entry_size > max_bytes {
+                return Err(budget_err(format!(
+                    "package archive entry declares {entry_size} bytes, exceeding the {max_bytes}-byte extraction limit"
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(entry_size);
+            if total_bytes > max_bytes {
+                return Err(budget_err(format!(
+                    "package archive expands past {max_bytes} bytes; refusing to unpack it"
+                )));
+            }
             // `Ok(false)` is the library declining an entry that would leave
             // `dest`. That is a hostile archive, not a file to skip.
-            let written = entry
-                .unpack_in(dest)
-                .context("failed to extract package archive")?;
+            let written = entry.unpack_in(dest).map_err(|e| {
+                if exceeded.get() {
+                    budget_err(format!(
+                        "package archive decompressed stream exceeded {max_bytes} bytes; refusing it"
+                    ))
+                } else {
+                    anyhow::Error::new(e).context("failed to extract package archive")
+                }
+            })?;
             if !written {
                 return Err(crate::safety::policy_deny(
                     BUILTIN,
@@ -823,6 +1232,11 @@ impl RegistryClient {
                     "the archive names a path outside its own directory; it was not unpacked",
                 ));
             }
+        }
+        if exceeded.get() {
+            return Err(budget_err(format!(
+                "package archive decompressed stream exceeded {max_bytes} bytes; refusing it"
+            )));
         }
         Ok(())
     }
@@ -833,6 +1247,7 @@ impl RegistryClient {
         let token = Self::auth_token().ok_or_else(auth_required)?;
 
         let url = self.api_url("/packages");
+        let target = self.validate_url(&url, true)?;
         let size = fs::metadata(tarball_path)
             .context("failed to read package tarball")?
             .len();
@@ -857,24 +1272,24 @@ impl RegistryClient {
             "data": encoded,
         });
 
-        crate::tls::install_provider();
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(60))
-            .build()?;
+        let client = Self::build_http_client(60, target.pin.as_ref())?;
 
         let resp = client
-            .post(&url)
+            .post(target.url)
             .header("User-Agent", "IronShell/1.5.0")
             .header("Authorization", format!("Bearer {}", token))
             .json(&body)
             .send()
             .context("failed to publish package to registry")?;
+        Self::check_not_redirect(&resp)?;
 
         if resp.status().is_success() {
             Ok(())
         } else {
             let status = resp.status();
-            let err_body = resp.text().unwrap_or_default();
+            let err_body = read_body_limited(resp, MAX_JSON_BYTES)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
             Err(registry_refused(format!(
                 "publish failed: HTTP {} — {}",
                 status, err_body
@@ -892,24 +1307,24 @@ impl RegistryClient {
             urlencoding::encode(name),
             urlencoding::encode(version)
         ));
-
-        crate::tls::install_provider();
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .build()?;
+        let target = self.validate_url(&url, true)?;
+        let client = Self::build_http_client(30, target.pin.as_ref())?;
 
         let resp = client
-            .delete(&url)
+            .delete(target.url)
             .header("User-Agent", "IronShell/1.5.0")
             .header("Authorization", format!("Bearer {}", token))
             .send()
             .context("failed to yank package from registry")?;
+        Self::check_not_redirect(&resp)?;
 
         if resp.status().is_success() {
             Ok(())
         } else {
             let status = resp.status();
-            let err_body = resp.text().unwrap_or_default();
+            let err_body = read_body_limited(resp, MAX_JSON_BYTES)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
             Err(registry_refused(format!(
                 "yank failed: HTTP {} — {}",
                 status, err_body

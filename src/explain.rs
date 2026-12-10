@@ -792,6 +792,28 @@ fn jail_refusal(
     })
 }
 
+/// The refusal of a call that writes or deletes a protected workspace path
+/// (`.git` control paths, `.ironshell/audit.log` or its directory, or a
+/// governance file such as `rbac.toml`), judged as agent mode judges it so
+/// `--explain` matches runtime denials.
+fn protected_write_refusal(
+    builtin: &str,
+    effect: Effect,
+    literals: &[(LiteralSlot, String)],
+    piped: bool,
+) -> Option<String> {
+    if !matches!(effect, Effect::WriteLocal | Effect::Destructive) {
+        return None;
+    }
+    let _link_scope = (builtin == "rm").then(crate::safety::link_leaf_scope);
+    for path in crate::security::write_path_literals(builtin, literals, piped) {
+        if let Some(reason) = crate::safety::write_jail_refusal_as_agent(&path) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
 /// The refusal of a path argument whose name Windows would not keep as written
 /// (a device name, a trailing dot or space, a forbidden character, and for a
 /// write a `:stream`), worded as the run words it. The run refuses it with
@@ -1005,6 +1027,7 @@ pub fn explain(code: &str) -> Result<Value> {
                 let refused = refused_outright(b)
                     .or_else(|| name_refusal(b, effect, w.positional.get(&i)))
                     .or_else(|| jail_refusal(b, effect, literals, piped))
+                    .or_else(|| protected_write_refusal(b, effect, literals, piped))
                     .or_else(|| glob_refusal(b, w.positional.get(&i)))
                     .or_else(|| rm_separator_refusal(b, w.positional.get(&i)))
                     .or_else(|| extraction_refusal(b, &plain))
@@ -1247,10 +1270,9 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                 }
                 r.insert("decision".to_string(), Value::Str("unknown".to_string()));
             } else {
-                // The jail judges the path the write goes to, as the run's
+                // The jail judges the path the write goes to, as agent mode's
                 // guard does for a `>` target or a `tee`, `mkdir` or `touch` file.
-                let resolved = crate::safety::resolve_path_str(&target);
-                let refusal = crate::safety::write_jail_refusal(&resolved)
+                let refusal = crate::safety::write_jail_refusal_as_agent(&target)
                     .or_else(|| posix_key_edit_refusal(&op, &cmd.args, &target));
                 let decision = if refusal.is_some() {
                     "deny"

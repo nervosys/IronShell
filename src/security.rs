@@ -861,6 +861,73 @@ pub fn judged_path_literals(
         .collect()
 }
 
+/// The literal String arguments of a `WriteLocal` or `Destructive` call that
+/// name paths written, edited or removed by the call (excluding read-only
+/// source arguments of copy/compress/archive builtins). Used by `--explain` to
+/// predict `.git`, audit-log and governance write denials before anything runs.
+pub fn write_path_literals(
+    builtin: &str,
+    literals: &[(LiteralSlot, String)],
+    piped: bool,
+) -> Vec<String> {
+    let moves_source = matches!(
+        builtin,
+        "file_move" | "move_file" | "file_rename" | "mv" | "refactor_rename_file"
+    );
+    let reads_archive = matches!(builtin, "tar_extract" | "zip_extract" | "unzip");
+    let candidates: Vec<&String> = match crate::signature::signature_of(builtin) {
+        Some(sig) => {
+            let offset = usize::from(sig.subject.is_some() && !piped);
+            literals
+                .iter()
+                .filter(|(slot, _)| {
+                    let name = match slot {
+                        LiteralSlot::Position(n) => {
+                            let Some(i) = n.checked_sub(offset) else {
+                                return false;
+                            };
+                            match sig.param_at(i) {
+                                Some(p) => p.name,
+                                None => return false,
+                            }
+                        }
+                        LiteralSlot::Named(n) => n.as_str(),
+                    };
+                    if !is_path_param(builtin, name) {
+                        return false;
+                    }
+                    if !moves_source
+                        && matches!(
+                            name,
+                            "src" | "source" | "source_dir" | "members" | "input" | "files"
+                        )
+                    {
+                        return false;
+                    }
+                    if reads_archive && name == "archive" {
+                        return false;
+                    }
+                    true
+                })
+                .map(|(_, s)| s)
+                .collect()
+        }
+        // Without a declared signature, the first literal string is typically
+        // the target path (e.g. `write_file(path, text)`).
+        None => literals
+            .iter()
+            .filter(|(slot, _)| matches!(slot, LiteralSlot::Position(0)))
+            .map(|(_, s)| s)
+            .collect(),
+    };
+    candidates
+        .into_iter()
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .filter(|s| !(TAKES_REMOTE.contains(&builtin) && (is_url(s) || is_remote_spec(s))))
+        .cloned()
+        .collect()
+}
+
 /// Whether the argument at `slot` of a call to `builtin` is one the jail
 /// judges as a path when the call runs. `piped` is true for a stage that
 /// receives its subject from the left; `has_source` is true for `sql`-style
@@ -3705,10 +3772,12 @@ fn utf16_ascii_view(buf: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
-/// Native age identities encode a 32-byte secret as 52 Bech32 data characters
-/// and a six-character checksum. Match the shape for conservative redaction.
+/// Native age identities encode a secret as Bech32 characters (58 chars for
+/// X25519, longer for post-quantum `AGE-SECRET-KEY-PQ-1...`). Matched
+/// case-insensitively and without `\b` so `_`-adjacent keys and lowercase
+/// Bech32 forms are caught and redacted without swallowing trailing `_tag`s.
 pub(crate) const AGE_IDENTITY_PATTERN: &str =
-    r"(?-u:\bAGE-SECRET-KEY-(?:PQ-)?1[02-9AC-HJ-NP-Z]{58}\b)";
+    r"(?i-u:AGE-SECRET-KEY-(?:PQ-)?1[02-9AC-HJ-NP-Z]{58,})";
 
 static AGE_IDENTITY_BYTES: std::sync::LazyLock<regex::bytes::Regex> =
     std::sync::LazyLock::new(|| regex::bytes::Regex::new(AGE_IDENTITY_PATTERN).unwrap());
@@ -3815,6 +3884,12 @@ fn der_header(b: &[u8]) -> Option<(u8, usize, Option<usize>)> {
     Some((tag, 2 + n, Some(len)))
 }
 
+/// Whether a trailing byte after a DER private key SEQUENCE is benign padding
+/// (ASCII whitespace or NUL).
+fn is_der_padding_byte(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0)
+}
+
 /// What a binary file is by its first bytes (`head`, at least the first 1 KiB
 /// when the file has that many) and its length: a registry hive (`regf` with
 /// major version 1), a JKS or JCEKS container, a PKCS#12 PFX
@@ -3825,7 +3900,11 @@ fn der_header(b: &[u8]) -> Option<(u8, usize, Option<usize>)> {
 /// `{ SEQUENCE { OID ... }, OCTET STRING }` (encrypted PKCS#8). A certificate
 /// (`{ SEQUENCE { [0] ... } ... }`), a public key (`{ SEQUENCE { OID }, BIT
 /// STRING }`) and a CSR do not match.
-fn binary_protected_kind(head: &[u8], file_len: u64) -> Option<ProtectedContent> {
+fn binary_protected_kind(
+    head: &[u8],
+    file_len: u64,
+    trailing_is_padding: impl FnOnce(u64) -> bool,
+) -> Option<ProtectedContent> {
     if head.len() >= 24 && head.starts_with(b"regf") && head[20..24] == [1, 0, 0, 0] {
         return Some(ProtectedContent::RegistryHive);
     }
@@ -3851,10 +3930,16 @@ fn binary_protected_kind(head: &[u8], file_len: u64) -> Option<ProtectedContent>
     if t1 == 0x02 && body.get(..3) == Some(&[0x02, 0x01, 0x03]) && body.get(3) == Some(&0x30) {
         return Some(ProtectedContent::Pkcs12);
     }
-    // A DER private key is exactly one SEQUENCE: its length is the file's
-    // (a trailing line break of up to two bytes is allowed).
+    // A DER private key is one SEQUENCE spanning the file, optionally followed
+    // by trailing ASCII whitespace or NUL padding (up to 64 KiB). Arbitrary
+    // non-padding trailing bytes (unrelated larger binaries) are rejected.
+    const MAX_DER_TRAILING_PADDING: u64 = 64 * 1024;
     let whole = (hdr + len?) as u64;
-    if whole > file_len || file_len - whole > 2 {
+    if whole > file_len {
+        return None;
+    }
+    let trailing = file_len - whole;
+    if trailing > 0 && (trailing > MAX_DER_TRAILING_PADDING || !trailing_is_padding(whole)) {
         return None;
     }
     let after = |h: usize, l: Option<usize>| -> Option<u8> { body.get(h + l?).copied() };
@@ -3894,18 +3979,41 @@ fn binary_protected_kind(head: &[u8], file_len: u64) -> Option<ProtectedContent>
 /// PKCS#12 container, Java keystore, or registry hive by its structure.
 /// `None` for a path that is not a readable regular file or holds none of these.
 pub fn protected_content(path: &str) -> Option<ProtectedContent> {
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom};
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
+    let mut file = fs::File::open(path).ok()?;
     let mut head = Vec::with_capacity(1024);
-    fs::File::open(path)
-        .ok()?
-        .take(1024)
-        .read_to_end(&mut head)
-        .ok()?;
-    if let Some(kind) = binary_protected_kind(&head, meta.len()) {
+    (&file).take(1024).read_to_end(&mut head).ok()?;
+    let file_len = meta.len();
+    let tail_is_padding = |offset: u64| -> bool {
+        if (file_len as usize) <= head.len() {
+            return head
+                .get(offset as usize..)
+                .is_some_and(|tail| tail.iter().all(|&b| is_der_padding_byte(b)));
+        }
+        if file.seek(SeekFrom::Start(offset)).is_err() {
+            return false;
+        }
+        let mut buf = [0u8; 4096];
+        let mut remaining = file_len - offset;
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            match file.read(&mut buf[..want]) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => {
+                    if !buf[..n].iter().all(|&b| is_der_padding_byte(b)) {
+                        return false;
+                    }
+                    remaining -= n as u64;
+                }
+            }
+        }
+        true
+    };
+    if let Some(kind) = binary_protected_kind(&head, file_len, tail_is_padding) {
         return Some(kind);
     }
     text_holds_private_key(path, &meta).then_some(ProtectedContent::PrivateKey)
@@ -4561,6 +4669,243 @@ pub fn refuse_private_key_read(builtin: &str, path: &str) -> Result<()> {
             "this is a security policy, not a malformed call; no other spelling of the same path will pass",
         ));
     }
+    Ok(())
+}
+
+/// Whether in-memory bytes hold a protected secret (binary container / DER key,
+/// or text private key / age identity / JWK / base64 PEM).
+fn bytes_protected_content(buf: &[u8]) -> Option<ProtectedContent> {
+    if let Some(kind) = binary_protected_kind(buf, buf.len() as u64, |offset| {
+        buf.get(offset as usize..)
+            .is_some_and(|tail| tail.iter().all(|&b| is_der_padding_byte(b)))
+    }) {
+        return Some(kind);
+    }
+    bytes_hold_private_key(buf).then_some(ProtectedContent::PrivateKey)
+}
+
+/// Scan a tar stream (plain or decompressed) for any entry holding protected
+/// key material, bounded by `max_bytes` and `max_entries`. Returns `Ok(true)`
+/// if the stream parsed as a tar archive with at least one entry, `Ok(false)`
+/// if it did not look like a tar archive, or `Err` on key hit / budget cap.
+fn scan_tar_stream_for_keys<R: std::io::Read>(
+    builtin: &str,
+    path: &str,
+    reader: R,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<bool> {
+    use std::io::Read;
+    let mut archive = tar::Archive::new(reader);
+    let Ok(entries) = archive.entries() else {
+        return Ok(false);
+    };
+    let mut seen_any = false;
+    let mut count = 0usize;
+    let mut total = 0u64;
+    for entry in entries {
+        let Ok(mut entry) = entry else {
+            return Ok(seen_any);
+        };
+        seen_any = true;
+        count += 1;
+        if count > max_entries {
+            return Err(crate::safety::budget_exceeded(
+                builtin,
+                format!(
+                    "{} holds more than {max_entries} archive entries and could not be scanned for private keys",
+                    shown_for_refusal(path)
+                ),
+                "reduce the archive entry count before publishing",
+            ));
+        }
+        let size = entry.size();
+        total = total.saturating_add(size);
+        if total > max_bytes {
+            return Err(crate::safety::budget_exceeded(
+                builtin,
+                format!(
+                    "{} expands past {max_bytes} bytes and could not be scanned for private keys",
+                    shown_for_refusal(path)
+                ),
+                "reduce the archive size before publishing",
+            ));
+        }
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let member_name = entry
+            .path()
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| "<entry>".to_string());
+        let mut buf = Vec::with_capacity((size as usize).min(64 * 1024));
+        if (&mut entry)
+            .take(max_bytes + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            continue;
+        }
+        if buf.len() as u64 > max_bytes {
+            return Err(crate::safety::budget_exceeded(
+                builtin,
+                format!(
+                    "{} expands past {max_bytes} bytes and could not be scanned for private keys",
+                    shown_for_refusal(path)
+                ),
+                "reduce the archive size before publishing",
+            ));
+        }
+        if let Some(kind) = bytes_protected_content(&buf) {
+            return Err(crate::safety::policy_deny(
+                builtin,
+                format!(
+                    "access denied: {} contains member '{}' which {}",
+                    shown_for_refusal(path),
+                    member_name,
+                    kind.phrase()
+                ),
+                "remove private keys and protected containers from the archive before uploading",
+            ));
+        }
+    }
+    Ok(seen_any)
+}
+
+/// Refuse uploading a `.tar.gz`, `.gz`, `.tar` or `.zip` archive in agent mode
+/// when any archive member (or raw gzip payload) holds a private key, PKCS#12
+/// container, Java keystore or registry hive.
+pub fn refuse_private_key_in_archive(builtin: &str, path: &str) -> Result<()> {
+    use std::io::Read;
+    if !key_rules_apply() {
+        return Ok(());
+    }
+    const SCAN_MAX_BYTES: u64 = 64 * 1024 * 1024;
+    const SCAN_MAX_ENTRIES: usize = 10_000;
+
+    let Ok(mut file) = fs::File::open(path) else {
+        return Ok(());
+    };
+    let mut head = [0u8; 512];
+    let n = file.read(&mut head).unwrap_or(0);
+    if n < 2 {
+        return Ok(());
+    }
+
+    // 1. Gzip (`.tar.gz`, `.tgz`, or plain `.gz`)
+    if head[..2] == [0x1f, 0x8b] {
+        // First try scanning as a gzipped tar archive (bounded).
+        if let Ok(f) = fs::File::open(path) {
+            let gz = flate2::read::MultiGzDecoder::new(f).take(SCAN_MAX_BYTES + 1);
+            let parsed_tar =
+                scan_tar_stream_for_keys(builtin, path, gz, SCAN_MAX_BYTES, SCAN_MAX_ENTRIES)?;
+            if parsed_tar {
+                return Ok(());
+            }
+        }
+        // Not a tar archive: check raw decompressed gzip payload (e.g. `key.pem.gz`).
+        if let Ok(f) = fs::File::open(path) {
+            let mut buf = Vec::new();
+            let mut gz = flate2::read::MultiGzDecoder::new(f).take(SCAN_MAX_BYTES + 1);
+            if gz.read_to_end(&mut buf).is_ok() {
+                if buf.len() as u64 > SCAN_MAX_BYTES {
+                    return Err(crate::safety::budget_exceeded(
+                        builtin,
+                        format!(
+                            "{} expands past {SCAN_MAX_BYTES} bytes and could not be scanned for private keys",
+                            shown_for_refusal(path)
+                        ),
+                        "reduce the compressed file size before publishing",
+                    ));
+                }
+                if let Some(kind) = bytes_protected_content(&buf) {
+                    return Err(crate::safety::policy_deny(
+                        builtin,
+                        format!(
+                            "access denied: {} decompresses to content that {}",
+                            shown_for_refusal(path),
+                            kind.phrase()
+                        ),
+                        "remove private keys and protected containers before uploading",
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // 2. Zip archive (`PK\x03\x04`)
+    if n >= 4 && head[..4] == [0x50, 0x4b, 0x03, 0x04] {
+        if let Ok(f) = fs::File::open(path) {
+            if let Ok(mut zip) = zip::ZipArchive::new(f) {
+                if zip.len() > SCAN_MAX_ENTRIES {
+                    return Err(crate::safety::budget_exceeded(
+                        builtin,
+                        format!(
+                            "{} holds more than {SCAN_MAX_ENTRIES} archive entries and could not be scanned for private keys",
+                            shown_for_refusal(path)
+                        ),
+                        "reduce the archive entry count before publishing",
+                    ));
+                }
+                let mut total = 0u64;
+                for i in 0..zip.len() {
+                    let Ok(mut entry) = zip.by_index(i) else {
+                        continue;
+                    };
+                    if entry.is_dir() {
+                        continue;
+                    }
+                    let member_name = entry
+                        .name()
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| "<entry>".to_string());
+                    let remaining = SCAN_MAX_BYTES.saturating_sub(total);
+                    let mut buf = Vec::new();
+                    if (&mut entry)
+                        .take(remaining + 1)
+                        .read_to_end(&mut buf)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    total = total.saturating_add(buf.len() as u64);
+                    if total > SCAN_MAX_BYTES {
+                        return Err(crate::safety::budget_exceeded(
+                            builtin,
+                            format!(
+                                "{} expands past {SCAN_MAX_BYTES} bytes and could not be scanned for private keys",
+                                shown_for_refusal(path)
+                            ),
+                            "reduce the archive size before publishing",
+                        ));
+                    }
+                    if let Some(kind) = bytes_protected_content(&buf) {
+                        return Err(crate::safety::policy_deny(
+                            builtin,
+                            format!(
+                                "access denied: {} contains member '{}' which {}",
+                                shown_for_refusal(path),
+                                member_name,
+                                kind.phrase()
+                            ),
+                            "remove private keys and protected containers from the archive before uploading",
+                        ));
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // 3. Uncompressed tar archive (`ustar` magic at offset 257, or standard tar header)
+    if n >= 263 && &head[257..262] == b"ustar" {
+        if let Ok(f) = fs::File::open(path) {
+            scan_tar_stream_for_keys(builtin, path, f, SCAN_MAX_BYTES, SCAN_MAX_ENTRIES)?;
+        }
+    }
+
     Ok(())
 }
 

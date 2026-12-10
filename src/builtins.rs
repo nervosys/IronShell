@@ -77516,6 +77516,10 @@ fn bi_ssh_copy_id(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     crate::safety::check_egress("ssh_copy_id", std::slice::from_ref(&egress_host))?;
     refuse_option("ssh_copy_id", &key_file)?;
     let key_file = crate::safety::resolve_path_str(&key_file);
+    // Check workspace containment before probing existence so an outside-workspace
+    // nonexistent path returns E_OUTSIDE_WORKSPACE instead of leaking existence
+    // via E_NOT_FOUND.
+    crate::security::check_read_jail("ssh_copy_id", &key_file)?;
     regular_file_arg("ssh_copy_id", &key_file)?;
     let size = std::fs::metadata(&key_file).map(|m| m.len()).unwrap_or(0);
     if size > 16 * 1024 {
@@ -79653,8 +79657,21 @@ fn bi_perf_stat(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         }
     };
     linux_diagnostics::event_list("perf_stat", &events)?;
+    #[cfg(windows)]
+    if args.len() == 2 {
+        // The event list is Linux only. Refuse before asking for approval.
+        return Err(crate::safety::unimplemented(
+            "monitor_perf_stat",
+            "the event list is Linux only: Windows reads a fixed set of counters; NOTHING WAS RUN",
+            "call monitor_perf_stat(argv) with the argv alone",
+        ));
+    }
     let command = argv.join(" ");
-    crate::safety::guard_exec("perf_stat", command.clone())?;
+    // Guard under the dispatched builtin name (`monitor_perf_stat`, matching
+    // `SELF_GUARDED`) and bind the structured `argv` so distinct argument
+    // boundaries (`["echo", "a", "b"]` vs `["echo", "a b"]`) cannot share an
+    // approval token.
+    crate::safety::guard_exec_env("monitor_perf_stat", command.clone(), &argv, &[], &[], &[])?;
     #[cfg(target_os = "linux")]
     {
         let limit = std::time::Duration::from_secs(120);
@@ -79688,15 +79705,6 @@ fn bi_perf_stat(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     }
     #[cfg(windows)]
     {
-        // The event list is Linux only. It was checked above; a call that passes
-        // one is refused here rather than read and ignored.
-        if args.len() == 2 {
-            return Err(crate::safety::unimplemented(
-                "perf_stat",
-                "the event list is Linux only: Windows reads a fixed set of counters; NOTHING WAS RUN",
-                "call monitor_perf_stat(argv) with the argv alone",
-            ));
-        }
         let _ = events;
         // The argv runs as given: argv[0] is the program, found on PATH, with no
         // shell and no perf in between.
@@ -79800,7 +79808,7 @@ fn bi_perf_record(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     };
     linux_diagnostics::output_path("perf_record", &output_file)?;
     let command = argv.join(" ");
-    crate::safety::guard_exec("perf_record", command.clone())?;
+    crate::safety::guard_exec_env("monitor_perf_record", command.clone(), &argv, &[], &[], &[])?;
     #[cfg(target_os = "linux")]
     {
         let limit = std::time::Duration::from_secs(120);
@@ -81971,12 +81979,14 @@ fn bi_marketplace_publish(args: Vec<Value>, _input: Option<Value>) -> Result<Val
     let path = match text("path")? {
         None => None,
         Some(p) => {
-            // The file is read and sent to a server, so only a file the
-            // workspace already holds may be published.
-            if !crate::safety::within_workspace(&p) {
+            // The file is read and sent to a server, so only a non-secret file
+            // inside the workspace may be published.
+            let resolved = crate::safety::resolve_path_str(&p);
+            if !crate::safety::within_workspace(&resolved) {
                 return Err(crate::safety::outside_workspace("marketplace_publish", &p));
             }
-            let meta = std::fs::metadata(&p)
+            crate::safety::refuse_hard_linked_read("marketplace_publish", &resolved)?;
+            let meta = std::fs::metadata(&resolved)
                 .map_err(|e| crate::safety::fs_error("marketplace_publish", &p, &e))?;
             if !meta.is_file() {
                 return Err(crate::safety::bad_arg(
@@ -81985,12 +81995,15 @@ fn bi_marketplace_publish(args: Vec<Value>, _input: Option<Value>) -> Result<Val
                     &format!("{p:?}"),
                 ));
             }
-            Some(std::path::PathBuf::from(p))
+            crate::security::refuse_private_key_read("marketplace_publish", &resolved)?;
+            crate::security::refuse_private_key_in_archive("marketplace_publish", &resolved)?;
+            Some(std::path::PathBuf::from(resolved))
         }
     };
 
     // Egress is decided at dispatch: `Network` is centrally enforced, so the
-    // upload is metered and gated before this body runs.
+    // upload is metered and gated before this body runs; the configured
+    // registry URL is checked against `IRONSHELL_NET_ALLOW` when publishing.
     // Resolved before the upload, so a missing user cannot leave a published
     // package without an author.
     let user = get_current_username("marketplace_publish")?;
@@ -82008,7 +82021,12 @@ fn bi_marketplace_publish(args: Vec<Value>, _input: Option<Value>) -> Result<Val
                 },
                 dependencies: std::collections::HashMap::new(),
             };
-            crate::packages::RegistryClient::configured("marketplace_publish")?
+            let client = crate::packages::RegistryClient::configured("marketplace_publish")?;
+            crate::safety::check_egress(
+                "marketplace_publish",
+                std::slice::from_ref(&client.base_url),
+            )?;
+            client
                 .publish(tarball, &manifest)
                 .map_err(|e| registry_failure("marketplace_publish", &e))?;
             "registry"
@@ -82204,10 +82222,6 @@ fn marketplace_package_to_value(pkg: &MarketplacePackage) -> Value {
 /// local fallback, because the local catalogue holds records, not archives.
 /// Usage: marketplace.install(name) or marketplace.install(name, version)
 fn bi_marketplace_install(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
-    crate::safety::check_egress_unknown(
-        "marketplace_install",
-        "the marketplace the package is fetched from is set by the configured registry, not the arguments",
-    )?;
     let name = package_token(
         "marketplace_install",
         "name",
@@ -82226,6 +82240,10 @@ fn bi_marketplace_install(args: Vec<Value>, _input: Option<Value>) -> Result<Val
     // dispatch, and calling `guard_network` here would need it listed as
     // self-guarding, which skips that approval. See the report.
     let client = crate::packages::RegistryClient::configured("marketplace_install")?;
+    crate::safety::check_egress(
+        "marketplace_install",
+        std::slice::from_ref(&client.base_url),
+    )?;
     let pkg_info = match client.get_package(&name) {
         Ok(p) => p,
         Err(e) if registry_says_absent(&e) => {

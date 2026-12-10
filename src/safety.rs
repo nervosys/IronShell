@@ -4750,6 +4750,18 @@ pub(crate) fn strip_verbatim_prefix(p: &Path) -> PathBuf {
 /// matched by file identity: device and inode on Unix, volume serial and file
 /// index on Windows (see [`same_existing_file`]).
 pub fn is_audit_artifact(path: &str) -> bool {
+    is_audit_artifact_inner(path, audit_path())
+}
+
+/// [`is_audit_artifact`] judged as agent mode judges it (defaulting to
+/// `<workspace>/.ironshell/audit.log` when `IRONSHELL_AUDIT_LOG` is unset),
+/// even when the current process is in human mode. Used by `--explain`.
+pub fn is_audit_artifact_as_agent(path: &str) -> bool {
+    let log = audit_path().or_else(|| Some(workspace_root().join(".ironshell").join("audit.log")));
+    is_audit_artifact_inner(path, log)
+}
+
+fn is_audit_artifact_inner(path: &str, log: Option<PathBuf>) -> bool {
     let p = path.replace('\\', "/");
     if p.trim_end_matches('/').is_empty() {
         return false;
@@ -4761,7 +4773,6 @@ pub fn is_audit_artifact(path: &str) -> bool {
     let sink = std::env::var_os("IRONSHELL_AUDIT_SINK")
         .map(PathBuf::from)
         .filter(|s| !s.as_os_str().is_empty());
-    let log = audit_path();
     if sink.is_none() && log.is_none() {
         return false;
     }
@@ -5271,6 +5282,40 @@ pub fn write_jail_refusal(path: &str) -> Option<String> {
         ));
     }
     if mode == Mode::Agent && is_git_control_path(path) {
+        return Some(format!(
+            "'{path}' is inside a .git directory and cannot be written by an agent"
+        ));
+    }
+    None
+}
+
+/// [`write_jail_refusal`] judged as agent mode judges it, whatever the current
+/// process mode is: used by `--explain` so it predicts agent-mode denials of
+/// `.git` control paths, `.ironshell/audit.log` and governance files even when
+/// invoked without `--agent`.
+pub fn write_jail_refusal_as_agent(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    let resolved = if let Some(absolute) = drive_relative_absolute(p) {
+        keep_trailing_separator(absolute, path)
+    } else if p.is_absolute() {
+        path.to_string()
+    } else {
+        join_native(relative_base(), path)
+    };
+    if !within_workspace(&resolved) {
+        return Some(format!("'{path}' is outside the workspace root"));
+    }
+    if is_audit_artifact_as_agent(&resolved) {
+        return Some(format!(
+            "'{path}' is the audit log or its directory, which is protected and cannot be written by a guarded builtin"
+        ));
+    }
+    if is_governance_file(&resolved) {
+        return Some(format!(
+            "'{path}' configures this shell's access control or audit key and cannot be written by a guarded builtin"
+        ));
+    }
+    if is_git_control_path(&resolved) {
         return Some(format!(
             "'{path}' is inside a .git directory and cannot be written by an agent"
         ));
@@ -7926,6 +7971,10 @@ const EGRESS_JUDGED_BY_BODY: &[&str] = &[
     "trivy_image",
     "gh_repo",
     "gh_repo_cmd",
+    // Its argument is a Record whose registry destination is configured via
+    // IRONSHELL_REGISTRY_URL (default packages.nervosys.ai); its body checks
+    // egress against the configured registry URL when publishing remotely.
+    "marketplace_publish",
 ];
 
 /// Egress allowlist for an `Exec`-class builtin whose destination is named in its
@@ -10038,6 +10087,8 @@ pub const SELF_GUARDED: &[&str] = &[
     "marketplace_info",
     "marketplace_search",
     "marketplace_update",
+    "monitor_perf_record",
+    "monitor_perf_stat",
     "nc_listen",
     "net_close",
     "net_connect",
@@ -10046,8 +10097,6 @@ pub const SELF_GUARDED: &[&str] = &[
     "net_send",
     "openssl_genrsa",
     "pager",
-    "perf_record",
-    "perf_stat",
     "perm_set",
     "platform_db_delete",
     "platform_db_export",
@@ -11067,12 +11116,17 @@ fn substring_secret_name_exact(name: &str) -> bool {
             .any(|(at, _)| !n[at + 6..].starts_with("AR")),
         // `PRIMARY_KEY`, `FOREIGN_KEY`, `SORT_KEY`, `PARTITION_KEY`: a column of
         // a schema, not a key that opens anything.
-        // `SSH_KEYGEN`, `AGE_KEYGEN`: a program that makes keys, named in every
-        // error of those builtins (`age_keygen: age-keygen is not installed`).
-        "_KEY" => n.match_indices("_KEY").any(|(at, _)| {
-            let word = n[..at].rsplit('_').next().unwrap_or("");
-            !NOT_A_SECRET_KEY.contains(&word) && !n[at + 4..].starts_with("GEN")
-        }),
+        // `SSH_KEYGEN`, `AGE_KEYGEN`: only those two exact key-generation tool
+        // names are exempt (named in every error of those builtins, e.g.
+        // `age_keygen: age-keygen is not installed`). Other `*_KEYGEN` names
+        // such as `SIGNING_KEYGEN` or `MASTER_KEYGEN` remain secret-named.
+        "_KEY" => {
+            !matches!(n.as_str(), "SSH_KEYGEN" | "AGE_KEYGEN")
+                && n.match_indices("_KEY").any(|(at, _)| {
+                    let word = n[..at].rsplit('_').next().unwrap_or("");
+                    !NOT_A_SECRET_KEY.contains(&word)
+                })
+        }
         _ => n.contains(needle),
     };
     NEEDLES.iter().any(|needle| hit(needle)) || SUFFIXES.iter().any(|s| n.ends_with(s))

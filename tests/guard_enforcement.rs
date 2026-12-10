@@ -111,6 +111,54 @@ fn enforces_policy_itself(body: &str) -> bool {
     false
 }
 
+/// Map each `bi_<fn>` in `BUILTIN_DISPATCH` to the canonical dispatched name in
+/// `BUILTIN_LOOKUP` (e.g. `bi_perf_stat` -> `"monitor_perf_stat"`), so a
+/// self-guarding function whose Rust identifier differs from its dispatched
+/// builtin name is matched under the name `guard_dispatch` actually receives.
+fn dispatch_name_for_fn(fn_suffix: &str) -> String {
+    if ironshell::builtins::BUILTIN_LOOKUP.contains_key(fn_suffix)
+        || ironshell::builtins::FALLBACK_BUILTINS
+            .iter()
+            .any(|(n, _)| *n == fn_suffix)
+    {
+        return fn_suffix.to_string();
+    }
+    let want_fn = format!("bi_{fn_suffix}");
+    let lines: Vec<&str> = SOURCE.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| l.contains("BUILTIN_DISPATCH") && l.contains("&["))
+        .expect("BUILTIN_DISPATCH must be findable");
+    let mut rows = Vec::new();
+    for line in &lines[start + 1..] {
+        let t = line.trim();
+        if t == "];" {
+            break;
+        }
+        if t.starts_with('|') {
+            rows.push(
+                t.split_once("| ")
+                    .and_then(|(_, rest)| rest.split_once('('))
+                    .map(|(name, _)| name.trim().to_string())
+                    .filter(|n| n.starts_with("bi_")),
+            );
+        } else if t.starts_with("bi_") && t.contains(',') {
+            rows.push(Some(t.split(',').next().unwrap_or(t).trim().to_string()));
+        }
+    }
+    if let Some(idx) = rows.iter().position(|r| r.as_deref() == Some(&want_fn)) {
+        let mut names: Vec<&str> = ironshell::builtins::BUILTIN_LOOKUP
+            .iter()
+            .filter_map(|(&n, &i)| (i == idx).then_some(n))
+            .collect();
+        names.sort_unstable();
+        if let Some(canonical) = names.first() {
+            return (*canonical).to_string();
+        }
+    }
+    fn_suffix.to_string()
+}
+
 #[test]
 fn the_self_guarded_list_matches_the_source() {
     // If a builtin gains or loses its own guard, this list must move with it.
@@ -119,7 +167,7 @@ fn the_self_guarded_list_matches_the_source() {
     let actual: std::collections::BTreeSet<String> = builtin_bodies()
         .into_iter()
         .filter(|(_, body)| enforces_policy_itself(body))
-        .map(|(name, _)| name)
+        .map(|(name, _)| dispatch_name_for_fn(&name))
         .collect();
     let declared: std::collections::BTreeSet<String> =
         safety::SELF_GUARDED.iter().map(|s| s.to_string()).collect();

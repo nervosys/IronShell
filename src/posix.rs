@@ -3304,6 +3304,10 @@ impl Shell {
             return Some(logical_pwd());
         }
         match std::env::var(name).ok().filter(|_| !was_unset) {
+            // In agent mode, inherited secret-named env vars are gated the same
+            // way `env(name)` gates them (`[REDACTED:NAME]`), so `$DB_PASSWORD`
+            // and `${OPENAI_API_KEY:0:2}` cannot read or exfiltrate raw secrets.
+            Some(_) if crate::safety::env_secret_gated(name) => Some(format!("[REDACTED:{name}]")),
             // On Windows `$HOME` is written with `/`, as `$PWD` is, so that `~`,
             // `~/x` and `$HOME` agree. A child still gets the environment's own
             // spelling; a script that assigns HOME keeps what it wrote.
