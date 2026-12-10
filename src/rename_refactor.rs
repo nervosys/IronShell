@@ -44,14 +44,16 @@ fn doc(attribute: &syn::Attribute) -> bool {
         && matches!(&attribute.meta, syn::Meta::NameValue(value) if matches!(&value.value, syn::Expr::Lit(value) if matches!(value.lit, syn::Lit::Str(_))))
 }
 /// Identifier occurrences plus everything that makes a rename unsound to
-/// perform mechanically: macros or attributes mentioning the old name,
+/// perform mechanically: macros or attributes mentioning the old or new name,
 /// verbatim syntax, and whether the new name is already taken.
 struct Scan<'a> {
     old: &'a str,
     new: &'a str,
     old_count: usize,
     new_count: usize,
-    opaque: bool,
+    opaque_old: bool,
+    opaque_new: bool,
+    opaque_verbatim: bool,
 }
 impl<'ast> Visit<'ast> for Scan<'_> {
     fn visit_ident(&mut self, ident: &'ast syn::Ident) {
@@ -62,11 +64,12 @@ impl<'ast> Visit<'ast> for Scan<'_> {
     fn visit_lifetime(&mut self, _: &'ast syn::Lifetime) {}
     fn visit_macro(&mut self, value: &'ast syn::Macro) {
         let tokens = value.tokens.to_string();
-        self.opaque |= mentions(&tokens, self.old) || mentions(&tokens, self.new);
+        self.opaque_old |= mentions(&tokens, self.old);
+        self.opaque_new |= mentions(&tokens, self.new);
         syn::visit::visit_macro(self, value);
     }
     fn visit_attribute(&mut self, attribute: &'ast syn::Attribute) {
-        self.opaque |= if doc(attribute) {
+        self.opaque_old |= if doc(attribute) {
             attribute
                 .path()
                 .get_ident()
@@ -77,31 +80,31 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         syn::visit::visit_attribute(self, attribute);
     }
     fn visit_expr(&mut self, value: &'ast syn::Expr) {
-        self.opaque |= matches!(value, syn::Expr::Verbatim(_));
+        self.opaque_verbatim |= matches!(value, syn::Expr::Verbatim(_));
         syn::visit::visit_expr(self, value);
     }
     fn visit_pat(&mut self, value: &'ast syn::Pat) {
-        self.opaque |= matches!(value, syn::Pat::Verbatim(_));
+        self.opaque_verbatim |= matches!(value, syn::Pat::Verbatim(_));
         syn::visit::visit_pat(self, value);
     }
     fn visit_type(&mut self, value: &'ast syn::Type) {
-        self.opaque |= matches!(value, syn::Type::Verbatim(_));
+        self.opaque_verbatim |= matches!(value, syn::Type::Verbatim(_));
         syn::visit::visit_type(self, value);
     }
     fn visit_item(&mut self, value: &'ast syn::Item) {
-        self.opaque |= matches!(value, syn::Item::Verbatim(_));
+        self.opaque_verbatim |= matches!(value, syn::Item::Verbatim(_));
         syn::visit::visit_item(self, value);
     }
     fn visit_impl_item(&mut self, value: &'ast syn::ImplItem) {
-        self.opaque |= matches!(value, syn::ImplItem::Verbatim(_));
+        self.opaque_verbatim |= matches!(value, syn::ImplItem::Verbatim(_));
         syn::visit::visit_impl_item(self, value);
     }
     fn visit_trait_item(&mut self, value: &'ast syn::TraitItem) {
-        self.opaque |= matches!(value, syn::TraitItem::Verbatim(_));
+        self.opaque_verbatim |= matches!(value, syn::TraitItem::Verbatim(_));
         syn::visit::visit_trait_item(self, value);
     }
     fn visit_foreign_item(&mut self, value: &'ast syn::ForeignItem) {
-        self.opaque |= matches!(value, syn::ForeignItem::Verbatim(_));
+        self.opaque_verbatim |= matches!(value, syn::ForeignItem::Verbatim(_));
         syn::visit::visit_foreign_item(self, value);
     }
 }
@@ -165,13 +168,19 @@ pub(super) fn run(name: &str, args: Vec<Value>, input: Option<Value>) -> Result<
     if old == new {
         return Err(bad(name, "old and new names are equal"));
     }
-    let file = syn::parse_file(source).map_err(|_| bad(name, "expected one Rust source file"))?;
+    let (bom, body) = match source.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest),
+        None => ("", source),
+    };
+    let file = syn::parse_file(body).map_err(|_| bad(name, "expected one Rust source file"))?;
     let mut scan = Scan {
         old: &old,
         new: &new,
         old_count: 0,
         new_count: 0,
-        opaque: false,
+        opaque_old: false,
+        opaque_new: false,
+        opaque_verbatim: false,
     };
     scan.visit_file(&file);
     if scan.new_count > 0 {
@@ -180,11 +189,20 @@ pub(super) fn run(name: &str, args: Vec<Value>, input: Option<Value>) -> Result<
     if scan.old_count == 0 {
         return Err(bad(name, "old name does not occur as an identifier"));
     }
-    if scan.opaque {
+    if scan.opaque_old && scan.opaque_new {
         return Err(bad(
             name,
-            "old name occurs in a macro, non-doc attribute, or verbatim syntax",
+            "old and new names both occur in a macro or non-doc attribute",
         ));
+    }
+    if scan.opaque_old {
+        return Err(bad(name, "old name occurs in a macro or non-doc attribute"));
+    }
+    if scan.opaque_new {
+        return Err(bad(name, "new name occurs in a macro"));
+    }
+    if scan.opaque_verbatim {
+        return Err(bad(name, "source contains unsupported verbatim syntax"));
     }
     let mut spans = Spans {
         old: &old,
@@ -198,19 +216,21 @@ pub(super) fn run(name: &str, args: Vec<Value>, input: Option<Value>) -> Result<
         .into_iter()
         .map(|range| (range, new_text.to_string()))
         .collect();
-    let output = splice(source, &edits)
+    let renamed_body = splice(body, &edits)
         .ok_or_else(|| bad(name, "identifier spans do not match the source text"))?;
-    if output.len() > 2_097_152 {
+    if bom.len().saturating_add(renamed_body.len()) > 2_097_152 {
         return Err(budget(name));
     }
-    let renamed =
-        syn::parse_file(&output).map_err(|_| bad(name, "output is not a Rust source file"))?;
+    let renamed = syn::parse_file(&renamed_body)
+        .map_err(|_| bad(name, "output is not a Rust source file"))?;
     let mut check = Scan {
         old: &old,
         new: &new,
         old_count: 0,
         new_count: 0,
-        opaque: false,
+        opaque_old: false,
+        opaque_new: false,
+        opaque_verbatim: false,
     };
     check.visit_file(&renamed);
     if check.old_count != 0 || check.new_count != scan.old_count {
@@ -219,5 +239,13 @@ pub(super) fn run(name: &str, args: Vec<Value>, input: Option<Value>) -> Result<
             "rename did not change exactly the matching identifiers",
         ));
     }
+    let output = if bom.is_empty() {
+        renamed_body
+    } else {
+        let mut out = String::with_capacity(bom.len() + renamed_body.len());
+        out.push_str(bom);
+        out.push_str(&renamed_body);
+        out
+    };
     Ok(Value::Str(output))
 }

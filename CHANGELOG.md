@@ -71,6 +71,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `redact_assignments` from redacting filename-prefixed diagnostic prose such
   as `outside_secret.txt: outside the workspace`.
 
+### Fixed (round 84b)
+
+- `file_edit` now validates every edit against the original line count and
+  rejects overlapping range edits (`replace`/`delete` overlapping another
+  `replace`/`delete`) and `insert` positions strictly inside a replaced or
+  deleted range upfront with `E_BAD_ARG`, naming the conflicting edit indices
+  and line ranges while leaving the file untouched; non-overlapping adjacent
+  ranges, boundary inserts before a range start (in either input order) or
+  after its end, and tied inserts at the same line stay deterministic.
+- `file_edit` `{op: "insert", content: ""}` now inserts a single blank line
+  (`lines_inserted: 1`) instead of acting as a silent 0-line no-op, while
+  keeping the pinned `replace` `content: ""` contract (`replace` with `"\n"`
+  replaces with a blank line) and trailing-newline stability for multi-line
+  inserts and replaces.
+- `refactor_rename` now strips and restores an optional leading UTF-8 BOM
+  (`\u{feff}`) around `syn::parse_file` and span splicing so token byte ranges
+  stay aligned and BOM-prefixed Rust files rename cleanly while preserving the
+  BOM, comments, and layout.
+- `refactor_rename` macro/attribute refusals now track `old` and `new`
+  separately so errors accurately report whether the old name, the new name,
+  or both occur in a macro or non-doc attribute instead of blaming `"old name"`
+  when only `new` appears in a macro.
+
 ### Security (round 82a)
 
 - **Fixed (`marketplace_publish` / upload archive key scanner hardening):**
