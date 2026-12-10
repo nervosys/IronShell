@@ -183,7 +183,14 @@ fn run_namespace_example(
     assert_eq!(actual, expected, "{builtin}: {code}");
 }
 
-const EXAMPLE_GROUPS: &[(&str, &str, &[(&str, &str)])] = &[
+/// An API group: its path, its apiVersion, and its (resource, kind) pairs.
+type ApiGroup = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+);
+
+const EXAMPLE_GROUPS: &[ApiGroup] = &[
     (
         "/api/v1",
         "v1",

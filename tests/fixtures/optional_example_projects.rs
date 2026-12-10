@@ -560,7 +560,11 @@ package-mode = false
     },
 ];
 
-const STDIN_EXAMPLES: &[(&str, [(&str, &str, usize); 2])] = &[
+/// What one example's stdin holds, the prompt it should print, and how many
+/// times it prints that prompt.
+type StdinAnswer = (&'static str, &'static str, usize);
+
+const STDIN_EXAMPLES: &[(&str, [StdinAnswer; 2])] = &[
     (
         "input_read_line",
         [("Ada\n", "", 0), ("Garden bench\n", "Project name: ", 1)],

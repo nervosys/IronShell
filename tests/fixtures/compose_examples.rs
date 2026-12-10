@@ -60,6 +60,27 @@ impl ComposeEngine {
         let path = request.path.as_str();
         let query: BTreeMap<_, _> = url::form_urlencoded::parse(request.query.as_bytes()).collect();
         match (method, path) {
+            ("GET", "/version") => (
+                "200 OK",
+                Some(json!({
+                    "Version": "28.0.0",
+                    "ApiVersion": "1.48",
+                    "MinAPIVersion": "1.24",
+                    "Os": "linux",
+                    "Arch": "amd64",
+                })),
+            ),
+            ("GET", "/info") => (
+                "200 OK",
+                Some(json!({
+                    "ID": "fixture-engine",
+                    "OSType": "linux",
+                    "Architecture": "x86_64",
+                    "ServerVersion": "28.0.0",
+                    "NCPU": 2,
+                    "MemTotal": 1_073_741_824,
+                })),
+            ),
             ("GET", "/images/example-compose:local/json") => (
                 "200 OK",
                 Some(json!({

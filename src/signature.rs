@@ -886,8 +886,9 @@ contains(report, "Ship, carefully from staging revision 2")"#, "true"),
             (r#"(try { journalctl(5, "-x") } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"# The newest entry of this machine's system log. On Windows that is the System event log.
 journalctl() | take(1)"#, r#"[{id: 7036, level: "Information", message: "The Windows Update service entered the running state.", provider: "Service Control Manager", time: "2026-12-05T20:04:56.1763341-08:00"}]"#),
-            (r#"# Up to three entries from one source: an event provider on Windows, a systemd unit on Linux.
-journalctl(3, "Service Control Manager") | map(fn(e) => e.id)"#, "[7036, 7034, 7031]"),
+            (r#"# Up to three entries from one source: on Windows an event provider (EventLog is the event
+# log service itself), on Linux a systemd unit such as ssh.service. A source with no entries gives [].
+journalctl(3, "EventLog") | map(fn(e) => e.id)"#, "[6013, 6013, 6005]"),
         ],
     },
     Signature {

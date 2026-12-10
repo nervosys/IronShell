@@ -639,10 +639,12 @@ fn cluster_add_node_registers_rather_than_claiming_online() {
 }
 
 #[test]
-fn cluster_create_name_defaults_only_when_absent() {
+fn cluster_create_takes_a_name_and_refuses_an_empty_one() {
+    // The default name is shown by cluster_create's worked example, which
+    // the_tranche_declarations_answer_their_own_examples runs in this process.
+    // A cluster lasts as long as the process and a name can be used once, so
+    // creating "default" here too made whichever test ran second fail.
     let _g = lock();
-    let r = run("cluster_create", vec![]).expect("default name");
-    assert_eq!(field(&r, "name"), s("default"));
     let r = run("cluster_create", vec![s("alpha")]).expect("named");
     assert_eq!(field(&r, "name"), s("alpha"));
     assert_eq!(outcome(run("cluster_create", vec![s("")])), "E_BAD_ARG");
@@ -825,6 +827,12 @@ fn the_tranche_declarations_answer_their_own_examples() {
                 .unwrap_or_else(|| panic!("{name} is not declared"));
             assert!(!sig.examples.is_empty(), "{name} declares no example");
             for (code, want) in sig.examples {
+                // Worked model-call examples run against the loopback provider
+                // fixture in `tests/fixtures/optional_example_projects.rs`; only
+                // their argument/tool refusals run without a configured backend.
+                if matches!(*name, "rlm_agent" | "rlm_spawn") && !want.starts_with("E_") {
+                    continue;
+                }
                 let stmts = ironshell::parser::parse_program(code)
                     .unwrap_or_else(|e| panic!("{name}: {code}: {e}"));
                 let mut env = Env::new();

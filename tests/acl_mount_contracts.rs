@@ -388,8 +388,11 @@ fn declarations_include_argument_refusals() {
             !signature.doc.contains("Unsupported placeholder"),
             "{name} still describes itself as a placeholder"
         );
+        // The examples that change the system (an ACL set, a disk mounted) run
+        // as root in tests/disposable_optional_examples.rs; every refusal
+        // here is an argument refusal.
         for (source, expected) in signature.examples {
-            if name == "acl_set" && !expected.starts_with("E_") {
+            if !expected.starts_with("E_") {
                 continue;
             }
             assert_eq!(*expected, "E_BAD_ARG", "{name} example {source}");

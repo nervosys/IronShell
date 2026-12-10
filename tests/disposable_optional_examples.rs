@@ -259,7 +259,7 @@ fn every_listed_builtin_is_skipped_by_the_ordinary_declaration_tests() {
     // The examples change the machine, so the ordinary suites must not run them:
     // `uses_fixture` names each builtin. This reads the source, since that
     // function belongs to another test crate.
-    let source = include_str!("fixtures/optional_example_projects.rs");
+    let source = include_str!("fixtures/optional_example_projects.rs").replace("\r\n", "\n");
     let start = source.find("fn uses_fixture").expect("uses_fixture");
     let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
     for (builtin, count) in BUILTINS {
