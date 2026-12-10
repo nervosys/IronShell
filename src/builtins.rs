@@ -61299,6 +61299,8 @@ fn bi_file_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         op: &'static str,
         start: usize,
         end: usize,
+        eff_start: usize,
+        eff_end: usize,
         lines: Vec<String>,
     }
     let mut prepared = Vec::with_capacity(edits.len());
@@ -61389,8 +61391,17 @@ fn bi_file_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                     ))
                 }
             };
+            // For `insert_at`, empty content inserts a single blank line instead
+            // of acting as a silent 0-line no-op. For `replace_range`, empty
+            // content keeps its pinned 0-line contract (replacing a range with
+            // "" removes those lines; pass "\n" to replace with a blank line).
+            let line_count = if op == "insert_at" && text.is_empty() {
+                1
+            } else {
+                text.lines().count()
+            };
             payload_bytes = payload_bytes.saturating_add(text.len());
-            payload_lines = payload_lines.saturating_add(text.lines().count());
+            payload_lines = payload_lines.saturating_add(line_count);
             if payload_bytes > MAX_BYTES || payload_lines > MAX_LINES {
                 return Err(crate::safety::budget_exceeded(
                     "file_edit",
@@ -61398,7 +61409,11 @@ fn bi_file_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                     "use a smaller batch",
                 ));
             }
-            text.lines().map(str::to_owned).collect()
+            if op == "insert_at" && text.is_empty() {
+                vec![String::new()]
+            } else {
+                text.lines().map(str::to_owned).collect()
+            }
         };
         if !record.is_empty() {
             return Err(crate::safety::arg_err(
@@ -61410,6 +61425,8 @@ fn bi_file_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             op,
             start,
             end,
+            eff_start: 0,
+            eff_end: 0,
             lines,
         });
     }
@@ -61434,20 +61451,12 @@ fn bi_file_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             "use a smaller file or batch",
         ));
     }
-    let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
-    drop(raw);
-    prepared.sort_by(|a, b| b.start.cmp(&a.start));
-    let mut applied = Vec::with_capacity(prepared.len());
-    for edit in prepared {
-        let mut result = BTreeMap::from([("op".into(), Value::Str(edit.op.into()))]);
+    for edit in &mut prepared {
         if edit.op == "insert_at" {
-            let at = edit.start.min(lines.len());
-            let inserted = edit.lines.len();
-            lines.splice(at..at, edit.lines);
-            result.insert("line".into(), Value::Int((at + 1) as i64));
-            result.insert("lines_inserted".into(), Value::Int(inserted as i64));
+            edit.eff_start = edit.start.min(count);
+            edit.eff_end = edit.eff_start;
         } else {
-            if edit.start >= lines.len() {
+            if edit.start >= count {
                 let hint = if count == 0 {
                     format!("{path} is empty, so it has no line to edit; use file_insert or file_write to add lines")
                 } else {
@@ -61459,16 +61468,87 @@ fn bi_file_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                     &hint,
                 ));
             }
-            let end = edit.end.min(lines.len() - 1);
-            result.insert("start_line".into(), Value::Int((edit.start + 1) as i64));
+            edit.eff_start = edit.start;
+            edit.eff_end = edit.end.min(count - 1);
+        }
+    }
+    fn range_label(edit: &Edit) -> String {
+        if edit.eff_start == edit.eff_end {
+            format!("line {}", edit.eff_start + 1)
+        } else {
+            format!("lines {}-{}", edit.eff_start + 1, edit.eff_end + 1)
+        }
+    }
+    let mut order: Vec<usize> = (0..prepared.len()).collect();
+    order.sort_by_key(|&i| (prepared[i].eff_start, prepared[i].op != "insert_at"));
+    let mut last_range: Option<usize> = None;
+    for i in order {
+        let cur = &prepared[i];
+        if cur.op == "insert_at" {
+            if let Some(prev_idx) = last_range {
+                let prev = &prepared[prev_idx];
+                if cur.eff_start <= prev.eff_end {
+                    return Err(crate::safety::bad_arg_in(
+                        "file_edit",
+                        format!(
+                            "file_edit: edit {} (insert at line {}) overlaps edit {} ({})",
+                            cur.index,
+                            cur.eff_start + 1,
+                            prev.index,
+                            range_label(prev)
+                        ),
+                        "insert before the start line or after the end line of a replace/delete range, or combine them into one edit; nothing was written",
+                    ));
+                }
+            }
+        } else {
+            if let Some(prev_idx) = last_range {
+                let prev = &prepared[prev_idx];
+                if prev.eff_end >= cur.eff_start {
+                    return Err(crate::safety::bad_arg_in(
+                        "file_edit",
+                        format!(
+                            "file_edit: edits {} ({}) and {} ({}) overlap",
+                            prev.index,
+                            range_label(prev),
+                            cur.index,
+                            range_label(cur)
+                        ),
+                        "each replace or delete edit must cover a disjoint line range; nothing was written",
+                    ));
+                }
+            }
+            last_range = Some(i);
+        }
+    }
+    let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
+    drop(raw);
+    prepared.sort_by(|a, b| {
+        b.eff_start
+            .cmp(&a.eff_start)
+            .then_with(|| (b.op != "insert_at").cmp(&(a.op != "insert_at")))
+            .then_with(|| b.start.cmp(&a.start))
+    });
+    let mut applied = Vec::with_capacity(prepared.len());
+    for edit in prepared {
+        let mut result = BTreeMap::from([("op".into(), Value::Str(edit.op.into()))]);
+        if edit.op == "insert_at" {
+            let at = edit.eff_start;
+            let inserted = edit.lines.len();
+            lines.splice(at..at, edit.lines);
+            result.insert("line".into(), Value::Int((at + 1) as i64));
+            result.insert("lines_inserted".into(), Value::Int(inserted as i64));
+        } else {
+            let end = edit.eff_end;
+            result.insert("start_line".into(), Value::Int((edit.eff_start + 1) as i64));
             if edit.op == "replace_range" {
-                lines.splice(edit.start..=end, edit.lines);
+                lines.splice(edit.eff_start..=end, edit.lines);
                 result.insert("end_line".into(), Value::Int((end + 1) as i64));
             } else {
-                lines.drain(edit.start..=end);
+                lines.drain(edit.eff_start..=end);
                 result.insert(
                     "lines_deleted".into(),
-                    Value::Int((end - edit.start + 1) as i64),
+                    Value::Int((end - edit.eff_start + 1) as i64),
                 );
             }
         }
