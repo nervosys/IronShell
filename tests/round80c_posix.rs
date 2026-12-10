@@ -628,7 +628,7 @@ fn m6_escaped_hyphen_in_brackets_and_tilde_in_trim() {
             (r#"x='\'; printf '[%s]\n' "${x#[a\\-c]}""#, b"[]\n", 0),
             (r#"x='b'; printf '[%s]\n' "${x#[a\\-c]}""#, b"[]\n", 0),
             (
-                r#"touch a b c -- -; printf '%s\n' [a\-c] | sort"#,
+                r#"touch a b c ./-; printf '%s\n' [a\-c] | sort"#,
                 b"-\na\nc\n",
                 0,
             ),

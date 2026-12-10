@@ -314,6 +314,110 @@ fn encode_extended_utf8(v: u32) -> Vec<u8> {
     }
 }
 
+/// Expands top-level `$'...'` ANSI-C quotes inside the raw operand of a
+/// double-quoted `${var<op>...}` (skipping nested `'...'`, `"..."`, `` `...` ``,
+/// `${...}`, `$(...)` and backslash-escaped pairs), returning the expanded
+/// chars and whether any `$'...'` was found.
+fn expand_ansi_in_param(inner: &[char]) -> PResult<(Vec<char>, bool)> {
+    let mut out = Vec::with_capacity(inner.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < inner.len() {
+        match inner[i] {
+            '\\' => {
+                out.push('\\');
+                if let Some(&n) = inner.get(i + 1) {
+                    out.push(n);
+                    i += 1;
+                }
+            }
+            '\'' => {
+                out.push('\'');
+                i += 1;
+                while i < inner.len() {
+                    out.push(inner[i]);
+                    if inner[i] == '\'' {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '"' => {
+                out.push('"');
+                i += 1;
+                while i < inner.len() {
+                    let c = inner[i];
+                    out.push(c);
+                    if c == '\\' && i + 1 < inner.len() {
+                        i += 1;
+                        out.push(inner[i]);
+                    } else if c == '"' {
+                        break;
+                    } else if c == '$' && inner.get(i + 1) == Some(&'{') {
+                        let mut sub = Lexer { s: inner, i: i + 2 };
+                        if sub.scan_param_body(i).is_ok() {
+                            out.extend_from_slice(&inner[i + 1..sub.i]);
+                            i = sub.i;
+                            continue;
+                        }
+                    } else if c == '$' && inner.get(i + 1) == Some(&'(') {
+                        let mut sub = Lexer { s: inner, i };
+                        if sub.skip_dollar_paren(i).is_ok() {
+                            out.extend_from_slice(&inner[i + 1..sub.i]);
+                            i = sub.i;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            '`' => {
+                out.push('`');
+                i += 1;
+                while i < inner.len() {
+                    out.push(inner[i]);
+                    if inner[i] == '\\' && i + 1 < inner.len() {
+                        i += 1;
+                        out.push(inner[i]);
+                    } else if inner[i] == '`' {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '$' if inner.get(i + 1) == Some(&'\'') => {
+                let mut sub = Lexer { s: inner, i: i + 2 };
+                let decoded = sub.ansi_c_quoted(i)?;
+                out.extend(decoded.chars());
+                changed = true;
+                i = sub.i;
+                continue;
+            }
+            '$' if inner.get(i + 1) == Some(&'{') => {
+                let mut sub = Lexer { s: inner, i: i + 2 };
+                if sub.scan_param_body(i).is_ok() {
+                    out.extend_from_slice(&inner[i..sub.i]);
+                    i = sub.i;
+                    continue;
+                }
+                out.push('$');
+            }
+            '$' if inner.get(i + 1) == Some(&'(') => {
+                let mut sub = Lexer { s: inner, i };
+                if sub.skip_dollar_paren(i).is_ok() {
+                    out.extend_from_slice(&inner[i..sub.i]);
+                    i = sub.i;
+                    continue;
+                }
+                out.push('$');
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    Ok((out, changed))
+}
+
 /// The operand of a `${x:-...}` inside double quotes, less its own unescaped
 /// `"` characters (the text between them is quoted already) and with `\}`
 /// unescaped to `}`. Nested `${...}`, `$(...)` and backquoted commands keep
@@ -337,7 +441,7 @@ fn strip_inner_quotes(inner: &[char]) -> Vec<char> {
             }
             '$' if inner.get(i + 1) == Some(&'{') => {
                 let mut sub = Lexer { s: inner, i: i + 2 };
-                if sub.scan_param_body(true, i).is_ok() {
+                if sub.scan_param_body(i).is_ok() {
                     out.extend_from_slice(&inner[i..sub.i]);
                     i = sub.i;
                     continue;
@@ -659,7 +763,7 @@ impl<'a> Lexer<'a> {
                 }
                 '`' => {
                     flush(&mut lit, &mut parts);
-                    let body = self.backquote()?;
+                    let body = self.backquote(false)?;
                     parts.push(Part::Cmd(body, false));
                 }
                 '{' if self.brace_expansion_ahead() => {
@@ -924,7 +1028,7 @@ impl<'a> Lexer<'a> {
                     if !lit.is_empty() {
                         parts.push(Part::Lit(std::mem::take(&mut lit), true));
                     }
-                    let body = self.backquote()?;
+                    let body = self.backquote(true)?;
                     parts.push(Part::Cmd(body, true));
                     any = true;
                 }
@@ -940,7 +1044,7 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    fn backquote(&mut self) -> PResult<String> {
+    fn backquote(&mut self, in_double: bool) -> PResult<String> {
         let open = self.i;
         self.i += 1;
         let mut body = String::new();
@@ -962,7 +1066,10 @@ impl<'a> Lexer<'a> {
                     })?;
                     return Ok(body);
                 }
-                Some('\\') if matches!(self.peek_at(1), Some('`') | Some('\\') | Some('$')) => {
+                Some('\\')
+                    if matches!(self.peek_at(1), Some('`') | Some('\\') | Some('$'))
+                        || (in_double && self.peek_at(1) == Some('"')) =>
+                {
                     body.push(self.peek_at(1).unwrap_or('\\'));
                     from.push(self.i + 1);
                     self.i += 2;
@@ -1001,32 +1108,10 @@ impl<'a> Lexer<'a> {
                 }
                 self.i += 1;
                 let start = self.i;
-                let mut depth = 1;
-                let mut in_single = false;
-                let mut in_double = false;
-                while let Some(c) = self.peek() {
-                    match c {
-                        '\\' if !in_single => self.i += 1,
-                        '\'' if !in_double => in_single = !in_single,
-                        '"' if !in_single => in_double = !in_double,
-                        '(' if !in_single && !in_double => depth += 1,
-                        ')' if !in_single && !in_double => {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.i += 1;
-                }
-                if self.peek() != Some(')') {
-                    return unterminated("unterminated $(", dollar_at, "a `)`");
-                }
-                let body: String = self.s[start..self.i].iter().collect();
+                let end = self.scan_dollar_paren(dollar_at)?;
+                let body: String = self.s[start..end].iter().collect();
                 // The body's offsets count from `start`.
                 check_body(&body).map_err(|e| relocate(e, start, dollar_at))?;
-                self.i += 1;
                 parts.push(Part::Cmd(body, quoted));
             }
             Some('{') => {
@@ -1070,6 +1155,15 @@ impl<'a> Lexer<'a> {
                     parts.push(Part::Len(name));
                     return Ok(());
                 }
+                // `${#-}` and `${#!}` are the lengths of `$-` and `$!`, which
+                // are not in the subset; reject them up front like `$-`/`$!`
+                // rather than falling through to `${#}` with `-`/`!` operator.
+                if self.peek() == Some('#')
+                    && matches!(self.peek_at(1), Some('-' | '!'))
+                    && self.peek_at(2) == Some('}')
+                {
+                    return unsupported_at("special parameter", dollar_at);
+                }
                 let name = match self.peek() {
                     Some(c) if is_name_start(c) => self.name(),
                     // `${10}` is one parameter: every digit up to the brace.
@@ -1086,6 +1180,7 @@ impl<'a> Lexer<'a> {
                         self.i += 1;
                         c.to_string()
                     }
+                    Some('-' | '!') => return unsupported_at("special parameter", dollar_at),
                     // `${@}` and `${*}` are `$@` and `$*`; with anything
                     // before the brace (`${@:2}`) they are outside the subset.
                     Some(c @ ('@' | '*')) if self.peek_at(1) == Some('}') => {
@@ -1143,7 +1238,27 @@ impl<'a> Lexer<'a> {
                 // The operator's word, up to the matching brace (respecting
                 // quotes, escapes and nested expansions).
                 let start = self.i;
-                let inner = self.scan_param_body(quoted, dollar_at)?;
+                let mut inner = self.scan_param_body(dollar_at)?;
+                // In bash 5.2, inside double quotes, `$'...'` inside a
+                // non-pattern `${var<op>...}` operand is ANSI-C expanded before
+                // matching the closing `}` of `${...}`, so an unescaped `}`
+                // produced by `$'...'` closes the parameter expansion early and
+                // leaves the remainder as double-quoted text after it.
+                let mut dq_tail: Vec<char> = Vec::new();
+                if quoted && !matches!(op.as_str(), "%" | "%%" | "#" | "##" | ":") {
+                    let (mut expanded, had_ansi) =
+                        expand_ansi_in_param(&inner).map_err(|e| relocate(e, start, dollar_at))?;
+                    if had_ansi {
+                        expanded.push('}');
+                        let mut rescan = Lexer { s: &expanded, i: 0 };
+                        inner = rescan
+                            .scan_param_body(dollar_at)
+                            .map_err(|e| relocate(e, start, dollar_at))?;
+                        if rescan.i < expanded.len() {
+                            dq_tail = expanded[rescan.i..].to_vec();
+                        }
+                    }
+                }
                 let word = if op == ":" {
                     // The offset, then (after a marker part) the length, each
                     // read as double-quoted text so `$n` and blanks work.
@@ -1226,6 +1341,12 @@ impl<'a> Lexer<'a> {
                     w
                 };
                 parts.push(Part::Var(name, Some((op, word)), quoted));
+                if !dq_tail.is_empty() {
+                    dq_tail.push('"');
+                    let mut q = Lexer { s: &dq_tail, i: 0 };
+                    q.double_quoted(parts)
+                        .map_err(|e| relocate(e, start, dollar_at))?;
+                }
             }
             Some(c) if is_name_start(c) => {
                 let name = self.name();
@@ -1245,14 +1366,17 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    /// With `self.i` at the `$` of `$(...)` or `$((...))`: advances `self.i`
-    /// past its matching `)` (or `))`), respecting quotes and escapes.
-    fn skip_dollar_paren(&mut self, dollar_at: usize) -> PResult<()> {
-        self.i += 2; // skip `$` and `(`
+    /// With `self.i` just past the `(` of `$(...)` (or `$((...))`): scans to
+    /// its matching `)`, respecting quotes, escapes, nested `$(...)`, backquotes
+    /// and `#` comments at token start, returns the index of the closing `)`
+    /// and advances `self.i` past it.
+    fn scan_dollar_paren(&mut self, dollar_at: usize) -> PResult<usize> {
         let mut depth = 1usize;
         let mut in_single = false;
         let mut in_double = false;
         let mut in_ansi = false;
+        let mut in_bt = false;
+        let mut at_word_start = true;
         while let Some(c) = self.peek() {
             if in_ansi {
                 match c {
@@ -1263,33 +1387,111 @@ impl<'a> Lexer<'a> {
                 self.i += 1;
                 continue;
             }
+            if in_bt {
+                if c == '\\' {
+                    self.i += 1;
+                } else if c == '`' {
+                    in_bt = false;
+                }
+                self.i += 1;
+                continue;
+            }
+            if in_single {
+                if c == '\'' {
+                    in_single = false;
+                }
+                self.i += 1;
+                continue;
+            }
+            if in_double {
+                match c {
+                    '\\' => self.i += 1,
+                    '"' => in_double = false,
+                    '`' => in_bt = true,
+                    '$' if self.peek_at(1) == Some('(') => {
+                        let nested = self.i;
+                        self.i += 2;
+                        self.scan_dollar_paren(nested)?;
+                        continue;
+                    }
+                    _ => {}
+                }
+                self.i += 1;
+                continue;
+            }
             match c {
-                '\\' if !in_single => self.i += 1,
-                '$' if !in_single && !in_double && self.peek_at(1) == Some('\'') => {
+                '#' if at_word_start => {
+                    while let Some(ch) = self.peek() {
+                        if ch == '\n' {
+                            break;
+                        }
+                        self.i += 1;
+                    }
+                    continue;
+                }
+                '\\' => {
+                    if self.peek_at(1) == Some('\n') {
+                        // Line continuation preserves whether we are at token start.
+                        self.i += 2;
+                        continue;
+                    }
+                    self.i += 1;
+                    at_word_start = false;
+                }
+                '$' if self.peek_at(1) == Some('\'') => {
                     in_ansi = true;
                     self.i += 1;
+                    at_word_start = false;
                 }
-                '\'' if !in_double => in_single = !in_single,
-                '"' if !in_single => in_double = !in_double,
-                '(' if !in_single && !in_double => depth += 1,
-                ')' if !in_single && !in_double => {
+                '\'' => {
+                    in_single = true;
+                    at_word_start = false;
+                }
+                '"' => {
+                    in_double = true;
+                    at_word_start = false;
+                }
+                '`' => {
+                    in_bt = true;
+                    at_word_start = false;
+                }
+                '(' => {
+                    depth += 1;
+                    at_word_start = true;
+                }
+                ')' => {
                     depth -= 1;
                     if depth == 0 {
+                        let close = self.i;
                         self.i += 1;
-                        return Ok(());
+                        return Ok(close);
                     }
+                    at_word_start = true;
                 }
-                _ => {}
+                ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '<' | '>' => {
+                    at_word_start = true;
+                }
+                _ => {
+                    at_word_start = false;
+                }
             }
             self.i += 1;
         }
         unterminated("unterminated $(", dollar_at, "a `)`")
     }
 
+    /// With `self.i` at the `$` of `$(...)` or `$((...))`: advances `self.i`
+    /// past its matching `)` (or `))`), respecting quotes, escapes and comments.
+    fn skip_dollar_paren(&mut self, dollar_at: usize) -> PResult<()> {
+        self.i += 2; // skip `$` and `(`
+        self.scan_dollar_paren(dollar_at)?;
+        Ok(())
+    }
+
     /// Reads the operand of `${name<op>...}` up to its matching `}`, respecting
     /// `\`-escapes, nested `'...'`, `"..."`, `$'...'`, `${...}`, `$(...)` and
     /// backquotes, as bash 5.2 does.
-    fn scan_param_body(&mut self, outer_quoted: bool, dollar_at: usize) -> PResult<Vec<char>> {
+    fn scan_param_body(&mut self, dollar_at: usize) -> PResult<Vec<char>> {
         let start = self.i;
         let mut in_single = false;
         let mut single_open = 0usize;
@@ -1315,12 +1517,7 @@ impl<'a> Lexer<'a> {
                 continue;
             }
             if in_single {
-                if outer_quoted && c == '\\' {
-                    self.i += 1;
-                    if self.peek().is_none() {
-                        return unterminated("unterminated quote", single_open, "a `'`");
-                    }
-                } else if c == '\'' {
+                if c == '\'' {
                     in_single = false;
                 }
                 self.i += 1;
@@ -1354,7 +1551,7 @@ impl<'a> Lexer<'a> {
                     '$' if self.peek_at(1) == Some('{') => {
                         let nested = self.i;
                         self.i += 2;
-                        let _ = self.scan_param_body(true, nested)?;
+                        let _ = self.scan_param_body(nested)?;
                         continue;
                     }
                     '$' if self.peek_at(1) == Some('(') => {
@@ -1397,7 +1594,7 @@ impl<'a> Lexer<'a> {
                 '$' if self.peek_at(1) == Some('{') => {
                     let nested = self.i;
                     self.i += 2;
-                    let _ = self.scan_param_body(outer_quoted, nested)?;
+                    let _ = self.scan_param_body(nested)?;
                     continue;
                 }
                 '$' if self.peek_at(1) == Some('(') => {
@@ -3626,8 +3823,8 @@ impl Shell {
                     .as_secs()
                     .to_string(),
             ),
-            // Set in every bash: the default field separators, and OPTIND 1.
-            None if name == "IFS" => Some(" \t\n".to_string()),
+            // Set in every bash: OPTIND 1 (IFS is initialized in `self.vars` at
+            // startup so `unset IFS` actually unsets it).
             None if name == "OPTIND" => Some("1".to_string()),
             None => None,
         }
@@ -3720,6 +3917,7 @@ impl Shell {
         let mut cur = String::new();
         let mut mask: Vec<bool> = Vec::new();
         let mut have = false;
+        let mut pending_ws = false;
         // `"$@"` with no arguments is no word at all, even though the quotes
         // around it would otherwise make an empty one.
         if self.positional.is_empty()
@@ -3742,10 +3940,28 @@ impl Shell {
                     fields.push((std::mem::take(&mut cur), std::mem::take(&mut mask)));
                     have = false;
                 }
+                pending_ws = false;
                 continue;
             }
             match part {
                 Part::Lit(s, quoted) => {
+                    // An empty `Part::Lit("", true)` that the double-quote lexer
+                    // emits right before `"$@"` must not create a spurious empty
+                    // field when `$@` is empty (e.g. `x="a "; set --; set -- $x"$@"`).
+                    if s.is_empty()
+                        && *quoted
+                        && self.positional.is_empty()
+                        && matches!(
+                            items.get(idx + 1),
+                            Some((Part::Var(n, None, true), false)) if n == "@"
+                        )
+                    {
+                        continue;
+                    }
+                    if pending_ws {
+                        fields.push((std::mem::take(&mut cur), std::mem::take(&mut mask)));
+                        pending_ws = false;
+                    }
                     // A tilde prefix is expanded at the start of a word, and in a
                     // word that looks like an assignment (`a=~`, `a=x:~`) also
                     // after its first `=` and after each `:`.
@@ -3761,6 +3977,10 @@ impl Shell {
                     have = true;
                 }
                 Part::Len(name) => {
+                    if pending_ws {
+                        fields.push((std::mem::take(&mut cur), std::mem::take(&mut mask)));
+                        pending_ws = false;
+                    }
                     let value = self.var(name);
                     if value.is_none() {
                         self.note_unbound(name);
@@ -3776,15 +3996,24 @@ impl Shell {
                 // character of IFS.
                 Part::Var(name, None, true) if name == "*" => {
                     let joined = self.positional.join(&self.star_sep());
-                    self.splice(&joined, true, &mut fields, &mut cur, &mut mask, &mut have);
+                    self.splice(
+                        &joined,
+                        true,
+                        &mut fields,
+                        &mut cur,
+                        &mut mask,
+                        &mut have,
+                        &mut pending_ws,
+                    );
                 }
                 // `"$@"` is each argument as its own field, and no field at all
                 // when there are none.
                 Part::Var(name, None, true) if name == "@" => {
                     let args = self.positional.clone();
                     for (k, arg) in args.iter().enumerate() {
-                        if k > 0 {
+                        if k > 0 || pending_ws {
                             fields.push((std::mem::take(&mut cur), std::mem::take(&mut mask)));
+                            pending_ws = false;
                         }
                         cur.push_str(arg);
                         mask.extend(std::iter::repeat_n(false, arg.chars().count()));
@@ -3801,21 +4030,54 @@ impl Shell {
                         if k > 0 && have {
                             fields.push((std::mem::take(&mut cur), std::mem::take(&mut mask)));
                             have = false;
+                            pending_ws = false;
                         }
-                        self.splice(arg, false, &mut fields, &mut cur, &mut mask, &mut have);
+                        self.splice(
+                            arg,
+                            false,
+                            &mut fields,
+                            &mut cur,
+                            &mut mask,
+                            &mut have,
+                            &mut pending_ws,
+                        );
                     }
                 }
                 Part::Var(name, op, quoted) => {
                     let value = self.param(name, op, *quoted, stdin);
-                    self.splice(&value, *quoted, &mut fields, &mut cur, &mut mask, &mut have);
+                    self.splice(
+                        &value,
+                        *quoted,
+                        &mut fields,
+                        &mut cur,
+                        &mut mask,
+                        &mut have,
+                        &mut pending_ws,
+                    );
                 }
                 Part::Cmd(body, quoted) => {
                     let value = self.substitute(body, stdin);
-                    self.splice(&value, *quoted, &mut fields, &mut cur, &mut mask, &mut have);
+                    self.splice(
+                        &value,
+                        *quoted,
+                        &mut fields,
+                        &mut cur,
+                        &mut mask,
+                        &mut have,
+                        &mut pending_ws,
+                    );
                 }
                 Part::Arith(expr, quoted) => {
                     let value = self.arith_expand(expr, stdin);
-                    self.splice(&value, *quoted, &mut fields, &mut cur, &mut mask, &mut have);
+                    self.splice(
+                        &value,
+                        *quoted,
+                        &mut fields,
+                        &mut cur,
+                        &mut mask,
+                        &mut have,
+                        &mut pending_ws,
+                    );
                 }
             }
         }
@@ -3936,7 +4198,14 @@ impl Shell {
         Some(Flow::Next(1))
     }
 
-    /// Append an expansion's value, splitting it into fields when unquoted.
+    /// Append an expansion's value, splitting it into fields when unquoted
+    /// according to POSIX 2.6.5 / bash 5.2 IFS field-splitting rules:
+    /// - IFS whitespace collapses and trims at field boundaries;
+    /// - each non-whitespace IFS character terminates the current field (with
+    ///   adjacent IFS whitespace absorbed into the same delimiter), creating an
+    ///   empty field only when no characters or quoted segment preceded it;
+    /// - an empty IFS performs no field splitting.
+    #[allow(clippy::too_many_arguments)]
     fn splice(
         &self,
         value: &str,
@@ -3945,8 +4214,13 @@ impl Shell {
         cur: &mut String,
         mask: &mut Vec<bool>,
         have: &mut bool,
+        pending_ws: &mut bool,
     ) {
         if quoted {
+            if *pending_ws {
+                fields.push((std::mem::take(cur), std::mem::take(mask)));
+                *pending_ws = false;
+            }
             cur.push_str(value);
             mask.extend(std::iter::repeat_n(false, value.chars().count()));
             *have = true;
@@ -3957,26 +4231,42 @@ impl Shell {
             .get("IFS")
             .cloned()
             .unwrap_or_else(|| " \t\n".to_string());
-        let (pieces, starts_ws, ends_ws) = ifs_split(value, &ifs);
-        if pieces.is_empty() {
-            if starts_ws && *have {
-                fields.push((std::mem::take(cur), std::mem::take(mask)));
-                *have = false;
+        if ifs.is_empty() {
+            if !value.is_empty() {
+                if *pending_ws {
+                    fields.push((std::mem::take(cur), std::mem::take(mask)));
+                    *pending_ws = false;
+                }
+                cur.push_str(value);
+                mask.extend(std::iter::repeat_n(true, value.chars().count()));
+                *have = true;
             }
             return;
         }
-        for (k, p) in pieces.iter().enumerate() {
-            if (k > 0 || starts_ws) && *have {
-                fields.push((std::mem::take(cur), std::mem::take(mask)));
+        let is_ws = |c: char| matches!(c, ' ' | '\t' | '\n') && ifs.contains(c);
+        for c in value.chars() {
+            if is_ws(c) {
+                if *have {
+                    *pending_ws = true;
+                }
+            } else if ifs_has(&ifs, c) {
+                if *have {
+                    fields.push((std::mem::take(cur), std::mem::take(mask)));
+                    *have = false;
+                } else {
+                    fields.push((String::new(), Vec::new()));
+                }
+                *pending_ws = false;
+            } else {
+                if *pending_ws {
+                    fields.push((std::mem::take(cur), std::mem::take(mask)));
+                    *pending_ws = false;
+                }
+                cur.push(c);
+                // Unquoted expansion results are subject to globbing.
+                mask.push(true);
+                *have = true;
             }
-            cur.push_str(p);
-            // Unquoted expansion results are subject to globbing.
-            mask.extend(std::iter::repeat_n(true, p.chars().count()));
-            *have = true;
-        }
-        if ends_ws {
-            fields.push((std::mem::take(cur), std::mem::take(mask)));
-            *have = false;
         }
     }
 
@@ -5177,12 +5467,43 @@ impl Shell {
         let mut d2 = Dest::Err;
         // The files to open, in the order the redirections name them.
         let mut opens: Vec<Pending> = Vec::new();
+        // When a later redirection fails (expansion error, ambiguous redirect,
+        // jail refusal, missing device), flush earlier output redirections in
+        // left-to-right order before returning, matching bash 5.2 (stopping at
+        // any earlier open/read failure so nothing past it is touched).
+        let flush_prior_opens = |opens: &[Pending]| {
+            for op in opens {
+                match op {
+                    Pending::Open(path, append) => {
+                        let pre = PREOPENED.with(|p| {
+                            let mut p = p.borrow_mut();
+                            p.iter().position(|x| *x == *path).map(|k| p.remove(k))
+                        });
+                        if pre.is_some() {
+                            continue;
+                        }
+                        if open_target(path, *append).is_err() {
+                            break;
+                        }
+                    }
+                    Pending::Read(path, _) => {
+                        let special = path == "/dev/null" || endless_device(path).is_some();
+                        if !special && std::fs::File::open(path).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        };
         for r in redirs {
             match r {
                 Redir::In(w) => {
                     let path = match self.redirect_target(w, redir_forks, stdin, sink) {
                         Ok(p) => p,
-                        Err(flow) => return flow,
+                        Err(flow) => {
+                            flush_prior_opens(&opens);
+                            return flow;
+                        }
                     };
                     if matches!(path.as_str(), "/dev/stdin" | "/dev/fd/0") {
                         // Bash's own: standard input as it is.
@@ -5196,6 +5517,7 @@ impl Shell {
                     }
                     if path == "/dev/tty" {
                         if !has_terminal() {
+                            flush_prior_opens(&opens);
                             sink.eline(&format!(
                                 "{SHELL_NAME}: /dev/tty: No such device or address"
                             ));
@@ -5206,6 +5528,7 @@ impl Shell {
                         continue;
                     }
                     if let Some(refusal) = jail_refusal(SHELL_NAME, &path) {
+                        flush_prior_opens(&opens);
                         sink.eline(&refusal);
                         self.last = 1;
                         return Flow::Next(1);
@@ -5225,6 +5548,7 @@ impl Shell {
                     // As a double-quoted word: no field splitting and no globbing.
                     let mut text = self.expand_assign(w, stdin);
                     if let Some(flow) = self.redirect_unbound(redir_forks, sink) {
+                        flush_prior_opens(&opens);
                         return flow;
                     }
                     text.push('\n');
@@ -5238,19 +5562,28 @@ impl Shell {
                 Redir::Out { fd, append, target } => {
                     let path = match self.redirect_target(target, redir_forks, stdin, sink) {
                         Ok(p) => p,
-                        Err(flow) => return flow,
+                        Err(flow) => {
+                            flush_prior_opens(&opens);
+                            return flow;
+                        }
                     };
                     let dest = if path == "/dev/null" {
                         Dest::Null
                     } else if let Some(d) = self.device_dest(&path, sink) {
                         match d {
                             Ok(d) => d,
-                            Err(flow) => return flow,
+                            Err(flow) => {
+                                flush_prior_opens(&opens);
+                                return flow;
+                            }
                         }
                     } else {
                         match self.refuse_write(sink, &path) {
                             Ok(p) => Dest::File(p, *append),
-                            Err(flow) => return flow,
+                            Err(flow) => {
+                                flush_prior_opens(&opens);
+                                return flow;
+                            }
                         }
                     };
                     if let Dest::File(p, _) = &dest {
@@ -5268,19 +5601,28 @@ impl Shell {
                 Redir::Both(target) => {
                     let path = match self.redirect_target(target, redir_forks, stdin, sink) {
                         Ok(p) => p,
-                        Err(flow) => return flow,
+                        Err(flow) => {
+                            flush_prior_opens(&opens);
+                            return flow;
+                        }
                     };
                     let dest = if path == "/dev/null" {
                         Dest::Null
                     } else if let Some(d) = self.device_dest(&path, sink) {
                         match d {
                             Ok(d) => d,
-                            Err(flow) => return flow,
+                            Err(flow) => {
+                                flush_prior_opens(&opens);
+                                return flow;
+                            }
                         }
                     } else {
                         match self.refuse_write(sink, &path) {
                             Ok(p) => Dest::File(p, false),
-                            Err(flow) => return flow,
+                            Err(flow) => {
+                                flush_prior_opens(&opens);
+                                return flow;
+                            }
                         }
                     };
                     if let Dest::File(p, _) = &dest {
@@ -5300,9 +5642,11 @@ impl Shell {
             }
         }
         if let Some(flow) = self.unbound_refusal(sink) {
+            flush_prior_opens(&opens);
             return flow;
         }
         if let Some(flow) = self.glob_refusal(sink) {
+            flush_prior_opens(&opens);
             return flow;
         }
         // Bash opens the files before the command runs: a compound command
@@ -5484,6 +5828,9 @@ impl Shell {
     ) -> Result<String, Flow> {
         let mut fields = self.expand(w, stdin);
         if let Some(flow) = self.redirect_unbound(redir_forks, sink) {
+            return Err(flow);
+        }
+        if let Some(flow) = self.glob_refusal(sink) {
             return Err(flow);
         }
         if fields.len() != 1 {
@@ -10731,49 +11078,6 @@ fn unescape(s: &str, percent_b: bool) -> (Vec<u8>, bool) {
     (out, false)
 }
 
-/// Field splitting of an unquoted expansion by `ifs`, as POSIX gives it: IFS
-/// white space collapses and trims, each other IFS character delimits on its
-/// own (`a,,b` is a, "", b), and an empty IFS splits nothing. Returns the
-/// fields, whether the value began with a delimiter and whether it ended with
-/// one.
-fn ifs_split(value: &str, ifs: &str) -> (Vec<String>, bool, bool) {
-    if ifs.is_empty() {
-        let v = if value.is_empty() {
-            vec![]
-        } else {
-            vec![value.to_string()]
-        };
-        return (v, false, false);
-    }
-    let is_ws = |c: char| matches!(c, ' ' | '\t' | '\n') && ifs.contains(c);
-    let is_sep = |c: char| ifs_has(ifs, c);
-    let mut out = Vec::new();
-    let mut rest = value.trim_start_matches(|c: char| is_ws(c));
-    let mut starts = rest.len() != value.len();
-    if rest.starts_with(|c: char| is_sep(c)) {
-        starts = true;
-    }
-    let mut trailing = false;
-    while !rest.is_empty() {
-        let end = rest.find(|c: char| is_sep(c)).unwrap_or(rest.len());
-        out.push(rest[..end].to_string());
-        rest = &rest[end..];
-        trailing = false;
-        if rest.is_empty() {
-            break;
-        }
-        let t = rest.trim_start_matches(|c: char| is_ws(c));
-        trailing = true;
-        rest = t;
-        if let Some(c) = rest.chars().next() {
-            if is_sep(c) {
-                rest = rest[c.len_utf8()..].trim_start_matches(|c: char| is_ws(c));
-            }
-        }
-    }
-    (out, starts, trailing)
-}
-
 /// Whether `c` separates fields under `ifs`, as bash 5.2 reads it in a UTF-8
 /// locale: a character of one byte (ASCII, or a byte that is not UTF-8) when
 /// any byte of IFS is that byte, so `IFS=é` also splits at a lone `\303`; a
@@ -13176,6 +13480,21 @@ fn touch(args: &[String], sink: &mut Sink) -> Util {
     }
     let mut status = 0;
     for f in &files {
+        if f == "-" {
+            // GNU coreutils `touch` treats `-` (even after `--`) as stdout,
+            // never creating a literal `./-` file.
+            if let Some(p) = STDOUT_FILE.with(|s| s.borrow().clone()) {
+                if Path::new(&p).exists() {
+                    let _ = crate::safety::open_in_place("posix", Path::new(&p), true).and_then(
+                        |file| {
+                            file.set_modified(std::time::SystemTime::now())
+                                .map_err(Into::into)
+                        },
+                    );
+                }
+            }
+            continue;
+        }
         let resolved = match check_write_in_place(f) {
             Ok(p) => p,
             Err(msg) => {
@@ -14111,6 +14430,9 @@ fn bre_translate_with(p: &str, keep_backrefs: bool, posix: Option<bool>) -> Opti
     let mut first = true;
     // The piece just before was the `^` anchor.
     let mut prev_caret = false;
+    // Whether we are inside an active `\{...\}` interval quantifier (not a
+    // literal `\{` at the start of an expression/subexpression or after `^`).
+    let mut in_interval = false;
     // Inside a bracket expression `^` and `$` are the bracket's own, and the
     // position that matters for `]` and a leading `^` is tracked here.
     let mut in_bracket = false;
@@ -14180,14 +14502,26 @@ fn bre_translate_with(p: &str, keep_backrefs: bool, posix: Option<bool>) -> Opti
                 out.push_str(if anchor { "$" } else { "\\$" });
             }
             '\\' => match it.next() {
-                // In GNU BRE (sed 4.9, grep 3.11), `\+` and `\?` at the start
+                // In GNU BRE (grep 3.11), `\+`, `\?`, and `\{` at the start
                 // of the regex, after `\(` or `\|`, or right after a leading
-                // `^` anchor are literal `+`/`?`, just like `*`.
-                Some(o @ ('+' | '?')) if first => {
+                // `^` anchor are literal `+`/`?`/`{`, just like `*`.
+                Some(o @ ('+' | '?' | '{')) if first => {
                     out.push('\\');
                     out.push(o);
                 }
-                Some(o @ ('+' | '?' | '|' | '(' | ')' | '{' | '}')) => {
+                Some('{') => {
+                    out.push('{');
+                    in_interval = true;
+                }
+                Some('}') => {
+                    if in_interval {
+                        out.push('}');
+                        in_interval = false;
+                    } else {
+                        out.push_str("\\}");
+                    }
+                }
+                Some(o @ ('+' | '?' | '|' | '(' | ')')) => {
                     out.push(o);
                     star_literal = matches!(o, '|' | '(');
                 }
@@ -14225,15 +14559,15 @@ fn bre_translate_with(p: &str, keep_backrefs: bool, posix: Option<bool>) -> Opti
 /// An extended regex: already close to Rust's, but back-references are not,
 /// and `` \` `` and `\'` are the start and end of the text.
 fn ere_to_regex(p: &str, icase: bool) -> Option<String> {
-    ere_translate(p, icase)
+    ere_translate(p, icase, false)
 }
 
 /// An extended regex as a Rust regex: bracket expressions are read as glibc's
 /// regex reads them ([`bracket::parse`]) and letters fold as `icase` says.
-fn ere_translate(p: &str, icase: bool) -> Option<String> {
-    if p.contains("\\1") || p.contains("\\2") {
-        return None;
-    }
+/// When `literal_bad_brace` is true (GNU `grep -E`), a `{` that does not begin
+/// a valid interval (`{m,n}`) and any unmatched `}` are literal characters;
+/// when false (GNU `sed -E`), invalid `{...}` is left for regex error handling.
+fn ere_translate(p: &str, icase: bool, literal_bad_brace: bool) -> Option<String> {
     let c: Vec<char> = p.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -14246,6 +14580,21 @@ fn ere_translate(p: &str, icase: bool) -> Option<String> {
             i = next;
             continue;
         }
+        if literal_bad_brace && ch == '{' {
+            if let Some(end) = ere_interval_end(&c, i) {
+                for &d in &c[i - 1..end] {
+                    out.push(d);
+                }
+                i = end;
+            } else {
+                out.push_str("\\{");
+            }
+            continue;
+        }
+        if literal_bad_brace && ch == '}' {
+            out.push_str("\\}");
+            continue;
+        }
         if ch != '\\' {
             bracket::push_lit(&mut out, ch, icase);
             continue;
@@ -14253,6 +14602,9 @@ fn ere_translate(p: &str, icase: bool) -> Option<String> {
         let n = c.get(i).copied();
         i += 1;
         match n {
+            // Backreferences `\1`..`\9` are declined so external GNU grep/sed
+            // handles them; `\\3` and `[\3]` do not reach this arm.
+            Some('1'..='9') => return None,
             Some('<') | Some('>') => out.push_str("\\b"),
             Some('`') => out.push_str("\\A"),
             Some('\'') => out.push_str("\\z"),
@@ -14271,6 +14623,74 @@ fn ere_translate(p: &str, icase: bool) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// If `c[from..]` (just after `{` in an ERE) is a valid interval body
+/// (`m}`, `m,}`, `,n}`, `m,n}`, or `,}`), returns the index just past `}`.
+fn ere_interval_end(c: &[char], from: usize) -> Option<usize> {
+    let mut i = from;
+    let d1 = i;
+    while c.get(i).is_some_and(char::is_ascii_digit) {
+        i += 1;
+    }
+    let has_d1 = i > d1;
+    if c.get(i) == Some(&'}') {
+        return has_d1.then_some(i + 1);
+    }
+    if c.get(i) != Some(&',') {
+        return None;
+    }
+    i += 1;
+    while c.get(i).is_some_and(char::is_ascii_digit) {
+        i += 1;
+    }
+    (c.get(i) == Some(&'}')).then_some(i + 1)
+}
+
+/// Warnings GNU grep 3.11 writes to stderr for ERE quantifiers (`+`, `?`, `*`,
+/// `{...}`) at the start of an expression, after `(` or `|`, or immediately
+/// after a leading zero-width anchor (`^`, `$`, `\<`, `\>`, `\b`, `\B`, `` \` ``,
+/// `\'`).
+fn ere_start_warnings(p: &str) -> Vec<&'static str> {
+    let c: Vec<char> = p.chars().collect();
+    let mut out = Vec::new();
+    let mut start = true;
+    let mut i = 0;
+    while i < c.len() {
+        let ch = c[i];
+        i += 1;
+        match ch {
+            '[' => {
+                match bracket::scan_end(&c, i, '\0') {
+                    Some(end) => i = end,
+                    None => break,
+                }
+                start = false;
+            }
+            '\\' => {
+                let n = c.get(i).copied();
+                i += 1;
+                if !matches!(n, Some('<' | '>' | 'b' | 'B' | '`' | '\'')) {
+                    start = false;
+                }
+            }
+            '(' | '|' => start = true,
+            '^' | '$' => {}
+            '+' if start => out.push("grep: warning: + at start of expression"),
+            '?' if start => out.push("grep: warning: ? at start of expression"),
+            '*' if start => out.push("grep: warning: * at start of expression"),
+            '{' if start => {
+                if let Some(end) = ere_interval_end(&c, i) {
+                    out.push("grep: warning: {...} at start of expression");
+                    i = end;
+                } else {
+                    start = false;
+                }
+            }
+            _ => start = false,
+        }
+    }
+    out
 }
 
 /// The `--include`, `--exclude` and `--exclude-dir` globs of a `grep`, each
@@ -15239,6 +15659,7 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         }
     }
     let mut alts = Vec::new();
+    let mut warnings: Vec<&'static str> = Vec::new();
     for p in patterns.iter().flat_map(|p| p.split('\n')) {
         // A pattern ending in a lone backslash is GNU's error, status 2.
         if !f('F') && (p.len() - p.trim_end_matches('\\').len()) % 2 == 1 {
@@ -15256,7 +15677,8 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             }
             Some(lit)
         } else if f('E') {
-            ere_to_regex(p, f('i'))
+            warnings.extend(ere_start_warnings(p));
+            ere_translate(p, f('i'), true)
         } else {
             bre_to_regex(p, f('i'))
         };
@@ -15275,6 +15697,9 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     let Some(re) = PosixRegex::new("", &src) else {
         return Util::Decline;
     };
+    for w in warnings {
+        sink.eline(w);
+    }
 
     // Collect (display name, path or stdin) in GNU's order. An operand that
     // fails (missing, a directory, outside the jail) is a note printed when
@@ -17355,19 +17780,26 @@ fn sed_text_bytes(c: &[char]) -> Vec<u8> {
 }
 
 /// Whether a regex has a repetition with nothing to repeat, which GNU sed's
-/// regex compiler refuses: in a BRE a `*` right after another `*`, in an ERE a
-/// `*`, `+`, `?` or `{` at the start, after `(` or `|`, or after a leading `^`.
+/// regex compiler refuses (`Invalid preceding regular expression`): in a BRE a
+/// `\{` at the start / after `\(` / `\|` / leading `^` or after `*`/`\+`/`\?`/
+/// `\{...\}`, or a `*` after `*`/`\+`/`\?`/`\{...\}`; in an ERE a `*`, `+`,
+/// `?` or `{` at the start, after `(` or `|`, or after `^`.
 fn sed_dangling_repeat(p: &str, ere: bool) -> bool {
     let c: Vec<char> = p.chars().collect();
     // Nothing to repeat yet: the start of the regex, after `(` or `|` (in a BRE
     // `\(` or `\|`), and after a leading `^`.
     let mut start = true;
-    // The last piece was a BRE `*` that repeats something.
-    let mut star = false;
+    // In BRE, whether the previous piece was the leading `^` anchor (so a
+    // second `^` right after it is a literal character, not an anchor).
+    let mut prev_caret = false;
+    // In BRE, whether the previous piece was a repetition (`*`, `\+`, `\?`, or
+    // `\{...\}`), after which `*` or `\{` is invalid in GNU sed.
+    let mut after_repeat = false;
     let mut i = 0;
     while i < c.len() {
         let ch = c[i];
         i += 1;
+        let was_caret = std::mem::replace(&mut prev_caret, false);
         match ch {
             '[' => {
                 match bracket::scan_end(&c, i, '\0') {
@@ -17375,43 +17807,84 @@ fn sed_dangling_repeat(p: &str, ere: bool) -> bool {
                     None => return false,
                 }
                 start = false;
-                star = false;
+                after_repeat = false;
             }
             '\\' => {
                 let n = c.get(i).copied();
                 i += 1;
-                start = !ere && matches!(n, Some('(' | '|'));
-                star = false;
+                if ere {
+                    start = false;
+                    after_repeat = false;
+                } else {
+                    match n {
+                        Some('(' | '|') => {
+                            start = true;
+                            after_repeat = false;
+                        }
+                        Some('{') => {
+                            if start || after_repeat {
+                                return true;
+                            }
+                            // Advance past the matching `\}` if present.
+                            let mut j = i;
+                            while j < c.len() {
+                                if c[j] == '\\' && c.get(j + 1) == Some(&'}') {
+                                    i = j + 2;
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            start = false;
+                            after_repeat = true;
+                        }
+                        Some('+' | '?') => {
+                            if start {
+                                // Leading `\+` / `\?` is literal in GNU BRE.
+                                start = false;
+                                after_repeat = false;
+                            } else {
+                                after_repeat = true;
+                            }
+                        }
+                        _ => {
+                            start = false;
+                            after_repeat = false;
+                        }
+                    }
+                }
             }
             '(' | '|' if ere => {
                 start = true;
-                star = false;
+                after_repeat = false;
             }
-            '^' if start => star = false,
             '^' if ere => {
                 start = true;
-                star = false;
+                after_repeat = false;
+            }
+            '^' if start && !was_caret => {
+                prev_caret = true;
+                after_repeat = false;
             }
             '*' | '+' | '?' | '{' if ere => {
                 if start {
                     return true;
                 }
                 start = false;
-                star = false;
+                after_repeat = false;
             }
             '*' if !ere => {
-                if star {
+                if after_repeat {
                     return true;
                 }
                 if start {
                     start = false;
                 } else {
-                    star = true;
+                    after_repeat = true;
                 }
             }
             _ => {
                 start = false;
-                star = false;
+                after_repeat = false;
             }
         }
     }
@@ -17444,10 +17917,10 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
             rx_err.set(Some(bracket::CONFUSING));
             return None;
         }
-        // GNU sed rejects a repetition with nothing to repeat (`a**`, ERE
-        // `^*`); the regex engine here would accept it. Decline, so the error
-        // is GNU's.
+        // GNU sed rejects a repetition with nothing to repeat (`a**`, BRE
+        // `^\{1,2\}`, ERE `^*`); report GNU's error with status 1.
         if sed_dangling_repeat(&p, ere) {
+            rx_err.set(Some("Invalid preceding regular expression"));
             return None;
         }
         let r = if ere {
@@ -17583,7 +18056,13 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
             'p' | 'd' | 'q' | 'P' | 'D' | 'Q' | '=' | 'l' | 'n' | 'N' | 'h' | 'H' | 'g' | 'G'
             | 'x' => {
                 if !ends_here(&mut k) {
-                    return Err(format!("sed command `{}`", segment(at)));
+                    // GNU allows an optional numeric argument on `q`, `Q` and `l`;
+                    // decline those so external GNU sed can run them, and report
+                    // GNU's own error on any other trailing text.
+                    if matches!(cc, 'q' | 'Q' | 'l') && c.get(k).is_some_and(char::is_ascii_digit) {
+                        return Err(format!("sed command `{}`", segment(at)));
+                    }
+                    return Err(bad("extra characters after command", k + 1));
                 }
                 // `q` and `Q` take one address, not a range.
                 if matches!(cc, 'q' | 'Q') && a2.is_some() {
@@ -17609,36 +18088,61 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
             }
             'y' => {
                 let Some(&sep) = c.get(k) else {
-                    return Err(format!("sed command `{}`", segment(at)));
+                    return Err(bad("unterminated `y' command", c.len()));
                 };
-                if sep == '\n' || sep == '\\' {
-                    return Err(format!("sed command `{}`", segment(at)));
+                if sep == '\n' {
+                    return Err(bad("unterminated `y' command", k + 1));
                 }
                 k += 1;
-                // Two parts, each closed by an unescaped delimiter; `\\`, `\n`
-                // and an escaped delimiter are one character each.
+                // Two parts, each closed by an unescaped delimiter; standard
+                // GNU sed escapes (`\t`, `\n`, `\a`, `\f`, `\r`, `\v`, `\cX`,
+                // `\dNNN`, `\oNNN`, `\xHH`, `\\`, `\<sep>`, and `\X` -> `X`)
+                // produce one character each.
                 let mut parts: [Vec<char>; 2] = [Vec::new(), Vec::new()];
                 let mut closed = 0;
                 while closed < 2 && k < c.len() {
                     let ch = c[k];
                     k += 1;
-                    if ch == '\\' {
-                        match c.get(k) {
-                            Some('\\') => parts[closed].push('\\'),
-                            Some('n') => parts[closed].push('\n'),
-                            Some(&d) if d == sep => parts[closed].push(d),
-                            _ => return Err(format!("sed command `{}`", segment(at))),
-                        }
-                        k += 1;
+                    if ch == '\n' {
+                        return Err(bad("unterminated `y' command", k - 1));
                     } else if ch == sep {
                         closed += 1;
+                    } else if ch == '\\' {
+                        let Some(&n) = c.get(k) else {
+                            return Err(bad("unterminated `y' command", c.len()));
+                        };
+                        if n == '\n' {
+                            return Err(bad("unterminated `y' command", k));
+                        }
+                        k += 1;
+                        let mapped = match n {
+                            'a' => '\x07',
+                            'f' => '\x0c',
+                            'n' => '\n',
+                            'r' => '\r',
+                            't' => '\t',
+                            'v' => '\x0b',
+                            'c' | 'd' | 'o' | 'x' => match sed_num_escape(&c, &mut k, n) {
+                                Some(b) if b < 0x80 => b as char,
+                                Some(b) => held_char(b),
+                                None => n,
+                            },
+                            o => o,
+                        };
+                        parts[closed].push(mapped);
                     } else {
                         parts[closed].push(ch);
                     }
                 }
                 let [from, to] = parts;
-                if closed < 2 || from.len() != to.len() || !ends_here(&mut k) {
-                    return Err(format!("sed command `{}`", segment(at)));
+                if closed < 2 {
+                    return Err(bad("unterminated `y' command", c.len()));
+                }
+                if from.len() != to.len() {
+                    return Err(bad("strings for `y' command are different lengths", k));
+                }
+                if !ends_here(&mut k) {
+                    return Err(bad("extra characters after command", k + 1));
                 }
                 SedCmd::Trans(from.into_iter().zip(to).collect())
             }
@@ -17646,35 +18150,56 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                 while matches!(c.get(k), Some(' ' | '\t')) {
                     k += 1;
                 }
-                if c.get(k) == Some(&'\\') {
-                    k += 1;
-                    // `a\` and a newline: the text starts on the next line.
-                    let mut j = k;
-                    while matches!(c.get(j), Some(' ' | '\t')) {
-                        j += 1;
-                    }
-                    if c.get(j) == Some(&'\n') {
-                        k = j + 1;
-                    }
-                }
                 if k >= c.len() {
-                    return Err(format!("sed command `{}` with no text", segment(at)));
+                    return Err(bad("expected \\ after `a', `c' or `i'", k));
                 }
-                // The raw text, a backslash and the character after it kept
-                // together; its escapes are read by `sed_text_bytes`.
-                let mut raw: Vec<char> = Vec::new();
-                while k < c.len() && c[k] != '\n' {
-                    if c[k] == '\\' {
-                        raw.push('\\');
-                        k += 1;
+                let bytes = if c[k] == '\\' && c.get(k + 1) == Some(&'\n') {
+                    // POSIX `a\<NL>`: text starts on the next line; a line
+                    // ending in an unescaped `\` continues onto the next line.
+                    k += 2;
+                    let mut raw: Vec<char> = Vec::new();
+                    while k < c.len() && c[k] != '\n' {
+                        if c[k] == '\\' {
+                            raw.push('\\');
+                            k += 1;
+                        }
+                        if let Some(&ch) = c.get(k) {
+                            raw.push(ch);
+                            k += 1;
+                        }
                     }
-                    if let Some(&ch) = c.get(k) {
-                        raw.push(ch);
-                        k += 1;
+                    let mut b = sed_text_bytes(&raw);
+                    b.push(b'\n');
+                    b
+                } else if c[k] == '\\' && k + 1 == c.len() {
+                    // Bare `a\` at EOF appends nothing in GNU sed 4.9.
+                    k += 1;
+                    Vec::new()
+                } else {
+                    // GNU one-line extension (`a text` / `a\text`): scan up to
+                    // the first unescaped newline (consuming `\X` pairs so
+                    // `a\\<NL>` stops at `<NL>` while `a\\\<NL>` continues),
+                    // then strip a single leading `\` delimiter before decoding.
+                    let mut raw: Vec<char> = Vec::new();
+                    while k < c.len() && c[k] != '\n' {
+                        if c[k] == '\\' {
+                            raw.push('\\');
+                            k += 1;
+                        }
+                        if let Some(&ch) = c.get(k) {
+                            raw.push(ch);
+                            k += 1;
+                        }
                     }
-                }
-                let mut bytes = sed_text_bytes(&raw);
-                bytes.push(b'\n');
+                    let body = if raw.first() == Some(&'\\') {
+                        &raw[1..]
+                    } else {
+                        &raw[..]
+                    };
+                    let mut b = sed_text_bytes(body);
+                    b.push(b'\n');
+                    b
+                };
                 match cc {
                     'a' => SedCmd::Append(bytes),
                     'i' => SedCmd::Insert(bytes),
@@ -17690,7 +18215,9 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                 }
                 k += 1;
                 // The pattern and the replacement, each closed by an unescaped
-                // delimiter; a backslash keeps the character after it.
+                // delimiter; a backslash keeps the character after it. An
+                // unescaped newline inside either part is GNU's unterminated
+                // `s` error (status 1).
                 let mut parts = [String::new(), String::new()];
                 let mut closed = 0;
                 while closed < 2 && k < c.len() {
@@ -17705,7 +18232,11 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                                 continue;
                             }
                             None => {
-                                return Err(bad("unterminated `s' command", c.len()));
+                                let nl = c[k..]
+                                    .iter()
+                                    .position(|&x| x == '\n')
+                                    .map_or(c.len(), |off| k + off);
+                                return Err(bad("unterminated `s' command", nl));
                             }
                         }
                     }
@@ -17715,6 +18246,8 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                             parts[closed].push(n);
                             k += 1;
                         }
+                    } else if ch == '\n' {
+                        return Err(bad("unterminated `s' command", k - 1));
                     } else if ch == sep {
                         closed += 1;
                     } else {
@@ -17722,10 +18255,7 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                     }
                 }
                 if closed < 2 {
-                    if !c.contains(&'\n') {
-                        return Err(bad("unterminated `s' command", c.len()));
-                    }
-                    return Err(format!("the s command with its parts not split by `{sep}`"));
+                    return Err(bad("unterminated `s' command", c.len()));
                 }
                 let [pat, rep] = parts;
                 let mut fl = String::new();
@@ -19041,7 +19571,7 @@ fn run_named(src: &str, script_name: &str, args: &[String]) -> Option<i32> {
     RUN_TIMEOUT_STATUS.store(0, std::sync::atomic::Ordering::SeqCst);
     PENDING_REFUSAL.with(|p| p.borrow_mut().take());
     let mut sh = Shell {
-        vars: HashMap::new(),
+        vars: HashMap::from([("IFS".to_string(), " \t\n".to_string())]),
         exported: Vec::new(),
         unset_env: Vec::new(),
         last: 0,
@@ -20062,11 +20592,15 @@ impl ArithEval<'_> {
                     self.i += op.chars().count();
                     self.ws();
                     let tok = self.i;
+                    let cur = if op == "=" {
+                        0
+                    } else {
+                        self.ident_value(&name)?
+                    };
                     let rhs = self.nested(|s| s.assign())?;
                     let new = if op == "=" {
                         rhs
                     } else {
-                        let cur = self.ident_value(&name)?;
                         self.binary(&op[..op.len() - 1], cur, rhs, tok)?
                     };
                     self.store(&name, new);
@@ -20447,7 +20981,7 @@ mod tests {
     fn sh(src: &str) -> (String, i32) {
         let list = parse(src).unwrap_or_else(|u| panic!("{src}: {}", u.what));
         let mut shell = Shell {
-            vars: HashMap::new(),
+            vars: HashMap::from([("IFS".to_string(), " \t\n".to_string())]),
             exported: Vec::new(),
             unset_env: Vec::new(),
             last: 0,
