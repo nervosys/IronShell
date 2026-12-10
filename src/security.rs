@@ -1043,6 +1043,8 @@ const TAKES_REMOTE: &[&str] = &[
     "rsync_sync",
     "scp_download",
     "scp_upload",
+    "skopeo_copy",
+    "skopeo_inspect",
     "wget_download",
     "git_remote",
     "http_get",

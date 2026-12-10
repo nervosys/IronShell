@@ -134,14 +134,16 @@ fn h1_ere_backreferences_declined_and_escaped_literals_kept() {
 
     // Actual ERE backreferences `\1`..`\9` in `grep -E` and `sed -E` must decline
     // instead of silently matching literal digits `'3'`..`'9'`. With PATH="",
-    // declining yields exit 2 and empty stdout.
+    // declining yields exit 2 on Windows (no GNU fallback on PATH) and exit 127
+    // on Unix (PATH fallback reports command not found), with empty stdout.
+    let want_decline_rc = if cfg!(windows) { 2 } else { 127 };
     for d in '1'..='9' {
         let dir = scratch(&format!("h1_grep_{d}"));
         let script = format!("printf 'abcc\\nabc{d}\\n' | grep -E '(a)(b)(c)\\{d}'");
         let (out, err, rc) = ish_c_env(&script, &dir, &[("PATH", "")]);
         assert_eq!(
-            rc, 2,
-            "{script}: expected decline status 2, got {rc}, out={out:?}, err={err}"
+            rc, want_decline_rc,
+            "{script}: expected decline status {want_decline_rc}, got {rc}, out={out:?}, err={err}"
         );
         assert!(
             out.is_empty(),
@@ -153,8 +155,8 @@ fn h1_ere_backreferences_declined_and_escaped_literals_kept() {
         let script = format!("printf 'abcc\\nabc{d}\\n' | sed -E 's/(a)(b)(c)\\{d}/X/'");
         let (out, err, rc) = ish_c_env(&script, &dir, &[("PATH", "")]);
         assert_eq!(
-            rc, 2,
-            "{script}: expected decline status 2, got {rc}, out={out:?}, err={err}"
+            rc, want_decline_rc,
+            "{script}: expected decline status {want_decline_rc}, got {rc}, out={out:?}, err={err}"
         );
         assert!(
             out.is_empty(),

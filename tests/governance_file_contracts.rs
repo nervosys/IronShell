@@ -128,12 +128,14 @@ fn an_explicit_rbac_config_is_protected_and_only_it() {
     assert_refused("file_write", vec![s(&config), s("[roles]\n")]);
     assert!(!Path::new(&config).exists());
 
-    // With the config named elsewhere and the log outside, `.ironshell` is ordinary.
-    assert!(call(
+    // With the config named elsewhere and the log outside, sibling files in the
+    // custom policy directory stay writable, while `<workspace>/.ironshell/`
+    // remains protected (except `.ironshell/tmp/`) so an agent cannot plant
+    // governance files that would govern a future session without overrides.
+    assert_refused(
         "file_write",
-        vec![s(&ws.path(".ironshell/notes.txt")), s("ok")]
-    )
-    .is_ok());
+        vec![s(&ws.path(".ironshell/notes.txt")), s("ok")],
+    );
     assert!(call("file_write", vec![s(&ws.path("policy/other.txt")), s("ok")]).is_ok());
 }
 
