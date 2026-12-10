@@ -119,6 +119,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   button, so closing it in any way returns true; Escape gives false only on
   Linux and macOS.
 
+### POSIX subset (round 80c)
+
+- **Fixed:** `grep -w` (`-Fw`, `-Ew`, `-ow`, `-vw`, `-xw`) checked `\b...\b` instead of forbidding adjacent word characters (`[[:alnum:]_]`), inverting empty patterns and patterns starting or ending with non-word characters. It now checks non-word boundaries directly, searches forward past non-word-bounded matches, backtracks for shorter right-bounded matches, and lets `-x` take precedence over `-w`.
+- **Fixed:** `head -n -0` and `head -c -0` treated `-0` as `0` and dropped all input; the leading `-` flag is now preserved separately so `-0` emits the entire input.
+- **Fixed:** BRE `\+` and `\?` at pattern start or immediately after `^`, `\(` or `\|` in `sed` and `grep` were miscompiled as quantifiers instead of literal `+`/`?` as in GNU sed 4.9 and GNU grep 3.11.
+- **Fixed:** `sed` `s///` and `grep -o` (BRE, `-E`, `-F -e`, multi `-e`) used leftmost-first alternation (`foo|foob` matched `foo`); they now perform POSIX leftmost-longest matching.
+- **Fixed:** `${var:-...}` brace scanning broke on quoted or backslash-escaped `}` (`"${u:-"a}b"}"`, `"${u:-'a}b'}"`, `"${u:-a\}b}"`, `${u:-'a}b'}`), and ANSI-C `$'\c\\'` failed to parse while `$'\c\\a'` and `$'\c\''` mis-decoded following characters; both now match bash 5.2 byte-for-byte.
+- **Fixed:** `cut` now honours `--output-delimiter` for `-b` and `-c` (between disjoint or adjacent ranges), outputs NUL (`\x00`) for `--output-delimiter=''`, and rejects `-d`/`--delimiter` and `-s`/`--only-delimited` with `-b`/`-c` (status 1).
+- **Fixed:** `grep -l`/`-L` lets the last flag win (`-lL` acts as `-L`, `-Ll` as `-l`), and conflicting matchers (`-E`, `-F`, `-G`) exit 2 with `grep: conflicting matchers specified`.
+- **Fixed:** `basename` stops option parsing at the first operand (matching GNU `basename`, so `basename /a/foo-b -b` strips `-b`, while `dirname` still permutes options).
+- **Fixed:** `${x:off:neg_len}` (`substring expression < 0`) fails only the current line with status 1 and continues on subsequent lines (instead of exiting 127). `${u:?msg}` and `set -u` in redirections and here-strings (`<<<`) now match bash 5.2 (aborting builtins/compound commands and failing external commands with status 127 in `-c` or 1 in files/`set -e` while the script continues).
+- **Fixed:** escaped `\-` inside bracket expressions (`[a\-c]`) in globs and `${x#p}` trims matches literal `-` instead of a range, and `${x#~/}` (and `##`, `%`, `%%`) expands a leading unquoted tilde. `${#?}`, `${#$}` and `${##}` return their lengths, and `$'\uD800'`..`$'\uDFFF'` / `$'\U00110000'`..`$'\U7FFFFFFF'` encode as extended UTF-8 bytes as bash 5.2 does.
+- **Fixed:** `[ ... ]` errors now name `[` instead of `test`; empty, whitespace, semicolon and `#`-comment `sed` scripts (including `#n`) run in-process as GNU sed does; `[[===]]`, `[[...]]` and `[[:::]]` are rejected as unterminated per GNU sed 4.9.
+- `tests/round80c_posix.rs` adds 15 regression test suites (~180 byte-exact assertions verified against GNU bash 5.2, grep 3.11, sed 4.9 and coreutils 9.7 in `C.UTF-8`).
+
 ## [14.0.6] - 2026-12-03
 
 ### Round 78 follow-up
