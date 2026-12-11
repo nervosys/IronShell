@@ -7,6 +7,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (round 88a)
+
+- **Fixed (CLI error JSON leaked secrets, S-H1):** `SafetyError::to_json` now
+  builds the whole error object and runs it through `redact_json` once, so a
+  secret used as the key of an `error()` extra field, a secret in
+  `did_you_mean`, and the `targets` and `blast_radius` of an approval record
+  print as `[REDACTED]` on the agent-mode CLI (`-c`, script files,
+  `--deterministic`). The `apv_` token is kept.
+- **Fixed (`input_*` printed raw content and blocked past `--timeout`,
+  S-H2/S-L2):** `input_table`, `input_select`, `input_multiselect`,
+  `input_confirm`, `input_read_line`, `input_read_password`, `input_number`,
+  `input_date`, `input_form`, `input_autocomplete`, `input_timeout`,
+  `input_read_char` and `input_editor` refuse with `E_NO_UI` in agent mode
+  after their arguments are checked and before anything is printed or read.
+  The shared stdin reader (`stdin_lines::read_line`) is bounded by the run's
+  deadline, so a read from a pipe that never closes ends with
+  `E_BUDGET_EXCEEDED` at `--timeout`.
+- **Fixed (`--explain` allowed steering-variable changes, S-H3):**
+  `set_env`, `env_set` and `env_unset`, and in `-b` `export`, `unset` and
+  `printf -v`, are judged by `safety::env_set_refusal_as_agent`, the rule
+  `env_set_refusal` applies in the run (now a thin agent-mode wrapper of it), so
+  `set_env("PATH", ...)`, `export NODE_OPTIONS=x` and `unset PATH` are `deny`.
+  A name written with an expansion is `unknown`. Prefix assignments and the
+  words of `env` are still judged only by the POSIX runner (see the merge note
+  for `src/posix.rs`).
+- **Fixed (`--explain` missed a builtin passed as a value, S-H4):** a builtin
+  named as an argument (`["../x"] | map(cat)`, `each(file.read)`,
+  `sort_by(cat)`) is judged as a call on each element of a literal Array, and
+  the element-calling builtins (`map`, `each`, `where`, `filter`, `any`, `all`,
+  `sort_by`, `group_by`, `count_by`, `max_by`, `min_by`, `flat_map`, `find`,
+  ...) bind a lambda the same way. With elements that cannot be seen, a
+  builtin with an effect is `unknown`, never `allow`.
+- **Fixed (git ran an agent-built repository's textconv and clean filter,
+  S-H5):** in agent mode every git builtin passes `-c
+  safe.bareRepository=explicit`, and `bounded_cmd_output` refuses
+  (`E_POLICY_DENY`, before any approval) a git command whose start directory
+  (its working directory and any `-C`) would discover a folder laid out as a git
+  directory that is not `.git` (`safety::untrusted_git_dir`): only a `.git`
+  folder or a `gitdir:` target is write-protected, so only those hold a config
+  the agent cannot have written. Version independent (git before 2.38 ignores
+  the setting). `git_blame` also passes `--no-textconv`. `--explain` judges git
+  builtins from the current directory by the same function.
+- **Fixed (`tool_exec("curl")` option bypasses, S-M1):** curl's words are
+  parsed as curl parses them: short-option clusters (`-sK cfg`, `-so FILE`,
+  `-sd@key`) are split and the value is the rest of the cluster or the next
+  word. Every option must be on an allowlist (`curl_short_opt`,
+  `curl_long_opt`); an unknown one, `--variable`, `--expand-*`, proxies, DNS
+  and protocol overrides, config and netrc are refused. Every file an option
+  reads (`-T`, `-F name=@f`, `--data-urlencode name@f`, `--url-query @f`,
+  `-w @f`, `-H @f`, `-b f`, `--cert`) is judged by the read jail and the
+  private-key rule, every file it writes (`-o`, `--stderr`, `--etag-save`,
+  `--libcurl`, `--hsts`, `--alt-svc`, `--output-dir`) by the write jail, and
+  `--url` like a positional URL. In agent or jailed mode curl runs with
+  `-q -g --proto =http,https` first, as the MCP `curl` tool does.
+- **Fixed (`file_delete_lines` token did not bind the range, S-M3):** the
+  approval's blast radius holds the selection (line range, text or regex) and
+  a short hash of the file's content, so a token for line 1 does not approve
+  lines 1 to 19, and a changed file needs a new approval.
+- **Fixed (base64 of a DER key with no armor, S-M5):** a run of base64 that
+  starts like a DER SEQUENCE (`MI..`, `MC..`) and decodes to a private key's
+  structure (PKCS#1, SEC1, PKCS#8, encrypted PKCS#8) or a PKCS#12 container is
+  a key: the file is refused and agent output shows `[REDACTED]` for the run.
+  Line breaks, white space, written `\n` escapes and JSON `\/` between pieces
+  are read. A certificate, a public key and a CSR do not match.
+- **Fixed (zone id hid a link-local address, S-L1):** `refuse_literal_internal_url`
+  judges an IPv6 host written with a zone id (`[fe80::1%25lo]`), which the URL
+  parser refuses, without its zone, so it is `E_POLICY_DENY` before any token.
+- **Fixed (steering list, S-L3):** `GPG_AGENT_INFO` (where gpg before 2.1
+  finds its agent, as `SSH_AUTH_SOCK` is for ssh), `PROCESSOR_ARCHITECTURE`
+  and `PROCESSOR_ARCHITEW6432` (read by Python's `platform` module and so
+  pip's wheel tags, MSBuild and vcvarsall) are refused names.
+- **Tests:** `tests/round88a_security.rs`.
+
 ### Security (round 86a1)
 
 - **Fixed (value/stream/REPL/key redaction bypasses, H-1/H-2):** `redact_value`
