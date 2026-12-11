@@ -5186,14 +5186,14 @@ fn is_dot_git_dir(dir: &Path) -> bool {
 pub(crate) fn untrusted_git_dir(start: &Path) -> Option<PathBuf> {
     let ws = workspace_root();
     let ws = std::fs::canonicalize(&ws).unwrap_or(ws);
-    let ws = PathBuf::from(strip_verbatim_prefix(&ws));
+    let ws = strip_verbatim_prefix(&ws);
     let start = if start.is_absolute() {
         start.to_path_buf()
     } else {
         std::env::current_dir().ok()?.join(start)
     };
     let start = std::fs::canonicalize(&start).unwrap_or(start);
-    let start = PathBuf::from(strip_verbatim_prefix(&start));
+    let start = strip_verbatim_prefix(&start);
     let mut cursor = Some(start.as_path());
     let mut depth = 0usize;
     while let Some(dir) = cursor {
