@@ -136,6 +136,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (32); and multi-byte UTF-8 truncation in `rlm.rs`, `agent.rs`, and
   `persistence.rs` uses char-boundary-safe slicing.
 
+### Fixed (round 86b)
+
+- `csv_columns` now honors `{delimiter: ...}` on both text and file paths
+  (including `header: false`, CRLF, quoted headers, and UTF-8 BOM stripping
+  before CSV parsing) and attributes option validation errors to
+  `"csv_columns"` instead of `"from_csv"`.
+- `from_yaml` and `from_yaml_all` now parse YAML 1.2 values written inline
+  after a column-0 `--- ` document-start marker (flow collections, scalars,
+  quoted strings, block scalars, and anchors) while keeping `---foo` literal
+  and refusing invalid inline block structures (`--- a: 1`, `--- - 1`, and
+  trailing content after inline values).
+- `from_yaml` now validates lines following a `...` document-end marker,
+  refusing subsequent documents (`a: 1\n...\n---\nb: 2\n`, directing callers
+  to `from_yaml_all`), bare content after `...`, and stray leading `...`
+  markers with `E_BAD_VALUE` while still allowing comments and blank lines on
+  or after `...`.
+- `from_yaml` now accepts `--- # comment` document-start lines (matching
+  `from_yaml_all`, PyYAML, and `config_edit`), and `from_yaml_all` now refuses
+  bare content after `...` without a `---` document-start marker (`E_BAD_VALUE`).
+
 ### Security (round 84a)
 
 - **Fixed (`POST /api/v1/stream/eval` secret redaction & `/api/v1/marketplace/*`

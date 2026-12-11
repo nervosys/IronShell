@@ -12716,20 +12716,27 @@ fn bi_from_csv(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     )
 }
 
-/// The delimiter byte named by from_csv's options Record, `,` when none is
-/// given. It must be one ASCII character other than a quote or a line break.
+/// The delimiter byte and header flag named by `from_csv`'s options Record
+/// (`,` and `true` when none is given).
 fn csv_options(options: Option<Value>) -> Result<(u8, bool)> {
+    csv_options_for("from_csv", options)
+}
+
+/// The delimiter byte and header flag named by a CSV builtin's options Record,
+/// `,` and `true` when none is given. Delimiter must be one ASCII character
+/// other than a quote or a line break.
+fn csv_options_for(builtin: &str, options: Option<Value>) -> Result<(u8, bool)> {
     let map = match options {
         None => return Ok((b',', true)),
         Some(Value::Record(m)) => m,
         Some(other) => {
             return Err(crate::safety::bad_arg_in(
-                "from_csv",
+                builtin,
                 format!(
-                    "from_csv: the options are a {}, not a Record",
+                    "{builtin}: the options are a {}, not a Record",
                     other.type_name()
                 ),
-                "pass options as a Record: from_csv(text, {delimiter: ';'})",
+                &format!("pass options as a Record: {builtin}(text, {{delimiter: ';'}})"),
             ))
         }
     };
@@ -12738,9 +12745,9 @@ fn csv_options(options: Option<Value>) -> Result<(u8, bool)> {
         .find(|k| !matches!(k.as_str(), "delimiter" | "header"))
     {
         return Err(crate::safety::bad_arg_in(
-            "from_csv",
-            format!("from_csv: unknown option '{key}'"),
-            "the options are delimiter, one ASCII character, and header, a Bool: from_csv(text, {delimiter: ';', header: false})",
+            builtin,
+            format!("{builtin}: unknown option '{key}'"),
+            &format!("the options are delimiter, one ASCII character, and header, a Bool: {builtin}(text, {{delimiter: ';', header: false}})"),
         ));
     }
     let header = match map.get("header") {
@@ -12748,8 +12755,8 @@ fn csv_options(options: Option<Value>) -> Result<(u8, bool)> {
         Some(Value::Bool(false)) => false,
         Some(other) => {
             return Err(crate::safety::bad_arg_in(
-                "from_csv",
-                format!("from_csv: header is a {}, not a Bool", other.type_name()),
+                builtin,
+                format!("{builtin}: header is a {}, not a Bool", other.type_name()),
                 "use true (the first row names the columns, the default) or false (columns are c1, c2, ...)",
             ))
         }
@@ -12761,16 +12768,16 @@ fn csv_options(options: Option<Value>) -> Result<(u8, bool)> {
             match (chars.next(), chars.next()) {
                 (Some(c), None) if c.is_ascii() && !matches!(c, '"' | '\n' | '\r') => Ok(c as u8),
                 _ => Err(crate::safety::bad_arg_in(
-                    "from_csv",
-                    format!("from_csv: delimiter {s:?} is not one ASCII character"),
+                    builtin,
+                    format!("{builtin}: delimiter {s:?} is not one ASCII character"),
                     "use a single ASCII character other than a quote or a line break, such as ';', '|' or a tab",
                 )),
             }
         }
         Some(other) => Err(crate::safety::bad_arg_in(
-            "from_csv",
+            builtin,
             format!(
-                "from_csv: delimiter is a {}, not a String",
+                "{builtin}: delimiter is a {}, not a String",
                 other.type_name()
             ),
             "use a single ASCII character as a String: {delimiter: ';'}",
@@ -13437,7 +13444,7 @@ fn bi_csv_columns(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             (it.next(), it.next())
         }
     };
-    let header = csv_options(options)?.1;
+    let (delimiter, header) = csv_options_for("csv_columns", options)?;
     let subject = match subject {
         Some(Value::Str(s)) => s,
         Some(other) => {
@@ -13467,7 +13474,7 @@ fn bi_csv_columns(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         let validated = validate_read_path(&subject)?;
         let file = std::fs::File::open(&validated)
             .map_err(|e| crate::safety::fs_error("csv_columns", &validated, &e))?;
-        return csv_header_row(std::io::BufReader::new(file), header);
+        return csv_header_row(std::io::BufReader::new(file), delimiter, header);
     }
     // One line that ends like a file name and names no file is a mistyped path,
     // not a header: refuse it rather than return the name as the only column.
@@ -13483,16 +13490,39 @@ fn bi_csv_columns(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             "pass CSV text with a newline, or an existing file",
         ));
     }
-    csv_header_row(subject.as_bytes(), header)
+    csv_header_row(subject.as_bytes(), delimiter, header)
 }
 
 /// The first record of a CSV source as its column names. Only the header is
-/// read, so a large file costs one row. A leading byte-order mark is not part
-/// of the first name.
-fn csv_header_row(source: impl std::io::Read, header: bool) -> Result<Value> {
+/// read, so a large file costs one row. A leading UTF-8 byte-order mark is
+/// stripped before CSV parsing so a quoted first header after a BOM still
+/// parses as quoted.
+fn csv_header_row(mut source: impl std::io::Read, delimiter: u8, header: bool) -> Result<Value> {
+    let mut head = [0u8; 3];
+    let mut n = 0usize;
+    while n < head.len() {
+        match source.read(&mut head[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(crate::safety::bad_arg(
+                    "csv_columns",
+                    "CSV text",
+                    &e.to_string(),
+                ))
+            }
+        }
+    }
+    let prefix: &[u8] = if n == 3 && head == [0xEF, 0xBB, 0xBF] {
+        &[]
+    } else {
+        &head[..n]
+    };
     let mut reader = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
         .has_headers(header)
-        .from_reader(source);
+        .from_reader(std::io::Read::chain(prefix, source));
     let mut names: Vec<String> = reader
         .headers()
         .map_err(|e| crate::safety::bad_arg("csv_columns", "CSV text", &e.to_string()))?
