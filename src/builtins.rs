@@ -25696,6 +25696,454 @@ fn bi_tool_schema(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     Ok(Value::Array(schema_values))
 }
 
+/// How `tool_exec("curl")` treats one curl option (round 88a S-M1).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum CurlOpt {
+    /// Takes no value.
+    Flag,
+    /// Takes a value that names no file and no host.
+    Value,
+    /// Takes a URL, judged as a positional URL is.
+    Url,
+    /// Takes a file curl writes.
+    OutFile,
+    /// Takes a file curl reads.
+    InFile,
+    /// Takes a file curl reads and writes (`--hsts`, `--alt-svc`).
+    InOutFile,
+    /// `-b`: a cookie string, or a file to read cookies from when it has no `=`.
+    Cookie,
+    /// `-d`: `@file` (or `<file`) reads the file.
+    Data,
+    /// `-F`: `name=@file` or `name=<file` reads the file.
+    Form,
+    /// `-H`, `-w`: `@file` reads the file.
+    AtFile,
+    /// `--data-urlencode`, `--url-query`: `@file` or `name@file` reads the file.
+    NameAtFile,
+    /// `-O`, `-J`: curl names the output file from the URL or a header.
+    RemoteName,
+    /// Refused outright: a config file, a socket, a proxy, DNS or protocol
+    /// overrides, netrc, variables expanded from files or the environment.
+    Forbidden,
+}
+
+/// The curl short option `c`, or `None` when `tool_exec` does not run it.
+fn curl_short_opt(c: char) -> Option<CurlOpt> {
+    use CurlOpt::*;
+    Some(match c {
+        '0' | '1' | '2' | '3' | '4' | '6' | 'a' | 'B' | 'f' | 'g' | 'G' | 'h' | 'I' | 'i' | 'j'
+        | 'k' | 'l' | 'L' | 'M' | 'N' | 'p' | 'q' | 'R' | 's' | 'S' | 'v' | 'V' | 'Z' | '#'
+        | ':' => Flag,
+        'A' | 'C' | 'e' | 'm' | 'r' | 'u' | 'U' | 'X' | 'y' | 'Y' | 'z' => Value,
+        'b' => Cookie,
+        'c' | 'D' | 'o' => OutFile,
+        'd' => Data,
+        'E' | 'T' => InFile,
+        'F' => Form,
+        'H' | 'w' => AtFile,
+        'J' | 'O' => RemoteName,
+        'K' | 'n' | 'P' | 'Q' | 't' | 'x' => Forbidden,
+        _ => return None,
+    })
+}
+
+/// The curl long option `name` (without `--`), or `None` when `tool_exec` does
+/// not run it. An allowlist: an option curl adds later, or an abbreviation
+/// older curl accepted, is refused until it is judged here.
+fn curl_long_opt(name: &str) -> Option<CurlOpt> {
+    use CurlOpt::*;
+    if name.starts_with("proxy")
+        || name.starts_with("socks")
+        || name.starts_with("preproxy")
+        || name.starts_with("dns-")
+        || name.starts_with("doh-")
+        || name.starts_with("expand-")
+        || name.starts_with("netrc")
+        || name.starts_with("ftp-")
+        || name.starts_with("mail-")
+        || name.starts_with("haproxy-")
+        || name.starts_with("proto")
+        || name.starts_with("unix-socket")
+        || name.starts_with("abstract-unix-socket")
+    {
+        return Some(Forbidden);
+    }
+    Some(match name {
+        "config" | "resolve" | "connect-to" | "oauth2-bearer" | "interface" | "variable"
+        | "engine" | "quote" | "telnet-option" | "krb" | "sasl-ir" | "sasl-authzid" => Forbidden,
+        "remote-name" | "remote-name-all" | "remote-header-name" => RemoteName,
+        "silent"
+        | "show-error"
+        | "verbose"
+        | "include"
+        | "head"
+        | "location"
+        | "location-trusted"
+        | "fail"
+        | "fail-with-body"
+        | "fail-early"
+        | "insecure"
+        | "compressed"
+        | "http0.9"
+        | "http1.0"
+        | "http1.1"
+        | "http2"
+        | "http2-prior-knowledge"
+        | "http3"
+        | "http3-only"
+        | "ipv4"
+        | "ipv6"
+        | "get"
+        | "globoff"
+        | "no-buffer"
+        | "no-keepalive"
+        | "no-progress-meter"
+        | "progress-bar"
+        | "raw"
+        | "remote-time"
+        | "tcp-nodelay"
+        | "tcp-fastopen"
+        | "tlsv1"
+        | "tlsv1.0"
+        | "tlsv1.1"
+        | "tlsv1.2"
+        | "tlsv1.3"
+        | "sslv2"
+        | "sslv3"
+        | "ssl"
+        | "ssl-reqd"
+        | "ssl-allow-beast"
+        | "ssl-no-revoke"
+        | "ssl-revoke-best-effort"
+        | "ssl-auto-client-cert"
+        | "ca-native"
+        | "styled-output"
+        | "disable"
+        | "path-as-is"
+        | "post301"
+        | "post302"
+        | "post303"
+        | "create-dirs"
+        | "anyauth"
+        | "basic"
+        | "digest"
+        | "ntlm"
+        | "ntlm-wb"
+        | "negotiate"
+        | "no-sessionid"
+        | "no-alpn"
+        | "no-npn"
+        | "list-only"
+        | "junk-session-cookies"
+        | "suppress-connect-headers"
+        | "no-clobber"
+        | "remove-on-error"
+        | "retry-all-errors"
+        | "retry-connrefused"
+        | "parallel"
+        | "parallel-immediate"
+        | "tr-encoding"
+        | "xattr"
+        | "help"
+        | "version"
+        | "manual"
+        | "next"
+        | "cert-status"
+        | "false-start"
+        | "doh-insecure"
+        | "use-ascii"
+        | "crlf"
+        | "append"
+        | "ignore-content-length"
+        | "trace-time"
+        | "trace-ids"
+        | "show-headers"
+        | "skip-existing" => Flag,
+        "user-agent"
+        | "referer"
+        | "request"
+        | "max-time"
+        | "connect-timeout"
+        | "retry"
+        | "retry-delay"
+        | "retry-max-time"
+        | "max-redirs"
+        | "max-filesize"
+        | "limit-rate"
+        | "speed-limit"
+        | "speed-time"
+        | "range"
+        | "user"
+        | "continue-at"
+        | "time-cond"
+        | "keepalive-time"
+        | "keepalive-cnt"
+        | "expect100-timeout"
+        | "parallel-max"
+        | "rate"
+        | "request-target"
+        | "tls-max"
+        | "ciphers"
+        | "tls13-ciphers"
+        | "curves"
+        | "local-port"
+        | "happy-eyeballs-timeout-ms"
+        | "aws-sigv4"
+        | "service-name"
+        | "login-options"
+        | "delegation"
+        | "cert-type"
+        | "key-type"
+        | "pass"
+        | "data-raw"
+        | "form-string"
+        | "form-escape"
+        | "trace-config"
+        | "ip-tos"
+        | "vlan-priority"
+        | "mptcp"
+        | "tls-earlydata" => Value,
+        "url" => Url,
+        "output" | "dump-header" | "cookie-jar" | "trace" | "trace-ascii" | "stderr"
+        | "etag-save" | "libcurl" | "output-dir" => OutFile,
+        "upload-file" | "cert" | "key" | "cacert" | "capath" | "crlfile" | "etag-compare"
+        | "pinnedpubkey" => InFile,
+        "hsts" | "alt-svc" | "ssl-sessions" => InOutFile,
+        "cookie" => Cookie,
+        "data" | "data-ascii" | "data-binary" | "json" => Data,
+        "form" => Form,
+        "header" | "write-out" => AtFile,
+        "data-urlencode" | "url-query" => NameAtFile,
+        _ => return None,
+    })
+}
+
+/// Judge one value of a curl option of kind `kind`, as the run would use it.
+fn curl_option_value(
+    kind: CurlOpt,
+    shown: &str,
+    value: &str,
+    jailed: bool,
+    resolve_dns: bool,
+) -> Result<()> {
+    const B: &str = "tool_exec";
+    let read = |f: &str| -> Result<()> {
+        if !jailed || f.is_empty() || f == "-" {
+            return Ok(());
+        }
+        let resolved = crate::safety::resolve_path_str(f);
+        crate::security::check_read_jail(B, &resolved)?;
+        crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
+        Ok(())
+    };
+    let write = |f: &str| -> Result<()> {
+        if !jailed || f.is_empty() || f == "-" {
+            return Ok(());
+        }
+        let resolved = crate::safety::resolve_path_str(f);
+        crate::safety::check_write_jail_target(B, crate::safety::Effect::Exec, &resolved)?;
+        Ok(())
+    };
+    match kind {
+        CurlOpt::Flag | CurlOpt::Value => Ok(()),
+        CurlOpt::Url => curl_url(value, resolve_dns),
+        CurlOpt::OutFile => write(value),
+        CurlOpt::InFile => {
+            if shown.contains("pinnedpubkey") && value.starts_with("sha256//") {
+                return Ok(());
+            }
+            read(value)
+        }
+        CurlOpt::InOutFile => {
+            read(value)?;
+            write(value)
+        }
+        CurlOpt::Cookie => {
+            if value.contains('=') {
+                Ok(())
+            } else {
+                read(value)
+            }
+        }
+        CurlOpt::Data => match value.strip_prefix('@').or_else(|| value.strip_prefix('<')) {
+            Some(f) => read(f),
+            None => Ok(()),
+        },
+        CurlOpt::AtFile => match value.strip_prefix('@') {
+            Some(f) => read(f),
+            None => Ok(()),
+        },
+        CurlOpt::NameAtFile => {
+            let v = value.strip_prefix('+').unwrap_or(value);
+            match (v.find('@'), v.find('=')) {
+                (Some(at), None) => read(&v[at + 1..]),
+                (Some(at), Some(eq)) if at < eq => read(&v[at + 1..]),
+                _ => Ok(()),
+            }
+        }
+        CurlOpt::Form => {
+            let Some((_, rhs)) = value.split_once('=') else {
+                return Ok(());
+            };
+            // `name=@a,b;type=x`, `name=<file`: each file before `;`.
+            if let Some(files) = rhs.strip_prefix('@').or_else(|| rhs.strip_prefix('<')) {
+                let files = files.split(';').next().unwrap_or("");
+                for f in files.split(',') {
+                    let f = f.trim().trim_matches('"').trim_start_matches('@');
+                    read(f)?;
+                }
+            }
+            Ok(())
+        }
+        CurlOpt::RemoteName => {
+            if jailed {
+                Err(crate::safety::policy_deny(
+                    B,
+                    format!("{B}(curl): '{shown}' derives an unchecked output filename"),
+                    "use -o <workspace-file> to name an explicit output file inside the workspace",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        CurlOpt::Forbidden => Err(curl_flag_refusal(shown)),
+    }
+}
+
+fn curl_flag_refusal(shown: &str) -> anyhow::Error {
+    const B: &str = "tool_exec";
+    crate::safety::policy_deny(
+        B,
+        format!("{B}(curl): flag '{shown}' is blocked by security policy"),
+        "use web_get / web_post or pass explicit http(s) URLs without config/socket/resolve/proto/proxy overrides",
+    )
+}
+
+/// Judge a URL curl is given: http or https only, no internal or metadata host,
+/// and the egress allowlist (and, before the spawn, the resolved address).
+fn curl_url(arg: &str, resolve_dns: bool) -> Result<()> {
+    const B: &str = "tool_exec";
+    let candidate = match arg.split_once("://") {
+        Some((scheme, _)) => {
+            if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                return Err(crate::safety::policy_deny(
+                    B,
+                    format!("{B}(curl): scheme '{scheme}://' is blocked by security policy"),
+                    "only http:// and https:// URLs are permitted",
+                ));
+            }
+            arg.to_string()
+        }
+        // Bare host/path without scheme: curl defaults to http://.
+        None => format!("http://{arg}"),
+    };
+    crate::security::refuse_literal_internal_url(B, &candidate)?;
+    crate::safety::check_egress(B, std::slice::from_ref(&candidate))?;
+    if resolve_dns {
+        crate::security::check_http_url(B, &candidate)?;
+    }
+    Ok(())
+}
+
+/// The pre-approval check of `tool_exec("curl", args)` (H-8, round 88a S-M1).
+///
+/// The words are read as curl reads them: a cluster of short options (`-sK`,
+/// `-so FILE`, `-sd@FILE`) is split, the option that takes a value takes the
+/// rest of the cluster or the next word, and a long option takes the next word
+/// (or what follows `=`). Each option must be on an allowlist ([`curl_short_opt`],
+/// [`curl_long_opt`]); one that is not is refused, so an option curl reads a
+/// file or a host from cannot pass unjudged. Every file an option reads or
+/// writes is judged by the jail (and a read by the private-key rule), and every
+/// URL by the scheme, internal-host and egress rules.
+fn preflight_curl(tool_args: &[String], jailed: bool, resolve_dns: bool) -> Result<()> {
+    const B: &str = "tool_exec";
+    let mut i = 0usize;
+    let mut opts_ended = false;
+    while i < tool_args.len() {
+        let arg = tool_args[i].as_str();
+        i += 1;
+        if opts_ended || !arg.starts_with('-') || arg == "-" {
+            curl_url(arg, resolve_dns)?;
+            continue;
+        }
+        if arg == "--" {
+            opts_ended = true;
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            let kind = curl_long_opt(name).or_else(|| {
+                // `--no-silent` and the like: the negation of a flag.
+                name.strip_prefix("no-")
+                    .and_then(curl_long_opt)
+                    .filter(|k| *k == CurlOpt::Flag)
+            });
+            let Some(kind) = kind else {
+                return Err(crate::safety::policy_deny(
+                    B,
+                    format!("{B}(curl): option '--{name}' is not one tool_exec runs"),
+                    "use the options tool_exec lists (-s, -S, -L, -X, -H, -d, -o FILE, ...) or web_get / web_post",
+                ));
+            };
+            if kind == CurlOpt::Forbidden {
+                return Err(curl_flag_refusal(arg));
+            }
+            if matches!(kind, CurlOpt::Flag | CurlOpt::RemoteName) {
+                curl_option_value(kind, arg, "", jailed, resolve_dns)?;
+                continue;
+            }
+            let value = match inline {
+                Some(v) => v.to_string(),
+                None => {
+                    let v = tool_args.get(i).cloned().unwrap_or_default();
+                    i += 1;
+                    v
+                }
+            };
+            curl_option_value(kind, &format!("--{name}"), &value, jailed, resolve_dns)?;
+            continue;
+        }
+        // A cluster of short options: `-sSL`, `-sK cfg`, `-so FILE`, `-sd@key`.
+        let cluster: Vec<char> = arg[1..].chars().collect();
+        let mut k = 0usize;
+        while k < cluster.len() {
+            let c = cluster[k];
+            k += 1;
+            let Some(kind) = curl_short_opt(c) else {
+                return Err(crate::safety::policy_deny(
+                    B,
+                    format!("{B}(curl): option '-{c}' (in '{arg}') is not one tool_exec runs"),
+                    "use the options tool_exec lists (-s, -S, -L, -X, -H, -d, -o FILE, ...) or web_get / web_post",
+                ));
+            };
+            let shown = format!("-{c}");
+            match kind {
+                CurlOpt::Forbidden => return Err(curl_flag_refusal(&shown)),
+                CurlOpt::Flag | CurlOpt::RemoteName => {
+                    curl_option_value(kind, &shown, "", jailed, resolve_dns)?;
+                }
+                _ => {
+                    let value = if k < cluster.len() {
+                        let v: String = cluster[k..].iter().collect();
+                        k = cluster.len();
+                        v
+                    } else {
+                        let v = tool_args.get(i).cloned().unwrap_or_default();
+                        i += 1;
+                        v
+                    };
+                    curl_option_value(kind, &shown, &value, jailed, resolve_dns)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Pre-approval (and pre-spawn when `resolve_dns` is true) validation for
 /// `tool_exec` (H-8): enforces workspace jail, protected write paths, private-key
 /// refusal, SSRF / metadata protection, `IRONSHELL_NET_ALLOW`, and full curl
@@ -25766,220 +26214,7 @@ fn preflight_tool_exec(tool_name: &str, tool_args: &[String], resolve_dns: bool)
             || jailed
             || std::env::var_os("IRONSHELL_NET_ALLOW").is_some())
     {
-        let mut next_is_output = false;
-        let mut next_is_read_file = false;
-        let mut next_is_data = false;
-        for arg in tool_args {
-            if next_is_output {
-                next_is_output = false;
-                if jailed {
-                    let resolved = crate::safety::resolve_path_str(arg);
-                    crate::safety::check_write_jail_target(
-                        B,
-                        crate::safety::Effect::Exec,
-                        &resolved,
-                    )?;
-                }
-                continue;
-            }
-            if next_is_read_file {
-                next_is_read_file = false;
-                if jailed {
-                    let resolved = crate::safety::resolve_path_str(arg);
-                    crate::security::check_read_jail(B, &resolved)?;
-                    crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
-                }
-                continue;
-            }
-            if next_is_data {
-                next_is_data = false;
-                if let Some(f) = arg.strip_prefix('@').or_else(|| arg.strip_prefix('<')) {
-                    if jailed {
-                        let resolved = crate::safety::resolve_path_str(f);
-                        crate::security::check_read_jail(B, &resolved)?;
-                        crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
-                    }
-                } else if let Some((_, rhs)) = arg.split_once('=') {
-                    if let Some(f) = rhs.strip_prefix('@').or_else(|| rhs.strip_prefix('<')) {
-                        if jailed {
-                            let resolved = crate::safety::resolve_path_str(f);
-                            crate::security::check_read_jail(B, &resolved)?;
-                            crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
-                        }
-                    }
-                }
-                continue;
-            }
-            // Refuse curl flags that load hidden configs, bypass DNS/SSRF, talk to
-            // local sockets, or unlock non-HTTP protocols.
-            let forbidden_flag = matches!(
-                arg.as_str(),
-                "-K" | "--config"
-                    | "--unix-socket"
-                    | "--abstract-unix-socket"
-                    | "--proto"
-                    | "--proto-redir"
-                    | "--proto-default"
-                    | "--resolve"
-                    | "--connect-to"
-                    | "--netrc-file"
-                    | "--netrc"
-                    | "-n"
-                    | "--oauth2-bearer"
-                    | "--proxy"
-                    | "-x"
-                    | "--socks4"
-                    | "--socks4a"
-                    | "--socks5"
-                    | "--socks5-hostname"
-            ) || arg.starts_with("-K")
-                || arg.starts_with("--config=")
-                || arg.starts_with("--unix-socket=")
-                || arg.starts_with("--abstract-unix-socket=")
-                || arg.starts_with("--proto=")
-                || arg.starts_with("--proto-redir=")
-                || arg.starts_with("--proto-default=")
-                || arg.starts_with("--resolve=")
-                || arg.starts_with("--connect-to=")
-                || arg.starts_with("--netrc-file=")
-                || arg.starts_with("--proxy=")
-                || arg.starts_with("-x")
-                || arg.starts_with("--socks");
-            if forbidden_flag {
-                return Err(crate::safety::policy_deny(
-                    B,
-                    format!("{B}(curl): flag '{arg}' is blocked by security policy"),
-                    "use web_get / web_post or pass explicit http(s) URLs without config/socket/resolve/proto overrides",
-                ));
-            }
-            if matches!(
-                arg.as_str(),
-                "-o" | "--output"
-                    | "-D"
-                    | "--dump-header"
-                    | "-c"
-                    | "--cookie-jar"
-                    | "--trace"
-                    | "--trace-ascii"
-            ) {
-                next_is_output = true;
-                continue;
-            }
-            if let Some(out) = arg
-                .strip_prefix("--output=")
-                .or_else(|| arg.strip_prefix("--dump-header="))
-                .or_else(|| arg.strip_prefix("--cookie-jar="))
-                .or_else(|| arg.strip_prefix("-o").filter(|r| !r.is_empty()))
-            {
-                if jailed {
-                    let resolved = crate::safety::resolve_path_str(out);
-                    crate::safety::check_write_jail_target(
-                        B,
-                        crate::safety::Effect::Exec,
-                        &resolved,
-                    )?;
-                }
-                continue;
-            }
-            if matches!(arg.as_str(), "-O" | "--remote-name" | "--remote-name-all") && jailed {
-                return Err(crate::safety::policy_deny(
-                    B,
-                    format!("{B}(curl): '{arg}' derives an unchecked output filename"),
-                    "use -o <workspace-file> to name an explicit output file inside the workspace",
-                ));
-            }
-            if matches!(
-                arg.as_str(),
-                "-T" | "--upload-file" | "-b" | "--cookie" | "-E" | "--cert" | "--key"
-            ) {
-                next_is_read_file = true;
-                continue;
-            }
-            if let Some(f) = arg
-                .strip_prefix("--upload-file=")
-                .or_else(|| arg.strip_prefix("-T").filter(|r| !r.is_empty()))
-                .or_else(|| arg.strip_prefix("--cert="))
-                .or_else(|| arg.strip_prefix("--key="))
-            {
-                if jailed {
-                    let resolved = crate::safety::resolve_path_str(f);
-                    crate::security::check_read_jail(B, &resolved)?;
-                    crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
-                }
-                continue;
-            }
-            if matches!(
-                arg.as_str(),
-                "-d" | "--data"
-                    | "--data-raw"
-                    | "--data-binary"
-                    | "--data-ascii"
-                    | "--data-urlencode"
-                    | "--json"
-                    | "-F"
-                    | "--form"
-                    | "--form-string"
-                    | "-H"
-                    | "--header"
-            ) {
-                next_is_data = true;
-                continue;
-            }
-            if let Some(rest) = arg
-                .strip_prefix("--data=")
-                .or_else(|| arg.strip_prefix("--data-binary="))
-                .or_else(|| arg.strip_prefix("--data-ascii="))
-                .or_else(|| arg.strip_prefix("--data-urlencode="))
-                .or_else(|| arg.strip_prefix("--json="))
-                .or_else(|| arg.strip_prefix("--form="))
-                .or_else(|| arg.strip_prefix("-d").filter(|r| !r.is_empty()))
-                .or_else(|| arg.strip_prefix("-F").filter(|r| !r.is_empty()))
-            {
-                let file_ref = rest
-                    .strip_prefix('@')
-                    .or_else(|| rest.strip_prefix('<'))
-                    .or_else(|| {
-                        rest.split_once('=').and_then(|(_, rhs)| {
-                            rhs.strip_prefix('@').or_else(|| rhs.strip_prefix('<'))
-                        })
-                    });
-                if let Some(f) = file_ref {
-                    if jailed {
-                        let resolved = crate::safety::resolve_path_str(f);
-                        crate::security::check_read_jail(B, &resolved)?;
-                        crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
-                    }
-                }
-                continue;
-            }
-            if arg.starts_with('-') {
-                continue;
-            }
-            // Positional URL/target argument.
-            if let Some((scheme, _)) = arg.split_once("://") {
-                if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-                    return Err(crate::safety::policy_deny(
-                        B,
-                        format!("{B}(curl): scheme '{scheme}://' is blocked by security policy"),
-                        "only http:// and https:// URLs are permitted",
-                    ));
-                }
-                crate::security::refuse_literal_internal_url(B, arg)?;
-                crate::safety::check_egress(B, &[arg.clone()])?;
-                if resolve_dns {
-                    crate::security::check_http_url(B, arg)?;
-                }
-            } else {
-                // Bare host/path without scheme: curl defaults to http://.
-                let candidate = format!("http://{arg}");
-                crate::security::refuse_literal_internal_url(B, &candidate)?;
-                crate::safety::check_egress(B, &[candidate.clone()])?;
-                if resolve_dns {
-                    crate::security::check_http_url(B, &candidate)?;
-                }
-            }
-        }
-        return Ok(());
+        return preflight_curl(tool_args, jailed, resolve_dns);
     }
 
     if !jailed && mode != crate::safety::Mode::Agent {
@@ -26185,7 +26420,24 @@ fn bi_tool_exec(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     // A refusal before the run is a policy denial. Everything else is already
     // coded: a missing program (E_TOOL_MISSING), a run past its deadline
     // (E_BUDGET_EXCEEDED, the child killed) or a failure to start.
-    let result = execute_tool_safe(&db, &tool_name, &tool_args, allow_dangerous).map_err(|e| {
+    // curl reads `~/.curlrc` unless `-q` is its first word, and expands `{a,b}`
+    // and `[1-9]` in a URL into other hosts unless `-g` is given: the words the
+    // preflight judged are run with the prefix the MCP `curl` tool uses, so
+    // curl runs only what was judged (round 88a S-M1). The token above binds
+    // the caller's words; the prefix is fixed.
+    let run_args: Vec<String> = if tool_name.eq_ignore_ascii_case("curl")
+        && (crate::safety::current_mode() == crate::safety::Mode::Agent
+            || crate::safety::jail_enforced(crate::safety::current_mode()))
+    {
+        ["-q", "-g", "--proto", "=http,https"]
+            .iter()
+            .map(|s| s.to_string())
+            .chain(tool_args.iter().cloned())
+            .collect()
+    } else {
+        tool_args.clone()
+    };
+    let result = execute_tool_safe(&db, &tool_name, &run_args, allow_dangerous).map_err(|e| {
         if e.is::<crate::os_tools::ToolRefusal>() {
             let message = e.to_string();
             crate::safety::policy_deny(
@@ -55581,11 +55833,28 @@ const INPUT_EDITOR_MAX_BYTES: usize = 1024 * 1024;
 
 /// One line from stdin, through the shared bounded reader. Closed stdin (EOF)
 /// is `E_NO_UI`: it used to answer "", which read as a real answer.
+///
+/// In agent mode there is no person to answer, so the call is `E_NO_UI` before
+/// the prompt is printed: a prompt is text the agent chose (file content, an
+/// option list), and stderr is not redacted.
 fn read_answer(builtin: &str, prompt: &str) -> Result<String> {
+    input_ui_gate(builtin)?;
     if !prompt.is_empty() {
         eprint!("{}", prompt);
     }
     stdin_lines::read_blocking(builtin)
+}
+
+/// `E_NO_UI` in agent mode, before anything is printed or read.
+///
+/// The interactive `input_*` builtins print their prompt, options or table on
+/// stderr and then wait for a line. In agent mode no person answers, and the
+/// printed text bypassed output redaction: `input_table([open("creds.json")])`
+/// dumped the raw values that `open` redacts, and a piped stdin that never
+/// closed held the call past `--timeout`. So the refusal comes first, as
+/// `gui_dialog_*` refuses (`refuse_if_headless`).
+fn input_ui_gate(builtin: &str) -> Result<()> {
+    crate::safety::refuse_if_headless(builtin)
 }
 
 /// Refuses piped input, and an argument count outside `min..=max`, before
@@ -55801,6 +56070,7 @@ fn bi_input_read_password(args: Vec<Value>, input: Option<Value>) -> Result<Valu
         "input_read_password(prompt?: String)",
     )?;
     let prompt = optional_prompt(NAME, &args, "Password: ")?;
+    input_ui_gate(NAME)?;
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
         return Ok(Value::Str(read_answer(NAME, &prompt)?));
@@ -55901,6 +56171,7 @@ fn bi_input_select(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     )?;
     let prompt = prompt_text(NAME, &args[0])?;
     let options = choice_options(NAME, &args[1])?;
+    input_ui_gate(NAME)?;
     eprintln!("{prompt}");
     for (i, (_, text)) in options.iter().enumerate() {
         eprintln!("  {}. {text}", i + 1);
@@ -55938,6 +56209,7 @@ fn bi_input_multiselect(args: Vec<Value>, input: Option<Value>) -> Result<Value>
     )?;
     let prompt = prompt_text(NAME, &args[0])?;
     let options = choice_options(NAME, &args[1])?;
+    input_ui_gate(NAME)?;
     eprintln!("{prompt}");
     for (i, (_, text)) in options.iter().enumerate() {
         eprintln!("  {}. {text}", i + 1);
@@ -56005,6 +56277,7 @@ fn bi_input_editor(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             ))
         }
     };
+    input_ui_gate(NAME)?;
     use std::io::IsTerminal;
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         return Err(crate::safety::no_ui(NAME));
@@ -56179,6 +56452,7 @@ fn bi_input_timeout(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             ))
         }
     };
+    input_ui_gate(BUILTIN)?;
     eprint!("{prompt}");
     match stdin_lines::read_line(BUILTIN, Some(std::time::Duration::from_millis(ms as u64)))? {
         Some(line) => Ok(Value::Str(line)),
@@ -59541,6 +59815,7 @@ fn bi_input_read_char(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             ))
         }
     };
+    input_ui_gate(BUILTIN)?;
     use std::io::IsTerminal;
     if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
         return Err(crate::safety::no_ui(BUILTIN));
@@ -60067,6 +60342,7 @@ fn bi_input_table(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         };
         columns.extend(rec.keys().map(String::as_str));
     }
+    input_ui_gate(NAME)?;
 
     let shown: Vec<&str> = columns
         .iter()
@@ -62042,12 +62318,28 @@ fn bi_file_delete_lines(args: Vec<Value>, input: Option<Value>) -> Result<Value>
         }
     };
     let path = crate::safety::resolve_path_str(&path);
+    // The approval binds what is deleted, not only where: the selection (a line
+    // range, a text or a regex) and the file's content as it is now. A token
+    // approved for line 1 deleted lines 1 to 19 when it was presented again
+    // with a wider range (round 87 S-M3).
+    let selected = match &selection {
+        Selection::Range(start, end) => {
+            serde_json::json!({"lines": {"start": start + 1, "end": end + 1}})
+        }
+        Selection::Pattern(text, true) => serde_json::json!({"exact": text}),
+        Selection::Pattern(text, false) => serde_json::json!({"contains": text}),
+        Selection::Regex(re) => serde_json::json!({"regex": re.as_str()}),
+    };
     crate::safety::guard(crate::safety::GuardCtx {
         builtin: "file_delete_lines",
         effect: crate::safety::Effect::Destructive,
         what: "delete lines",
         targets: vec![path.clone()],
-        blast_radius: serde_json::json!({"path":path}),
+        blast_radius: serde_json::json!({
+            "path": path,
+            "selection": selected,
+            "content": crate::safety::file_content_hash16(&path),
+        }),
         reversible: true,
         fs_paths: true,
     })?;
@@ -63902,9 +64194,19 @@ fn bi_nanda_quorum(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 /// Under a workspace jail (H-4), also sets `GIT_CEILING_DIRECTORIES` to the
 /// parent of the canonical workspace root so `git` stops repository discovery
 /// at the workspace root and cannot traverse into a parent `.git` repo.
+///
+/// In agent mode git is also told `safe.bareRepository=explicit`: a folder laid
+/// out as a git directory that is not named `.git` (so not write-protected) is
+/// not discovered as a repository. Its config is one the agent could have
+/// written, naming a textconv, a clean filter or another program git runs on
+/// its own (round 87 S-H5). `bounded_cmd_output` makes the same refusal for
+/// git older than 2.38, which does not know the setting.
 fn git_command() -> std::process::Command {
     let mut cmd = crate::safety::child_command("git");
     cmd.args(["-c", "core.fsmonitor=false"]);
+    if crate::safety::current_mode() == crate::safety::Mode::Agent {
+        cmd.args(["-c", "safe.bareRepository=explicit"]);
+    }
     if crate::safety::jail_enforced(crate::safety::current_mode()) {
         let root = crate::safety::workspace_root();
         let canon = std::fs::canonicalize(&root).unwrap_or(root);
@@ -64527,7 +64829,7 @@ fn bi_git_blame(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         crate::security::refuse_private_key_read("git_blame", &repo_file.to_string_lossy())?;
     }
     let mut cmd = git_command();
-    cmd.args(["blame", "--", &file]);
+    cmd.args(["blame", "--no-textconv", "--", &file]);
     let output = bounded_cmd_output("git_blame", "git", cmd, TOOL_DEADLINE_SECS)?;
     git_succeeded("git_blame", &output, ".")?;
     if crate::security::key_rules_active() {
@@ -74407,8 +74709,39 @@ pub(crate) fn bounded_cmd_output(
     cmd: std::process::Command,
     deadline_secs: u64,
 ) -> Result<std::process::Output> {
+    if tool == "git" {
+        refuse_untrusted_git_start(builtin, &cmd)?;
+    }
     crate::safety::output_with_timeout(cmd, deadline_secs)
         .map_err(|e| crate::safety::spawn_error(builtin, tool, &e))
+}
+
+/// In agent mode, refuse a `git` command that would discover a repository the
+/// agent could have built (`safety::untrusted_git_dir`), judged from where it
+/// starts: its working directory, moved by each `-C DIR` before the verb.
+fn refuse_untrusted_git_start(builtin: &str, cmd: &std::process::Command) -> Result<()> {
+    if crate::safety::current_mode() != crate::safety::Mode::Agent {
+        return Ok(());
+    }
+    let mut start = match cmd.get_current_dir() {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir().unwrap_or_default(),
+    };
+    let mut args = cmd.get_args();
+    while let Some(a) = args.next() {
+        match a.to_str() {
+            Some("-C") => match args.next() {
+                Some(dir) => start = start.join(dir),
+                None => break,
+            },
+            Some("-c") => {
+                args.next();
+            }
+            Some(a) if a.starts_with('-') => {}
+            _ => break,
+        }
+    }
+    crate::safety::refuse_untrusted_git_dir(builtin, &start)
 }
 
 /// Run `tool` (executed as `program`) through [`run_tree`] and return the

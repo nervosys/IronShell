@@ -4156,6 +4156,17 @@ pub fn note_exec_products(argv: &[String], redirs: &[String], started: std::time
     }
 }
 
+/// [`file_hash16`] for a builtin whose approval binds the content of the file
+/// it changes (`file_delete_lines`): `None` when the file cannot be read, is
+/// not a regular file, or is outside the workspace (the guard refuses that
+/// before any approval, so its content is never read for a token).
+pub(crate) fn file_content_hash16(path: &str) -> Option<String> {
+    if !within_workspace(path) || !std::path::Path::new(path).is_file() {
+        return None;
+    }
+    file_hash16(path)
+}
+
 /// Hex of the first 8 bytes of the SHA-256 of a file's bytes, read in chunks.
 fn file_hash16(path: &str) -> Option<String> {
     use std::io::Read as _;
@@ -4700,19 +4711,19 @@ impl SafetyError {
     /// a secret-shaped name (`AWS_SECRET_ACCESS_KEY=AKIA….txt`) reaches them
     /// verbatim. They get the same redaction as the output of a successful call,
     /// when redaction is on.
+    ///
+    /// The whole object is redacted once, after it is built, so that no carrier
+    /// is missed: a secret used as the *key* of a script's extra field, a secret
+    /// in `did_you_mean` (an unknown field named after one) and the `targets`
+    /// and `blast_radius` of an approval record (which echo the call's
+    /// arguments) are scrubbed like the prose fields. The approval token itself
+    /// is a capability, not a secret, and is kept.
     pub fn to_json(&self) -> Json {
-        let scrub = |s: &str| {
-            if redaction_enabled() {
-                redact_str(s).0
-            } else {
-                s.to_string()
-            }
-        };
         let mut err = json!({
             "code": self.code.as_str(),
-            "message": scrub(&self.message),
+            "message": self.message,
             "builtin": self.builtin,
-            "hint": scrub(&self.hint),
+            "hint": self.hint,
             "retryable": self.is_retryable(),
         });
         if let Some(a) = &self.approval {
@@ -4724,8 +4735,8 @@ impl SafetyError {
         // Emitted only as a pair, and only when populated — a lone `expected` tells
         // an agent nothing it cannot already read in `hint`, and costs tokens.
         if !self.expected.is_empty() && !self.got.is_empty() {
-            err["expected"] = Json::String(scrub(&self.expected));
-            err["got"] = Json::String(scrub(&self.got));
+            err["expected"] = Json::String(self.expected.clone());
+            err["got"] = Json::String(self.got.clone());
         }
         // A script's own fields go in after the standard ones and never replace
         // them. `error` refuses such a field before it gets here (E_BAD_ARG), so
@@ -4735,18 +4746,14 @@ impl SafetyError {
                 if object.contains_key(key) {
                     continue;
                 }
-                // Redacted by its field name too: `{token: "abc"}` is a secret
-                // whatever its text looks like. The field is judged inside an
-                // object of its own, as it is in a Record result.
-                let value = if redaction_enabled() {
-                    let mut one = json!({ key.as_str(): value });
-                    redact_json(&mut one);
-                    one[key.as_str()].take()
-                } else {
-                    value.clone()
-                };
-                object.insert(key.clone(), value);
+                object.insert(key.clone(), value.clone());
             }
+        }
+        if redaction_enabled() {
+            // Each field is judged by its name too (`{token: "abc"}` is a secret
+            // whatever its text looks like), and a key with a secret's shape is
+            // renamed, as in a Record result.
+            redact_json(&mut err);
         }
         json!({ "error": err })
     }
@@ -5141,6 +5148,97 @@ fn dot_git_file_targets(dot_git: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Whether `dir` looks like a git directory to git's discovery: a `HEAD` file
+/// with an `objects` and a `refs` directory beside it. Over-approximates git's
+/// own test (which also reads `HEAD`), so it errs toward a refusal.
+fn looks_like_git_dir(dir: &Path) -> bool {
+    dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+}
+
+/// Whether the last component of `dir` is `.git` (any case on Windows).
+fn is_dot_git_dir(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy();
+        if cfg!(windows) {
+            n.eq_ignore_ascii_case(".git")
+        } else {
+            n == ".git"
+        }
+    })
+}
+
+/// The git directory that `git`, started in `start`, would discover as a bare
+/// repository, when that directory is not a `.git` folder: one the agent could
+/// have built itself (a `HEAD`, `objects/` and `refs/` with its own `config`,
+/// whose `core.worktree` points back at the workspace). `None` when discovery
+/// would find a `.git` folder or file first, or nothing inside the workspace.
+///
+/// Only a path named `.git`, or a `gitdir:` target, is write-protected
+/// ([`is_git_control_path`]), so only those hold a config the agent cannot have
+/// written. A config the agent wrote can name programs git runs on its own
+/// (`diff.<x>.textconv`, `filter.<y>.clean`, `core.fsmonitor`,
+/// `core.hooksPath`, `gpg.program`, ...): `git_blame` ran a textconv command
+/// with no approval that way (round 87 S-H5). The walk mirrors git's: at each
+/// directory up to the workspace root, a `.git` entry wins, then the directory
+/// itself as a bare repository.
+pub(crate) fn untrusted_git_dir(start: &Path) -> Option<PathBuf> {
+    let ws = workspace_root();
+    let ws = std::fs::canonicalize(&ws).unwrap_or(ws);
+    let ws = strip_verbatim_prefix(&ws);
+    let start = if start.is_absolute() {
+        start.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(start)
+    };
+    let start = std::fs::canonicalize(&start).unwrap_or(start);
+    let start = strip_verbatim_prefix(&start);
+    let mut cursor = Some(start.as_path());
+    let mut depth = 0usize;
+    while let Some(dir) = cursor {
+        if depth >= 64 || !dir.starts_with(&ws) {
+            return None;
+        }
+        depth += 1;
+        if is_dot_git_dir(dir) || dir.join(".git").exists() {
+            return None;
+        }
+        if looks_like_git_dir(dir) {
+            return Some(dir.to_path_buf());
+        }
+        if dir == ws {
+            return None;
+        }
+        cursor = dir.parent();
+    }
+    None
+}
+
+/// In agent mode, refuse to run `git` where it would read a repository whose
+/// config the agent could have written: see [`untrusted_git_dir`]. The `git`
+/// builtins also pass `-c safe.bareRepository=explicit`, which makes git 2.38
+/// and later refuse the same layout; this check does not depend on the version.
+pub(crate) fn refuse_untrusted_git_dir(builtin: &str, start: &Path) -> anyhow::Result<()> {
+    if current_mode() != Mode::Agent {
+        return Ok(());
+    }
+    let Some(dir) = untrusted_git_dir(start) else {
+        return Ok(());
+    };
+    let shown = dir
+        .strip_prefix(workspace_root())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| dir.display().to_string());
+    Err(policy_deny(
+        builtin,
+        format!(
+            "{builtin}: '{shown}' is a git directory that is not a .git folder, so its config \
+             could have been written by the agent and could make git run a program; NOTHING WAS RUN"
+        ),
+        "run the git builtins in a work tree whose repository is its .git folder (git_init \
+         makes one), not inside a bare repository or a folder laid out as one",
+    ))
 }
 
 /// Whether `path` is a `.git` entry or lies under one (or under the `gitdir:`
@@ -12394,6 +12492,16 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "DOCKER_CONFIG",
         "KUBECONFIG",
         "GNUPGHOME",
+        // Round 88a S-L3. Where gpg before 2.1 finds its agent's socket, as
+        // SSH_AUTH_SOCK is for ssh: a socket the agent opened would answer for
+        // the operator's keys.
+        "GPG_AGENT_INFO",
+        // Which architecture a program loads or builds for: Python's
+        // platform module (and so pip's wheel tags), MSBuild and
+        // vcvarsall read these on Windows, so a changed value selects other
+        // binaries to download or load.
+        "PROCESSOR_ARCHITECTURE",
+        "PROCESSOR_ARCHITEW6432",
         "MANPAGER",
         "GIT",
         // Names an approved program reads to load code or change what it does:
@@ -12943,6 +13051,13 @@ pub(crate) fn env_set_refusal(name: &str, value: Option<&str>) -> Option<EnvRefu
     if current_mode() != Mode::Agent {
         return None;
     }
+    env_set_refusal_as_agent(name, value)
+}
+
+/// [`env_set_refusal`] as agent mode decides it, whatever the current mode:
+/// `--explain` predicts agent mode's decision from a human session, and must
+/// reach it by the same rule the run applies, not a copy of it.
+pub(crate) fn env_set_refusal_as_agent(name: &str, value: Option<&str>) -> Option<EnvRefusal> {
     if env_name_steers_children(name) {
         return Some(EnvRefusal::Name);
     }

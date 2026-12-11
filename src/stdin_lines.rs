@@ -165,13 +165,30 @@ pub(crate) fn read_line(builtin: &str, timeout: Option<Duration>) -> Result<Opti
     if !reader.outstanding && reader.request.send(()).is_ok() {
         reader.outstanding = true;
     }
-    let item = match timeout {
+    // The run's `--timeout` bounds the wait too: a piped stdin that never
+    // closes held an interactive builtin past the deadline until it was killed.
+    // When the deadline is nearer than the caller's own limit, running out is
+    // the deadline's budget error, not a timed-out read.
+    let deadline = crate::safety::remaining_deadline();
+    let (wait, by_deadline) = match (timeout, deadline) {
+        (Some(limit), Some(left)) if left < limit => (Some(left), true),
+        (None, Some(left)) => (Some(left), true),
+        (limit, _) => (limit, false),
+    };
+    let item = match wait {
         None => match reader.reply.recv() {
             Ok(item) => item,
             Err(_) => Err(LineError::Eof),
         },
         Some(limit) => match reader.reply.recv_timeout(limit) {
             Ok(item) => item,
+            Err(RecvTimeoutError::Timeout) if by_deadline => {
+                return Err(crate::safety::check_deadline_now()
+                    .err()
+                    .unwrap_or_else(|| {
+                        crate::safety::run_deadline_error(builtin, "reading stdin")
+                    }));
+            }
             Err(RecvTimeoutError::Timeout) => return Ok(None),
             Err(RecvTimeoutError::Disconnected) => Err(LineError::Eof),
         },

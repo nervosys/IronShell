@@ -40,6 +40,29 @@ const MAX_ELEMENTS: usize = 256;
 /// Deepest nesting of function bodies entered for a call or an element.
 const MAX_DEPTH: usize = 16;
 
+/// Builtins that call their function argument once per element of the Array
+/// they are given (piped, or as their first argument): a lambda, or a builtin
+/// passed as a value, is judged with each known element as its argument.
+const ELEMENT_CALLERS: &[&str] = &[
+    "map",
+    "each",
+    "where",
+    "filter",
+    "any",
+    "all",
+    "sort_by",
+    "group_by",
+    "count_by",
+    "max_by",
+    "min_by",
+    "flat_map",
+    "find",
+    "partition",
+    "take_while",
+    "skip_while",
+    "unique_by",
+];
+
 struct Walk<'a> {
     env: &'a crate::env::Env,
     /// Names bound by `let`, which shadow builtins of the same name.
@@ -578,6 +601,66 @@ impl Walk<'_> {
         }
     }
 
+    /// The builtin an argument names as a value (`map(cat)`, `each(file.read)`),
+    /// if it names one.
+    fn builtin_value(&self, a: &Expr) -> Option<String> {
+        match a {
+            Expr::Ident(_) | Expr::MemberAccess { .. } => self.resolve(a).1,
+            _ => None,
+        }
+    }
+
+    /// A builtin passed as a value to another call is called by it, with data
+    /// the call supplies: `["../outside/x"] | map(cat)` reads `../outside/x`,
+    /// which the run refuses. With the elements known (an Array literal of
+    /// Strings), the builtin is judged as a call on each one, as a lambda is.
+    /// Otherwise a builtin with an effect the run judges by its arguments is
+    /// listed as it was (its own effect) and also as unresolved, since what it
+    /// will be called on is not known here: never `allow` for a read whose
+    /// path cannot be seen.
+    fn builtin_argument(&mut self, a: &Expr, items: Option<&[String]>) {
+        let r = self.resolve(a);
+        let Some(b) = r.1.clone() else {
+            self.expr(a);
+            return;
+        };
+        // Only an effect the run judges by the call's arguments (a path, a
+        // host, a variable name) depends on what the builtin is called on.
+        if !matches!(
+            effect_of(&b),
+            Effect::ReadLocal
+                | Effect::WriteLocal
+                | Effect::Destructive
+                | Effect::Exec
+                | Effect::Network
+        ) {
+            self.expr(a);
+            return;
+        }
+        match items {
+            Some(items) if !items.is_empty() => {
+                for item in items {
+                    self.calls.push(r.clone());
+                    self.positional
+                        .insert(self.calls.len() - 1, vec![Some(item.clone())]);
+                    self.literals
+                        .push((false, vec![(LiteralSlot::Position(0), item.clone())]));
+                }
+            }
+            _ => {
+                self.calls.push(r.clone());
+                self.literals.push((false, Vec::new()));
+                self.unknown(format!(
+                    "{} passed as a value: what it is called on is computed at run time",
+                    r.0
+                ));
+            }
+        }
+        if let Expr::MemberAccess { object, .. } = a {
+            self.expr(object);
+        }
+    }
+
     /// The `${...}` holes of a string literal are code: each is walked.
     fn string_holes(&mut self, s: &str) {
         if !s.contains("${") {
@@ -769,7 +852,7 @@ impl Walk<'_> {
                 // `map`/`each`/`where` over an Array literal of known Strings:
                 // the lambda is judged with its parameter bound to each one.
                 let source: Option<Vec<String>> = match target.as_deref() {
-                    Some("map" | "each" | "where" | "filter") if self.depth < MAX_DEPTH => elems
+                    Some(b) if ELEMENT_CALLERS.contains(&b) && self.depth < MAX_DEPTH => elems
                         .or_else(|| {
                             if piped {
                                 None
@@ -803,6 +886,11 @@ impl Walk<'_> {
                                 self.scoped_values(&bind, |w| w.expr(body));
                             }
                             self.depth -= 1;
+                        }
+                        (Expr::Ident(_) | Expr::MemberAccess { .. }, _)
+                            if self.builtin_value(a).is_some() =>
+                        {
+                            self.builtin_argument(a, source.as_deref());
                         }
                         _ => self.expr(a),
                     }
@@ -1272,6 +1360,139 @@ fn posix_key_edit_refusal(op: &str, args: &[String], target: &str) -> Option<Str
     crate::security::explain_key_refusal("file_append", Effect::WriteLocal, target)
 }
 
+/// The refusal of a builtin that runs `git` where git would discover a
+/// repository whose config the agent could have written (a folder laid out as
+/// a git directory that is not `.git`), judged from the current directory as
+/// the run judges it (`safety::untrusted_git_dir`). A `cd` earlier in the
+/// program is not followed.
+fn git_dir_refusal(builtin: &str) -> Option<String> {
+    let runs_git = builtin.starts_with("git_")
+        || matches!(
+            builtin,
+            "project_root"
+                | "session_checkpoint"
+                | "session_diff_since"
+                | "session_export"
+                | "session_restore"
+                | "session_rollback"
+        );
+    if !runs_git {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?;
+    let dir = crate::safety::untrusted_git_dir(&cwd)?;
+    Some(format!(
+        "'{}' is a git directory that is not a .git folder, so its config could have been \
+         written by the agent; the run refuses it with E_POLICY_DENY",
+        dir.display()
+    ))
+}
+
+/// The refusal of a change to an environment variable that steers a child
+/// program, a library or the approval gate (`set_env("PATH", ...)`,
+/// `env_unset("IRONSHELL_MODE")`), or a `TZ`/`TERM`/`LANG` value that names a
+/// file. The run refuses it with E_POLICY_DENY through
+/// `safety::env_set_refusal`; this asks the same rule, as agent mode applies it.
+/// A name that is not written out is not predicted here (the call keeps its
+/// effect's decision), and a value that is not written out is judged by the
+/// name alone.
+fn env_refusal(builtin: &str, positional: Option<&Vec<Option<String>>>) -> Option<String> {
+    let takes_value = match builtin {
+        "set_env" | "env_set" => true,
+        "env_unset" => false,
+        _ => return None,
+    };
+    let positional = positional?;
+    let name = positional.first()?.as_deref()?;
+    let value = if takes_value {
+        positional.get(1).and_then(|v| v.as_deref())
+    } else {
+        None
+    };
+    env_change_refusal(builtin, name, value)
+}
+
+/// The reason agent mode refuses setting (or, with no value, removing) the
+/// variable `name`, worded for `--explain`, or `None` when it allows it.
+fn env_change_refusal(what: &str, name: &str, value: Option<&str>) -> Option<String> {
+    match crate::safety::env_set_refusal_as_agent(name, value)? {
+        crate::safety::EnvRefusal::Name => Some(format!(
+            "{what}: an agent may not change {name}: it steers the approval gate, a child \
+             program, its loader or configuration, or where data is sent, so the run refuses \
+             it with E_POLICY_DENY"
+        )),
+        crate::safety::EnvRefusal::PathValue => Some(format!(
+            "{what}: {name} may not be set to a path ({}); the run refuses it with E_POLICY_DENY",
+            value.unwrap_or_default()
+        )),
+    }
+}
+
+/// The refusal, in `ish -b`, of a shell builtin that changes a variable a
+/// child program gets: `export NAME[=value]`, `unset NAME` and `printf -v NAME`
+/// are judged by the rule the run applies (`safety::env_set_refusal`), each
+/// name as written. `Err(())` when a name is computed at run time, so the
+/// command is not predicted. Prefix assignments (`X=1 cmd`) and the words of
+/// `env` are judged by the POSIX runner itself and are not seen here.
+fn posix_env_refusal(head: &str, args: &[String]) -> Result<Option<String>, ()> {
+    let mut names: Vec<(String, Option<String>)> = Vec::new();
+    match head {
+        "export" | "unset" => {
+            let mut opts = true;
+            for a in args {
+                if opts && a == "--" {
+                    opts = false;
+                    continue;
+                }
+                if opts && a.starts_with('-') && a.len() > 1 {
+                    continue;
+                }
+                opts = false;
+                if a.is_empty() {
+                    return Err(());
+                }
+                let (n, v) = match (head, a.split_once('=')) {
+                    ("export", Some((n, v))) => (n, Some(v.to_string())),
+                    _ => (a.as_str(), None),
+                };
+                let n = n.strip_suffix('+').unwrap_or(n);
+                if n.is_empty() {
+                    return Err(());
+                }
+                names.push((n.to_string(), v));
+            }
+        }
+        "printf" => {
+            let mut i = 0;
+            while let Some(a) = args.get(i) {
+                if a == "--" || !a.starts_with('-') {
+                    break;
+                }
+                if a == "-v" {
+                    match args.get(i + 1) {
+                        Some(n) if !n.is_empty() => names.push((n.clone(), None)),
+                        Some(_) => return Err(()),
+                        None => {}
+                    }
+                    break;
+                }
+                if let Some(n) = a.strip_prefix("-v") {
+                    names.push((n.to_string(), None));
+                    break;
+                }
+                i += 1;
+            }
+        }
+        _ => return Ok(None),
+    }
+    for (n, v) in names {
+        if let Some(reason) = env_change_refusal(head, &n, v.as_deref()) {
+            return Ok(Some(reason));
+        }
+    }
+    Ok(None)
+}
+
 fn rank(decision: &str) -> u8 {
     match decision {
         "allow" => 0,
@@ -1334,7 +1555,9 @@ pub fn explain(code: &str) -> Result<Value> {
                     .or_else(|| rm_separator_refusal(b, w.positional.get(&i)))
                     .or_else(|| extraction_refusal(b, &plain))
                     .or_else(|| key_refusal(b, effect, literals, piped, w.positional.get(&i)))
-                    .or_else(|| ssrf_refusal(b, literals));
+                    .or_else(|| ssrf_refusal(b, literals))
+                    .or_else(|| env_refusal(b, w.positional.get(&i)))
+                    .or_else(|| git_dir_refusal(b));
                 let decision = if refused.is_some() {
                     "deny"
                 } else {
@@ -1670,6 +1893,22 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                         decision = "unknown";
                     }
                     None => {}
+                }
+            }
+            // A shell builtin that changes what a child program gets is refused
+            // for a steering name, as the run refuses it.
+            if !as_program {
+                match posix_env_refusal(&head, &cmd.args) {
+                    Ok(Some(reason)) => {
+                        decision = "deny";
+                        r.insert("reason".to_string(), Value::Str(reason));
+                    }
+                    Ok(None) => {}
+                    Err(()) => {
+                        if rank("unknown") > rank(decision) {
+                            decision = "unknown";
+                        }
+                    }
                 }
             }
             effects.insert(effect as u8, effect.as_str());
