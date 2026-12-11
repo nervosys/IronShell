@@ -4156,6 +4156,17 @@ pub fn note_exec_products(argv: &[String], redirs: &[String], started: std::time
     }
 }
 
+/// [`file_hash16`] for a builtin whose approval binds the content of the file
+/// it changes (`file_delete_lines`): `None` when the file cannot be read, is
+/// not a regular file, or is outside the workspace (the guard refuses that
+/// before any approval, so its content is never read for a token).
+pub(crate) fn file_content_hash16(path: &str) -> Option<String> {
+    if !within_workspace(path) || !std::path::Path::new(path).is_file() {
+        return None;
+    }
+    file_hash16(path)
+}
+
 /// Hex of the first 8 bytes of the SHA-256 of a file's bytes, read in chunks.
 fn file_hash16(path: &str) -> Option<String> {
     use std::io::Read as _;

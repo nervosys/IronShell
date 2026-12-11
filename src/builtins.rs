@@ -62318,12 +62318,28 @@ fn bi_file_delete_lines(args: Vec<Value>, input: Option<Value>) -> Result<Value>
         }
     };
     let path = crate::safety::resolve_path_str(&path);
+    // The approval binds what is deleted, not only where: the selection (a line
+    // range, a text or a regex) and the file's content as it is now. A token
+    // approved for line 1 deleted lines 1 to 19 when it was presented again
+    // with a wider range (round 87 S-M3).
+    let selected = match &selection {
+        Selection::Range(start, end) => {
+            serde_json::json!({"lines": {"start": start + 1, "end": end + 1}})
+        }
+        Selection::Pattern(text, true) => serde_json::json!({"exact": text}),
+        Selection::Pattern(text, false) => serde_json::json!({"contains": text}),
+        Selection::Regex(re) => serde_json::json!({"regex": re.as_str()}),
+    };
     crate::safety::guard(crate::safety::GuardCtx {
         builtin: "file_delete_lines",
         effect: crate::safety::Effect::Destructive,
         what: "delete lines",
         targets: vec![path.clone()],
-        blast_radius: serde_json::json!({"path":path}),
+        blast_radius: serde_json::json!({
+            "path": path,
+            "selection": selected,
+            "content": crate::safety::file_content_hash16(&path),
+        }),
         reversible: true,
         fs_paths: true,
     })?;
