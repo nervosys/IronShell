@@ -156,6 +156,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `from_yaml_all`, PyYAML, and `config_edit`), and `from_yaml_all` now refuses
   bare content after `...` without a `---` document-start marker (`E_BAD_VALUE`).
 
+### Security & POSIX subset (round 86c)
+
+- **Fixed (POSIX redaction, `cd` jail, `env` steering bypasses, `rm -f` existence oracle, and `ish mcp tools` UTF-8 slicing):**
+  - Piped and redacted external child `stderr` in `run_piped` when output redaction is active (concurrently with `stdout` to prevent pipe deadlocks).
+  - Buffered partial trailing lines across sequential top-level `stdout` and `stderr` flushes in `ish -b` when redaction is active (flushing complete lines immediately and flushing any remainder on `exit` or script completion) so secrets split across multiple commands are redacted whole.
+  - Added stripped-UTF-8 span-mapped redaction in `redacted()` alongside chunked UTF-8 redaction so secrets split across invalid UTF-8 bytes (such as `API_KEY=\xff...` and `sed 's/ghp_/gh\xffp_/'`) are redacted while non-secret binary streams stay byte-for-byte intact.
+  - Routed all `read`, `$(< file)`, command-substitution, and write-error diagnostics in `src/posix.rs` through `sink.eline` / redacted stderr instead of direct `std::io::stderr()` writes.
+  - Enforced `safety::jail_enforced(safety::current_mode())` on POSIX `cd` so `ish --agent` confines `cd` to the workspace root even when `IRONSHELL_WORKSPACE` is unset.
+  - Hardened `env_words_refusal` (and `sudo`/`doas` assignment checks) in agent mode to refuse `env -i` / `--ignore-environment` / `-`, `env -u` / `--unset` of steering or `IRONSHELL_*` variables, non-identifier `BASH_FUNC_*` assignments, and steering assignments following `-a`/`--argv0`, `-C`/`--chdir`, `--`, or unrecognized long options (`rc=77`, `E_POLICY_DENY`).
+  - Checked the workspace jail before `symlink_metadata` in `rm_operand` so `rm -f` returns the same outside-workspace refusal for existing and non-existent paths outside the workspace.
+  - Replaced byte-index slicing `&tool.description[..50]` in `ish mcp tools` (`src/main.rs`) with char-boundary-safe truncation.
+- **Fixed (14 GNU bash 5.2 / sed 4.9 / coreutils 9.7 compatibility findings in `ish -b`):**
+  - Preserved `cmd_sub_status` from command word expansion so standalone `$(...)`, backticks, `${u:-$(...)}`, `while $(false)`, and `x=1 $(exit 4)` propagate their exit status.
+  - Required non-empty bodies in `if`/`elif`/`else`, `for`, `while`, `until`, and `{ ... }` compound commands (parse error `rc=2` with nothing executed).
+  - Enforced readonly protection for `UID`, `EUID`, and `PPID` across bare and prefix assignments, `export`, `read`, `printf -v`, arithmetic `$((...))`, and `for` loops.
+  - Fixed `ish -b -c SCRIPT NAME arg1 arg2` to bind `$0` to `NAME` and `$1..$N` to `arg1..` (preserving `-c` `set -u` exit code 127).
+  - Allowed prefix environment assignments on `command -v`, `mktemp` (honoring prefix `TMPDIR`), and `test`/`[` (honoring prefix vars in `-v`), keeping `--explain` (`in_process_with_env`) in sync.
+  - Handled empty command names (`""`, `"$empty"`, `"$(false)"`) directly with exit status `127` (`command not found`).
+  - Preserved `loop_depth` across `$(...)` so `break`/`continue` inside a command substitution within a loop exit the substitution cleanly with status `0`.
+  - Fixed `cd` to leave/make `OLDPWD` unset when `PWD` is unset, and `cd -` to print the raw `OLDPWD` spelling.
+  - Rejected empty directory operands in `mkdir` / `mkdir -p` (`rc=1`).
+  - Deferred `for` loop identifier validation (`for 1bad in ...`) and `${s:}` (`bad substitution`) to runtime with exit status `1`.
+  - Updated `read` to validate and assign variable names left-to-right so earlier names are assigned before stopping on an invalid identifier or readonly variable.
+  - Returned GNU exit status `1` directly in-process for `sed 's/a/b/0'` (and `00`/`0g`/`g0`), `cut -f0`/`-b0`/`-c0`/`-f-0`/`-f1-0`, and `tr` reversed ranges (`z-a`).
+
 ### Security (round 84a)
 
 - **Fixed (`POST /api/v1/stream/eval` secret redaction & `/api/v1/marketplace/*`

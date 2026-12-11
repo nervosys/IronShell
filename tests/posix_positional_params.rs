@@ -1,7 +1,8 @@
 //! The POSIX subset runs `$@`, `$*`, `"$@"`, `"$*"` and `$#` over the script's
-//! positional parameters, and `ish -b -c 'cmd' a b` names `a` and `b` `$1` and
-//! `$2`. These drive the real binary, because the words are split by the
-//! argument parser before the shell sees them.
+//! positional parameters, and `ish -b -c 'cmd' name a b` sets `$0` to `name`
+//! and `$1`/`$2` to `a`/`b` (matching POSIX `sh -c`). These drive the real
+//! binary, because the words are split by the argument parser before the shell
+//! sees them.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -80,9 +81,9 @@ fn unquoted_star_and_count_expand() {
 #[test]
 fn dash_c_takes_its_words_as_positional_parameters() {
     let dir = scratch("dash_c_args");
-    let (code, out, err) = ish(&dir, &["-b", "-c", "echo $1 $#", "a", "b"]);
+    let (code, out, err) = ish(&dir, &["-b", "-c", "echo $0 $1 $2 $#", "custom0", "a", "b"]);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(out, "a 2");
+    assert_eq!(out, "custom0 a b 2");
 }
 
 #[test]

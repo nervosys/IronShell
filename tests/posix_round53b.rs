@@ -78,7 +78,7 @@ fn b3_plain_syntax_errors_are_not_policy_denials() {
     assert_syntax(&sh("b3_and", "&& echo a"), "&&");
     assert_syntax(&sh("b3_pipe2", "echo a | | cat"), "|");
     assert_syntax(&sh("b3_dsemi", "echo a ;; echo b"), ";;");
-    assert_syntax(&sh("b3_for", "for 1x in a; do echo; done"), "1x");
+    assert_syntax(&sh("b3_for", "for ; do echo; done"), ";");
     let end = sh("b3_end", "echo a |");
     assert_eq!(end.status.code(), Some(2));
     assert!(

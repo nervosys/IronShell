@@ -774,7 +774,11 @@ fn run(mut cli: Cli) -> Result<()> {
     // Handle -c/--command flag
     if let Some(cmd) = cli.command {
         let code = if cli.bash {
-            run_posix_or_fall_back(&cmd, None, &c_args);
+            let (script, args) = match c_args.split_first() {
+                Some((name, rest)) => (Some(name.as_str()), rest),
+                None => (None, &[][..]),
+            };
+            run_posix_or_fall_back(&cmd, script, args);
             transpile::bash::transpile_bash_to_ae(&cmd)?
         } else if cli.zsh {
             run_zsh_or_fall_back(&cmd, None, &c_args);
@@ -992,8 +996,9 @@ async fn handle_mcp_command(command: McpCommands) -> Result<()> {
             println!("{:<25} Description", "Tool Name");
             println!("{}", "-".repeat(80));
             for tool in filtered_tools {
-                let desc = if tool.description.len() > 50 {
-                    format!("{}...", &tool.description[..50])
+                let desc = if tool.description.chars().count() > 50 {
+                    let prefix: String = tool.description.chars().take(50).collect();
+                    format!("{prefix}...")
                 } else {
                     tool.description.clone()
                 };
