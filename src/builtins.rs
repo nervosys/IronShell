@@ -6294,13 +6294,37 @@ fn bi_avg(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                 }
             }
 
-            aggregate_float("avg", sum / items.len() as f64)
+            let n = items.len() as f64;
+            let mean = if sum.is_finite() {
+                sum / n
+            } else {
+                scaled_mean(
+                    items.iter().map(|item| match item {
+                        Value::Int(i) => *i as f64,
+                        Value::Float(f) => *f,
+                        _ => 0.0,
+                    }),
+                    n,
+                )
+            };
+            aggregate_float("avg", mean)
         }
         _ => Err(crate::safety::arg_err(format!(
             "avg: requires an Array, got {}",
             arr.type_name()
         ))),
     }
+}
+
+/// The mean of finite numbers whose plain sum overflows (`[1e308, 1e308]`):
+/// each is divided by the largest magnitude first, so the mean is a finite
+/// number whenever it can be one, as Python's `statistics.mean` gives it.
+fn scaled_mean(xs: impl Iterator<Item = f64> + Clone, n: f64) -> f64 {
+    let scale = xs.clone().fold(0.0_f64, |m, x| m.max(x.abs()));
+    if scale == 0.0 || !scale.is_finite() {
+        return xs.sum::<f64>() / n;
+    }
+    scale * (xs.map(|x| x / scale).sum::<f64>() / n)
 }
 
 /// The numbers of an array argument or piped array, and the arguments after
@@ -6385,8 +6409,12 @@ fn bi_median(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     stats_result("median", m)
 }
 
-/// The sample variance (n - 1 divisor) of a number array.
-fn sample_variance(name: &str, args: Vec<Value>, input: Option<Value>) -> Result<f64> {
+/// The sample variance (n - 1 divisor) of a number array, as `(v, scale)`: the
+/// variance is `v * scale * scale`. The scale is 1 unless the squares of the
+/// deviations overflow (`[1e308, -1e308]`), when the numbers are divided by
+/// their largest magnitude first, so a standard deviation that is a finite
+/// number (`sqrt(v) * scale`) is not lost to the overflow of its square.
+fn sample_variance(name: &str, args: Vec<Value>, input: Option<Value>) -> Result<(f64, f64)> {
     let (v, rest) = stats_subject(name, args, input)?;
     if !rest.is_empty() {
         return Err(arity_error(name, "one array", rest.len() + 1));
@@ -6399,25 +6427,41 @@ fn sample_variance(name: &str, args: Vec<Value>, input: Option<Value>) -> Result
         ));
     }
     let n = v.len() as f64;
-    let mean = v.iter().sum::<f64>() / n;
     // Two passes with a compensation term: the deviations from the rounded mean
     // do not sum to exactly 0, and sum((x - m)^2) - (sum(x - m))^2 / n removes
     // that error (the corrected two-pass algorithm).
-    let ss: f64 = v.iter().map(|x| (x - mean) * (x - mean)).sum();
-    let drift: f64 = v.iter().map(|x| x - mean).sum();
-    Ok((ss - drift * drift / n) / (n - 1.0))
+    let two_pass = |v: &[f64]| {
+        let sum = v.iter().sum::<f64>();
+        let mean = if sum.is_finite() {
+            sum / n
+        } else {
+            scaled_mean(v.iter().copied(), n)
+        };
+        let ss: f64 = v.iter().map(|x| (x - mean) * (x - mean)).sum();
+        let drift: f64 = v.iter().map(|x| x - mean).sum();
+        (ss - drift * drift / n) / (n - 1.0)
+    };
+    let plain = two_pass(&v);
+    let scale = v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    if plain.is_finite() || scale == 0.0 || !scale.is_finite() {
+        return Ok((plain, 1.0));
+    }
+    let scaled: Vec<f64> = v.iter().map(|x| x / scale).collect();
+    Ok((two_pass(&scaled), scale))
 }
 
 /// variance(numbers) - the sample variance (n - 1), as Python's
 /// `statistics.variance`.
 fn bi_variance(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
-    stats_result("variance", sample_variance("variance", args, input)?)
+    let (v, scale) = sample_variance("variance", args, input)?;
+    stats_result("variance", v * scale * scale)
 }
 
 /// stddev(numbers) - the sample standard deviation (n - 1), as Python's
 /// `statistics.stdev`.
 fn bi_stddev(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
-    stats_result("stddev", sample_variance("stddev", args, input)?.sqrt())
+    let (v, scale) = sample_variance("stddev", args, input)?;
+    stats_result("stddev", v.sqrt() * scale)
 }
 
 /// percentile(numbers, p) - the p-th percentile, p in 0..=100, by linear
@@ -12820,8 +12864,33 @@ fn parse_delimited(
         check_csv_headers(builtin, &headers)?;
     }
     // A file with one header field that holds `;` (or a tab), read with a comma,
-    // is most likely separated by that character. It is read as asked, and a
-    // note on stderr (stdout is unchanged) says how to read it as separated.
+    // is most likely separated by that character when its first data row holds
+    // it too. Split that way into three or more columns, it is refused
+    // (E_BAD_ARG) whatever its rows hold, so one wrong-shaped column is never
+    // the answer; into two, it is read as asked, and a note on stderr (stdout is
+    // unchanged) says how to read it as separated.
+    let other_sep = if headers.len() == 1 && delimiter == b',' {
+        other_separator_in(text)
+    } else {
+        None
+    };
+    if let Some(sep) = other_sep {
+        let columns = headers[0].split(sep).count();
+        if columns >= 3 {
+            return Err(crate::safety::bad_arg_in(
+                builtin,
+                format!(
+                    "{builtin}: the header is one column named {:?}, and the text looks {}-separated ({columns} columns), not comma-separated",
+                    headers[0],
+                    sep_name(sep)
+                ),
+                &format!(
+                    r#"read it with from_csv(cat("f.csv"), {{delimiter: {}}}) (open takes no options)"#,
+                    sep_literal(sep)
+                ),
+            ));
+        }
+    }
     // Each row is a Record: one map node and one key String per cell, besides
     // the row's own StringRecord. Refuse before building them when the line
     // count says the rows would pass the memory budget, and look again while
@@ -12845,15 +12914,13 @@ fn parse_delimited(
 
     // Said after the rows were read, so a file that fails with the same advice
     // in its error does not also print the note.
-    if headers.len() == 1 && delimiter == b',' {
-        if let Some(sep) = other_separator_in(text) {
-            eprintln!(
-                r#"ish: {builtin}: the header is one column named {:?} and the text looks {}-separated; read it with from_csv(cat("f.csv"), {{delimiter: {}}})"#,
-                headers[0],
-                sep_name(sep),
-                sep_literal(sep)
-            );
-        }
+    if let Some(sep) = other_sep {
+        eprintln!(
+            r#"ish: {builtin}: the header is one column named {:?} and the text looks {}-separated; read it with from_csv(cat("f.csv"), {{delimiter: {}}})"#,
+            headers[0],
+            sep_name(sep),
+            sep_literal(sep)
+        );
     }
     let rows = csv_rows(&headers, &records);
     Ok(Value::Array(rows.into_iter().map(Value::Record).collect()))
@@ -13359,11 +13426,12 @@ fn bi_to_csv(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                                                 "CSV has no NaN or infinity number: replace it with a number or null, or keep it as text",
                                             ));
                                         }
-                                        // A whole Float keeps its point, so it reads back as a
-                                        // Float and not as an Int column.
-                                        Value::Float(f) if f.fract() == 0.0 => {
-                                            csv_escape(&format!("{f:.1}"))
-                                        }
+                                        // The shortest text that reads back as the same
+                                        // Float: a whole Float keeps its point (3.0), so it
+                                        // reads back as a Float and not as an Int column,
+                                        // and a very large or small one is written with an
+                                        // exponent (1e300, 5e-324), not hundreds of digits.
+                                        Value::Float(f) => csv_escape(&format!("{f:?}")),
                                         v => csv_escape(&value_to_string(v)),
                                     })
                                 })
@@ -13433,7 +13501,8 @@ fn csv_escape(s: &str) -> String {
 /// A String that names an existing file is read as that file; any other String
 /// is CSV text. A single line that ends in .csv, .tsv or .txt and names no file
 /// is E_NOT_FOUND, not a header. Quoting is parsed as `from_csv` parses it, so a
-/// quoted header with a comma is one column.
+/// quoted header with a comma is one column. A `.tsv` file with no delimiter
+/// given is read as `open` reads it: tab-separated, with no quoting.
 fn bi_csv_columns(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     // Piped, the path or text is the input and the options are the first
     // argument; called directly, the text is the first and the options the second.
@@ -13444,6 +13513,7 @@ fn bi_csv_columns(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             (it.next(), it.next())
         }
     };
+    let delimiter_given = matches!(&options, Some(Value::Record(m)) if m.contains_key("delimiter"));
     let (delimiter, header) = csv_options_for("csv_columns", options)?;
     let subject = match subject {
         Some(Value::Str(s)) => s,
@@ -13474,7 +13544,13 @@ fn bi_csv_columns(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         let validated = validate_read_path(&subject)?;
         let file = std::fs::File::open(&validated)
             .map_err(|e| crate::safety::fs_error("csv_columns", &validated, &e))?;
-        return csv_header_row(std::io::BufReader::new(file), delimiter, header);
+        let tsv = !delimiter_given && subject.to_ascii_lowercase().ends_with(".tsv");
+        let (delimiter, quoting) = if tsv {
+            (b'\t', false)
+        } else {
+            (delimiter, true)
+        };
+        return csv_header_row(std::io::BufReader::new(file), delimiter, quoting, header);
     }
     // One line that ends like a file name and names no file is a mistyped path,
     // not a header: refuse it rather than return the name as the only column.
@@ -13490,14 +13566,19 @@ fn bi_csv_columns(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             "pass CSV text with a newline, or an existing file",
         ));
     }
-    csv_header_row(subject.as_bytes(), delimiter, header)
+    csv_header_row(subject.as_bytes(), delimiter, true, header)
 }
 
 /// The first record of a CSV source as its column names. Only the header is
 /// read, so a large file costs one row. A leading UTF-8 byte-order mark is
 /// stripped before CSV parsing so a quoted first header after a BOM still
 /// parses as quoted.
-fn csv_header_row(mut source: impl std::io::Read, delimiter: u8, header: bool) -> Result<Value> {
+fn csv_header_row(
+    mut source: impl std::io::Read,
+    delimiter: u8,
+    quoting: bool,
+    header: bool,
+) -> Result<Value> {
     let mut head = [0u8; 3];
     let mut n = 0usize;
     while n < head.len() {
@@ -13521,6 +13602,7 @@ fn csv_header_row(mut source: impl std::io::Read, delimiter: u8, header: bool) -
     };
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
+        .quoting(quoting)
         .has_headers(header)
         .from_reader(std::io::Read::chain(prefix, source));
     let mut names: Vec<String> = reader
@@ -13696,7 +13778,9 @@ fn bi_semver_parse(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     Ok(Value::Record(r))
 }
 
-/// semver_valid(version) - Whether a String is a semantic version.
+/// semver_valid(version) - Whether a String is a semantic version: a leading
+/// `v` is allowed, white space around it is not (the other semver builtins
+/// read past it).
 fn bi_semver_valid(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "semver_valid";
     if args.len() > usize::from(input.is_none()) {
@@ -13707,7 +13791,7 @@ fn bi_semver_valid(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         None => args.first().cloned(),
     };
     Ok(Value::Bool(match subject {
-        Some(Value::Str(s)) => crate::semver_ops::parse(&s).is_ok(),
+        Some(Value::Str(s)) => s.trim() == s && crate::semver_ops::parse(&s).is_ok(),
         _ => false,
     }))
 }
@@ -20094,6 +20178,45 @@ fn parse_with_layout(builtin: &str, text: &str, layout: &str) -> Result<Value> {
 /// The nginx and Apache access-log timestamp, `10/Oct/2026:13:55:36 +0000`.
 const CLF_LAYOUT: &str = "%d/%b/%Y:%H:%M:%S %z";
 
+/// An RFC 2822 stamp, as mail and HTTP headers write it (`Thu, 29 Feb 2024
+/// 10:00:00 GMT`), with or without the weekday and the seconds, the zone an
+/// offset (`+0530`) or `GMT`, `UT`, `UTC` or `Z`. A weekday that is not the
+/// date's is no match. `None` for any other text.
+fn parse_rfc2822_stamp(text: &str) -> Option<crate::clock::Naive> {
+    let t = text.trim();
+    let zoned = ["GMT", "UT", "UTC", "Z"]
+        .iter()
+        .find_map(|z| t.strip_suffix(z).filter(|r| r.ends_with(' ')))
+        .map(|r| format!("{r}+0000"));
+    let t = zoned.as_deref().unwrap_or(t);
+    [
+        "%a, %d %b %Y %H:%M:%S %z",
+        "%d %b %Y %H:%M:%S %z",
+        "%a, %d %b %Y %H:%M %z",
+        "%d %b %Y %H:%M %z",
+    ]
+    .iter()
+    .find_map(|layout| crate::clock::parse_with_offset(t, layout))
+}
+
+/// An ISO datetime with a space before its offset (`2024-02-29T10:00:00
+/// +05:30`, as some logs write it): the same text without the space, or
+/// `None` when the text is not of that shape.
+fn iso_with_spaced_offset(text: &str) -> Option<String> {
+    let (stamp, offset) = text.trim().rsplit_once(' ')?;
+    let b = offset.as_bytes();
+    let digits = |s: &[u8]| s.iter().all(u8::is_ascii_digit);
+    let offset_ok = offset == "Z"
+        || (matches!(b.first(), Some(b'+' | b'-'))
+            && match b.len() {
+                3 | 5 => digits(&b[1..]),
+                6 => digits(&b[1..3]) && b[3] == b':' && digits(&b[4..]),
+                _ => false,
+            });
+    let stamp = stamp.trim_end();
+    (offset_ok && stamp.contains(':')).then(|| format!("{stamp}{offset}"))
+}
+
 /// The year now, in UTC: the year a stamp that has none is read in.
 fn current_utc_year() -> i32 {
     crate::clock::current_utc_year()
@@ -20152,7 +20275,9 @@ fn parse_syslog_stamp(builtin: &str, text: &str) -> Option<Result<Value>> {
 /// Without a format, RFC 3339 and `YYYY-MM-DD` are read, and so are the other
 /// ISO 8601 spellings: seconds may be left out (`13:05`, read as `13:05:00`), the
 /// date and time may be basic (`20240229T130509Z`), the separator may be `T`,
-/// `t` or a space, and an offset may be `Z`, `+05:30`, `+0530` or `-08`. A datetime is answered
+/// `t` or a space, and an offset may be `Z`, `+05:30`, `+0530` or `-08`, also
+/// after a space (`2024-02-29T10:00:00 +05:30`). The RFC 2822 stamp of mail and
+/// HTTP headers (`Thu, 29 Feb 2024 10:00:00 GMT`) is read too. A datetime is answered
 /// in UTC, ending in Z; an offset in the text is converted. A date is answered
 /// as a date. Text that is not a date is E_BAD_VALUE and the refusal names it.
 /// A stamp with no year, the syslog `Nov 30 13:55:36` without a format or any
@@ -20181,7 +20306,19 @@ fn bi_date_parse(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             if let Some(read) = parse_syslog_stamp(B, &text) {
                 return read;
             }
-            let (instant, date_only) = parse_iso(B, &text)?;
+            // The RFC 2822 stamp of mail and HTTP headers.
+            if let Some(instant) = parse_rfc2822_stamp(&text) {
+                check_instant(B, &text, instant)?;
+                return Ok(Value::Str(iso_text(instant, false)));
+            }
+            let (instant, date_only) = match parse_iso(B, &text) {
+                Ok(read) => read,
+                // A space before the offset is read as if it were not there.
+                Err(e) => match iso_with_spaced_offset(&text) {
+                    Some(joined) => parse_iso(B, &joined).map_err(|_| e)?,
+                    None => return Err(e),
+                },
+            };
             Ok(Value::Str(iso_text(instant, date_only)))
         }
         [layout] => {
@@ -21569,20 +21706,36 @@ fn bi_json_set(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         ));
     }
 
-    // Written as the file was indented, with its line endings and its final newline.
-    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut bytes = match json_indent_unit(&text) {
-        Some(unit) => serialize_with_unit(&json, &unit)?,
-        None => serde_json::to_vec(&json)?,
+    // A scalar that replaces one already written is spliced in where it stands,
+    // as config_edit does, so every other byte (an inline object, the spacing)
+    // stays as it was; the result is checked to read back as `json`.
+    let keys: Vec<String> = segments.iter().map(|k| k.to_string()).collect();
+    let spliced = match value {
+        Value::Str(_) | Value::Int(_) | Value::Bool(_) | Value::Null => true,
+        Value::Float(f) => f.is_finite(),
+        _ => false,
+    }
+    .then(|| crate::config_edit::edit(&text, crate::config_edit::Format::Json, &keys, value).ok())
+    .flatten();
+    let bytes = if let Some(edited) = spliced {
+        edited.text.into_bytes()
+    } else {
+        // Written as the file was indented, with its line endings and its final newline.
+        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut bytes = match json_indent_unit(&text) {
+            Some(unit) => serialize_with_unit(&json, &unit)?,
+            None => serde_json::to_vec(&json)?,
+        };
+        if newline != "\n" {
+            bytes = String::from_utf8(bytes)?
+                .replace('\n', newline)
+                .into_bytes();
+        }
+        if text.ends_with('\n') {
+            bytes.extend_from_slice(newline.as_bytes());
+        }
+        bytes
     };
-    if newline != "\n" {
-        bytes = String::from_utf8(bytes)?
-            .replace('\n', newline)
-            .into_bytes();
-    }
-    if text.ends_with('\n') {
-        bytes.extend_from_slice(newline.as_bytes());
-    }
 
     crate::tx::snapshot(&path); // record pre-write state if a transaction is active
     write_file_atomically("json_set", &path, &bytes)?;
@@ -36340,8 +36493,9 @@ fn epoch_range_hint(builtin: &str, shown: &str) -> String {
 /// from_epoch(seconds) - The UTC ISO 8601 text of an instant, given as seconds
 /// since 1970-01-01T00:00:00Z.
 /// Args:
-///   - seconds: Int, or Float for a fractional second (the fraction is dropped:
-///     -0.5 is 1969-12-31T23:59:59Z, the second that contains the instant)
+///   - seconds: Int, or Float for a fractional second (rounded down to the
+///     second that contains the instant: -0.5 is 1969-12-31T23:59:59Z and -1.5
+///     is 1969-12-31T23:59:58Z)
 /// Returns: String, to the second, ending in Z
 ///
 /// Years 0001 to 9999 only; outside them is E_BAD_VALUE.
@@ -37915,13 +38069,13 @@ fn json_message(e: &serde_json::Error) -> String {
 }
 
 /// The detail and the hint for JSON text that will not read. serde_json's
-/// recursion limit (128 levels of nesting) is not a position in the text: a
-/// document that nests deeper is well formed, so it is named as such, and the
-/// hint says what to do about it.
+/// recursion limit (128 levels of nesting; 127 are read) is not a position in
+/// the text: a document that nests that deep is well formed, so it is named as
+/// such, and the hint says what to do about it.
 fn json_failure(e: &serde_json::Error, text: &str) -> (String, String) {
     if e.to_string().starts_with("recursion limit exceeded") {
         return (
-            "JSON nested deeper than 128 levels is not read".to_string(),
+            "JSON nested 128 or more levels deep is not read (127 levels are)".to_string(),
             "flatten the document, or read it as text".to_string(),
         );
     }
@@ -37962,7 +38116,7 @@ fn json_failure(e: &serde_json::Error, text: &str) -> (String, String) {
         if let Some(escape) = lone_surrogate_escape(text) {
             return (
                 format!(
-                    "a lone UTF-16 surrogate {escape} is not a character; write the pair (\\uD83D\\uDE00) or \\u{{1F600}}"
+                    "a lone UTF-16 surrogate {escape} is not a character; write the pair, high then low (\\uD83D\\uDE00), or the character itself"
                 ),
                 hint,
             );
@@ -47306,7 +47460,7 @@ fn gzip_file_capped(
     let dst = create_new_output(builtin, out_path)?;
     let result = if decompress {
         let mut out = std::io::BufWriter::new(dst);
-        gunzip_capped(flate2::read::MultiGzDecoder::new(src), &mut out, cap)
+        gunzip_capped(GzMembers::new(std::io::BufReader::new(src)), &mut out, cap)
     } else {
         let mut enc = flate2::write::GzEncoder::new(dst, flate2::Compression::default());
         std::io::copy(&mut std::io::BufReader::new(src), &mut enc)
@@ -47345,16 +47499,75 @@ fn gzip_file_capped(
     }
 }
 
+/// What `gzip -dc` calls trailing garbage: bytes after the last member that are
+/// neither another member nor NUL padding.
+const GZIP_TRAILING_GARBAGE: &str = "the bytes after a valid gzip member are not gzip (gzip -dc ignores them with 'trailing garbage ignored' and exits 2; this refuses them, and nothing is written); cut the file at the end of its last member, or split it with a tool that reads the member sizes";
+
+/// Every member of a gzip stream in turn, as `gzip -dc` reads them. After a
+/// member, a tail of NUL bytes alone (the padding a block device, a tape or a
+/// fixed-size upload leaves) ends the data, as gzip and Python's `gzip` end it;
+/// any other bytes that do not start a member are refused as trailing garbage.
+struct GzMembers<R: std::io::BufRead> {
+    member: Option<flate2::bufread::GzDecoder<R>>,
+}
+
+impl<R: std::io::BufRead> GzMembers<R> {
+    fn new(src: R) -> Self {
+        GzMembers {
+            member: Some(flate2::bufread::GzDecoder::new(src)),
+        }
+    }
+}
+
+impl<R: std::io::BufRead> std::io::Read for GzMembers<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let garbage =
+            || std::io::Error::new(std::io::ErrorKind::InvalidData, GZIP_TRAILING_GARBAGE);
+        loop {
+            let Some(member) = self.member.as_mut() else {
+                return Ok(0);
+            };
+            let n = member.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            // The member ended with its trailer checked: look at what follows.
+            let Some(mut src) = self.member.take().map(|m| m.into_inner()) else {
+                return Ok(0);
+            };
+            let chunk = src.fill_buf()?;
+            if chunk.is_empty() {
+                return Ok(0);
+            }
+            if chunk[0] == 0 {
+                // Padding: only NUL bytes may follow, to the end.
+                loop {
+                    let chunk = src.fill_buf()?;
+                    if chunk.is_empty() {
+                        return Ok(0);
+                    }
+                    if chunk.iter().any(|&b| b != 0) {
+                        return Err(garbage());
+                    }
+                    let len = chunk.len();
+                    src.consume(len);
+                }
+            }
+            if chunk.len() >= 2 && chunk[..2] != [0x1f, 0x8b] || chunk[0] != 0x1f {
+                return Err(garbage());
+            }
+            self.member = Some(flate2::bufread::GzDecoder::new(src));
+        }
+    }
+}
+
 /// The error of reading a gzip stream that had already produced `produced`
 /// bytes. A header error after output is data that follows a valid member and is
 /// not gzip: `gzip -dc` warns "trailing garbage ignored", exits 2 and keeps what
 /// it wrote; here it is refused, so a bad tail cannot go unnoticed.
 fn gzip_stream_error(e: std::io::Error, produced: u64) -> std::io::Error {
     if produced > 0 && e.to_string().contains("invalid gzip header") {
-        return std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "the bytes after a valid gzip member are not gzip (gzip -dc ignores them with 'trailing garbage ignored' and exits 2; this refuses them, and nothing is written); cut the file at the end of its last member, or split it with a tool that reads the member sizes",
-        );
+        return std::io::Error::new(std::io::ErrorKind::InvalidData, GZIP_TRAILING_GARBAGE);
     }
     e
 }
@@ -47399,14 +47612,14 @@ pub fn __test_gzip_decompress_capped(file: &str, cap: u64) -> Result<Value> {
 }
 
 /// All of a gzip stream in memory: every member, at most `cap` bytes out.
-fn gunzip_to_vec<R: std::io::Read>(
+fn gunzip_to_vec<R: std::io::BufRead>(
     builtin: &str,
     label: &str,
     src: R,
     cap: u64,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    match gunzip_capped(flate2::read::MultiGzDecoder::new(src), &mut out, cap) {
+    match gunzip_capped(GzMembers::new(src), &mut out, cap) {
         Ok(true) => Ok(out),
         Ok(false) => Err(crate::safety::budget_exceeded(
             builtin,
@@ -47418,17 +47631,28 @@ fn gunzip_to_vec<R: std::io::Read>(
         )),
         Err(e) => {
             // `unexpected end of file` for both a cut-off stream and text that
-            // is no gzip at all hid which one the file was.
-            let what = if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                format!(
-                    "{label}: the gzip data ends early (a stream cut off, such as a log still being written, or a file too short to be gzip); nothing is returned for it"
+            // is no gzip at all hid which one the file was. The bytes are what
+            // they are, so the same call fails the same way: not retryable.
+            let (what, hint) = if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                (
+                    format!(
+                        "{label}: the gzip data ends early, inside a member (the stream was cut off, or the file is too short to be gzip); nothing is returned for it"
+                    ),
+                    "a complete member ends with its checksum and size; read the file again once it is whole (a log still being written), or recompress it",
                 )
             } else if e.to_string().contains("invalid gzip header") {
-                format!("{label}: not gzip data (no gzip header)")
+                (
+                    format!("{label}: not gzip data (no gzip header)"),
+                    "read a file that is not gzip with cat or file.read",
+                )
             } else {
-                format!("{label}: {e}")
+                (format!("{label}: {e}"), "check that the file is gzip data")
             };
-            Err(crate::safety::bad_arg(builtin, "valid gzip data", &what))
+            Err(crate::safety::bad_value_in(
+                builtin,
+                format!("{builtin}: expected valid gzip data, got {what}"),
+                hint,
+            ))
         }
     }
 }
@@ -65714,7 +65938,7 @@ fn bi_config_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     if !scalar {
         return Err(crate::safety::bad_arg(
             B,
-            "value: String, Int, finite Float, Bool or null",
+            "value: String, Int, finite Float, Bool or null (null in YAML and JSON only)",
             value.type_name(),
         ));
     }
@@ -65752,6 +65976,13 @@ fn bi_config_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             "config_edit edits TOML, YAML and JSON; use file.replace for other text",
         ));
     };
+    if value == Value::Null && format == crate::config_edit::Format::Toml {
+        return Err(crate::safety::bad_arg(
+            B,
+            "value: String, Int, finite Float or Bool (TOML has no null)",
+            "Null",
+        ));
+    }
     let Some(keys) = crate::config_edit::split_key(&key) else {
         return Err(crate::safety::bad_arg_with_hint(
             B,
@@ -65769,16 +66000,6 @@ fn bi_config_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         Err(crate::config_edit::EditError::NotFound(k)) => {
             crate::journal::report_no_change();
             match crate::config_edit::explain_missing(&text, format, &keys) {
-                crate::config_edit::Missing::List(list) => {
-                    return Err(crate::safety::bad_state_with_hint(
-                        B,
-                        &format!(
-                            "{path}: the key {k} runs through a list ({}); config_edit does not edit list items, so a list index is refused",
-                            if list.is_empty() { "the top level" } else { &list }
-                        ),
-                        "edit the item with file.replace(path, old, new) or file_patch, or change the whole list in an editor; nothing was written",
-                    ));
-                }
                 crate::config_edit::Missing::UneditableInPlace(why) => {
                     return Err(crate::safety::bad_state_with_hint(
                         B,
@@ -65804,7 +66025,7 @@ fn bi_config_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                             "{B}: index {segment} is out of bounds for {arr_name} in {path} (length {len})"
                         ),
                         crate::config_edit::JsonIndexError::NotInteger => format!(
-                            "{B}: '{segment}' is not a valid array index for {arr_name} in {path} (length {len})"
+                            "{B}: '{segment}' is not a list index for {arr_name} in {path} (length {len})"
                         ),
                     };
                     let range_hint = if len == 0 {
@@ -65819,7 +66040,7 @@ fn bi_config_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                     };
                     let hint = if !did_you_mean.is_empty() {
                         format!(
-                            "use a 0-based integer index for JSON arrays; did you mean {}? Nothing was written.",
+                            "name a list item by its index, counted from 0 (deps.0.v); did you mean {}? Nothing was written.",
                             did_you_mean.join(", ")
                         )
                     } else {
@@ -65829,12 +66050,12 @@ fn bi_config_edit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                             }
                             crate::config_edit::JsonIndexError::Negative => {
                                 format!(
-                                    "JSON array indices must be non-negative integers ({range_hint}); nothing was written."
+                                    "a list index is a whole number counted from 0 ({range_hint}); nothing was written."
                                 )
                             }
                             crate::config_edit::JsonIndexError::NotInteger => {
                                 format!(
-                                    "use a 0-based integer index for JSON arrays ({range_hint}); nothing was written."
+                                    "name a list item by its index, counted from 0, such as deps.0.v ({range_hint}); nothing was written."
                                 )
                             }
                         }

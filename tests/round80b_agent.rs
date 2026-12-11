@@ -288,16 +288,18 @@ fn m1_json_array_out_of_bounds_and_invalid_indices_return_not_found() {
 
 #[test]
 fn m1_yaml_and_toml_lists_still_return_bad_state() {
+    // Round 88b: a block-sequence item is edited by its index (`a.0.v`), as a
+    // JSON array item is; a flow sequence and an inline array still are not.
     let d = Dirs::new("m1_yaml_toml");
-    let yaml = "a:\n  - v: 1\n  - v: 2\n";
+    let yaml = "a: [{v: 1}, {v: 2}]\n";
     let toml = "[project]\ndependencies = [\"a\", \"b\"]\n";
     d.write("l.yaml", yaml.as_bytes());
     d.write("p.toml", toml.as_bytes());
 
     for (file, key) in [
         ("l.yaml", "a.0.v"),
-        ("l.yaml", "a[1].v"),
-        ("p.toml", "project.dependencies[0]"),
+        ("l.yaml", "a.1.v"),
+        ("p.toml", "project.dependencies.0"),
     ] {
         let o = d.run(&[
             "--timeout",
@@ -314,7 +316,7 @@ fn m1_yaml_and_toml_lists_still_return_bad_state() {
             err["message"]
                 .as_str()
                 .unwrap_or("")
-                .contains("does not edit list items"),
+                .contains("cannot edit in place"),
             "{file} {key}: {err}"
         );
     }
