@@ -1392,12 +1392,15 @@ fn h21_pkg_add_source_hardened() {
     }
 
     // Egress allowlist enforced even when update: false (on Linux where apt branch runs).
+    // Run in human mode so the body's `safety::check_egress` runs instead of
+    // agent mode's upfront `Effect::Privileged` policy refusal.
     if cfg!(target_os = "linux") {
         let out = d
             .cmd_agent(&[
                 "-c",
                 r#"pkg_add_source("demo", "deb https://evil.example.com/apt stable main", {update: false})"#,
             ])
+            .env("IRONSHELL_MODE", "human")
             .env("IRONSHELL_NET_ALLOW", "allowed.example")
             .output()
             .unwrap();
