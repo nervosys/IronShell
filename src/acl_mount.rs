@@ -1131,16 +1131,18 @@ mod sys {
             options.push("ro".to_string());
         }
         if !spec.bind {
-            let has_opt = |needle: &str| {
-                options
-                    .iter()
-                    .flat_map(|o| o.split(','))
-                    .any(|tok| tok == needle)
-            };
-            if !has_opt("nosuid") {
+            let has_nosuid = options
+                .iter()
+                .flat_map(|o| o.split(','))
+                .any(|tok| tok == "nosuid");
+            let has_nodev = options
+                .iter()
+                .flat_map(|o| o.split(','))
+                .any(|tok| tok == "nodev");
+            if !has_nosuid {
                 options.push("nosuid".to_string());
             }
-            if !has_opt("nodev") {
+            if !has_nodev {
                 options.push("nodev".to_string());
             }
         }
