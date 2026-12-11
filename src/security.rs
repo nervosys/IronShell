@@ -2489,6 +2489,128 @@ fn buffer_holds_base64_pem(buf: &[u8]) -> bool {
     !base64_pem_hits(buf, false).is_empty() || !base64_pem_hits(buf, true).is_empty()
 }
 
+/// The longest base64 run, in characters, judged as an encoded DER key: an
+/// 8192-bit RSA key in PKCS#8 is about 6.4 KB, 8.6 K characters.
+const B64_DER_MAX_CHARS: usize = 64 * 1024;
+
+/// The shortest DER private key judged (an Ed25519 key in PKCS#8 is 48 bytes).
+const B64_DER_MIN_BYTES: usize = 40;
+
+/// The base64 characters of the run that starts at `start`, with the position
+/// of each, up to `max` characters: line breaks and other ASCII white space
+/// between pieces, and `\n`, `\r` and `\t` written as escapes (a JSON or `.env`
+/// value), are skipped. `=` padding ends the run and is not taken.
+fn b64_run_chars(buf: &[u8], start: usize, max: usize) -> (Vec<u8>, Vec<usize>) {
+    let mut chars = Vec::new();
+    let mut pos = Vec::new();
+    let mut i = start;
+    while i < buf.len() && chars.len() < max {
+        let c = buf[i];
+        if b64_value(c).is_some() {
+            chars.push(c);
+            pos.push(i);
+            i += 1;
+        } else if c.is_ascii_whitespace() {
+            i += 1;
+        } else if c == b'\\' && matches!(buf.get(i + 1), Some(b'n' | b'r' | b't')) {
+            i += 2;
+        } else if c == b'\\' && buf.get(i + 1) == Some(&b'/') {
+            // JSON may escape `/` as `\/`.
+            chars.push(b'/');
+            pos.push(i + 1);
+            i += 2;
+        } else {
+            break;
+        }
+    }
+    (chars, pos)
+}
+
+/// Decode base64 characters (standard or URL-safe), dropping a partial group.
+fn decode_b64_chars(chars: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(chars.len() * 3 / 4 + 3);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &c in chars {
+        let Some(v) = b64_value(c) else { break };
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    out
+}
+
+/// The spans of `buf` that are base64 of a DER private key (PKCS#1, SEC1,
+/// PKCS#8 or encrypted PKCS#8) or a PKCS#12 container, with no PEM armor: a
+/// stripped PEM body, a one-line `PRIVATE_KEY_B64=MII...` value (round 88a
+/// S-M5). A candidate is a run of the alphabet that starts with `M` and a
+/// letter `A` to `I` (base64 of a SEQUENCE tag and its length). Its first
+/// twelve characters are decoded first and must open a key's structure; only
+/// then is the run decoded to the SEQUENCE's full length and judged by
+/// [`binary_protected_kind`], as a DER file is. A certificate, a public key and
+/// a CSR do not match. The span runs from the first character to the last one
+/// the SEQUENCE needs, and over any `=` padding after it.
+fn base64_der_key_spans(buf: &[u8]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut from = 0usize;
+    while let Some(off) = memchr::memchr(b'M', &buf[from..]) {
+        let at = from + off;
+        from = at + 1;
+        let starts_run = at == 0 || b64_value(buf[at - 1]).is_none();
+        if !starts_run || !matches!(buf.get(at + 1), Some(b'A'..=b'I')) {
+            continue;
+        }
+        if spans.last().is_some_and(|&(_, end)| at < end) {
+            continue;
+        }
+        let (head, _) = b64_run_chars(buf, at, 16);
+        if head.len() < 16 {
+            continue;
+        }
+        let dec = decode_b64_chars(&head);
+        let Some((0x30, hdr, Some(len))) = der_header(&dec) else {
+            continue;
+        };
+        let whole = hdr + len;
+        if whole < B64_DER_MIN_BYTES || whole.div_ceil(3) * 4 > B64_DER_MAX_CHARS {
+            continue;
+        }
+        // The shapes `binary_protected_kind` accepts, from their first bytes:
+        // version 0, 1 or 3 (an INTEGER), or the SEQUENCE of an encrypted key.
+        let body = &dec[hdr.min(dec.len())..];
+        let opens = matches!(body.get(..3), Some([0x02, 0x01, 0x00 | 0x01 | 0x03]))
+            || body.first() == Some(&0x30);
+        if !opens {
+            continue;
+        }
+        let need = whole.div_ceil(3) * 4;
+        let (chars, pos) = b64_run_chars(buf, at, need);
+        let dec = decode_b64_chars(&chars);
+        if dec.len() < whole {
+            continue;
+        }
+        let key = &dec[..whole];
+        if binary_protected_kind(key, whole as u64, |_| true).is_none() {
+            continue;
+        }
+        let mut end = pos.last().map_or(at, |p| p + 1);
+        while end < buf.len() && buf[end] == b'=' {
+            end += 1;
+        }
+        spans.push((at, end));
+        from = end;
+    }
+    spans
+}
+
+/// Whether `buf` holds base64 of a DER private key with no armor lines.
+fn buffer_holds_base64_der(buf: &[u8]) -> bool {
+    !base64_der_key_spans(buf).is_empty()
+}
+
 /// Where the run of base64 pieces that starts at `start` ends: pieces are joined
 /// across separators (see [`b64_gap_len`]). The pieces that make up the first 64
 /// characters belong to the hit whatever their size; after that a piece joins
@@ -2600,6 +2722,13 @@ pub fn base64_pem_spans(text: &str) -> Vec<(usize, usize)> {
     // The strict reading finds base64 split by a bare backslash or by a
     // character of the alphabet's own punctuation (`+`, `/`, `-`, `_`, `=`).
     spans.extend(base64_pem_spans_in(buf, true));
+    // Base64 of the DER key itself, with no armor lines (round 88a S-M5). It is
+    // also the body of an armored PEM key, which `IRONSHELL_SECRETS=allow`
+    // shows (a `git_show` of a key file), so that setting lifts it, as it lifts
+    // the refusal to read the file.
+    if !crate::safety::secrets_permitted() {
+        spans.extend(base64_der_key_spans(buf));
+    }
     spans.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
     for (s, e) in spans {
@@ -4294,6 +4423,7 @@ fn views_hold_key(buf: &[u8], file_start: bool, at_end: bool) -> bool {
     }) || AGE_IDENTITY_BYTES.is_match(buf)
         || normalized_view_holds_key(buf, at_end)
         || buffer_holds_base64_pem(buf)
+        || buffer_holds_base64_der(buf)
         || buffer_holds_private_jwk(buf)
 }
 
@@ -7609,6 +7739,24 @@ fn refuse_reach(builtin: &str, host: &str, shown: &str, reach: Reach) -> anyhow:
 /// those.
 pub fn refuse_literal_internal_url(builtin: &str, url_str: &str) -> Result<()> {
     let Ok(parsed) = url::Url::parse(url_str) else {
+        // The URL parser refuses an IPv6 host with a zone id (`[fe80::1%25lo]`),
+        // so such a URL passed here and reached the approval gate (round 87
+        // S-L1). The address without its zone is judged as any literal is.
+        if let Some(ip) = zoned_ipv6_host(url_str) {
+            let shown = ip.to_string();
+            return match reach_of_host(&shown, Some(ip)) {
+                Reach::Public => Ok(()),
+                Reach::Internal => {
+                    let loopback = is_loopback_ip(&ip);
+                    if internal_allowed(&shown, 0, loopback) {
+                        Ok(())
+                    } else {
+                        Err(refuse_reach(builtin, &shown, &shown, Reach::Internal))
+                    }
+                }
+                other => Err(refuse_reach(builtin, &shown, &shown, other)),
+            };
+        }
         return Ok(());
     };
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
@@ -7634,6 +7782,22 @@ pub fn refuse_literal_internal_url(builtin: &str, url_str: &str) -> Result<()> {
             }
         }
         other => Err(refuse_reach(builtin, host, host, other)),
+    }
+}
+
+/// The IPv6 address of a URL whose host is written with a zone id
+/// (`http://[fe80::1%25eth0]:80/`, `%` or `%25`), without the zone; `None` for
+/// any other URL.
+fn zoned_ipv6_host(url_str: &str) -> Option<IpAddr> {
+    let (_, rest) = url_str.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let inner = host.strip_prefix('[')?;
+    let (inner, _) = inner.split_once(']')?;
+    let (addr, _zone) = inner.split_once('%')?;
+    match addr.parse::<IpAddr>() {
+        Ok(ip @ IpAddr::V6(_)) => Some(ip),
+        _ => None,
     }
 }
 
