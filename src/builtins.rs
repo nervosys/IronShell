@@ -55581,11 +55581,28 @@ const INPUT_EDITOR_MAX_BYTES: usize = 1024 * 1024;
 
 /// One line from stdin, through the shared bounded reader. Closed stdin (EOF)
 /// is `E_NO_UI`: it used to answer "", which read as a real answer.
+///
+/// In agent mode there is no person to answer, so the call is `E_NO_UI` before
+/// the prompt is printed: a prompt is text the agent chose (file content, an
+/// option list), and stderr is not redacted.
 fn read_answer(builtin: &str, prompt: &str) -> Result<String> {
+    input_ui_gate(builtin)?;
     if !prompt.is_empty() {
         eprint!("{}", prompt);
     }
     stdin_lines::read_blocking(builtin)
+}
+
+/// `E_NO_UI` in agent mode, before anything is printed or read.
+///
+/// The interactive `input_*` builtins print their prompt, options or table on
+/// stderr and then wait for a line. In agent mode no person answers, and the
+/// printed text bypassed output redaction: `input_table([open("creds.json")])`
+/// dumped the raw values that `open` redacts, and a piped stdin that never
+/// closed held the call past `--timeout`. So the refusal comes first, as
+/// `gui_dialog_*` refuses (`refuse_if_headless`).
+fn input_ui_gate(builtin: &str) -> Result<()> {
+    crate::safety::refuse_if_headless(builtin)
 }
 
 /// Refuses piped input, and an argument count outside `min..=max`, before
@@ -55801,6 +55818,7 @@ fn bi_input_read_password(args: Vec<Value>, input: Option<Value>) -> Result<Valu
         "input_read_password(prompt?: String)",
     )?;
     let prompt = optional_prompt(NAME, &args, "Password: ")?;
+    input_ui_gate(NAME)?;
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
         return Ok(Value::Str(read_answer(NAME, &prompt)?));
@@ -55901,6 +55919,7 @@ fn bi_input_select(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     )?;
     let prompt = prompt_text(NAME, &args[0])?;
     let options = choice_options(NAME, &args[1])?;
+    input_ui_gate(NAME)?;
     eprintln!("{prompt}");
     for (i, (_, text)) in options.iter().enumerate() {
         eprintln!("  {}. {text}", i + 1);
@@ -55938,6 +55957,7 @@ fn bi_input_multiselect(args: Vec<Value>, input: Option<Value>) -> Result<Value>
     )?;
     let prompt = prompt_text(NAME, &args[0])?;
     let options = choice_options(NAME, &args[1])?;
+    input_ui_gate(NAME)?;
     eprintln!("{prompt}");
     for (i, (_, text)) in options.iter().enumerate() {
         eprintln!("  {}. {text}", i + 1);
@@ -56005,6 +56025,7 @@ fn bi_input_editor(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             ))
         }
     };
+    input_ui_gate(NAME)?;
     use std::io::IsTerminal;
     if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
         return Err(crate::safety::no_ui(NAME));
@@ -56179,6 +56200,7 @@ fn bi_input_timeout(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             ))
         }
     };
+    input_ui_gate(BUILTIN)?;
     eprint!("{prompt}");
     match stdin_lines::read_line(BUILTIN, Some(std::time::Duration::from_millis(ms as u64)))? {
         Some(line) => Ok(Value::Str(line)),
@@ -59541,6 +59563,7 @@ fn bi_input_read_char(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             ))
         }
     };
+    input_ui_gate(BUILTIN)?;
     use std::io::IsTerminal;
     if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
         return Err(crate::safety::no_ui(BUILTIN));
@@ -60067,6 +60090,7 @@ fn bi_input_table(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         };
         columns.extend(rec.keys().map(String::as_str));
     }
+    input_ui_gate(NAME)?;
 
     let shown: Vec<&str> = columns
         .iter()
