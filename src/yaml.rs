@@ -26,7 +26,10 @@
 //! - Single-quoted scalars (`''` is the one escape) and double-quoted scalars,
 //!   which decode every YAML 1.2 escape: `\0 \a \b \e \f \v \n \r \t \" \/ \\`,
 //!   `\xhh`, `\uhhhh` and `\Uhhhhhhhh`
-//! - `#` comments, blank lines, leading `---` and trailing `...`
+//! - `#` comments, blank lines, leading `---` and trailing `...`, and the
+//!   `%YAML 1.x` and `%TAG` directives before a `---` (no document of their own)
+//! - Plain scalars that go on over more-indented lines, folded as PyYAML
+//!   folds them (one line break is a space, each empty line a line break)
 //! - Flow collections that are valid JSON (`[1, 2]`, `{"a": 1}`)
 //! - Block scalars, literal (`|`) and folded (`>`), with the chomping
 //!   indicators (`-`, `+`) and an explicit indentation indicator, as a mapping
@@ -42,6 +45,9 @@
 //! - A complex key (`?` with a collection, or a key over several lines)
 //! - An anchor or alias on a mapping key
 //! - Multiple documents in one string
+//! - A `key: value` line inside a multi-line plain scalar, a directive with no
+//!   `---` after it, and a plain scalar that starts with a reserved indicator
+//!   (`@`, a backtick, `%`, `,`, `]`, `}`)
 //!
 //! # Example
 //!
@@ -433,6 +439,10 @@ pub fn parse_all(src: &str) -> Result<Vec<Value>> {
 }
 
 fn parse_stream(src: &str) -> Result<Vec<Value>> {
+    // The line of a directive (`%YAML 1.2`) still waiting for its `---`, and
+    // whether the coming document has had its %YAML directive.
+    let mut directive_at: Option<usize> = None;
+    let mut yaml_directive = false;
     let mut docs = Vec::new();
     let mut start = 0usize; // line index of the first line of the current document
     let mut body = String::new();
@@ -473,6 +483,8 @@ fn parse_stream(src: &str) -> Result<Vec<Value>> {
             flush(&mut docs, &mut body, start, &mut explicit, &mut content)?;
             ended = false;
             explicit = true;
+            directive_at = None;
+            yaml_directive = false;
             let inline = rest.trim_end_matches([' ', '\t']);
             if inline.is_empty() || inline.starts_with('#') {
                 start = i + 1;
@@ -484,8 +496,16 @@ fn parse_stream(src: &str) -> Result<Vec<Value>> {
                 body.push_str(raw);
                 body.push('\n');
             }
+        } else if raw.starts_with('%') && !explicit && !content {
+            // A directive before a document's `---`, at the start of the stream
+            // or after `...`: it is no document of its own.
+            directive(raw, i + 1, &mut yaml_directive)?;
+            directive_at = Some(i + 1);
         } else if let Some(rest) = doc_end_rest(raw) {
             let number = i + 1;
+            if let Some(at) = directive_at {
+                return Err(directive_without_document(at));
+            }
             if !rest.is_empty() && !rest.starts_with('#') {
                 return Err(anyhow!(
                     "line {number}: unexpected content after document-end marker (`...`)"
@@ -502,6 +522,9 @@ fn parse_stream(src: &str) -> Result<Vec<Value>> {
         } else {
             let t = raw.trim();
             if !t.is_empty() && !t.starts_with('#') {
+                if let Some(at) = directive_at {
+                    return Err(directive_without_document(at));
+                }
                 if ended {
                     let number = i + 1;
                     return Err(anyhow!(
@@ -516,8 +539,89 @@ fn parse_stream(src: &str) -> Result<Vec<Value>> {
             }
         }
     }
+    if let Some(at) = directive_at {
+        return Err(directive_without_document(at));
+    }
     flush(&mut docs, &mut body, start, &mut explicit, &mut content)?;
     Ok(docs)
+}
+
+/// Read a directive line that comes before a document's `---`: `%YAML 1.x`
+/// (once per document), `%TAG handle prefix`, or a reserved directive, which
+/// YAML says to ignore. A `%YAML` of another major version, or a malformed
+/// `%YAML` or `%TAG`, is refused by name. Tags are refused where they are used,
+/// so a `%TAG` changes nothing this reader reads.
+fn directive(raw: &str, number: usize, seen_yaml: &mut bool) -> Result<()> {
+    let line = match raw.find(" #").or_else(|| raw.find("\t#")) {
+        Some(i) => &raw[..i],
+        None => raw,
+    };
+    let mut words = line[1..].split_whitespace();
+    let name = words.next().unwrap_or("");
+    let args: Vec<&str> = words.collect();
+    match name {
+        "YAML" => {
+            if *seen_yaml {
+                return Err(anyhow!(
+                    "line {number}: a second %YAML directive for the same document"
+                ));
+            }
+            *seen_yaml = true;
+            let version = match args.as_slice() {
+                [v] => *v,
+                _ => {
+                    return Err(anyhow!(
+                        "line {number}: a %YAML directive takes one version, such as `%YAML 1.2`"
+                    ))
+                }
+            };
+            let numeric = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+            match version.split_once('.') {
+                Some((major, minor)) if numeric(major) && numeric(minor) => {
+                    if major.trim_start_matches('0') != "1" {
+                        return Err(anyhow!(
+                            "line {number}: `%YAML {version}` is not YAML 1.x, which this reader reads"
+                        ));
+                    }
+                    Ok(())
+                }
+                _ => Err(anyhow!(
+                    "line {number}: `%YAML {version}` is not a YAML version, such as 1.2"
+                )),
+            }
+        }
+        "TAG" => {
+            let handle_ok = |h: &str| {
+                h == "!"
+                    || h == "!!"
+                    || (h.len() > 2
+                        && h.starts_with('!')
+                        && h.ends_with('!')
+                        && h[1..h.len() - 1]
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            };
+            match args.as_slice() {
+                [handle, _prefix] if handle_ok(handle) => Ok(()),
+                _ => Err(anyhow!(
+                    "line {number}: a %TAG directive takes a handle and a prefix, such as `%TAG ! tag:example.com,2000:`"
+                )),
+            }
+        }
+        "" => Err(anyhow!(
+            "line {number}: a `%` at the start of a line begins a directive, and this one has no name; quote a value that starts with `%`"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The refusal for a directive that no `---` follows: YAML puts directives
+/// only before the `---` of the document they apply to.
+fn directive_without_document(at: usize) -> anyhow::Error {
+    anyhow!(
+        "line {at}: a directive (`%...`) must be followed by `---` and its document; \
+         put `---` after the directives, or quote a value that starts with `%`"
+    )
 }
 
 /// Parse a YAML document into a [`Value`].
@@ -694,6 +798,9 @@ fn significant_lines(src: &str, offset: usize) -> Result<DocLines> {
     let mut root_anchor: Option<String> = None;
     let mut seen_doc_start = false;
     let mut seen_doc_end = false;
+    // The line of a directive still waiting for its `---`.
+    let mut directive_at: Option<usize> = None;
+    let mut yaml_directive = false;
     // A leading byte order mark is not part of the first key.
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
 
@@ -708,6 +815,23 @@ fn significant_lines(src: &str, offset: usize) -> Result<DocLines> {
 
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
+        }
+        if raw.starts_with('%') && !seen_doc_start && out.is_empty() && inline_root.is_none() {
+            if seen_doc_end {
+                return Err(anyhow!(
+                    "line {number}: multiple YAML documents are not supported here; \
+                     read them with from_yaml_all(text), or open(path) for a file"
+                ));
+            }
+            directive(raw, number, &mut yaml_directive)?;
+            directive_at = Some(number);
+            continue;
+        }
+        if let Some(at) = directive_at {
+            if doc_start_rest(raw).is_none() {
+                return Err(directive_without_document(at));
+            }
+            directive_at = None;
         }
         if let Some(rest) = doc_start_rest(raw) {
             if seen_doc_start || !out.is_empty() || inline_root.is_some() || seen_doc_end {
@@ -840,6 +964,15 @@ fn significant_lines(src: &str, offset: usize) -> Result<DocLines> {
             // and `\ ` before it is an escaped space, not a line break.
             let trailing = &raw.trim_start()[trimmed.len()..];
             join_quoted_lines(&format!("{content}{trailing}"), at, &mut rows, number)?
+        } else if let Some(joined) = join_plain_lines(
+            content,
+            indent,
+            out.last(),
+            out.is_empty(),
+            &mut rows,
+            number,
+        )? {
+            joined
         } else {
             content.to_string()
         };
@@ -848,6 +981,9 @@ fn significant_lines(src: &str, offset: usize) -> Result<DocLines> {
             content,
             number,
         });
+    }
+    if let Some(at) = directive_at {
+        return Err(directive_without_document(at));
     }
     if let Some((content, number)) = inline_root {
         Ok(DocLines::Inline { content, number })
@@ -891,6 +1027,139 @@ fn block_scalar_line(
         "{head}{}\"{}\"",
         &value[..al],
         escape_double(&text)
+    )))
+}
+
+/// A plain scalar that goes on over more-indented lines, folded as YAML 1.2
+/// and PyYAML fold it: the line breaks between its lines become one space each,
+/// an empty line between two of them becomes a line break, and white space
+/// around a break goes. The same line comes back with the scalar written as one
+/// double-quoted scalar (a scalar over several lines is always a String).
+///
+/// A line goes on the scalar when it is indented more than the collection the
+/// scalar is a value of: the mapping of `key: text`, the sequence of `- text`,
+/// or, for a scalar alone on its line (`key:` then the text on the next line),
+/// the collection of the line before it. A comment line ends the scalar, and a
+/// line that holds `: ` (a mapping entry) is refused, as YAML refuses it.
+/// `None` when the value on this line is not a plain scalar that goes on.
+fn join_plain_lines(
+    content: &str,
+    indent: usize,
+    prev: Option<&Line>,
+    first: bool,
+    rows: &mut std::iter::Enumerate<std::str::Lines<'_>>,
+    number: usize,
+) -> Result<Option<String>> {
+    // The value on this line, and the indentation a continuation must pass
+    // (`None` for a document of one scalar, where any indentation goes on).
+    let after_dash = |c: &str| c.len() - c[1..].trim_start().len();
+    let (value, limit): (&str, Option<usize>) = if content.starts_with("- ") {
+        let item = &content[after_dash(content)..];
+        match split_key(item) {
+            Some((_, v)) => (
+                &content[content.len() - v.len()..],
+                Some(indent + after_dash(content)),
+            ),
+            None => (item, Some(indent)),
+        }
+    } else if content == "-" || content.starts_with(['?', ':']) {
+        return Ok(None);
+    } else if let Some((_, v)) = split_key(content) {
+        (&content[content.len() - v.len()..], Some(indent))
+    } else {
+        // A scalar alone on its line: the value of the `key:` or `-` above.
+        let limit = match prev {
+            None if first => None,
+            None => return Ok(None),
+            Some(p) => {
+                let pc = p.content.as_str();
+                if pc == "-" {
+                    Some(p.indent)
+                } else {
+                    let (dash, inner) = if pc.starts_with("- ") {
+                        (after_dash(pc), &pc[after_dash(pc)..])
+                    } else {
+                        (0, pc)
+                    };
+                    match split_key(inner) {
+                        Some((_, v)) if v.is_empty() || v.starts_with('#') => Some(p.indent + dash),
+                        _ => return Ok(None),
+                    }
+                }
+            }
+        };
+        (content, limit)
+    };
+    let anchor = anchor_len(value);
+    let text = &value[anchor..];
+    if text.is_empty()
+        || text.starts_with(['#', '"', '\'', '[', '{', '|', '>', '*', '!', '&'])
+        || text.contains(" #")
+        || text.contains("\t#")
+        || split_key(text).is_some()
+        || !content.ends_with(value)
+    {
+        return Ok(None);
+    }
+    let goes_on = |raw: &str| -> bool {
+        let lead = raw.len() - raw.trim_start_matches(' ').len();
+        let t = raw.trim();
+        !t.is_empty()
+            && !t.starts_with('#')
+            && !raw[lead..].starts_with('\t')
+            && limit.is_none_or(|l| lead > l)
+            && doc_start_rest(raw).is_none()
+            && doc_end_rest(raw).is_none()
+    };
+    let mut folded = text.to_string();
+    let mut used = 0usize;
+    let mut look = rows.clone();
+    let mut breaks = 0usize;
+    let mut taken = 0usize;
+    for (_, raw) in look.by_ref() {
+        taken += 1;
+        if raw.trim().is_empty() {
+            breaks += 1;
+            continue;
+        }
+        if !goes_on(raw) {
+            break;
+        }
+        let line = raw.trim();
+        let (line, comment) = match line.find(" #").or_else(|| line.find("\t#")) {
+            Some(c) => (line[..c].trim_end(), true),
+            None => (line, false),
+        };
+        if split_key(line).is_some() {
+            return Err(anyhow!(
+                "line {}: a mapping entry is not allowed inside the plain scalar that starts on line {number} \
+                 (a scalar over several lines cannot hold `: `); quote the value, or indent the entry under a key of its own",
+                number + taken
+            ));
+        }
+        if breaks == 0 {
+            folded.push(' ');
+        } else {
+            folded.push_str(&"\n".repeat(breaks));
+        }
+        folded.push_str(line);
+        breaks = 0;
+        used = taken;
+        if comment {
+            break;
+        }
+    }
+    if used == 0 {
+        return Ok(None);
+    }
+    for _ in 0..used {
+        rows.next();
+    }
+    let head = &content[..content.len() - value.len()];
+    Ok(Some(format!(
+        "{head}{}\"{}\"",
+        &value[..anchor],
+        escape_double(&folded)
     )))
 }
 
@@ -1191,9 +1460,14 @@ fn parse_block(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Value> 
     let content = lines[*pos].content.as_str();
     if content.starts_with("- ") || content == "-" {
         parse_sequence(lines, pos, indent)
-    } else if *pos == 0 && lines.len() == 1 && split_key(content).is_none() {
-        // A document of one scalar, as `to_yaml(5)` writes it.
-        let number = lines[0].number;
+    } else if split_key(content).is_none()
+        && !content.starts_with('?')
+        && lines.get(*pos + 1).is_none_or(|next| next.indent != indent)
+    {
+        // A scalar alone at its indentation: a document of one scalar, as
+        // `to_yaml(5)` writes it, or the value of a `key:` (or `-`) written on
+        // the line below it.
+        let number = lines[*pos].number;
         *pos += 1;
         parse_scalar(content, number)
     } else if content.starts_with(['{', '['])
@@ -1593,6 +1867,20 @@ fn parse_scalar(raw: &str, number: usize) -> Result<Value> {
     }
     if s.starts_with('!') {
         return Err(tag_error(number));
+    }
+    // `@` and the backtick are reserved, `%` begins a directive, and `,`, `]`
+    // and `}` belong to flow collections: none of them may start a plain
+    // scalar (PyYAML refuses each), so the value is not read as text.
+    if let Some(c) = s
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '@' | '`' | '%' | ',' | ']' | '}'))
+    {
+        return Err(anyhow!(
+            "line {number}: a plain scalar cannot start with `{c}` (YAML reserves it as an indicator, and PyYAML refuses it); \
+             quote the value, such as \"{}\"",
+            s.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
     }
 
     // A plain scalar cannot start a sequence entry (`a: - b`).
@@ -2099,15 +2387,7 @@ fn scalar_to_yaml(v: &Value) -> String {
         Value::Int(i) => i.to_string(),
         Value::Float(f) => {
             if f.is_finite() {
-                // Debug keeps the point on whole numbers (1.0, -0.0) so they read
-                // back as Float; an exponent form such as 1e20 gets one too.
-                let text = format!("{f:?}");
-                match text.find('e') {
-                    Some(i) if !text[..i].contains('.') => {
-                        format!("{}.0{}", &text[..i], &text[i..])
-                    }
-                    _ => text,
-                }
+                float_text(*f)
             } else if f.is_nan() {
                 ".nan".to_string()
             } else if *f > 0.0 {
@@ -2128,6 +2408,23 @@ fn scalar_to_yaml(v: &Value) -> String {
         // something that would not read back.
         other => format!("\"{}\"", escape_double(&other.to_display_string())),
     }
+}
+
+/// A finite Float as YAML text that YAML 1.2 and a YAML 1.1 reader (PyYAML)
+/// both read back as that Float: the shortest digits that round-trip, a point
+/// in the mantissa (`1.0`, `1.0e+16`), and a sign on the exponent, as PyYAML's
+/// float pattern needs one (`1.0e16` is a String to it).
+pub(crate) fn float_text(f: f64) -> String {
+    // Debug keeps the point on whole numbers (1.0, -0.0) and switches to an
+    // exponent past 1e16 and below 1e-4.
+    let text = format!("{f:?}");
+    let Some(i) = text.find('e') else {
+        return text;
+    };
+    let (mantissa, exp) = (&text[..i], &text[i + 1..]);
+    let point = if mantissa.contains('.') { "" } else { ".0" };
+    let sign = if exp.starts_with('-') { "" } else { "+" };
+    format!("{mantissa}{point}e{sign}{exp}")
 }
 
 /// Whether a scalar must be quoted to survive a round trip.
@@ -2168,9 +2465,13 @@ pub(crate) fn needs_quoting(s: &str) -> bool {
         return true;
     }
     // A number or date to a YAML 1.1 reader, though this reader keeps it a String.
-    if yaml11_non_string(s) {
+    if yaml11_non_string(s) || pyyaml_resolves(s) {
         return true;
     }
+    // A plain scalar cannot start with an indicator (YAML 1.2 `c-indicator`:
+    // `- ? : , [ ] { } # & * ! | > ' " % @` and the backtick), and a document
+    // marker (`---`, `...`) at the start of a line ends the document, which a
+    // top-level scalar would be.
     s.contains(':')
         || s.contains('#')
         || s.contains('\n')
@@ -2178,9 +2479,43 @@ pub(crate) fn needs_quoting(s: &str) -> bool {
         || s.contains('"')
         || s.contains('\'')
         || s.starts_with([
-            '-', '?', '&', '*', '!', '|', '>', '%', '@', '`', '[', '{', ',',
+            '-', '?', '&', '*', '!', '|', '>', '%', '@', '`', '[', ']', '{', '}', ',',
         ])
+        || s.starts_with("...")
         || s.trim() != s
+}
+
+/// Whether PyYAML's implicit resolvers (YAML 1.1) read the plain scalar `s` as
+/// something other than a String: its int, float, bool, null, merge, value and
+/// timestamp patterns, as `yaml/resolver.py` writes them. Such a String is
+/// quoted so that a YAML 1.1 consumer reads the same String.
+fn pyyaml_resolves(s: &str) -> bool {
+    use std::sync::OnceLock;
+    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    let re = PATTERN.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"^(?:",
+            // bool
+            r"yes|Yes|YES|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF",
+            // float
+            r"|[-+]?(?:[0-9][0-9_]*)\.[0-9_]*(?:[eE][-+][0-9]+)?",
+            r"|\.[0-9_]+(?:[eE][-+][0-9]+)?",
+            r"|[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*",
+            r"|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN)",
+            // int
+            r"|[-+]?0b[0-1_]+|[-+]?0[0-7_]+|[-+]?(?:0|[1-9][0-9_]*)",
+            r"|[-+]?0x[0-9a-fA-F_]+|[-+]?[1-9][0-9_]*(?::[0-5]?[0-9])+",
+            // merge, null, value
+            r"|<<|~|null|Null|NULL|=",
+            // timestamp
+            r"|[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]",
+            r"|[0-9][0-9][0-9][0-9]-[0-9][0-9]?-[0-9][0-9]?(?:[Tt]|[ \t]+)[0-9][0-9]?",
+            r":[0-9][0-9]:[0-9][0-9](?:\.[0-9]*)?(?:[ \t]*(?:Z|[-+][0-9][0-9]?(?::[0-9][0-9])?))?",
+            r")$"
+        ))
+        .expect("PyYAML resolver pattern")
+    });
+    re.is_match(s)
 }
 
 /// Whether a YAML 1.1 reader (PyYAML) reads `s` as a number or a date: digits
@@ -2210,7 +2545,14 @@ fn yaml11_non_string(s: &str) -> bool {
 /// Whether `c` is written escaped in a double-quoted scalar: a C0 control, DEL,
 /// or a character a reader may take for a line or paragraph break.
 fn needs_escape(c: char) -> bool {
-    c < ' ' || matches!(c, '\u{7f}' | '\u{85}' | '\u{2028}' | '\u{2029}')
+    // A C1 control, U+FEFF (a byte order mark, which a reader drops at the
+    // start of a document), U+FFFE and U+FFFF are not in PyYAML's printable set
+    // either: written raw, the file is refused.
+    c < ' '
+        || matches!(
+            c,
+            '\u{7f}'..='\u{9f}' | '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
+        )
 }
 
 /// `s` as a double-quoted YAML scalar, escaped as `to_yaml` writes it.
@@ -2539,7 +2881,10 @@ mod tests {
             parse("just a bare line\n").unwrap(),
             Value::Str("just a bare line".into())
         );
+        // PyYAML reads `key: 1` as part of the scalar and refuses it.
         let err = parse("just a bare line\nkey: 1\n").unwrap_err().to_string();
+        assert!(err.contains("line 2: a mapping entry"), "got {err}");
+        let err = parse("key: 1\njust a bare line\n").unwrap_err().to_string();
         assert!(err.contains("expected `key: value`"), "got {err}");
     }
 

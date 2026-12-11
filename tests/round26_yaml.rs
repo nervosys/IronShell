@@ -122,7 +122,9 @@ fn negative_zero_keeps_its_sign_and_its_float_type() {
 #[test]
 fn exponent_form_floats_keep_a_point() {
     let text = yaml::emit(&rec(&[("big", Value::Float(1e20))]));
-    assert_eq!(text, "big: 1.0e20\n");
+    // Round 88b: the exponent carries its sign, so PyYAML (YAML 1.1) reads a
+    // float too; `1.0e20` was a String to it.
+    assert_eq!(text, "big: 1.0e+20\n");
     assert_eq!(
         yaml::parse(&text).unwrap(),
         rec(&[("big", Value::Float(1e20))])
