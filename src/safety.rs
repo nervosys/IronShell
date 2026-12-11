@@ -12492,6 +12492,16 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "DOCKER_CONFIG",
         "KUBECONFIG",
         "GNUPGHOME",
+        // Round 88a S-L3. Where gpg before 2.1 finds its agent's socket, as
+        // SSH_AUTH_SOCK is for ssh: a socket the agent opened would answer for
+        // the operator's keys.
+        "GPG_AGENT_INFO",
+        // Which architecture a program loads or builds for: Python's
+        // platform module (and so pip's wheel tags), MSBuild and
+        // vcvarsall read these on Windows, so a changed value selects other
+        // binaries to download or load.
+        "PROCESSOR_ARCHITECTURE",
+        "PROCESSOR_ARCHITEW6432",
         "MANPAGER",
         "GIT",
         // Names an approved program reads to load code or change what it does:
