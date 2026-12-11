@@ -6794,6 +6794,45 @@ const CONFIG_NOT_APPLIED: &[&str] = &[
     "history.max_size",
 ];
 
+/// In agent mode, refuse implicit writes (`config_set`, `config_init`,
+/// `platform_db_*`, `syntax_add`) whose target lies outside the workspace or
+/// hits a protected governance/audit/`.git` file. Human mode is unchanged so
+/// user config/state workflows and existing contracts keep working.
+fn check_implicit_write_jail(builtin: &str, path: &std::path::Path) -> Result<()> {
+    if crate::safety::current_mode() != crate::safety::Mode::Agent {
+        return Ok(());
+    }
+    let s = path.to_string_lossy();
+    // `platform_db_*` and `syntax_add` write fixed state files
+    // (`platform_db.json`, `syntax_kb.json`) under `$HOME/.ironshell/`. When
+    // the operator explicitly sets `HOME` inside the workspace (e.g. isolated
+    // workspace examples/tests), allow writing those non-governance state files
+    // inside `<workspace>/.ironshell/` as long as the resolved path stays inside
+    // the workspace, is not a symlink, and is not a `.git` control path.
+    let fixed_state_file = matches!(
+        builtin,
+        "platform_db_init"
+            | "platform_db_store"
+            | "platform_db_delete"
+            | "platform_db_import"
+            | "syntax_add"
+    ) && path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| matches!(n, "platform_db.json" | "syntax_kb.json"))
+        && !std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+    if fixed_state_file
+        && crate::safety::within_workspace(&s)
+        && !crate::safety::is_git_control_path(&s)
+    {
+        return Ok(());
+    }
+    crate::safety::check_write_jail_target(builtin, crate::safety::Effect::WriteLocal, &s)?;
+    Ok(())
+}
+
 /// config_set(path, value) - set one config value, save the config file that
 /// `ShellConfig::config_file` names, and reload it into the running shell.
 /// The path and value are checked before the file is read; a value of the
@@ -6814,6 +6853,7 @@ fn bi_config_set(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         .get(1)
         .ok_or_else(|| crate::safety::arg_err("config_set requires path and value arguments"))?;
     config_value_ok(&path, value)?;
+    check_implicit_write_jail(B, &ShellConfig::config_file())?;
 
     let mut config = ShellConfig::load().map_err(|e| {
         crate::safety::bad_state(
@@ -6926,6 +6966,8 @@ fn bi_config_init(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             &format!("{} argument(s)", args.len()),
         ));
     }
+    let config_file = ShellConfig::config_file();
+    check_implicit_write_jail(B, &config_file)?;
     ShellConfig::init_dirs().map_err(|e| {
         crate::safety::bad_state(
             B,
@@ -6936,7 +6978,6 @@ fn bi_config_init(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 
     // The file the shell reads and `config_set` writes (IRONSHELL_CONFIG, or
     // the existing config file). `create_new` never overwrites one.
-    let config_file = ShellConfig::config_file();
     if let Some(parent) = config_file.parent() {
         fs::create_dir_all(parent).map_err(|e| crate::safety::fs_error(B, parent, &e))?;
     }
@@ -7457,8 +7498,27 @@ fn bi_trace(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     };
 
     let type_str = val.type_name();
-    let pretty =
-        crate::value::pretty::display_inline(&val, &crate::value::pretty::Theme::for_stdout());
+    let redact_stderr = crate::safety::current_mode() == crate::safety::Mode::Agent
+        && crate::safety::redaction_enabled();
+    let shown_val = if redact_stderr {
+        redact_for_stream(&val)
+    } else {
+        val.clone()
+    };
+    let shown_label = if redact_stderr {
+        crate::safety::redact_str(&label).0
+    } else {
+        label
+    };
+    let pretty = crate::value::pretty::display_inline(
+        &shown_val,
+        &crate::value::pretty::Theme::for_stdout(),
+    );
+    let pretty = if redact_stderr {
+        crate::safety::redact_str(&pretty).0
+    } else {
+        pretty
+    };
     // A trace line is not a dump: a large value is cut with an explicit marker
     // instead of flooding stderr.
     const MAX_TRACE_CHARS: usize = 4096;
@@ -7468,7 +7528,7 @@ fn bi_trace(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     } else {
         pretty
     };
-    eprintln!("[TRACE {}] {}: {}", label, type_str, pretty);
+    eprintln!("[TRACE {}] {}: {}", shown_label, type_str, pretty);
 
     // Return the value unchanged for pipeline chaining
     Ok(val)
@@ -9429,8 +9489,23 @@ fn refuse_pipeline_input(builtin: &str, input: &Option<Value>) -> Result<()> {
     Ok(())
 }
 
+/// Egress check for AI builtins whose actual endpoint comes from gateway /
+/// provider configuration rather than prompt arguments (H-5).
+fn check_ai_egress(builtin: &str) -> Result<()> {
+    if let Some(dest) = crate::ai::ai_gate_destination() {
+        crate::safety::check_egress(builtin, &[dest])?;
+    } else {
+        crate::safety::check_egress_unknown(
+            builtin,
+            "the AI provider endpoint comes from configuration or environment, not the call arguments",
+        )?;
+    }
+    Ok(())
+}
+
 fn bi_agent(args: Vec<Value>, input: Option<Value>, env: &mut Env) -> Result<Value> {
     let call = parse_agent_call("agent", &args, input.as_ref(), 8)?;
+    check_ai_egress("agent")?;
     // SECURITY: Rate limit agent calls (CVSS 7.8). This runs after the
     // arguments are read, so a refused call does not spend the budget.
     check_rate_limit("bi_agent", 10, Duration::from_secs(60))
@@ -9442,6 +9517,7 @@ fn bi_agent(args: Vec<Value>, input: Option<Value>, env: &mut Env) -> Result<Val
 
 fn bi_swarm(args: Vec<Value>, input: Option<Value>, env: &mut Env) -> Result<Value> {
     let call = parse_agent_call("swarm", &args, input.as_ref(), 12)?;
+    check_ai_egress("swarm")?;
     let tools: Vec<&str> = call.tools.iter().map(String::as_str).collect();
     let out =
         crate::ai::agents::swarm::run_sync(&call.goal, &tools, call.max_steps, call.dry_run, env)?;
@@ -13959,6 +14035,7 @@ fn bi_describe(_args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 ///   (no model argument: the provider comes from IRONSHELL_AI;
 ///    a model field is accepted and not used)
 fn bi_ai(args: Vec<Value>, input: Option<Value>, _env: &mut Env) -> Result<Value> {
+    check_ai_egress("ai")?;
     // SECURITY: Rate limit AI calls
     check_rate_limit("bi_ai", 30, Duration::from_secs(60)).context("AI rate limit exceeded")?;
 
@@ -14524,6 +14601,10 @@ fn cfg_float(
 ///   ai_backends() | select(["name", "available", "models"])
 fn bi_ai_backends(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     no_args_or_input("ai_backends", &args, &input)?;
+    crate::safety::check_egress_unknown(
+        "ai_backends",
+        "backend probing targets configured and local endpoints, not call arguments",
+    )?;
     // A probe the budget or policy refuses is the answer, not an empty list.
     let backends = crate::ai::try_detect_available_backends()?;
 
@@ -14558,6 +14639,10 @@ fn bi_ai_backends(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 ///   if backend != "" { ai(backend, "Hello!") }
 fn bi_ai_detect(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     no_args_or_input("ai_detect", &args, &input)?;
+    crate::safety::check_egress_unknown(
+        "ai_detect",
+        "backend detection probes configured and local endpoints, not call arguments",
+    )?;
     // A probe the budget or policy refuses is an error. "No backend" is the
     // empty string, and only that.
     match crate::ai::try_auto_select_backend()? {
@@ -15222,11 +15307,10 @@ fn bi_ai_detect_format(args: Vec<Value>) -> Result<Value> {
 ///   ai_gateway().targets | where(fn(t) => t.circuit != "closed")
 fn bi_ai_gateway(input: Option<Value>) -> Result<Value> {
     refuse_piped("ai_gateway", &input)?;
+    let gate_url = crate::model_plane::gate_url();
+    crate::safety::check_egress("ai_gateway", &[gate_url.clone()])?;
     let mut rec = std::collections::BTreeMap::new();
-    rec.insert(
-        "url".to_string(),
-        Value::Str(crate::model_plane::gate_url()),
-    );
+    rec.insert("url".to_string(), Value::Str(gate_url));
     rec.insert(
         "default_model".to_string(),
         Value::Str(crate::model_plane::gate_model()),
@@ -15606,6 +15690,10 @@ fn bi_ai_local_generate(args: Vec<Value>, input: Option<Value>) -> Result<Value>
     use crate::local_inference::{self, GenerationParams};
     const B: &str = "ai_local_generate";
     refuse_piped(B, &input)?;
+    crate::safety::check_egress_unknown(
+        B,
+        "local model generation may contact a local backend server not named in arguments",
+    )?;
 
     let handle = match args.first() {
         Some(Value::Str(s)) => s.clone(),
@@ -16190,6 +16278,10 @@ fn bi_mcp_servers(_args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 ///   let any_server = mcp_detect()
 fn bi_mcp_detect(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     refuse_piped("mcp_detect", &input)?;
+    // `mcp_detect` probes loopback MCP server ports on 127.0.0.1; judge the
+    // real loopback target rather than letting a decoy URL argument satisfy
+    // `IRONSHELL_NET_ALLOW` (H-5).
+    crate::safety::check_egress("mcp_detect", &["http://127.0.0.1".to_string()])?;
     let servers = crate::ai::detect_mcp_servers();
     match args.first() {
         Some(v) => {
@@ -16580,7 +16672,9 @@ fn bi_mcp_call(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let result = server.call_tool(call);
 
     // A tool that failed is a coded tool failure, not a record the caller has
-    // to remember to check.
+    // to remember to check. Preserve structured SafetyError payloads (such as
+    // E_NEEDS_APPROVAL / E_POLICY_DENY / E_OUTSIDE_WORKSPACE) from the inner
+    // MCP execution instead of downgrading them to E_TOOL_FAILED (L-1).
     if result.is_error == Some(true) {
         let text: Vec<&str> = result
             .content
@@ -16590,7 +16684,11 @@ fn bi_mcp_call(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                 _ => None,
             })
             .collect();
-        return Err(mcp_tool_failed(tool_name, &text.join("\n")));
+        let joined = text.join("\n");
+        if let Some(se) = parse_mcp_inner_safety_error(&joined) {
+            return Err(anyhow::Error::new(se));
+        }
+        return Err(mcp_tool_failed(tool_name, &joined));
     }
 
     let mut record = BTreeMap::new();
@@ -21555,15 +21653,80 @@ fn syntax_kb_load_error() -> Option<&'static str> {
     SYNTAX_KB_LOAD_ERROR.get().and_then(|e| e.as_deref())
 }
 
+/// Parse a structured `SafetyError` JSON payload returned in an MCP tool error
+/// string (`Tool execution failed: {"error": {"code": "E_NEEDS_APPROVAL", ...}}`)
+/// so `bi_mcp_call` preserves `E_NEEDS_APPROVAL` / `E_POLICY_DENY` / etc.
+/// instead of converting them into `E_TOOL_FAILED` (L-1).
+fn parse_mcp_inner_safety_error(text: &str) -> Option<crate::safety::SafetyError> {
+    use crate::safety::{ApprovalDescriptor, ErrorCode, SafetyError};
+    let trimmed = text.trim();
+    let json_start = trimmed.find('{')?;
+    let v: serde_json::Value = serde_json::from_str(&trimmed[json_start..]).ok()?;
+    let err = v.get("error")?;
+    let code_str = err.get("code")?.as_str()?;
+    let code = match code_str {
+        "E_NEEDS_APPROVAL" => ErrorCode::NeedsApproval,
+        "E_POLICY_DENY" => ErrorCode::PolicyDeny,
+        "E_OUTSIDE_WORKSPACE" => ErrorCode::OutsideWorkspace,
+        "E_BAD_ARG" => ErrorCode::BadArg,
+        "E_BAD_VALUE" => ErrorCode::BadValue,
+        "E_BUDGET_EXCEEDED" => ErrorCode::BudgetExceeded,
+        "E_NOT_FOUND" => ErrorCode::NotFound,
+        _ => return None,
+    };
+    let message = err
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(trimmed)
+        .to_string();
+    let builtin = err
+        .get("builtin")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("mcp_call")
+        .to_string();
+    let hint = err
+        .get("hint")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let approval = err
+        .get("approval")
+        .and_then(|a| serde_json::from_value::<ApprovalDescriptor>(a.clone()).ok());
+    Some(SafetyError {
+        code,
+        message,
+        builtin,
+        hint,
+        approval,
+        did_you_mean: Vec::new(),
+        expected: String::new(),
+        got: String::new(),
+        extra: serde_json::Map::new(),
+    })
+}
+
+fn syntax_kb_storage_path() -> std::path::PathBuf {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    std::path::PathBuf::from(home)
+        .join(".ironshell")
+        .join("syntax_kb.json")
+}
+
 fn get_syntax_kb() -> &'static Mutex<SyntaxKB> {
     SYNTAX_KB.get_or_init(|| {
         // Try to load from ~/.ironshell/syntax_kb.json
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_else(|_| ".".to_string());
-        let storage_path = std::path::PathBuf::from(home)
-            .join(".ironshell")
-            .join("syntax_kb.json");
+        let storage_path = syntax_kb_storage_path();
+
+        // In agent/jailed mode, never create directories or write outside the
+        // workspace implicitly when loading the syntax KB (H-18).
+        if crate::safety::jail_enforced(crate::safety::current_mode())
+            && !crate::safety::within_workspace(&storage_path.to_string_lossy())
+        {
+            let _ = SYNTAX_KB_LOAD_ERROR.set(None);
+            return Mutex::new(SyntaxKB::new());
+        }
 
         // Create directory if it doesn't exist
         if let Some(parent) = storage_path.parent() {
@@ -21829,6 +21992,7 @@ fn bi_syntax_add(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         binary_encoding: None,
         metadata: std::collections::HashMap::new(),
     };
+    check_implicit_write_jail(B, &syntax_kb_storage_path())?;
 
     if let Some(why) = syntax_kb_load_error() {
         return Err(crate::safety::bad_state_with_hint(
@@ -25502,6 +25666,395 @@ fn bi_tool_schema(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     Ok(Value::Array(schema_values))
 }
 
+/// Pre-approval (and pre-spawn when `resolve_dns` is true) validation for
+/// `tool_exec` (H-8): enforces workspace jail, protected write paths, private-key
+/// refusal, SSRF / metadata protection, `IRONSHELL_NET_ALLOW`, and full curl
+/// flag/file/URL hardening.
+fn preflight_tool_exec(tool_name: &str, tool_args: &[String], resolve_dns: bool) -> Result<()> {
+    const B: &str = "tool_exec";
+    let mode = crate::safety::current_mode();
+    let jailed = crate::safety::jail_enforced(mode);
+    let t = tool_name.to_ascii_lowercase();
+    let is_curl = t == "curl";
+    let is_net_tool = is_curl
+        || matches!(
+            t.as_str(),
+            "wget"
+                | "httpie"
+                | "xh"
+                | "http"
+                | "ssh"
+                | "scp"
+                | "rsync"
+                | "nc"
+                | "ncat"
+                | "socat"
+                | "nmap"
+                | "ping"
+                | "dig"
+                | "nslookup"
+                | "whois"
+                | "telnet"
+                | "ftp"
+                | "sftp"
+                | "gh"
+                | "glab"
+                | "git"
+                | "docker"
+                | "podman"
+                | "skopeo"
+                | "kubectl"
+                | "helm"
+        );
+    let is_write_tool = matches!(
+        t.as_str(),
+        "cp" | "mv"
+            | "rm"
+            | "rmdir"
+            | "mkdir"
+            | "touch"
+            | "tee"
+            | "sed"
+            | "chmod"
+            | "chown"
+            | "ln"
+            | "unzip"
+            | "tar"
+            | "zip"
+            | "curl"
+            | "wget"
+            | "httpie"
+            | "xh"
+            | "dd"
+            | "truncate"
+            | "install"
+            | "patch"
+    );
+
+    if is_curl
+        && (mode == crate::safety::Mode::Agent
+            || jailed
+            || std::env::var_os("IRONSHELL_NET_ALLOW").is_some())
+    {
+        let mut next_is_output = false;
+        let mut next_is_read_file = false;
+        let mut next_is_data = false;
+        for arg in tool_args {
+            if next_is_output {
+                next_is_output = false;
+                if jailed {
+                    let resolved = crate::safety::resolve_path_str(arg);
+                    crate::safety::check_write_jail_target(
+                        B,
+                        crate::safety::Effect::Exec,
+                        &resolved,
+                    )?;
+                }
+                continue;
+            }
+            if next_is_read_file {
+                next_is_read_file = false;
+                if jailed {
+                    let resolved = crate::safety::resolve_path_str(arg);
+                    crate::security::check_read_jail(B, &resolved)?;
+                    crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
+                }
+                continue;
+            }
+            if next_is_data {
+                next_is_data = false;
+                if let Some(f) = arg.strip_prefix('@').or_else(|| arg.strip_prefix('<')) {
+                    if jailed {
+                        let resolved = crate::safety::resolve_path_str(f);
+                        crate::security::check_read_jail(B, &resolved)?;
+                        crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
+                    }
+                } else if let Some((_, rhs)) = arg.split_once('=') {
+                    if let Some(f) = rhs.strip_prefix('@').or_else(|| rhs.strip_prefix('<')) {
+                        if jailed {
+                            let resolved = crate::safety::resolve_path_str(f);
+                            crate::security::check_read_jail(B, &resolved)?;
+                            crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
+                        }
+                    }
+                }
+                continue;
+            }
+            // Refuse curl flags that load hidden configs, bypass DNS/SSRF, talk to
+            // local sockets, or unlock non-HTTP protocols.
+            let forbidden_flag = matches!(
+                arg.as_str(),
+                "-K" | "--config"
+                    | "--unix-socket"
+                    | "--abstract-unix-socket"
+                    | "--proto"
+                    | "--proto-redir"
+                    | "--proto-default"
+                    | "--resolve"
+                    | "--connect-to"
+                    | "--netrc-file"
+                    | "--netrc"
+                    | "-n"
+                    | "--oauth2-bearer"
+                    | "--proxy"
+                    | "-x"
+                    | "--socks4"
+                    | "--socks4a"
+                    | "--socks5"
+                    | "--socks5-hostname"
+            ) || arg.starts_with("-K")
+                || arg.starts_with("--config=")
+                || arg.starts_with("--unix-socket=")
+                || arg.starts_with("--abstract-unix-socket=")
+                || arg.starts_with("--proto=")
+                || arg.starts_with("--proto-redir=")
+                || arg.starts_with("--proto-default=")
+                || arg.starts_with("--resolve=")
+                || arg.starts_with("--connect-to=")
+                || arg.starts_with("--netrc-file=")
+                || arg.starts_with("--proxy=")
+                || arg.starts_with("-x")
+                || arg.starts_with("--socks");
+            if forbidden_flag {
+                return Err(crate::safety::policy_deny(
+                    B,
+                    format!("{B}(curl): flag '{arg}' is blocked by security policy"),
+                    "use web_get / web_post or pass explicit http(s) URLs without config/socket/resolve/proto overrides",
+                ));
+            }
+            if matches!(
+                arg.as_str(),
+                "-o" | "--output"
+                    | "-D"
+                    | "--dump-header"
+                    | "-c"
+                    | "--cookie-jar"
+                    | "--trace"
+                    | "--trace-ascii"
+            ) {
+                next_is_output = true;
+                continue;
+            }
+            if let Some(out) = arg
+                .strip_prefix("--output=")
+                .or_else(|| arg.strip_prefix("--dump-header="))
+                .or_else(|| arg.strip_prefix("--cookie-jar="))
+                .or_else(|| arg.strip_prefix("-o").filter(|r| !r.is_empty()))
+            {
+                if jailed {
+                    let resolved = crate::safety::resolve_path_str(out);
+                    crate::safety::check_write_jail_target(
+                        B,
+                        crate::safety::Effect::Exec,
+                        &resolved,
+                    )?;
+                }
+                continue;
+            }
+            if matches!(arg.as_str(), "-O" | "--remote-name" | "--remote-name-all") && jailed {
+                return Err(crate::safety::policy_deny(
+                    B,
+                    format!("{B}(curl): '{arg}' derives an unchecked output filename"),
+                    "use -o <workspace-file> to name an explicit output file inside the workspace",
+                ));
+            }
+            if matches!(
+                arg.as_str(),
+                "-T" | "--upload-file" | "-b" | "--cookie" | "-E" | "--cert" | "--key"
+            ) {
+                next_is_read_file = true;
+                continue;
+            }
+            if let Some(f) = arg
+                .strip_prefix("--upload-file=")
+                .or_else(|| arg.strip_prefix("-T").filter(|r| !r.is_empty()))
+                .or_else(|| arg.strip_prefix("--cert="))
+                .or_else(|| arg.strip_prefix("--key="))
+            {
+                if jailed {
+                    let resolved = crate::safety::resolve_path_str(f);
+                    crate::security::check_read_jail(B, &resolved)?;
+                    crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
+                }
+                continue;
+            }
+            if matches!(
+                arg.as_str(),
+                "-d" | "--data"
+                    | "--data-raw"
+                    | "--data-binary"
+                    | "--data-ascii"
+                    | "--data-urlencode"
+                    | "--json"
+                    | "-F"
+                    | "--form"
+                    | "--form-string"
+                    | "-H"
+                    | "--header"
+            ) {
+                next_is_data = true;
+                continue;
+            }
+            if let Some(rest) = arg
+                .strip_prefix("--data=")
+                .or_else(|| arg.strip_prefix("--data-binary="))
+                .or_else(|| arg.strip_prefix("--data-ascii="))
+                .or_else(|| arg.strip_prefix("--data-urlencode="))
+                .or_else(|| arg.strip_prefix("--json="))
+                .or_else(|| arg.strip_prefix("--form="))
+                .or_else(|| arg.strip_prefix("-d").filter(|r| !r.is_empty()))
+                .or_else(|| arg.strip_prefix("-F").filter(|r| !r.is_empty()))
+            {
+                let file_ref = rest
+                    .strip_prefix('@')
+                    .or_else(|| rest.strip_prefix('<'))
+                    .or_else(|| {
+                        rest.split_once('=').and_then(|(_, rhs)| {
+                            rhs.strip_prefix('@').or_else(|| rhs.strip_prefix('<'))
+                        })
+                    });
+                if let Some(f) = file_ref {
+                    if jailed {
+                        let resolved = crate::safety::resolve_path_str(f);
+                        crate::security::check_read_jail(B, &resolved)?;
+                        crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
+                    }
+                }
+                continue;
+            }
+            if arg.starts_with('-') {
+                continue;
+            }
+            // Positional URL/target argument.
+            if let Some((scheme, _)) = arg.split_once("://") {
+                if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+                    return Err(crate::safety::policy_deny(
+                        B,
+                        format!("{B}(curl): scheme '{scheme}://' is blocked by security policy"),
+                        "only http:// and https:// URLs are permitted",
+                    ));
+                }
+                crate::security::refuse_literal_internal_url(B, arg)?;
+                crate::safety::check_egress(B, &[arg.clone()])?;
+                if resolve_dns {
+                    crate::security::check_http_url(B, arg)?;
+                }
+            } else {
+                // Bare host/path without scheme: curl defaults to http://.
+                let candidate = format!("http://{arg}");
+                crate::security::refuse_literal_internal_url(B, &candidate)?;
+                crate::safety::check_egress(B, &[candidate.clone()])?;
+                if resolve_dns {
+                    crate::security::check_http_url(B, &candidate)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if !jailed && mode != crate::safety::Mode::Agent {
+        return Ok(());
+    }
+
+    let mut expect_file_arg = false;
+    for arg in tool_args {
+        if arg.contains("://") {
+            let as_http = if let Some(rest) = arg.strip_prefix("wss://") {
+                format!("https://{rest}")
+            } else if let Some(rest) = arg.strip_prefix("ws://") {
+                format!("http://{rest}")
+            } else {
+                arg.clone()
+            };
+            if is_net_tool {
+                crate::security::refuse_literal_internal_url(B, &as_http)?;
+                crate::safety::check_egress(B, &[arg.clone()])?;
+            } else {
+                for host in crate::safety::extract_metadata_hosts(arg) {
+                    crate::safety::refuse_metadata_host(B, &host)?;
+                }
+            }
+            continue;
+        }
+        if is_net_tool && (arg.contains('@') || crate::safety::host_literal_ip(arg).is_some()) {
+            for host in crate::safety::extract_metadata_hosts(arg) {
+                crate::safety::refuse_metadata_host(B, &host)?;
+            }
+            if let Some(h) = crate::safety::destination_host(arg) {
+                crate::safety::check_egress(B, &[h])?;
+            }
+            continue;
+        }
+        if expect_file_arg {
+            expect_file_arg = false;
+            if jailed {
+                let resolved = crate::safety::resolve_path_str(arg);
+                crate::security::check_read_jail(B, &resolved)?;
+                crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
+                if is_write_tool {
+                    crate::safety::check_write_jail_target(
+                        B,
+                        crate::safety::Effect::Exec,
+                        &resolved,
+                    )?;
+                }
+            }
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "-o" | "-O"
+                | "--output"
+                | "--output-document"
+                | "-f"
+                | "--file"
+                | "-K"
+                | "--config"
+                | "-T"
+        ) {
+            expect_file_arg = true;
+            continue;
+        }
+        let inline_file = arg
+            .strip_prefix("--output=")
+            .or_else(|| arg.strip_prefix("--output-document="))
+            .or_else(|| arg.strip_prefix("--file="))
+            .or_else(|| arg.strip_prefix("--config="))
+            .or_else(|| arg.strip_prefix('@'));
+        if let Some(f) = inline_file {
+            if jailed {
+                let resolved = crate::safety::resolve_path_str(f);
+                crate::security::check_read_jail(B, &resolved)?;
+                crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
+                if is_write_tool {
+                    crate::safety::check_write_jail_target(
+                        B,
+                        crate::safety::Effect::Exec,
+                        &resolved,
+                    )?;
+                }
+            }
+            continue;
+        }
+        if arg.starts_with('-') {
+            continue;
+        }
+        let looks_path = arg.contains(['/', '\\'])
+            || arg.starts_with('.')
+            || arg.starts_with('~')
+            || (!crate::safety::names_a_remote_share(arg) && std::path::Path::new(arg).exists());
+        if jailed && looks_path {
+            let resolved = crate::safety::resolve_path_str(arg);
+            crate::security::check_read_jail(B, &resolved)?;
+            crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
+            if is_write_tool {
+                crate::safety::check_write_jail_target(B, crate::safety::Effect::Exec, &resolved)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Execute a tool with given arguments
 /// Usage: tool_exec("ls", ["-la"]) | tool_exec("curl", ["-s", "https://example.com"])
 fn bi_tool_exec(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
@@ -25587,10 +26140,17 @@ fn bi_tool_exec(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
         ));
     }
 
+    // Pre-approval enforcement: jail, private keys, SSRF, IRONSHELL_NET_ALLOW,
+    // and full curl flag/file/URL hardening (H-8).
+    preflight_tool_exec(&tool_name, &tool_args, false)?;
+
     crate::safety::guard_exec(
         "tool_exec",
         format!("{} {}", tool_name, tool_args.join(" ")),
     )?;
+
+    // Pre-spawn DNS/SSRF re-check after approval (TOCTOU / DNS rebinding defense).
+    preflight_tool_exec(&tool_name, &tool_args, true)?;
 
     // A refusal before the run is a policy denial. Everything else is already
     // coded: a missing program (E_TOOL_MISSING), a run past its deadline
@@ -25608,15 +26168,33 @@ fn bi_tool_exec(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
         }
     })?;
 
+    let redact_out = crate::safety::current_mode() == crate::safety::Mode::Agent
+        && crate::safety::redaction_enabled();
+    let stdout = if redact_out {
+        crate::safety::redact_str(&result.stdout).0
+    } else {
+        result.stdout
+    };
+    let stderr = if redact_out {
+        crate::safety::redact_str(&result.stderr).0
+    } else {
+        result.stderr
+    };
+    let command_executed = if redact_out {
+        crate::safety::redact_str(&result.command_executed).0
+    } else {
+        result.command_executed
+    };
+
     // Convert result to Value::Record
     let mut rec = BTreeMap::new();
     rec.insert("success".to_string(), Value::Bool(result.success));
-    rec.insert("stdout".to_string(), Value::Str(result.stdout));
+    rec.insert("stdout".to_string(), Value::Str(stdout));
     rec.insert(
         "stdout_truncated".to_string(),
         Value::Bool(result.stdout_truncated),
     );
-    rec.insert("stderr".to_string(), Value::Str(result.stderr));
+    rec.insert("stderr".to_string(), Value::Str(stderr));
     rec.insert(
         "stderr_truncated".to_string(),
         Value::Bool(result.stderr_truncated),
@@ -25629,10 +26207,7 @@ fn bi_tool_exec(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             .unwrap_or(Value::Null),
     );
     rec.insert("tool_name".to_string(), Value::Str(result.tool_name));
-    rec.insert(
-        "command_executed".to_string(),
-        Value::Str(result.command_executed),
-    );
+    rec.insert("command_executed".to_string(), Value::Str(command_executed));
     rec.insert(
         "execution_time_ms".to_string(),
         Value::Int(result.execution_time_ms as i64),
@@ -25956,6 +26531,7 @@ fn bi_rlm_agent(args: Vec<Value>, _input: Option<Value>, env: &mut Env) -> Resul
     };
 
     let tool_refs: Vec<&str> = tool_names.iter().map(|s| s.as_str()).collect();
+    check_ai_egress("rlm_agent")?;
 
     let (result, stats) = if let Some(uri) = model_uri {
         run_recursive_with_model(&goal, &tool_refs, &uri, config, false, env)?
@@ -28831,6 +29407,23 @@ fn take_redacted_count() -> usize {
 /// any record/table field whose *name* denotes a secret is replaced with the
 /// marker even when its value doesn't match a shape. Structure is preserved —
 /// only secret leaves change — and the transform is deterministic.
+/// Redact secret shapes embedded inside a record key or table column name
+/// (`{"GITHUB_TOKEN=ghp_...": "..."}`), leaving ordinary bare key names like
+/// `"password"` or `"token"` untouched (H-2).
+fn redact_key_name(k: &str) -> String {
+    if crate::safety::is_registered_secret(k) {
+        note_redacted(true);
+        return crate::safety::REDACTION_MARKER.to_string();
+    }
+    let (rk, changed) = crate::safety::redact_str(k);
+    if changed {
+        note_redacted(true);
+        rk
+    } else {
+        k.to_string()
+    }
+}
+
 pub fn redact_value(v: &Value) -> Value {
     // A value copied from a secret (a YAML alias of an anchor under a secret
     // name) is a secret wherever it lands.
@@ -28864,7 +29457,25 @@ pub fn redact_value(v: &Value) -> Value {
         Value::Record(m) => Value::Record(redact_field_map(m)),
         Value::Table(t) => Value::Table(crate::value::Table {
             rows: t.rows.iter().map(redact_field_map).collect(),
-            schema: t.schema.clone(),
+            schema: t.schema.iter().map(|c| redact_key_name(c)).collect(),
+        }),
+        Value::Lambda(l) => Value::Lambda(crate::value::Lambda {
+            params: l.params.clone(),
+            body: l.body.clone(),
+            captured: redact_field_map(&l.captured),
+        }),
+        Value::AsyncLambda(l) => Value::AsyncLambda(crate::value::AsyncLambda {
+            params: l.params.clone(),
+            body: l.body.clone(),
+            captured: redact_field_map(&l.captured),
+        }),
+        Value::Future(f) => Value::Future(crate::value::Future {
+            lambda: crate::value::AsyncLambda {
+                params: f.lambda.params.clone(),
+                body: f.lambda.body.clone(),
+                captured: redact_field_map(&f.lambda.captured),
+            },
+            args: f.args.iter().map(redact_value).collect(),
         }),
         other => other.clone(),
     }
@@ -28880,17 +29491,43 @@ fn redact_array(items: &[Value]) -> Value {
     // A private key block across elements: its BEGIN element and everything
     // after it, to its END element (or to the last element when it has none).
     let mut in_key_block = false;
+    let mut in_putty_block = false;
     for it in items {
         if let Value::Str(s) = it {
             let t = s.trim_start();
             // The BEGIN marker may sit mid-line (a JSON string split on newlines).
-            let opens = t.contains("-----BEGIN ") && t.contains("PRIVATE KEY-----");
-            if in_key_block || opens {
-                crate::safety::add_redactions(usize::from(opens));
-                let closes = s.contains("-----END ") && s.contains("PRIVATE KEY-----");
+            let opens_pem = t.contains("-----BEGIN ")
+                && (t.contains("PRIVATE KEY-----") || t.contains("PRIVATE KEY BLOCK-----"));
+            let opens_putty =
+                t.starts_with("PuTTY-User-Key-File-2:") || t.starts_with("PuTTY-User-Key-File-3:");
+            if in_key_block || opens_pem {
+                crate::safety::add_redactions(usize::from(opens_pem));
+                let closes = s.contains("-----END ")
+                    && (s.contains("PRIVATE KEY-----") || s.contains("PRIVATE KEY BLOCK-----"));
                 in_key_block = !closes;
                 out.push(Value::Str(crate::safety::REDACTION_MARKER.to_string()));
                 continue;
+            }
+            if in_putty_block || opens_putty {
+                let putty_line = opens_putty
+                    || t.starts_with("Encryption:")
+                    || t.starts_with("Comment:")
+                    || t.starts_with("Public-Lines:")
+                    || t.starts_with("Private-Lines:")
+                    || t.starts_with("Private-MAC:")
+                    || t.starts_with("Key-Derivation:")
+                    || t.starts_with("Argon2-")
+                    || (!t.is_empty()
+                        && t.len() >= 4
+                        && t.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')));
+                if putty_line {
+                    crate::safety::add_redactions(usize::from(opens_putty));
+                    in_putty_block = !t.starts_with("Private-MAC:");
+                    out.push(Value::Str(crate::safety::REDACTION_MARKER.to_string()));
+                    continue;
+                }
+                in_putty_block = false;
             }
         }
         out.push(redact_value(it));
@@ -29014,11 +29651,12 @@ fn redact_field_map(
     let jwk = !jwk_private.is_empty()
         || (matches!(m.get("kty"), Some(Value::Str(_))) && m.contains_key("oth"));
     for (k, val) in m {
+        let out_k = redact_key_name(k);
         if jwk {
             let marker = || Value::Str(crate::safety::REDACTION_MARKER.to_string());
             if jwk_private.contains(&k.as_str()) {
                 note_redacted(true);
-                out.insert(k.clone(), marker());
+                out.insert(out_k, marker());
                 continue;
             }
             if k == "oth" {
@@ -29029,13 +29667,14 @@ fn redact_field_map(
                             Value::Record(r) => Value::Record(
                                 r.iter()
                                     .map(|(rk, rv)| {
+                                        let out_rk = redact_key_name(rk);
                                         let private = matches!(rk.as_str(), "d" | "r" | "t")
                                             && matches!(rv, Value::Str(s) if !s.is_empty());
                                         if private {
                                             note_redacted(true);
-                                            (rk.clone(), marker())
+                                            (out_rk, marker())
                                         } else {
-                                            (rk.clone(), redact_value(rv))
+                                            (out_rk, redact_value(rv))
                                         }
                                     })
                                     .collect(),
@@ -29043,7 +29682,7 @@ fn redact_field_map(
                             other => redact_value(other),
                         })
                         .collect();
-                    out.insert(k.clone(), Value::Array(hidden));
+                    out.insert(out_k, Value::Array(hidden));
                     continue;
                 }
             }
@@ -29062,19 +29701,19 @@ fn redact_field_map(
         }) {
             note_redacted(true);
             out.insert(
-                k.clone(),
+                out_k,
                 Value::Str(crate::safety::REDACTION_MARKER.to_string()),
             );
         } else if crate::safety::is_secret_name(k) && redactable_by_name(k, val) {
             note_redacted(true);
             out.insert(
-                k.clone(),
+                out_k,
                 Value::Str(crate::safety::REDACTION_MARKER.to_string()),
             );
         } else if crate::safety::is_secret_name(k)
             && matches!(val, Value::Array(_) | Value::Record(_) | Value::Table(_))
         {
-            out.insert(k.clone(), redact_value(&redact_under_secret(k, val)));
+            out.insert(out_k, redact_value(&redact_under_secret(k, val)));
         } else if let Some(pair_name) = pair_secret.filter(|_| {
             PAIR_VALUE_FIELDS.contains(&k.to_ascii_lowercase().as_str())
                 && matches!(val, Value::Array(_) | Value::Record(_) | Value::Table(_))
@@ -29082,12 +29721,9 @@ fn redact_field_map(
             // A list or record that is the value of a secret-named setting
             // (`{path: "db.passwords", old: ["a", "b"]}`) is hidden as one
             // under that name would be.
-            out.insert(
-                k.clone(),
-                redact_value(&redact_under_secret(pair_name, val)),
-            );
+            out.insert(out_k, redact_value(&redact_under_secret(pair_name, val)));
         } else {
-            out.insert(k.clone(), redact_value(val));
+            out.insert(out_k, redact_value(val));
         }
     }
     out
@@ -29156,7 +29792,29 @@ fn redact_under_secret(name: &str, v: &Value) -> Value {
         Value::Record(m) => Value::Record(redact_map_under_secret(m)),
         Value::Table(t) => Value::Table(crate::value::Table {
             rows: t.rows.iter().map(redact_map_under_secret).collect(),
-            schema: t.schema.clone(),
+            schema: t.schema.iter().map(|c| redact_key_name(c)).collect(),
+        }),
+        Value::Lambda(l) => Value::Lambda(crate::value::Lambda {
+            params: l.params.clone(),
+            body: l.body.clone(),
+            captured: redact_map_under_secret(&l.captured),
+        }),
+        Value::AsyncLambda(l) => Value::AsyncLambda(crate::value::AsyncLambda {
+            params: l.params.clone(),
+            body: l.body.clone(),
+            captured: redact_map_under_secret(&l.captured),
+        }),
+        Value::Future(f) => Value::Future(crate::value::Future {
+            lambda: crate::value::AsyncLambda {
+                params: f.lambda.params.clone(),
+                body: f.lambda.body.clone(),
+                captured: redact_map_under_secret(&f.lambda.captured),
+            },
+            args: f
+                .args
+                .iter()
+                .map(|a| redact_under_secret(name, a))
+                .collect(),
         }),
         other => other.clone(),
     }
@@ -29166,7 +29824,7 @@ fn redact_map_under_secret(
     m: &std::collections::BTreeMap<String, Value>,
 ) -> std::collections::BTreeMap<String, Value> {
     m.iter()
-        .map(|(k, val)| (k.clone(), redact_under_secret(k, val)))
+        .map(|(k, val)| (redact_key_name(k), redact_under_secret(k, val)))
         .collect()
 }
 
@@ -31657,9 +32315,12 @@ fn bi_mcp_server_start(args: Vec<Value>, input: Option<Value>) -> Result<Value> 
 const AGENT_MCP_PREFIX: &str = "mcp:";
 
 /// A tool name the endpoint may serve: ASCII letters, digits, `_`, `-` and `.`,
-/// at most 128 bytes. The name goes into a request path, so it is checked first.
+/// at most 128 bytes (never `.` or `..`). The name goes into a request path, so
+/// it is checked first.
 fn is_plain_mcp_tool_name(name: &str) -> bool {
     !name.is_empty()
+        && name != "."
+        && name != ".."
         && name.len() <= 128
         && name
             .chars()
@@ -31823,26 +32484,22 @@ fn bi_agent_with_mcp(args: Vec<Value>, input: Option<Value>, env: &mut Env) -> R
         }
     };
 
-    // The endpoint is optional. When it is given, the server is connected before
-    // any tool name is checked, because its tools/list decides what `mcp:` names mean.
+    // The endpoint is optional. Guard BEFORE connecting to any MCP endpoint so
+    // no loopback port probing occurs before approval/policy enforcement (M-8).
     let endpoint: Option<String> = match args.get(2) {
         None | Some(Value::Null) => None,
         Some(v) => Some(expect_string("agent_with_mcp", v)?.to_string()),
     };
-    let connection = match endpoint.as_deref() {
-        Some(ep) => Some(connect_agent_mcp(ep)?),
-        None => None,
-    };
-    let server_tools: Option<Vec<String>> = connection
-        .as_ref()
-        .map(|(_, schemas)| schemas.iter().map(|t| t.name.clone()).collect());
-    let (remote, base_tools) = split_agent_tool_names(&names, server_tools.as_deref());
-    let base_refs: Vec<&str> = base_tools.iter().map(String::as_str).collect();
-    // The agent's own resolver answers for any name, so the check is against the
-    // dispatcher: a name it does not serve is refused, not left to fail mid-run.
-    for name in &base_refs {
-        if !is_dispatched(name) {
-            return Err(crate::safety::not_found("agent_with_mcp", "tool", name));
+    if let Some(ep) = endpoint.as_deref() {
+        crate::security::validate_service_endpoint_url("agent_with_mcp", ep)?;
+    } else {
+        // Without an endpoint, validate builtin tool names before spending rate
+        // limit or issuing an approval token.
+        let (_, base_tools) = split_agent_tool_names(&names, None);
+        for name in &base_tools {
+            if !is_dispatched(name) {
+                return Err(crate::safety::not_found("agent_with_mcp", "tool", name));
+            }
         }
     }
 
@@ -31872,6 +32529,23 @@ fn bi_agent_with_mcp(args: Vec<Value>, input: Option<Value>, env: &mut Env) -> R
         reversible: false,
         fs_paths: false,
     })?;
+
+    let connection = match endpoint.as_deref() {
+        Some(ep) => Some(connect_agent_mcp(ep)?),
+        None => None,
+    };
+    let server_tools: Option<Vec<String>> = connection
+        .as_ref()
+        .map(|(_, schemas)| schemas.iter().map(|t| t.name.clone()).collect());
+    let (remote, base_tools) = split_agent_tool_names(&names, server_tools.as_deref());
+    let base_refs: Vec<&str> = base_tools.iter().map(String::as_str).collect();
+    // The agent's own resolver answers for any name, so the check is against the
+    // dispatcher: a name it does not serve is refused, not left to fail mid-run.
+    for name in &base_refs {
+        if !is_dispatched(name) {
+            return Err(crate::safety::not_found("agent_with_mcp", "tool", name));
+        }
+    }
 
     let mut tools = crate::ai::agents::ToolRegistry::with_builtins().resolve_many(&base_refs);
     if let (Some((client, schemas)), Some(ep)) = (connection, endpoint.as_deref()) {
@@ -44014,6 +44688,12 @@ fn check_archive_protected(
         let landing = root.join(name);
         let mut paths = vec![landing.clone()];
         if let Some(t) = target {
+            // `read_tar_entries` normalizes symlink targets relative to the
+            // archive root; check both archive-root-relative (`root.join(t)`)
+            // and parent-relative (`landing.parent().join(t)`) so nested links
+            // such as `sub/link -> ../.ironshell/audit.log` never double-join
+            // past protection checks (M-2).
+            paths.push(root.join(t));
             paths.push(landing.parent().unwrap_or(root).join(t));
         }
         for p in paths {
@@ -44028,6 +44708,79 @@ fn check_archive_protected(
         }
     }
     Ok(())
+}
+
+/// Normalize an archive member path for symlink-chain tracking.
+fn normalize_archive_rel(name: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in name.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    parts.join("/")
+}
+
+/// Reject archives that chain a later entry through an earlier link entry in
+/// the same archive (all modes), and refuse extracting link entries altogether
+/// in agent mode (M-2). Runs after `check_archive_landing` so links pointing
+/// outside the workspace still report `E_OUTSIDE_WORKSPACE`.
+fn check_archive_symlink_policy(builtin: &str, entries: &[(String, Option<String>)]) -> Result<()> {
+    let mut seen_links: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let agent_mode = crate::safety::current_mode() == crate::safety::Mode::Agent;
+    for (name, target) in entries {
+        let norm = normalize_archive_rel(name);
+        if !norm.is_empty() {
+            // Check whether this entry lands on or beneath a prior link entry.
+            let mut prefix = String::new();
+            for (idx, seg) in norm.split('/').enumerate() {
+                if idx > 0 {
+                    prefix.push('/');
+                }
+                prefix.push_str(seg);
+                if seen_links.contains(&prefix) {
+                    return Err(crate::safety::policy_deny(
+                        builtin,
+                        format!(
+                            "{builtin}: entry `{name}` traverses a symbolic or hard link `{prefix}` created earlier in the same archive"
+                        ),
+                        "nothing was extracted; remove chained link entries from the archive",
+                    ));
+                }
+            }
+        }
+        if target.is_some() {
+            if agent_mode {
+                return Err(crate::safety::policy_deny(
+                    builtin,
+                    format!(
+                        "{builtin}: entry `{name}` is a link, which agent mode refuses to extract"
+                    ),
+                    "nothing was extracted; remove link entries from the archive or extract outside agent mode",
+                ));
+            }
+            if !norm.is_empty() {
+                seen_links.insert(norm);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Prefix a relative archive path containing `:` (like `host:file.tar`) with
+/// `./` so neither GNU `tar` nor BSD `tar` interprets it as a remote `rsh`/`ssh`
+/// host specification (M-2). Preserves Windows drive letters (`C:\...`).
+fn tar_local_archive_arg(archive: &str) -> String {
+    if let Some(colon) = archive.find(':') {
+        let is_win_drive =
+            cfg!(windows) && colon == 1 && archive.as_bytes()[0].is_ascii_alphabetic();
+        let has_sep_before = archive[..colon].contains(['/', '\\']);
+        if !is_win_drive && !has_sep_before {
+            return format!("./{archive}");
+        }
+    }
+    archive.to_string()
 }
 
 /// Refuse an archive any of whose members, or link targets, would land outside
@@ -44449,8 +45202,9 @@ fn tar_tool_entry_names(
     archive: &str,
 ) -> Result<(Vec<(String, Option<String>)>, u64)> {
     crate::safety::reject_option_like(builtin, &[archive.to_string()])?;
+    let local_archive = tar_local_archive_arg(archive);
     let mut cmd = crate::safety::child_command("tar");
-    cmd.arg("-tf").arg(archive);
+    cmd.arg("-tf").arg(&local_archive);
     let out = bounded_cmd_output(builtin, "tar", cmd, TOOL_DEADLINE_SECS)?;
     if !out.status.success() {
         return Err(crate::safety::tool_failed(
@@ -44473,7 +45227,7 @@ fn tar_tool_entry_names(
     // rather than extracted unchecked: a later member could be written through
     // it, or it could point out of the destination.
     let mut verbose = crate::safety::child_command("tar");
-    verbose.arg("-tvf").arg(archive);
+    verbose.arg("-tvf").arg(&local_archive);
     let long = bounded_cmd_output(builtin, "tar", verbose, TOOL_DEADLINE_SECS)?;
     // Fail closed: a verbose listing that does not complete cannot be checked.
     if !long.status.success() {
@@ -44591,7 +45345,7 @@ fn tar_decompressed_entries(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(crate::safety::spawn_error(builtin, tool, &e)),
     };
-    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let stdout = child.stdout.take().expect("stdout is piped");
     let child = Arc::new(Mutex::new(child));
     let done = Arc::new(AtomicBool::new(false));
     let timed_out = Arc::new(AtomicBool::new(false));
@@ -44609,12 +45363,27 @@ fn tar_decompressed_entries(
             }
         })
     };
-    // Read to the end, past the tar's end-of-archive blocks, so the exit status
-    // says whether the whole stream decompressed.
-    let listed = read_tar_entries(builtin, &mut stdout).and_then(|v| {
-        std::io::copy(&mut stdout, &mut std::io::sink())
+    // Read to the end through `LimitedReader` so a bzip2/xz/zstd decompression
+    // bomb is stopped immediately at `tar_inflate_cap()` instead of exhausting
+    // CPU/memory (M-2).
+    let mut limited = LimitedReader::new(stdout, tar_inflate_cap());
+    let listed = read_tar_entries(builtin, &mut limited).and_then(|v| {
+        std::io::copy(&mut limited, &mut std::io::sink())
             .map(|_| v)
-            .map_err(|e| crate::safety::tool_failed(builtin, tool, None, &e.to_string()))
+            .map_err(|e| {
+                if is_inflate_cap_error(&e) {
+                    crate::safety::budget_exceeded(
+                        builtin,
+                        format!(
+                            "the archive expands to more than {} bytes uncompressed, the extraction byte limit",
+                            archive_max_bytes()
+                        ),
+                        "nothing was extracted; the archive looks like a decompression bomb",
+                    )
+                } else {
+                    crate::safety::tool_failed(builtin, tool, None, &e.to_string())
+                }
+            })
     });
     done.store(true, Ordering::SeqCst);
     let _ = watcher.join();
@@ -45819,8 +46588,9 @@ fn bi_tar_extract(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     check_archive_entries("tar_extract", members.iter().cloned())?;
     check_archive_entry_count("tar_extract", members.len())?;
     check_archive_budget("tar_extract", declared)?;
+    let local_archive = tar_local_archive_arg(&archive);
     let mut cmd = crate::safety::child_command("tar");
-    cmd.args(["-xvf", &archive]);
+    cmd.args(["-xvf", &local_archive]);
     // The journal step for the files and directories this call writes: see
     // `extraction_journal_paths`. Recorded after the jail has passed, before the
     // destination is created or anything is written. The archive is not in it.
@@ -45856,6 +46626,7 @@ fn bi_tar_extract(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
         let d = guard_extract_dest("tar_extract", &d)?;
         check_archive_protected("tar_extract", &d, &members)?;
         check_archive_landing("tar_extract", &d, &members, archive_jail_enforced())?;
+        check_archive_symlink_policy("tar_extract", &members)?;
         // unzip and Expand-Archive create a missing destination; `tar -C` fails
         // on one ("could not chdir"), so it is created here, after the jail.
         journal_step(&d);
@@ -45868,6 +46639,7 @@ fn bi_tar_extract(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     } else {
         check_archive_protected("tar_extract", ".", &members)?;
         check_archive_landing("tar_extract", ".", &members, archive_jail_enforced())?;
+        check_archive_symlink_policy("tar_extract", &members)?;
         journal_step(".");
         trail = ExtractTrail::plan(std::path::Path::new("."), trail_names().into_iter());
     }
@@ -56553,6 +57325,7 @@ fn crypto_decrypt_legacy_cbc(data: &str, password: &str) -> Result<Value> {
     let n = ironcrypto::cipher::pkcs7_unpad(&plain)
         .map_err(|_| refused("the padding is wrong, which is what a bad password gives."))?;
     plain.truncate(n);
+    crate::security::refuse_decoded_key("crypto_decrypt", &plain)?;
 
     // The same refusal as the authenticated path: a lossy conversion would
     // silently change the plaintext, so non-UTF-8 output is not returned.
@@ -57081,7 +57854,7 @@ fn bi_db_sqlite_exec(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
         crate::sql::exec_bound("db_sqlite_exec", &db_path, &sql, &params)?;
         return Ok(Value::Bool(true));
     }
-    sqlite_exec_run("db_sqlite_exec", &db_path, &sql, false)
+    sqlite_exec_run("db_sqlite_exec", &db_path, &sql, true)
 }
 
 /// Runs a statement that a builtin of its own built and validated. The sqlite3
@@ -58881,7 +59654,14 @@ fn bi_input_spinner(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     };
     use std::io::IsTerminal;
     let draw = std::io::stderr().is_terminal();
-    let shown: String = label
+    let display_label = if crate::safety::current_mode() == crate::safety::Mode::Agent
+        && crate::safety::redaction_enabled()
+    {
+        crate::safety::redact_str(label).0
+    } else {
+        label.clone()
+    };
+    let shown: String = display_label
         .chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect();
@@ -58982,7 +59762,16 @@ fn bi_input_progress(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let filled = ((fraction * WIDTH as f64).floor() as usize).min(WIDTH);
     let bar = format!("{}{}", "#".repeat(filled), "-".repeat(WIDTH - filled));
     let prefix = match label {
-        Some(text) => format!("{text} "),
+        Some(text) => {
+            let shown = if crate::safety::current_mode() == crate::safety::Mode::Agent
+                && crate::safety::redaction_enabled()
+            {
+                crate::safety::redact_str(text).0
+            } else {
+                text.to_string()
+            };
+            format!("{shown} ")
+        }
         None => String::new(),
     };
     let finished = current == total;
@@ -62211,6 +63000,37 @@ fn bi_file_move(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     }
 
     let (source, dest) = guard_local_move("file_move", &written_source, &written_dest)?;
+    // Moving a relative symlink into a different directory changes what its
+    // target resolves to; re-validate the rebased target against the workspace
+    // jail, protected write paths, and private-key read rules (M-12).
+    if crate::safety::jail_enforced(crate::safety::current_mode())
+        && fs::symlink_metadata(&source).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        if let Ok(link_target) = fs::read_link(&source) {
+            if link_target.is_relative() {
+                let rebased = std::path::Path::new(&dest)
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join(&link_target);
+                let rebased_s = rebased.to_string_lossy();
+                if !crate::safety::within_workspace(&rebased_s) {
+                    return Err(crate::safety::outside_workspace_shown(
+                        "file_move",
+                        &crate::security::sanitize_path_in_error(&rebased_s),
+                        &rebased_s,
+                    ));
+                }
+                if let Some(why) = crate::safety::protected_write_refusal(&rebased_s) {
+                    return Err(crate::safety::policy_deny(
+                        "file_move",
+                        format!("file_move: moving relative symlink '{written_source}' would make it point to {why}"),
+                        "relative symlinks cannot be rebased onto protected paths",
+                    ));
+                }
+                crate::security::refuse_private_key_read("file_move", &rebased_s)?;
+            }
+        }
+    }
     let metadata =
         fs::metadata(&source).map_err(|e| crate::safety::fs_error("file_move", &source, &e))?;
     let bytes = metadata.len();
@@ -63046,11 +63866,53 @@ fn bi_nanda_quorum(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 /// names a program that `git status` and `git diff` run, so a repository's
 /// own config could otherwise make a ReadLocal builtin execute code. It is a
 /// speed-up only; git answers the same without it.
+///
+/// Under a workspace jail (H-4), also sets `GIT_CEILING_DIRECTORIES` to the
+/// parent of the canonical workspace root so `git` stops repository discovery
+/// at the workspace root and cannot traverse into a parent `.git` repo.
 fn git_command() -> std::process::Command {
     let mut cmd = crate::safety::child_command("git");
     cmd.args(["-c", "core.fsmonitor=false"]);
+    if crate::safety::jail_enforced(crate::safety::current_mode()) {
+        let root = crate::safety::workspace_root();
+        let canon = std::fs::canonicalize(&root).unwrap_or(root);
+        let clean = crate::safety::strip_verbatim_prefix(&canon);
+        if let Some(parent) = clean.parent() {
+            if !parent.as_os_str().is_empty() {
+                cmd.env("GIT_CEILING_DIRECTORIES", parent);
+            }
+        }
+    }
     cmd
 }
+
+/// Resolve the true git repository root (`git rev-parse --show-toplevel`) from
+/// `repo_dir`, falling back to `repo_dir` when outside a work tree.
+fn git_repo_toplevel(repo_dir: &str) -> std::path::PathBuf {
+    let mut cmd = git_command();
+    cmd.args(["rev-parse", "--show-toplevel"]);
+    cmd.current_dir(repo_dir);
+    if let Ok(out) = bounded_cmd_output("git_toplevel", "git", cmd, TOOL_DEADLINE_SECS) {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return std::path::PathBuf::from(s);
+            }
+        }
+    }
+    std::path::PathBuf::from(repo_dir)
+}
+
+/// Standard `-c` config overrides for git diff/show invocations so diff headers
+/// (`diff --git a/... b/...`) are never quoted, prefixless, or mnemonic-prefixed.
+const GIT_DIFF_SAFE_CFG: &[&str] = &[
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+];
 
 /// Refuse pipeline input: a git builtin acts on the repository, and what was
 /// piped in would otherwise be dropped without a word.
@@ -63159,20 +64021,24 @@ fn bi_git_status(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     Ok(Value::Array(lines))
 }
 
-/// Redact private-key file diffs from `git_diff`, `git_diff_staged`, and
-/// `git_show` in agent mode (unless `IRONSHELL_SECRETS=allow` or permissive
-/// policy lifts key rules).
+/// Redact private-key file diffs from `git_diff`, `git_diff_staged`, `git_show`,
+/// `session_diff_since`, and `session_export` in agent mode (unless
+/// `IRONSHELL_SECRETS=allow` or permissive policy lifts key rules).
 ///
-/// Inspects every `diff --git a/<p> b/<p>` section: if either working-tree
-/// file holds a private key (`file_holds_private_key`), OR the raw/reconstructed
-/// hunk body holds protected key content (`bytes_hold_protected_content`), the
-/// diff body for that file is replaced with `[REDACTED: private key file]` while
-/// preserving the `diff --git` header so the agent knows which file changed.
-/// Also handles direct blob views such as `git_show("HEAD:ws_key.pem")`.
+/// Inspects every `diff --git` / `diff --cc` / `diff --combined` section:
+/// - resolves git-root-relative paths against the true `git rev-parse --show-toplevel`
+///   (so running from a subdirectory still finds `../ws_key.pem`);
+/// - inspects raw blob OIDs from `index <old>..<new>` via `git cat-file -p <oid>`
+///   before UTF-8 conversion (catching deleted/historical PEM keys and binary
+///   DER/P12/JKS/KDBX keys);
+/// - inspects reconstructed hunk lines as a fallback.
+/// Also handles direct blob views such as `git_show("HEAD:ws_key.pem")` and
+/// stage specifiers such as `:0:ws_key.pem` (H-3).
 fn redact_git_diff_private_keys(repo_dir: &str, text: &str, blob_hint: Option<&str>) -> String {
     if !crate::security::key_rules_active() {
         return text.to_string();
     }
+    let repo_root = git_repo_toplevel(repo_dir);
     fn unquote_git_path(raw: &str) -> String {
         let s = raw.trim();
         let inner = s
@@ -63197,9 +64063,14 @@ fn redact_git_diff_private_keys(repo_dir: &str, text: &str, blob_hint: Option<&s
                     paths.push(unquote_git_path(left));
                     paths.push(unquote_git_path(&format!("\"b/{right}")));
                 }
+            } else if let Some(rest) = header
+                .strip_prefix("diff --cc ")
+                .or_else(|| header.strip_prefix("diff --combined "))
+            {
+                paths.push(unquote_git_path(rest));
             }
         }
-        for line in lines.take(12) {
+        for line in lines.take(16) {
             if let Some(p) = line.strip_prefix("--- ") {
                 if p != "/dev/null" {
                     paths.push(unquote_git_path(p));
@@ -63208,7 +64079,7 @@ fn redact_git_diff_private_keys(repo_dir: &str, text: &str, blob_hint: Option<&s
                 if p != "/dev/null" {
                     paths.push(unquote_git_path(p));
                 }
-            } else if line.starts_with("@@ ") {
+            } else if line.starts_with("@@ ") || line.starts_with("@@@ ") {
                 break;
             }
         }
@@ -63217,11 +64088,52 @@ fn redact_git_diff_private_keys(repo_dir: &str, text: &str, blob_hint: Option<&s
         paths.dedup();
         paths
     }
-    fn section_holds_private_key(repo_dir: &str, section: &str) -> bool {
-        let base = std::path::Path::new(repo_dir);
+    fn oids_from_diff_section(section: &str) -> Vec<String> {
+        let mut oids = Vec::new();
+        for line in section.lines().take(16) {
+            if line.starts_with("@@ ") || line.starts_with("@@@ ") {
+                break;
+            }
+            if let Some(rest) = line.strip_prefix("index ") {
+                let spec = rest.split_whitespace().next().unwrap_or("");
+                if let Some((left, right)) = spec.split_once("..") {
+                    for part in left.split(',').chain(std::iter::once(right)) {
+                        let p = part.trim();
+                        if p.len() >= 7
+                            && p.len() <= 64
+                            && p.bytes().all(|b| b.is_ascii_hexdigit())
+                            && !p.bytes().all(|b| b == b'0')
+                        {
+                            oids.push(p.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        oids.sort();
+        oids.dedup();
+        oids
+    }
+    fn blob_oid_holds_protected(repo_root: &std::path::Path, oid: &str) -> bool {
+        let mut cmd = git_command();
+        cmd.args(["cat-file", "-p", oid]);
+        cmd.current_dir(repo_root);
+        if let Ok(out) = bounded_cmd_output("git_cat_file", "git", cmd, TOOL_DEADLINE_SECS) {
+            if out.status.success() && crate::security::bytes_hold_protected_content(&out.stdout) {
+                return true;
+            }
+        }
+        false
+    }
+    fn section_holds_private_key(repo_root: &std::path::Path, section: &str) -> bool {
         for rel in paths_from_diff_section(section) {
-            let full = base.join(&rel);
-            if crate::security::file_holds_private_key(&full.to_string_lossy()) {
+            let full = repo_root.join(&rel);
+            if crate::security::protected_content(&full.to_string_lossy()).is_some() {
+                return true;
+            }
+        }
+        for oid in oids_from_diff_section(section) {
+            if blob_oid_holds_protected(repo_root, &oid) {
                 return true;
             }
         }
@@ -63234,7 +64146,7 @@ fn redact_git_diff_private_keys(repo_dir: &str, text: &str, blob_hint: Option<&s
         let mut new_body = String::new();
         let mut in_hunk = false;
         for line in section.lines() {
-            if line.starts_with("@@ ") {
+            if line.starts_with("@@ ") || line.starts_with("@@@ ") {
                 in_hunk = true;
                 continue;
             }
@@ -63259,22 +64171,26 @@ fn redact_git_diff_private_keys(repo_dir: &str, text: &str, blob_hint: Option<&s
                 && crate::security::bytes_hold_protected_content(old_body.as_bytes()))
     }
 
-    // Find every line starting with `diff --git `.
+    // Find every line starting with `diff --git `, `diff --cc `, or `diff --combined `.
     let mut starts: Vec<usize> = Vec::new();
     let mut offset = 0usize;
     for line in text.split_inclusive('\n') {
-        if line.starts_with("diff --git ") {
+        if line.starts_with("diff --git ")
+            || line.starts_with("diff --cc ")
+            || line.starts_with("diff --combined ")
+        {
             starts.push(offset);
         }
         offset += line.len();
     }
     if starts.is_empty() {
-        // Direct blob view (e.g., `git_show("HEAD:ws_key.pem")`) or plain commit header.
+        // Direct blob view (e.g., `git_show("HEAD:ws_key.pem")` or `:0:ws_key.pem`).
         let hint_key = blob_hint
-            .and_then(|h| h.split_once(':').map(|(_, p)| p))
+            .and_then(|h| h.rsplit_once(':').map(|(_, p)| p))
+            .filter(|p| !p.is_empty())
             .is_some_and(|p| {
-                let full = std::path::Path::new(repo_dir).join(p);
-                crate::security::file_holds_private_key(&full.to_string_lossy())
+                let full = repo_root.join(p);
+                crate::security::protected_content(&full.to_string_lossy()).is_some()
             });
         if hint_key || crate::security::bytes_hold_protected_content(text.as_bytes()) {
             return "[REDACTED: private key file]\n".to_string();
@@ -63294,7 +64210,7 @@ fn redact_git_diff_private_keys(repo_dir: &str, text: &str, blob_hint: Option<&s
     for (idx, &start) in starts.iter().enumerate() {
         let end = starts.get(idx + 1).copied().unwrap_or(text.len());
         let section = &text[start..end];
-        if section_holds_private_key(repo_dir, section) {
+        if section_holds_private_key(&repo_root, section) {
             let header = section.lines().next().unwrap_or("diff --git");
             out.push_str(header);
             out.push_str("\n[REDACTED: private key file]\n");
@@ -63313,6 +64229,7 @@ fn bi_git_diff(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     };
     let path = git_dir_arg("git_diff", &path)?;
     let mut cmd = git_command();
+    cmd.args(GIT_DIFF_SAFE_CFG);
     cmd.args(["diff", "--no-ext-diff", "--no-textconv"]);
     cmd.current_dir(&path);
     let output = bounded_cmd_output("git_diff", "git", cmd, TOOL_DEADLINE_SECS)?;
@@ -63329,6 +64246,7 @@ fn bi_git_diff_staged(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     };
     let path = git_dir_arg("git_diff_staged", &path)?;
     let mut cmd = git_command();
+    cmd.args(GIT_DIFF_SAFE_CFG);
     cmd.args(["diff", "--no-ext-diff", "--no-textconv", "--staged"]);
     cmd.current_dir(&path);
     let output = bounded_cmd_output("git_diff_staged", "git", cmd, TOOL_DEADLINE_SECS)?;
@@ -63547,10 +64465,62 @@ fn bi_git_blame(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     git_refuse_input("git_blame", &input)?;
     let file = git_ref_arg("git_blame", &args, "a file path")?;
     crate::safety::reject_option_like("git_blame", std::slice::from_ref(&file))?;
+    // Reject Git pathspec magic (`:(top)ws_key.pem`, `:!...`, leading `:`) so
+    // callers cannot address files outside the checked path (H-3).
+    if file.starts_with(':') {
+        return Err(crate::safety::bad_arg(
+            "git_blame",
+            "a plain repository file path without Git ':' pathspec magic",
+            &file,
+        ));
+    }
+    let resolved = crate::safety::resolve_path_str(&file);
+    crate::security::check_read_jail("git_blame", &resolved)?;
+    crate::security::refuse_private_key_read("git_blame", &resolved)?;
+    let repo_root = git_repo_toplevel(".");
+    let repo_file = repo_root.join(&file);
+    if repo_file.is_file() {
+        crate::security::refuse_private_key_read("git_blame", &repo_file.to_string_lossy())?;
+    }
     let mut cmd = git_command();
     cmd.args(["blame", "--", &file]);
     let output = bounded_cmd_output("git_blame", "git", cmd, TOOL_DEADLINE_SECS)?;
     git_succeeded("git_blame", &output, ".")?;
+    if crate::security::key_rules_active() {
+        if crate::security::bytes_hold_protected_content(&output.stdout) {
+            return Err(crate::safety::policy_deny(
+                "git_blame",
+                format!(
+                    "access denied: {} holds a private key",
+                    crate::security::shown_for_refusal(&file)
+                ),
+                "git_blame cannot display private key files in agent mode",
+            ));
+        }
+        // Reconstruct line content after each git blame `<meta> <lineno>) ` prefix
+        // so PEM/age keys split across blame lines are also refused.
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let mut body = String::with_capacity(raw.len());
+        for line in raw.lines() {
+            if let Some(pos) = line.find(") ") {
+                body.push_str(&line[pos + 2..]);
+            } else {
+                body.push_str(line);
+            }
+            body.push('\n');
+        }
+        if crate::security::bytes_hold_protected_content(body.as_bytes()) {
+            return Err(crate::safety::policy_deny(
+                "git_blame",
+                format!(
+                    "access denied: {} holds a private key",
+                    crate::security::shown_for_refusal(&file)
+                ),
+                "git_blame cannot display private key files in agent mode",
+            ));
+        }
+        return Ok(Value::Str(raw.into_owned()));
+    }
     Ok(Value::Str(
         String::from_utf8_lossy(&output.stdout).to_string(),
     ))
@@ -63989,9 +64959,17 @@ fn bi_git_show(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         value
     };
     let mut cmd = git_command();
+    cmd.args(GIT_DIFF_SAFE_CFG);
     cmd.args(["show", "--no-ext-diff", "--no-textconv", &commit]);
     let output = bounded_cmd_output("git_show", "git", cmd, TOOL_DEADLINE_SECS)?;
     git_succeeded("git_show", &output, ".")?;
+    // Check raw bytes BEFORE UTF-8 lossy conversion so binary private-key
+    // formats (DER, PKCS#12, JKS, KeePass) are caught too (H-3).
+    if crate::security::key_rules_active()
+        && crate::security::bytes_hold_protected_content(&output.stdout)
+    {
+        return Ok(Value::Str("[REDACTED: private key file]\n".to_string()));
+    }
     let raw = String::from_utf8_lossy(&output.stdout).to_string();
     Ok(Value::Str(redact_git_diff_private_keys(
         ".",
@@ -66592,12 +67570,12 @@ fn bi_session_diff_since(args: Vec<Value>, input: Option<Value>) -> Result<Value
         .unwrap_or("HEAD~1".to_string());
     crate::safety::reject_option_like("session_diff_since", std::slice::from_ref(&commit))?;
     let mut cmd = git_command();
+    cmd.args(GIT_DIFF_SAFE_CFG);
     cmd.args(["diff", "--no-ext-diff", "--no-textconv", &commit]);
     let output = bounded_cmd_output("session_diff_since", "git", cmd, TOOL_DEADLINE_SECS)?;
     git_succeeded("session_diff_since", &output, ".")?;
-    Ok(Value::Str(
-        String::from_utf8_lossy(&output.stdout).to_string(),
-    ))
+    let raw = String::from_utf8_lossy(&output.stdout).to_string();
+    Ok(Value::Str(redact_git_diff_private_keys(".", &raw, None)))
 }
 
 fn bi_session_changes(_args: Vec<Value>, input: Option<Value>) -> Result<Value> {
@@ -66631,11 +67609,18 @@ fn bi_session_export(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     // Same again: labelled `ReadLocal`, writes an arbitrary path.
     let file = guard_local_write("session_export", &file)?;
     let mut cmd = git_command();
+    cmd.args(GIT_DIFF_SAFE_CFG);
     cmd.args(["diff", "--no-ext-diff", "--no-textconv"]);
     let output = bounded_cmd_output("session_export", "git", cmd, TOOL_DEADLINE_SECS)?;
     git_succeeded("session_export", &output, ".")?;
     crate::tx::snapshot(&file); // record pre-export state if a transaction is active
-    write_file_atomically("session_export", &file, &output.stdout)?;
+    let bytes: Vec<u8> = if crate::security::key_rules_active() {
+        let raw = String::from_utf8_lossy(&output.stdout);
+        redact_git_diff_private_keys(".", &raw, None).into_bytes()
+    } else {
+        output.stdout
+    };
+    write_file_atomically("session_export", &file, &bytes)?;
     Ok(Value::Str(file))
 }
 
@@ -69248,6 +70233,7 @@ fn bi_platform_compatible(args: Vec<Value>, input: Option<Value>) -> Result<Valu
 fn bi_platform_db_init(_args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     platform_refuse_input("platform_db_init", &input)?;
     let db_path = platform_db_path()?;
+    check_implicit_write_jail("platform_db_init", &db_path)?;
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| crate::safety::fs_error("platform_db_init", parent, &e))?;
@@ -69269,6 +70255,7 @@ fn bi_platform_db_store(args: Vec<Value>, input: Option<Value>) -> Result<Value>
     };
 
     let db_path = platform_db_path()?;
+    check_implicit_write_jail("platform_db_store", &db_path)?;
     bi_platform_db_init(vec![], None)?;
 
     // An unreadable store used to read as empty and be written back with only
@@ -69368,6 +70355,7 @@ fn bi_platform_db_delete(args: Vec<Value>, input: Option<Value>) -> Result<Value
     })?;
 
     let db_path = platform_db_path()?;
+    check_implicit_write_jail("platform_db_delete", &db_path)?;
     if !db_path.exists() {
         return Ok(Value::Bool(false));
     }
@@ -69466,6 +70454,7 @@ fn bi_platform_db_import(args: Vec<Value>, input: Option<Value>) -> Result<Value
         })?;
 
     let db_path = platform_db_path()?;
+    check_implicit_write_jail("platform_db_import", &db_path)?;
     bi_platform_db_init(vec![], None)?;
 
     // Merge with existing. A corrupt store used to read as empty here and be
@@ -71883,12 +72872,63 @@ fn argv_arg(
         .collect()
 }
 
-/// `docker run` flags from a Record. A flag name is lowercase letters, digits
-/// and hyphens, so it cannot smuggle a second option. A string value is passed
-/// as `--flag=value`, a single token the CLI cannot read as anything else; the
-/// few short flags take their value as the next token, which is option-checked.
-/// Any value of another type is refused, not ignored.
+/// Extract the host path portion of a Docker/Podman `-v` volume spec
+/// (`host:container[:opts]`), preserving Windows drive prefixes (`C:\dir:/app`).
+/// Returns `None` for bare Docker named volumes (`myvol:/data`, no path separators
+/// and not starting with `.` or `~`).
+fn volume_host_path(spec: &str) -> Option<&str> {
+    let search_from = if spec.len() >= 3
+        && spec.as_bytes()[0].is_ascii_alphabetic()
+        && spec.as_bytes()[1] == b':'
+        && matches!(spec.as_bytes()[2], b'/' | b'\\')
+    {
+        2
+    } else {
+        0
+    };
+    let host = match spec[search_from..].find(':') {
+        Some(rel) => &spec[..search_from + rel],
+        None => spec,
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let looks_path = host.contains(['/', '\\'])
+        || host.starts_with('.')
+        || host.starts_with('~')
+        || std::path::Path::new(host).exists();
+    looks_path.then_some(host)
+}
+
+/// Safe `docker run` / `podman run` flags from a Record (H-17). Only flags on
+/// an explicit safe allowlist are accepted; dangerous escalation/escape flags
+/// (`--privileged`, `--pid`, `--network`, `--ipc`, `--cap-add`, `--security-opt`,
+/// `--device`, `--env-file`, `--mount`, `--cgroupns`, `--userns`, `--add-host`,
+/// etc.) are refused with `E_POLICY_DENY`. Host bind-mount paths in `volume`
+/// are validated against the workspace jail, protected paths, and private keys.
 fn container_run_flags(builtin: &str, flags: &BTreeMap<String, Value>) -> Result<Vec<String>> {
+    const SAFE_BOOL_FLAGS: &[&str] = &["detach", "rm", "interactive", "tty", "read-only", "init"];
+    const SAFE_VALUE_FLAGS: &[&str] = &[
+        "name",
+        "port",
+        "env",
+        "volume",
+        "workdir",
+        "user",
+        "hostname",
+        "memory",
+        "cpus",
+        "restart",
+        "label",
+        "entrypoint",
+        "platform",
+        "pull",
+        "shm-size",
+        "pids-limit",
+        "stop-timeout",
+        "stop-signal",
+        "log-driver",
+    ];
     let mut argv = Vec::new();
     for (key, value) in flags {
         let well_formed = key.len() <= 64
@@ -71903,13 +72943,38 @@ fn container_run_flags(builtin: &str, flags: &BTreeMap<String, Value>) -> Result
                 key,
             ));
         }
-        match (key.as_str(), value) {
+        let k = key.as_str();
+        if !SAFE_BOOL_FLAGS.contains(&k) && !SAFE_VALUE_FLAGS.contains(&k) {
+            return Err(crate::safety::policy_deny(
+                builtin,
+                format!(
+                    "{builtin}: container flag '--{key}' is not allowed (host escape / privilege escalation protection)"
+                ),
+                "use only safe container flags (detach, rm, name, port, env, volume, workdir, user, memory, cpus, restart, label, read-only, ...)",
+            ));
+        }
+        match (k, value) {
             (_, Value::Bool(false)) => {}
             ("detach", Value::Bool(true)) => argv.push("-d".to_string()),
             ("rm", Value::Bool(true)) => argv.push("--rm".to_string()),
+            (flag, Value::Bool(true)) if SAFE_BOOL_FLAGS.contains(&flag) => {
+                argv.push(format!("--{flag}"));
+            }
             ("name" | "port" | "env" | "volume", Value::Str(s)) => {
                 container_operand(builtin, key, s)?;
-                let short = match key.as_str() {
+                if k == "volume" && crate::safety::jail_enforced(crate::safety::current_mode()) {
+                    if let Some(host_path) = volume_host_path(s) {
+                        let resolved = crate::safety::resolve_path_str(host_path);
+                        crate::security::check_read_jail(builtin, &resolved)?;
+                        crate::safety::check_write_jail_target(
+                            builtin,
+                            crate::safety::Effect::Exec,
+                            &resolved,
+                        )?;
+                        crate::security::refuse_private_key_in_path_or_dir(builtin, &resolved)?;
+                    }
+                }
+                let short = match k {
                     "name" => "--name",
                     "port" => "-p",
                     "env" => "-e",
@@ -71918,9 +72983,13 @@ fn container_run_flags(builtin: &str, flags: &BTreeMap<String, Value>) -> Result
                 argv.push(short.to_string());
                 argv.push(s.clone());
             }
-            (_, Value::Bool(true)) => argv.push(format!("--{key}")),
-            (_, Value::Str(s)) => argv.push(format!("--{key}={s}")),
-            (_, Value::Int(n)) => argv.push(format!("--{key}={n}")),
+            (flag, Value::Str(s)) if SAFE_VALUE_FLAGS.contains(&flag) => {
+                container_operand(builtin, key, s)?;
+                argv.push(format!("--{key}={s}"));
+            }
+            (flag, Value::Int(n)) if SAFE_VALUE_FLAGS.contains(&flag) => {
+                argv.push(format!("--{key}={n}"));
+            }
             (_, other) => {
                 return Err(crate::safety::bad_arg(
                     builtin,
@@ -72131,8 +73200,10 @@ fn container_build(
         builtin,
         "the base images are named in the build context's Dockerfile, not in the arguments",
     )?;
-    // The build context is read, so it is resolved and guarded as a read.
+    // The build context is read and uploaded to the container daemon, so it is
+    // resolved, guarded as a read, and scanned for private keys/archives (H-17).
     let context = guard_local_read(builtin, path)?;
+    crate::security::refuse_private_key_in_path_or_dir(builtin, &context)?;
     let text = container_cli(
         builtin,
         program,
@@ -72283,7 +73354,9 @@ fn container_cp(
     let (src_arg, dest_arg) = if src_in_container {
         (src.to_string(), guard_local_write(builtin, host_side)?)
     } else {
-        (guard_local_read(builtin, host_side)?, dest.to_string())
+        let local_src = guard_local_read(builtin, host_side)?;
+        crate::security::refuse_private_key_in_path_or_dir(builtin, &local_src)?;
+        (local_src, dest.to_string())
     };
     container_cli(
         builtin,
@@ -72685,6 +73758,10 @@ type K8sCheck = fn(&str, &str, &str) -> Result<String>;
 
 /// Run `kubectl` with `args` and return its stdout.
 fn kubectl_run(builtin: &str, args: &[&str], max_bytes: usize) -> Result<String> {
+    crate::safety::check_egress_unknown(
+        builtin,
+        "kubectl connects to the cluster API server named in kubeconfig, not the call arguments",
+    )?;
     kubectl_run_program(builtin, "kubectl", args, max_bytes, K8S_DEADLINE_SECS)
 }
 
@@ -73720,6 +74797,12 @@ fn tool_json(builtin: &str, run: ToolRun) -> Result<Value> {
 
 /// A helm call, run in the process's directory.
 fn helm_call(builtin: &str, args: &[String], keep: Keep, deadline_secs: u64) -> Result<ToolRun> {
+    if builtin != "helm_repos" {
+        crate::safety::check_egress_unknown(
+            builtin,
+            "helm contacts the cluster or chart repository configured in kubeconfig and helm repos, not the call arguments",
+        )?;
+    }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     tool_run(builtin, "helm", None, &refs, keep, deadline_secs)
 }
@@ -74749,16 +75832,11 @@ fn ops_transport(builtin: &str, what: &str, value: &str) -> Result<String> {
     };
     let rest = &text[prefix.len()..];
     if OPS_LOCAL_TRANSPORTS.contains(&prefix) {
-        // `oci:path:tag`: a colon past a drive letter (index 1) starts the tag.
-        let path = match rest.rfind(':') {
-            Some(at) if at > 1 => &rest[..at],
-            _ => rest,
-        };
-        if path.is_empty() {
+        let Some(path) = crate::security::skopeo_local_path(&text) else {
             return Err(crate::safety::arg_err(format!(
                 "{builtin}: {what} {text:?} names no path"
             )));
-        }
+        };
         pkg_inside(builtin, path)?;
         let resolved = crate::safety::resolve_path_str(path);
         if what.contains("destination") {
@@ -75023,6 +76101,57 @@ fn ops_forge(
         return Err(crate::safety::arg_err(format!(
             "{builtin}: {flag:?} opens an editor or a browser, which this builtin does not run"
         )));
+    }
+    // H-5: `gh`/`glab` reaches the forge configured in git/gh/glab config, not
+    // the issue/PR title or body arguments, so reject decoy URLs under an allowlist.
+    crate::safety::check_egress_unknown(
+        builtin,
+        "gh/glab connects to the forge host in git/CLI configuration, not the call arguments",
+    )?;
+    // H-17: check file-reading flags (`-F`/`--body-file`/`-T`/`--template`/
+    // `--file`/`-f`/`--description-file`) against the workspace jail and
+    // private-key/archive upload policy before spawning `gh`/`glab`.
+    if crate::safety::jail_enforced(crate::safety::current_mode()) {
+        let judge_forge_file = |raw: &str| -> Result<()> {
+            if raw == "-" {
+                return Ok(());
+            }
+            let resolved = crate::safety::resolve_path_str(raw);
+            crate::security::check_read_jail(builtin, &resolved)?;
+            crate::security::refuse_private_key_in_path_or_dir(builtin, &resolved)?;
+            Ok(())
+        };
+        let mut next_is_file = false;
+        for arg in &extra {
+            if next_is_file {
+                next_is_file = false;
+                judge_forge_file(arg)?;
+                continue;
+            }
+            if matches!(
+                arg.as_str(),
+                "-F" | "--body-file"
+                    | "-T"
+                    | "--template"
+                    | "--file"
+                    | "--description-file"
+                    | "--attach"
+            ) {
+                next_is_file = true;
+                continue;
+            }
+            let inline = arg
+                .strip_prefix("--body-file=")
+                .or_else(|| arg.strip_prefix("--template="))
+                .or_else(|| arg.strip_prefix("--file="))
+                .or_else(|| arg.strip_prefix("--description-file="))
+                .or_else(|| arg.strip_prefix("--attach="))
+                .or_else(|| arg.strip_prefix("-F").filter(|r| !r.is_empty()))
+                .or_else(|| arg.strip_prefix("-T").filter(|r| !r.is_empty()));
+            if let Some(path) = inline {
+                judge_forge_file(path)?;
+            }
+        }
     }
     let writes = OPS_FORGE_WRITE_VERBS.contains(&verb.as_str());
     let mut argv: Vec<&str> = vec![group, verb.as_str()];
@@ -76087,6 +77216,10 @@ const LOGROTATE_REFUSED: &[&str] = &[
     "mail",
     "mailfirst",
     "maillast",
+    "compresscmd",
+    "uncompresscmd",
+    "mailer",
+    "include",
 ];
 
 /// A host name or IP literal given to a network tool as an argument: letters,
@@ -78932,6 +80065,31 @@ fn bi_gpg_decrypt(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     };
     refuse_option("gpg_decrypt", &file_path)?;
     let input = crate::safety::resolve_path_str(&file_path);
+    crate::security::check_read_jail("gpg_decrypt", &input)?;
+    // H-18: in agent mode, refuse ambient outside-workspace GPG keyrings
+    // (`~/.gnupg` or outside `GNUPGHOME`) so decrypting cannot silently use
+    // host user keys without workspace confinement.
+    if crate::safety::current_mode() == crate::safety::Mode::Agent {
+        let gnupg_home = std::env::var("GNUPGHOME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                let home = std::env::var("HOME")
+                    .or_else(|_| std::env::var("USERPROFILE"))
+                    .unwrap_or_default();
+                std::path::Path::new(&home)
+                    .join(".gnupg")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        if gnupg_home.is_empty() || !crate::safety::within_workspace(&gnupg_home) {
+            return Err(crate::safety::policy_deny(
+                "gpg_decrypt",
+                "gpg_decrypt: refusing to use an ambient GPG keyring outside the workspace in agent mode",
+                "point GNUPGHOME at a workspace-local keyring or decrypt outside agent mode",
+            ));
+        }
+    }
     regular_file_arg("gpg_decrypt", &input)?;
     let stem = input
         .strip_suffix(".gpg")
@@ -81750,14 +82908,26 @@ fn repl_handle_connection(mut stream: std::net::TcpStream, token: &str) {
     let _deadline = crate::safety::enter_deadline(REPL_EVAL_LIMIT);
     let reply = match repl_eval(&request.code) {
         Ok(value) => {
-            let type_name = value.type_name().to_string();
+            let safe_value = if crate::safety::redaction_enabled() {
+                redact_value(&value)
+            } else {
+                value
+            };
+            let type_name = safe_value.type_name().to_string();
             serde_json::json!({
                 "ok": true,
-                "value": value_to_json(value),
+                "value": value_to_json(safe_value),
                 "type": type_name,
             })
         }
-        Err(reason) => repl_error_reply(&reason),
+        Err(reason) => {
+            let safe_reason = if crate::safety::redaction_enabled() {
+                crate::safety::redact_str(&reason).0
+            } else {
+                reason
+            };
+            repl_error_reply(&safe_reason)
+        }
     };
     repl_send(&mut stream, &reply);
 }
@@ -83811,8 +84981,13 @@ fn bi_age_decrypt(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         ));
     }
     let input_file = crate::safety::resolve_path_str(&input_file);
-    regular_file_arg("age_decrypt", &input_file)?;
+    crate::security::check_read_jail("age_decrypt", &input_file)?;
     let identity = crate::safety::resolve_path_str(&identity);
+    // H-18: check the workspace read jail on the identity path BEFORE probing
+    // existence (`regular_file_arg`) so the default `~/.age/key.txt` cannot be
+    // probed as an existence oracle or used outside the workspace in agent mode.
+    crate::security::check_read_jail("age_decrypt", &identity)?;
+    regular_file_arg("age_decrypt", &input_file)?;
     regular_file_arg("age_decrypt", &identity)?;
     let output_file = guard_local_write(
         "age_decrypt",
@@ -87749,12 +88924,11 @@ fn rg_names_key_file(
     // A path rg could not print as text cannot be judged: dropped.
     let Some(p) = path else { return true };
     *judged.entry(p.to_string()).or_insert_with(|| {
+        let resolved = crate::safety::resolve_path_str(p);
         crate::security::refuse_private_key_read(builtin, p).is_err()
-            || crate::security::refuse_private_key_read(
-                builtin,
-                &crate::safety::resolve_path_str(p),
-            )
-            .is_err()
+            || crate::security::refuse_private_key_read(builtin, &resolved).is_err()
+            || crate::security::refuse_private_key_in_archive(builtin, p).is_err()
+            || crate::security::refuse_private_key_in_archive(builtin, &resolved).is_err()
     })
 }
 
@@ -87764,6 +88938,8 @@ fn bi_rga_search(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     k8s_max_args(B, &args, 2)?;
     let pattern = k8s_need(B, "a search pattern", &args, 0, search_text_check)?;
     let path = pkg_path_arg(B, &args, 1, ".")?;
+    let resolved_path = crate::safety::resolve_path_str(&path);
+    crate::security::refuse_private_key_in_path_or_dir(B, &resolved_path)?;
     let regexp = format!("--regexp={pattern}");
     let run = tool_run(
         B,
@@ -89159,6 +90335,8 @@ fn bi_buildah_build(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     )?;
     let tag = k8s_need(B, "an image tag", &args, 0, ops_image_ref)?;
     let context = k8s_arg(B, "context", &args, 1, ops_scan_dir)?.unwrap_or_else(|| ".".to_string());
+    let resolved_ctx = crate::safety::resolve_path_str(&context);
+    crate::security::refuse_private_key_in_path_or_dir(B, &resolved_ctx)?;
     let run = tool_run(
         B,
         "buildah",

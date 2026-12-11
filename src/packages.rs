@@ -566,16 +566,18 @@ fn move_dir_contents(src: &Path, dst: &Path) -> Result<()> {
         let entry = entry?;
         let from = entry.path();
         let to = dst.join(entry.file_name());
-        if to.exists() {
-            if from.is_dir() && to.is_dir() {
+        let from_is_dir = fs::symlink_metadata(&from).is_ok_and(|m| m.file_type().is_dir());
+        if let Ok(to_meta) = fs::symlink_metadata(&to) {
+            let to_is_dir = to_meta.file_type().is_dir();
+            if from_is_dir && to_is_dir {
                 move_dir_contents(&from, &to)?;
                 let _ = fs::remove_dir(&from);
                 continue;
             }
-            if to.is_dir() {
+            if to_is_dir {
                 fs::remove_dir_all(&to)?;
             } else {
-                fs::remove_file(&to)?;
+                fs::remove_file(&to).or_else(|_| fs::remove_dir(&to))?;
             }
         }
         fs::rename(&from, &to)?;

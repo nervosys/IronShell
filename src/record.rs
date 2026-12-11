@@ -221,6 +221,13 @@ fn write_record(
     let mut heads = heads(source);
     heads.truncate(MAX_HEADS);
     let refused = code_str.is_some_and(|c| REFUSAL_CODES.contains(&c));
+    let redacted_cmd = (level == Level::Full).then(|| {
+        if safety::redaction_enabled() {
+            safety::redact_str(source).0
+        } else {
+            source.to_string()
+        }
+    });
     let entry = Entry {
         v: 1,
         ts: now_ms(),
@@ -229,7 +236,7 @@ fn write_record(
         agent: safety::current_mode() == safety::Mode::Agent,
         heads,
         cmd_hash: format!("{:016x}", fnv1a64(source.as_bytes())),
-        cmd: (level == Level::Full).then_some(source),
+        cmd: redacted_cmd.as_deref(),
         ok,
         code: code_str,
         retryable,

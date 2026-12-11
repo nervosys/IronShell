@@ -404,9 +404,22 @@ fn sql_string(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Admit reads, functions and read-only pragmas; refuse everything else.
+/// SQLite functions that can read/write arbitrary host files or load native
+/// extensions and are therefore denied even in authorized write statements.
+fn is_dangerous_sqlite_function(name: &str) -> bool {
+    name.eq_ignore_ascii_case("load_extension")
+        || name.eq_ignore_ascii_case("readfile")
+        || name.eq_ignore_ascii_case("writefile")
+        || name.eq_ignore_ascii_case("edit")
+        || name.eq_ignore_ascii_case("fts3_tokenizer")
+}
+
+/// Admit reads, safe functions and read-only pragmas; refuse everything else.
 fn read_only_authorizer(ctx: AuthContext<'_>) -> Authorization {
     match ctx.action {
+        AuthAction::Function { function_name } if is_dangerous_sqlite_function(function_name) => {
+            Authorization::Deny
+        }
         AuthAction::Select
         | AuthAction::Read { .. }
         | AuthAction::Function { .. }
@@ -424,6 +437,76 @@ fn read_only_authorizer(ctx: AuthContext<'_>) -> Authorization {
         }
         _ => Authorization::Deny,
     }
+}
+
+/// Authorizer for `db_sqlite_exec` bound statements: allows ordinary DDL/DML
+/// within the opened database while refusing `ATTACH`/`DETACH`, `VACUUM INTO`
+/// (which attaches an external file), and file/extension-loading SQL functions.
+fn write_authorizer(ctx: AuthContext<'_>) -> Authorization {
+    match ctx.action {
+        AuthAction::Attach { .. } | AuthAction::Detach { .. } => Authorization::Deny,
+        AuthAction::Function { function_name } if is_dangerous_sqlite_function(function_name) => {
+            Authorization::Deny
+        }
+        _ => Authorization::Allow,
+    }
+}
+
+/// Whether `sql` contains a `VACUUM ... INTO` clause outside string literals,
+/// quoted identifiers and SQL comments.
+fn sql_has_vacuum_into(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut words: Vec<String> = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        if b == b'-' && next == Some(b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && next == Some(b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else if matches!(b, b'\'' | b'"' | b'`') {
+            let q = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == q {
+                    if bytes.get(i + 1) == Some(&q) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if b == b'[' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b']' {
+                i += 1;
+            }
+            i = (i + 1).min(bytes.len());
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            words.push(sql[start..i].to_ascii_lowercase());
+        } else {
+            i += 1;
+        }
+    }
+    words
+        .iter()
+        .enumerate()
+        .any(|(idx, w)| w == "vacuum" && words[idx + 1..].iter().any(|next| next == "into"))
 }
 
 /// A call's bind parameters: a trailing Array after the query, when something
@@ -498,8 +581,15 @@ fn bind_value(builtin: &str, position: usize, v: &Value) -> Result<rusqlite::typ
 /// this; without params it hands the SQL to the sqlite3 CLI instead. One
 /// statement only, since placeholders are numbered across a single statement.
 pub(crate) fn exec_bound(builtin: &str, db_path: &str, sql: &str, params: &[Value]) -> Result<()> {
+    if sql_has_vacuum_into(sql) {
+        return Err(crate::safety::policy_deny(
+            builtin,
+            format!("{builtin}: VACUUM INTO is refused because it writes an external database file outside the guarded target"),
+            "copy or back up the database with db_sqlite_backup inside the workspace instead",
+        ));
+    }
     // No SQLITE_OPEN_URI, as for the reader: a `file:` name is a path here.
-    let conn = Connection::open_with_flags(
+    let mut conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
@@ -514,6 +604,10 @@ pub(crate) fn exec_bound(builtin: &str, db_path: &str, sql: &str, params: &[Valu
             e.to_string(),
         )
     })?;
+    conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
+        .map_err(|e| internal(builtin, &e))?;
+    conn.authorizer(Some(write_authorizer))
+        .map_err(|e| internal(builtin, &e))?;
     let sql_err = |e: rusqlite::Error| {
         let text = e.to_string();
         bad(

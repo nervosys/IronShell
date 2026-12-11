@@ -40,17 +40,34 @@ use std::time::SystemTime;
 /// projects do not share handles while successive calls in one project do.
 /// Returns `None` when no cache directory can be determined, in which case
 /// handles degrade to memory-only rather than failing.
+/// Whether `s` is one safe directory segment: non-empty, not `.` or `..`,
+/// at most 128 bytes, and holding no path separator, drive colon, or control
+/// character (including NUL). Joining it onto `handles/` stays inside `handles/`.
+fn is_safe_session_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.len() <= 128
+        && !s
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
+}
+
 pub(crate) fn session_dir() -> Option<PathBuf> {
     if let Ok(d) = std::env::var("IRONSHELL_SESSION_DIR") {
         return Some(PathBuf::from(d));
     }
-    let key = std::env::var("IRONSHELL_SESSION").ok().unwrap_or_else(|| {
-        let cwd = std::env::current_dir()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        // MD5 names a directory, not a secret. IronCrypto has no MD5, and another hash would orphan existing session directories.
-        format!("{:x}", md5::compute(cwd.as_bytes()))
-    });
+    let key = match std::env::var("IRONSHELL_SESSION") {
+        Ok(raw) if is_safe_session_segment(&raw) => raw,
+        Ok(raw) => format!("{:x}", md5::compute(raw.as_bytes())),
+        Err(_) => {
+            let cwd = std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            // MD5 names a directory, not a secret. IronCrypto has no MD5, and another hash would orphan existing session directories.
+            format!("{:x}", md5::compute(cwd.as_bytes()))
+        }
+    };
     dirs::cache_dir().map(|c| c.join("ironshell").join("handles").join(key))
 }
 

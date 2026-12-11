@@ -40,6 +40,8 @@ const RUN_TIMEOUT_SECS: u64 = 1800;
 const MAX_NAMES: usize = 64;
 /// How much of a failed tool's stderr reaches the error.
 const MAX_STDERR_TAIL: usize = 64 * 1024;
+/// Upper bound on stdout/stderr captured from one apt, dpkg-query or winget run.
+pub(crate) const MAX_TOOL_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 /// Where `pkg_add_source` writes; apt reads every `*.list` file here.
 const SOURCES_DIR: &str = "/etc/apt/sources.list.d";
 /// The mark every file written by `pkg_add_source` carries.
@@ -375,6 +377,129 @@ pub(super) fn unhold(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     Ok(record(vec![("unheld", Value::Array(names))]))
 }
 
+/// Validate an APT `sources.list` line (`deb` / `deb-src`), rejecting insecure
+/// bracket options (`trusted=yes`, `allow-insecure=yes`, `check-valid-until=no`,
+/// etc.) and unsafe repository URLs (credentials, metadata, loopback, private).
+/// Returns the validated `https://` repository URL.
+fn validate_apt_source_line(builtin: &str, line: &str) -> Result<String> {
+    if line.chars().any(|c| c.is_control()) || !source_line_re().is_match(line) {
+        return Err(safety::bad_arg(
+            builtin,
+            "one deb or deb-src line with an https:// URI, e.g. `deb https://deb.debian.org/debian trixie main`",
+            &format!("{line:?}"),
+        ));
+    }
+    let after_kind = line
+        .strip_prefix("deb-src ")
+        .or_else(|| line.strip_prefix("deb "))
+        .ok_or_else(|| safety::bad_arg(builtin, "deb or deb-src line", &format!("{line:?}")))?;
+    let rest = if let Some(after_open) = after_kind.strip_prefix('[') {
+        let Some((opts_str, tail)) = after_open.split_once("] ") else {
+            return Err(safety::bad_arg(
+                builtin,
+                "well-formed APT [options] block",
+                &format!("{line:?}"),
+            ));
+        };
+        let opts: Vec<&str> = opts_str.split_whitespace().collect();
+        if opts.is_empty() {
+            return Err(safety::bad_arg(
+                builtin,
+                "non-empty APT [options] block",
+                &format!("{line:?}"),
+            ));
+        }
+        for opt in opts {
+            let Some((k, v)) = opt.split_once('=') else {
+                return Err(safety::bad_arg(
+                    builtin,
+                    "APT options in key=value form",
+                    &format!("{opt:?}"),
+                ));
+            };
+            match k {
+                "arch" => {
+                    let valid_arch = !v.is_empty()
+                        && v.len() <= 64
+                        && v.bytes().all(|b| {
+                            b.is_ascii_lowercase()
+                                || b.is_ascii_digit()
+                                || matches!(b, b',' | b'-' | b'_')
+                        });
+                    if !valid_arch {
+                        return Err(safety::bad_arg(
+                            builtin,
+                            "a valid APT arch= list such as arch=amd64",
+                            &format!("{opt:?}"),
+                        ));
+                    }
+                }
+                "signed-by" => {
+                    let safe_prefix = v.starts_with("/usr/share/keyrings/")
+                        || v.starts_with("/etc/apt/keyrings/")
+                        || v.starts_with("/etc/apt/trusted.gpg.d/");
+                    let safe_ext = v.ends_with(".gpg") || v.ends_with(".asc");
+                    let has_traversal = v.split('/').any(|seg| seg == ".." || seg == ".");
+                    if !safe_prefix || !safe_ext || has_traversal || v.contains("//") {
+                        return Err(safety::policy_deny(
+                            builtin,
+                            format!(
+                                "{builtin}: signed-by keyring path `{v}` must be a normalized .gpg/.asc file under /usr/share/keyrings/, /etc/apt/keyrings/, or /etc/apt/trusted.gpg.d/"
+                            ),
+                            "point signed-by= at a system keyring file under /usr/share/keyrings/ or /etc/apt/keyrings/",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(safety::policy_deny(
+                        builtin,
+                        format!(
+                            "{builtin}: APT option `{opt}` is refused; only `arch=` and `signed-by=` are permitted"
+                        ),
+                        "remove insecure APT options such as trusted=yes, allow-insecure=yes, or check-valid-until=no",
+                    ));
+                }
+            }
+        }
+        tail
+    } else {
+        after_kind
+    };
+    let repo_url = rest.split_whitespace().next().unwrap_or("");
+    let parsed = url::Url::parse(repo_url).map_err(|_| {
+        safety::bad_arg(
+            builtin,
+            "a valid https:// repository URL",
+            &format!("{repo_url:?}"),
+        )
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(safety::bad_arg(
+            builtin,
+            "an https:// repository URL",
+            &format!("{repo_url:?}"),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(safety::policy_deny(
+            builtin,
+            format!("{builtin}: repository URL must not embed credentials"),
+            "remove username/password from the repository URL; configure apt auth.conf separately",
+        ));
+    }
+    crate::security::refuse_literal_internal_url(builtin, repo_url)?;
+    if crate::security::reach_of_url(repo_url) != crate::security::Reach::Public {
+        return Err(safety::policy_deny(
+            builtin,
+            format!(
+                "{builtin}: repository URL `{repo_url}` points to a loopback, private, link-local, or cloud-metadata address"
+            ),
+            "name a public https:// APT repository host",
+        ));
+    }
+    Ok(repo_url.to_string())
+}
+
 /// `pkg_add_source(name, line, options?)`. Writes `line` to
 /// `/etc/apt/sources.list.d/ironshell-<name>.list`, after a `# Created by
 /// IronShell pkg_add_source` header line. Options: `update` Bool, default
@@ -403,18 +528,14 @@ pub(super) fn add_source(args: Vec<Value>, input: Option<Value>) -> Result<Value
         Value::Str(s) => s.as_str(),
         other => return Err(safety::bad_arg(B, "String", other.type_name())),
     };
-    if line.chars().any(|c| c.is_control()) || !source_line_re().is_match(line) {
-        return Err(safety::bad_arg(
-            B,
-            "one deb or deb-src line with an https:// URI, e.g. `deb https://deb.debian.org/debian trixie main`",
-            &format!("{line:?}"),
-        ));
-    }
+    let repo_url = validate_apt_source_line(B, line)?;
     let opts = options(B, args.get(2), &["update"])?;
     let update = flag(B, &opts, "update", false)?;
+    // Always enforce egress allowlist on the repository URL being registered
+    // (even when `update: false`, since a later `apt-get update` will fetch it).
+    safety::check_egress(B, &[repo_url])?;
     if update {
-        // Only `update` fetches; the file written without it is local. Refused
-        // before the file is written.
+        // `apt-get update` refreshes every configured source, not only this one.
         safety::check_egress_unknown(B, super::PKG_EGRESS_REASON)?;
     }
     refuse_in_transaction(B)?;
@@ -684,8 +805,8 @@ pub(crate) fn exec_for(
         cmd,
         None,
         Duration::from_secs(deadline_secs),
-        super::Keep::Head(usize::MAX),
-        super::Keep::Head(usize::MAX),
+        super::Keep::Head(MAX_TOOL_OUTPUT_BYTES),
+        super::Keep::Head(MAX_TOOL_OUTPUT_BYTES),
     )
     .map_err(|e| match e {
         super::TreeError::Spawn(e) | super::TreeError::Wait(e) => {
@@ -830,8 +951,11 @@ fn parse_upgraded(text: &str) -> Option<i64> {
 /// hidden temporary name in the same directory and hard-linked into place;
 /// `link` fails when the destination exists, and apt ignores hidden files.
 fn install_file(builtin: &str, path: &str, content: &str) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
+    let nonce = TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let tmp = format!(
-        "{SOURCES_DIR}/.ironshell-pending-{}.tmp",
+        "{SOURCES_DIR}/.ironshell-pending-{}-{nonce}.tmp",
         std::process::id()
     );
     let result = write_then_link(&tmp, path, content);

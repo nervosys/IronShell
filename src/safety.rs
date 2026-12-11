@@ -1507,16 +1507,56 @@ pub fn refuse_remote_bind(builtin: &str, ip: std::net::IpAddr) -> anyhow::Result
     ))
 }
 
+/// Like [`refuse_remote_bind`], accepting a host string (literal IP, `localhost`,
+/// or hostname) so pre-approval and body checks can refuse non-loopback binds
+/// before issuing tokens or spawning listeners.
+pub fn refuse_remote_bind_host(builtin: &str, bind: &str) -> anyhow::Result<()> {
+    use std::net::ToSocketAddrs;
+    if current_mode() != Mode::Agent {
+        return Ok(());
+    }
+    if matches!(
+        std::env::var("IRONSHELL_ALLOW_REMOTE_BIND").as_deref(),
+        Ok("1") | Ok("true")
+    ) {
+        return Ok(());
+    }
+    let trimmed = bind.trim();
+    if let Some(ip) = host_literal_ip(trimmed) {
+        return refuse_remote_bind(builtin, ip);
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return Ok(());
+    }
+    if let Ok(mut addrs) = (trimmed, 0u16).to_socket_addrs() {
+        let mut saw_any = false;
+        for addr in addrs.by_ref() {
+            saw_any = true;
+            refuse_remote_bind(builtin, addr.ip())?;
+        }
+        if saw_any {
+            return Ok(());
+        }
+    }
+    Err(policy_deny(
+        builtin,
+        format!(
+            "{builtin}: refusing to listen on non-loopback bind host '{trimmed}' in agent mode"
+        ),
+        "bind 127.0.0.1, or set IRONSHELL_ALLOW_REMOTE_BIND=true if this exposure is intended",
+    ))
+}
+
 /// Whether `ip` is a link-local or cloud-metadata address: `169.254.0.0/16`
 /// (which holds `169.254.169.254`, the metadata service of AWS, Azure and GCP),
-/// `fe80::/10`, and AWS's `fd00:ec2::254`, also when written as an IPv4-mapped
+/// `fe80::/10`, and AWS's `fd00:ec2::254`, also when written as an IPv4-mapped,
+/// NAT64 (`64:ff9b::/96`), IPv4-compatible (`::a.b.c.d`), or 6to4 (`2002::/16`)
 /// IPv6 address.
 pub fn is_metadata_address(ip: std::net::IpAddr) -> bool {
-    use std::net::IpAddr;
+    use std::net::{IpAddr, Ipv4Addr};
     // 100.100.100.200 is Alibaba Cloud's metadata service, inside the
     // carrier-grade NAT range.
-    let v4_metadata =
-        |v4: std::net::Ipv4Addr| v4.is_link_local() || v4.octets() == [100, 100, 100, 200];
+    let v4_metadata = |v4: Ipv4Addr| v4.is_link_local() || v4.octets() == [100, 100, 100, 200];
     match ip {
         IpAddr::V4(v4) => v4_metadata(v4),
         IpAddr::V6(v6) => {
@@ -1524,8 +1564,28 @@ pub fn is_metadata_address(ip: std::net::IpAddr) -> bool {
                 return v4_metadata(v4);
             }
             let s = v6.segments();
-            (s[0] & 0xffc0) == 0xfe80
-                || (s[0] == 0xfd00 && s[1] == 0x0ec2 && v6.octets()[15] == 0x54)
+            let o = v6.octets();
+            // NAT64 (`64:ff9b::/96`): low 32 bits embed IPv4.
+            if s[0] == 0x0064
+                && s[1] == 0xff9b
+                && s[2..6] == [0, 0, 0, 0]
+                && v4_metadata(Ipv4Addr::new(o[12], o[13], o[14], o[15]))
+            {
+                return true;
+            }
+            // IPv4-compatible (`::a.b.c.d`, excluding `::` and `::1`).
+            if !v6.is_unspecified()
+                && !v6.is_loopback()
+                && s[0..6] == [0, 0, 0, 0, 0, 0]
+                && v4_metadata(Ipv4Addr::new(o[12], o[13], o[14], o[15]))
+            {
+                return true;
+            }
+            // 6to4 (`2002:aabb:ccdd::/48`): bytes 2..6 embed IPv4.
+            if s[0] == 0x2002 && v4_metadata(Ipv4Addr::new(o[2], o[3], o[4], o[5])) {
+                return true;
+            }
+            (s[0] & 0xffc0) == 0xfe80 || (s[0] == 0xfd00 && s[1] == 0x0ec2 && o[15] == 0x54)
         }
     }
 }
@@ -2581,7 +2641,12 @@ const CONFINING_ENV: &[&str] = &[
     "IRONSHELL_MAX_FILES",
     "IRONSHELL_MAX_OPS",
     "IRONSHELL_MAX_PROCS",
+    "IRONSHELL_TIMEOUT",
     "IRONSHELL_TIMEOUT_MS",
+    "IRONSHELL_MEMORY_LIMIT_MB",
+    "IRONSHELL_MAX_OUTPUT_BYTES",
+    "IRONSHELL_EXTRACT_MAX_BYTES",
+    "IRONSHELL_EXTRACT_MAX_ENTRIES",
     "IRONSHELL_TOKEN_BUDGET",
     "IRONSHELL_NET_ALLOW",
     "IRONSHELL_FIPS",
@@ -2589,7 +2654,15 @@ const CONFINING_ENV: &[&str] = &[
     "IRONSHELL_RBAC_CONFIG",
     "IRONSHELL_PRINCIPAL",
     "IRONSHELL_AUDIT_LOG",
+    "IRONSHELL_AUDIT_SINK",
+    "IRONSHELL_AUDIT_MAX_ENTRIES",
+    "IRONSHELL_AUDIT_KEY_FILE",
     "IRONSHELL_AUDIT_REQUIRED",
+    "IRONSHELL_JOURNAL",
+    "IRONSHELL_JOURNAL_MAX_ENTRIES",
+    "IRONSHELL_PLUGINS",
+    "IRONSHELL_PLUGIN_ALLOW",
+    "IRONSHELL_MCP_TOOLS",
     // An operator's refusal of reads through hard links; a child keeps it.
     "IRONSHELL_REFUSE_LINKED_READS",
     // The script nesting depth (posix.rs). Kept, so a child `ish` started by a
@@ -3865,7 +3938,7 @@ pub fn lambda_arity(name: Option<&str>, params: &[String], got: usize) -> anyhow
 /// A describable action an agent may be asked to approve (§7.2). The `token`
 /// is cryptographically bound to the action's content, so it cannot be replayed
 /// to approve a different action.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ApprovalDescriptor {
     pub what: String,
     pub builtin: String,
@@ -3876,7 +3949,7 @@ pub struct ApprovalDescriptor {
     /// The environment changes the token binds, for a person to read: `with
     /// FOO=1, BAR=2; without HTTPS_PROXY`. Absent when there are none. Shown,
     /// not bound: the values it summarises are already in the token.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<String>,
 }
 
@@ -4351,24 +4424,48 @@ fn operand_candidates(arg: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Recursively collect candidate operand paths from arbitrary JSON values
+/// (including nested objects/records such as MCP tool arguments
+/// `{"script": "toctou_run.py"}` and arrays) so exec approvals bind all
+/// workspace files named anywhere in the blast radius.
+fn collect_json_operands(v: &Json, out: &mut Vec<String>, depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    match v {
+        Json::String(s) => operand_candidates(s, out),
+        Json::Array(items) => {
+            for item in items {
+                collect_json_operands(item, out, depth + 1);
+            }
+        }
+        Json::Object(map) => {
+            for (k, val) in map {
+                if matches!(k.as_str(), "operand_hashes" | "env_changes") {
+                    continue;
+                }
+                collect_json_operands(val, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Add to an exec approval's blast radius what the command will run on: a
 /// content hash of each operand that names an existing regular file, wherever it
 /// resolves (`operand_hashes`), and the environment changes this process made
 /// (`env_changes`, sorted). Nothing is added when there is neither, so the
 /// token of a command that names no file and follows no `set_env` is as it was.
-fn bind_exec_context(builtin: &str, radius: &mut Json) -> Result<(), SafetyError> {
+fn bind_exec_context(
+    builtin: &str,
+    targets: &[String],
+    radius: &mut Json,
+) -> Result<(), SafetyError> {
     let mut operands: Vec<String> = Vec::new();
-    let mut take = |v: &Json| {
-        if let Some(s) = v.as_str() {
-            operand_candidates(s, &mut operands);
-        }
-    };
-    if let Some(p) = radius.get("program") {
-        take(p);
+    for t in targets {
+        operand_candidates(t, &mut operands);
     }
-    if let Some(args) = radius.get("args").and_then(Json::as_array) {
-        args.iter().for_each(&mut take);
-    }
+    collect_json_operands(radius, &mut operands, 0);
     if let Some(command) = radius.get("command").and_then(Json::as_str) {
         operand_candidates(command, &mut operands);
         for word in command.split_whitespace() {
@@ -4708,7 +4805,34 @@ const PINNED_ROOT_ENV: &str = "IRONSHELL_PINNED_ROOT";
 /// the same root. A variable the operator set, including `--workspace`, is
 /// left as it is. Human mode is unchanged. Library callers that never call
 /// this are covered by the audit log's path-change marker instead.
+static STARTUP_CWD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn startup_cwd() -> PathBuf {
+    STARTUP_CWD
+        .get_or_init(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        .clone()
+}
+
+/// Resolve a relative governance or audit path configured via an environment
+/// variable (`IRONSHELL_RBAC_CONFIG`, `IRONSHELL_AUDIT_LOG`,
+/// `IRONSHELL_AUDIT_KEY_FILE`, `IRONSHELL_AUDIT_SINK`) against the pinned
+/// workspace root (or startup working directory) rather than the mutable
+/// process CWD so `cd` cannot drift protection away from the configured file.
+fn resolve_governance_env_path(raw: PathBuf) -> PathBuf {
+    if raw.is_absolute() {
+        raw
+    } else if std::env::var_os("IRONSHELL_WORKSPACE").is_some()
+        || std::env::var_os(PINNED_ROOT_ENV).is_some()
+    {
+        workspace_root().join(raw)
+    } else {
+        startup_cwd().join(raw)
+    }
+}
+
 pub fn pin_workspace_root() {
+    let _ = startup_cwd();
+    let _ = audit_principal();
     if current_mode() != Mode::Agent
         || std::env::var_os("IRONSHELL_WORKSPACE").is_some()
         || std::env::var_os(PINNED_ROOT_ENV).is_some()
@@ -4772,7 +4896,8 @@ fn is_audit_artifact_inner(path: &str, log: Option<PathBuf>) -> bool {
     // file that any `file.write` could clobber.
     let sink = std::env::var_os("IRONSHELL_AUDIT_SINK")
         .map(PathBuf::from)
-        .filter(|s| !s.as_os_str().is_empty());
+        .filter(|s| !s.as_os_str().is_empty())
+        .map(resolve_governance_env_path);
     if sink.is_none() && log.is_none() {
         return false;
     }
@@ -4937,12 +5062,12 @@ pub fn is_governance_file(path: &str) -> bool {
     let mut files = vec![ws_dir.join("rbac.toml")];
     if let Some(config) = std::env::var_os("IRONSHELL_RBAC_CONFIG") {
         if !config.is_empty() {
-            files.push(PathBuf::from(config));
+            files.push(resolve_governance_env_path(PathBuf::from(config)));
         }
     }
     if let Some(key) = std::env::var_os("IRONSHELL_AUDIT_KEY_FILE") {
         if !key.is_empty() {
-            files.push(PathBuf::from(key));
+            files.push(resolve_governance_env_path(PathBuf::from(key)));
         }
     }
     files.iter().any(|f| names(f))
@@ -4968,7 +5093,58 @@ pub fn protected_write_refusal(path: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether `path` is a `.git` entry or lies under one, symlinks resolved.
+/// Extract the resolved gitdir (and optional commondir) from a `.git` regular
+/// file containing `gitdir: <target>` (git worktrees and submodules).
+fn dot_git_file_targets(dot_git: &Path) -> Vec<PathBuf> {
+    let Ok(meta) = std::fs::metadata(dot_git) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > 4096 {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(dot_git) else {
+        return Vec::new();
+    };
+    let Some(first) = text.lines().next() else {
+        return Vec::new();
+    };
+    let Some(raw) = first.trim().strip_prefix("gitdir:") else {
+        return Vec::new();
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let base = dot_git.parent().unwrap_or_else(|| Path::new("."));
+    let gitdir = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        base.join(raw)
+    };
+    let mut out = vec![gitdir.clone()];
+    // Worktrees also carry a `commondir` pointer to the shared repository's
+    // config and hooks directory.
+    let common_file = gitdir.join("commondir");
+    if let Ok(cm) = std::fs::metadata(&common_file) {
+        if cm.is_file() && cm.len() <= 4096 {
+            if let Ok(ct) = std::fs::read_to_string(&common_file) {
+                let raw_c = ct.lines().next().unwrap_or("").trim();
+                if !raw_c.is_empty() {
+                    let common = if Path::new(raw_c).is_absolute() {
+                        PathBuf::from(raw_c)
+                    } else {
+                        gitdir.join(raw_c)
+                    };
+                    out.push(common);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `path` is a `.git` entry or lies under one (or under the `gitdir:`
+/// target of a `.git` file), with dangling symlinks resolved.
 ///
 /// Git runs commands named in a repository's own files: `core.fsmonitor` in
 /// `.git/config` runs on `git status` and `git diff`, and `.git/hooks/*` run on
@@ -4977,9 +5153,66 @@ pub fn protected_write_refusal(path: &str) -> Option<&'static str> {
 /// `git_status` would run a program nobody approved. A `.git` *file* is covered
 /// too, since its `gitdir:` line chooses which config is read.
 pub fn is_git_control_path(path: &str) -> bool {
-    audit_forms(Path::new(path))
+    if path.replace('\\', "/").trim_end_matches('/').is_empty() {
+        return false;
+    }
+    let Some(candidates) = judged_forms(path) else {
+        return true;
+    };
+    let mut all_forms = candidates.clone();
+    for f in audit_forms(Path::new(path)) {
+        if !all_forms.contains(&f) {
+            all_forms.push(f);
+        }
+    }
+    if all_forms
         .iter()
         .any(|form| form.split('/').any(|part| part == ".git"))
+    {
+        return true;
+    }
+    // Check `.git` files (worktrees / submodules) in the workspace root and
+    // ancestors of the target path so writes into their `gitdir:` target are
+    // protected even when the target path itself has no `.git` segment.
+    let mut checked_dirs: Vec<PathBuf> = Vec::new();
+    let ws = workspace_root();
+    checked_dirs.push(ws.clone());
+    if let Some(resolved) = resolve_for_jail(path) {
+        let mut cursor = resolved.parent();
+        let mut depth = 0usize;
+        while let Some(dir) = cursor {
+            if depth >= 32 {
+                break;
+            }
+            depth += 1;
+            let owned = dir.to_path_buf();
+            if !checked_dirs.contains(&owned) {
+                checked_dirs.push(owned);
+            }
+            cursor = dir.parent();
+        }
+    }
+    for dir in checked_dirs {
+        let dot_git = dir.join(".git");
+        for target_dir in dot_git_file_targets(&dot_git) {
+            let mut gforms = audit_forms(&target_dir);
+            if let Some(jf) = judged_forms(&target_dir.to_string_lossy()) {
+                for f in jf {
+                    if !gforms.contains(&f) {
+                        gforms.push(f);
+                    }
+                }
+            }
+            if candidates.iter().any(|c| {
+                gforms
+                    .iter()
+                    .any(|g| !g.is_empty() && (c == g || c.starts_with(&format!("{g}/"))))
+            }) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether two existing paths are the same file, hard links included.
@@ -6090,7 +6323,7 @@ lazy_static! {
 /// (so the default REPL has no side effects).
 pub fn audit_path() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("IRONSHELL_AUDIT_LOG") {
-        return Some(PathBuf::from(p));
+        return Some(resolve_governance_env_path(PathBuf::from(p)));
     }
     if current_mode() == Mode::Agent {
         return Some(workspace_root().join(".ironshell").join("audit.log"));
@@ -6419,6 +6652,21 @@ fn detect_tail_divergence(path: &PathBuf, state: &AuditState) -> Option<String> 
 /// produced by exactly the same code -- a marker that chained differently from
 /// a normal entry would fail verification and look like the tampering it
 /// reports.
+static AUDIT_PRINCIPAL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Pin the OS user recorded in audit log entries on first read / startup so
+/// runtime environment mutations (`set_env("USER", ...)`) cannot forge the
+/// principal recorded in the audit trail.
+fn audit_principal() -> Option<String> {
+    AUDIT_PRINCIPAL
+        .get_or_init(|| {
+            std::env::var("USER")
+                .or_else(|_| std::env::var("USERNAME"))
+                .ok()
+        })
+        .clone()
+}
+
 fn build_entry(
     state: &AuditState,
     builtin: &str,
@@ -6429,9 +6677,7 @@ fn build_entry(
 ) -> Result<(u64, String, String), String> {
     let seq = state.seq + 1;
     let ts = crate::clock::UtcTime::now().to_rfc3339();
-    let principal = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .ok();
+    let principal = audit_principal();
 
     // Scrub secret shapes out of the resource string and detail metadata before
     // they are hashed and persisted — the audit log is a durable artifact, so a
@@ -7994,11 +8240,53 @@ const EGRESS_JUDGED_BY_BODY: &[&str] = &[
     "skopeo_copy",
     "skopeo_inspect",
     // Their bodies refuse every call under an allowlist (the host is in configuration),
-    // so the central step's reading of a dotted argument as a host is not wanted.
+    // so the central step's reading of a dotted argument or decoy URL as a host is not wanted.
     "trivy_scan",
     "trivy_image",
     "gh_repo",
     "gh_repo_cmd",
+    "gh_pr",
+    "gh_issue",
+    "glab_mr",
+    "glab_issue",
+    // Config- and loopback-addressed AI/MCP/K8s/Helm builtins: their arguments
+    // are prompts, titles, or resource names (never the actual remote endpoint),
+    // so judging arbitrary string args allowed a decoy URL to satisfy
+    // `IRONSHELL_NET_ALLOW`. Each body checks its real configured destination.
+    "mcp_detect",
+    "mcp_client",
+    "ai",
+    "agent",
+    "swarm",
+    "rlm_agent",
+    "ai_detect",
+    "ai_backends",
+    "ai-backends",
+    "ai_gateway",
+    "ai_local_generate",
+    "k8s_apply",
+    "k8s_cluster_info",
+    "k8s_configmaps",
+    "k8s_context",
+    "k8s_contexts",
+    "k8s_deployments",
+    "k8s_describe",
+    "k8s_events",
+    "k8s_get",
+    "k8s_ingresses",
+    "k8s_logs",
+    "k8s_namespaces",
+    "k8s_nodes",
+    "k8s_pods",
+    "k8s_rollout_status",
+    "k8s_scale",
+    "k8s_secrets",
+    "k8s_services",
+    "k8s_top_nodes",
+    "k8s_top_pods",
+    "helm_list",
+    "helm_search",
+    "helm_status",
     // Its argument is a Record whose registry destination is configured via
     // IRONSHELL_REGISTRY_URL (default packages.nervosys.ai); its body checks
     // egress against the configured registry URL when publishing remotely.
@@ -8632,33 +8920,54 @@ fn host_matches(host: &str, entry: &str) -> bool {
     entry == "*" || host == entry || host.ends_with(&format!(".{entry}"))
 }
 
+/// Extract an explicit port from a URL or bare `host:port` / `[v6]:port` string.
+fn target_port(s: &str, is_url: bool) -> Option<u16> {
+    let s = s.trim();
+    if is_url {
+        if let Ok(u) = url::Url::parse(s) {
+            if let Some(p) = u.port_or_known_default() {
+                return Some(p);
+            }
+        }
+        // Fallback for non-standard schemes with explicit `:port`.
+        let rest = s.split_once("://").map(|(_, r)| r)?;
+        let authority = rest.split(['/', '?', '#']).next()?;
+        let host_port = authority.rsplit('@').next()?;
+        return entry_port(host_port).map(|(_, p)| p);
+    }
+    entry_port(s).map(|(_, p)| p)
+}
+
 /// Judge a network call's string arguments against an allowlist (`;`- or
-/// `,`-separated). Every host the arguments name must be allowed, and a call
-/// that names none is refused: under an allowlist, a destination that cannot
-/// be read is not one that can be trusted.
+/// `,`-separated). Every `(host, port)` target the arguments name must match an
+/// allowlist entry individually, and a call that names none is refused: under
+/// an allowlist, a destination that cannot be read is not one that can be
+/// trusted.
 pub fn egress_permitted(targets: &[String], allow: &str) -> Result<(), String> {
-    let entries: Vec<String> = allow
+    let raw_entries: Vec<String> = allow
         .split([';', ','])
         .map(|e| e.trim().to_ascii_lowercase())
         .filter(|e| !e.is_empty())
         .collect();
-    if entries.iter().any(|e| e == "*") {
+    if raw_entries.iter().any(|e| e == "*") {
         return Ok(());
     }
-    // An entry may carry a port (`host:8080`, `[::1]:8080`): it then admits a
-    // URL only on that port. Without a URL there is no port to compare, and the
-    // entry admits its host.
-    let url_ports: Vec<u16> = targets
-        .iter()
-        .filter(|t| t.contains("://"))
-        .filter_map(|t| url::Url::parse(t).ok()?.port_or_known_default())
-        .collect();
-    let has_url = targets.iter().any(|t| t.contains("://"));
-    let entries: Vec<String> = entries
+    // Parse each allowlist entry into `(normalized_host, optional_port)`.
+    // Matching happens per target URL/host so a decoy URL on port 443 cannot
+    // unlock port 9999 on another URL in the same call.
+    let parsed_entries: Vec<(String, Option<u16>)> = raw_entries
         .into_iter()
-        .filter_map(|e| match entry_port(&e) {
-            Some((host, port)) => (!has_url || url_ports.contains(&port)).then_some(host),
-            None => Some(e),
+        .map(|e| match entry_port(&e) {
+            Some((host, port)) => (
+                host.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_string(),
+                Some(port),
+            ),
+            None => (
+                e.trim_start_matches('[').trim_end_matches(']').to_string(),
+                None,
+            ),
         })
         .collect();
     // A URL states its destination outright, so when one is present the other
@@ -8668,23 +8977,42 @@ pub fn egress_permitted(targets: &[String], allow: &str) -> Result<(), String> {
     // remote share is never asked about: probing `\\host\x` is itself traffic
     // to `host`, which is what this check decides about.
     let urls: Vec<&String> = targets.iter().filter(|t| t.contains("://")).collect();
-    let hosts: Vec<String> = if urls.is_empty() {
+    let has_urls = !urls.is_empty();
+    let destinations: Vec<(String, Option<u16>)> = if has_urls {
+        urls.iter()
+            .filter_map(|t| destination_host(t).map(|h| (h, target_port(t, true))))
+            .collect()
+    } else {
         targets
             .iter()
             .filter(|t| names_a_remote_share(t) || !std::path::Path::new(t.as_str()).exists())
-            .filter_map(|t| destination_host(t))
+            .filter_map(|t| destination_host(t).map(|h| (h, target_port(t, false))))
             .collect()
-    } else {
-        urls.iter().filter_map(|t| destination_host(t)).collect()
     };
-    if hosts.is_empty() {
+    if destinations.is_empty() {
         return Err("the destination host could not be determined from the arguments".to_string());
     }
-    match hosts
-        .iter()
-        .find(|h| !entries.iter().any(|e| host_matches(h, e)))
-    {
-        Some(h) => Err(format!("'{h}' is not in the allowlist")),
+    let entry_allows =
+        |entry_host: &str, entry_port: Option<u16>, host: &str, port: Option<u16>| {
+            if !host_matches(host, entry_host) {
+                return false;
+            }
+            match (entry_port, port) {
+                (Some(ep), Some(tp)) => ep == tp,
+                // For a URL, an entry pinned to a port never allows an unknown port;
+                // for a bare host without a port (`ping("example.com")`), no port
+                // exists to compare so the entry admits its host.
+                (Some(_), None) => !has_urls,
+                (None, _) => true,
+            }
+        };
+    match destinations.iter().find(|(h, p)| {
+        !parsed_entries
+            .iter()
+            .any(|(eh, ep)| entry_allows(eh, *ep, h, *p))
+    }) {
+        Some((h, Some(p))) => Err(format!("'{h}:{p}' is not in the allowlist")),
+        Some((h, None)) => Err(format!("'{h}' is not in the allowlist")),
         None => Ok(()),
     }
 }
@@ -9646,6 +9974,11 @@ thread_local! {
     /// Whether the builtin now running passed an exec or network gate whose
     /// approval binds the environment the agent changed.
     static ENV_BOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Single-use tool name approved at the outer `guard_dispatch` gate for an
+    /// in-flight `mcp_call` / `mcp_call_tool` call so `McpServer::execute_tool`
+    /// does not double-gate or double-charge the same OS tool invocation (L-1).
+    static MCP_CALL_OUTER_APPROVED: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Clear [`ENV_BOUND`] for a new builtin call, returning the earlier value so
@@ -9657,6 +9990,7 @@ pub(crate) fn begin_builtin_call() -> bool {
 /// Put back the value [`begin_builtin_call`] returned.
 pub(crate) fn end_builtin_call(prev: bool) {
     ENV_BOUND.with(|c| c.set(prev));
+    MCP_CALL_OUTER_APPROVED.with(|slot| *slot.borrow_mut() = None);
 }
 
 /// Variables an agent may set that a child started without an approval still
@@ -9796,6 +10130,24 @@ pub fn check_write_jail_target(
 fn guard_inner(ctx: GuardCtx) -> Result<(), SafetyError> {
     let mode = current_mode();
     let resource = ctx.targets.join(", ");
+
+    // Single-use handoff from `guard_dispatch` for `mcp_call` / `mcp_call_tool`
+    // so the inner `McpServer::execute_tool` call does not demand a second
+    // approval or double-charge governors once the outer call was approved.
+    if ctx.effect == Effect::Exec {
+        let already_approved = MCP_CALL_OUTER_APPROVED.with(|slot| {
+            let mut b = slot.borrow_mut();
+            if b.as_deref() == Some(ctx.builtin) {
+                *b = None;
+                true
+            } else {
+                false
+            }
+        });
+        if already_approved {
+            return Ok(());
+        }
+    }
 
     // Windows names that are not what they say: a device name (a file made under
     // one cannot be deleted), a trailing dot or space the OS strips, and an
@@ -10067,7 +10419,7 @@ fn guard_inner(ctx: GuardCtx) -> Result<(), SafetyError> {
             // needs a new one.
             let mut blast_radius = ctx.blast_radius.clone();
             if ctx.effect == Effect::Exec {
-                bind_exec_context(ctx.builtin, &mut blast_radius)?;
+                bind_exec_context(ctx.builtin, &ctx.targets, &mut blast_radius)?;
             } else if ctx.effect == Effect::Network {
                 // A network builtin may run a child program (`gh.pr()` runs
                 // `gh`), which reads the environment this process changed, so
@@ -10490,7 +10842,21 @@ pub fn guard_dispatch(builtin: &str, args: &[crate::value::Value]) -> Result<(),
         })
         .collect();
     if SELF_GUARDED.contains(&builtin) {
+        // Still refuse literal cloud-metadata SSRF hosts/URLs pre-approval for
+        // self-guarded network/remote tools such as `ssh_exec`.
+        preflight_metadata_refusal(builtin, args, &args_as_strings)?;
         return Ok(());
+    }
+    preflight_metadata_refusal(builtin, args, &args_as_strings)?;
+    // `iperf3_server`: refuse non-loopback bind addresses pre-approval in agent mode.
+    if builtin == "iperf3_server" {
+        if let Some(crate::value::Value::Record(opts)) = args.first() {
+            if let Some(crate::value::Value::Str(bind)) = opts.get("bind") {
+                if let Err(e) = refuse_remote_bind_host(builtin, bind) {
+                    return Err(anyhow_to_policy_deny(builtin, e));
+                }
+            }
+        }
     }
     // The cargo test builtins refuse a directory that is no Cargo project
     // before a token is asked for, so no approval is spent on a call that
@@ -10505,16 +10871,15 @@ pub fn guard_dispatch(builtin: &str, args: &[crate::value::Value]) -> Result<(),
             }
         }
     }
-    // These four web builtins are gated here, by name, and do not call
+    // These web builtins are gated here, by name, and do not call
     // `guard_network` (which would charge them twice), so the literal internal
     // address check that `guard_network` runs before the gate runs here for
-    // them: `web_get`, `web_robots_txt`, `web_sitemap` and `web_websocket` gave
-    // an approval token for `http://127.0.0.1/` that the SSRF check refused
-    // after approval. A `ws://` or `wss://` address is checked as the `http`
-    // or `https` one, as the builtin checks it.
+    // them: `web_get`, `web_robots_txt`, `web_sitemap`, `web_websocket`, and
+    // `web_browser_open` must refuse internal/metadata URLs before issuing any
+    // approval token. A `ws://` or `wss://` address is checked as `http`/`https`.
     if matches!(
         builtin,
-        "web_get" | "web_robots_txt" | "web_sitemap" | "web_websocket"
+        "web_get" | "web_robots_txt" | "web_sitemap" | "web_websocket" | "web_browser_open"
     ) {
         if let Some(text) = args_as_strings.first() {
             let as_http = if let Some(rest) = text.strip_prefix("wss://") {
@@ -10525,20 +10890,7 @@ pub fn guard_dispatch(builtin: &str, args: &[crate::value::Value]) -> Result<(),
                 text.clone()
             };
             if let Err(e) = crate::security::refuse_literal_internal_url(builtin, &as_http) {
-                return Err(match e.downcast::<SafetyError>() {
-                    Ok(se) => se,
-                    Err(other) => SafetyError {
-                        code: ErrorCode::PolicyDeny,
-                        message: other.to_string(),
-                        builtin: builtin.to_string(),
-                        hint: String::new(),
-                        approval: None,
-                        did_you_mean: Vec::new(),
-                        expected: String::new(),
-                        got: String::new(),
-                        extra: serde_json::Map::new(),
-                    },
-                });
+                return Err(anyhow_to_policy_deny(builtin, e));
             }
         }
     }
@@ -10547,22 +10899,8 @@ pub fn guard_dispatch(builtin: &str, args: &[crate::value::Value]) -> Result<(),
     // self-guarded and checks in its body.)
     if builtin == "scp_upload" {
         if let Some(remote) = args_as_strings.get(1) {
-            refuse_metadata_host(builtin, crate::builtins::scp_remote_host(remote)).map_err(
-                |e| match e.downcast::<SafetyError>() {
-                    Ok(se) => se,
-                    Err(other) => SafetyError {
-                        code: ErrorCode::PolicyDeny,
-                        message: other.to_string(),
-                        builtin: builtin.to_string(),
-                        hint: String::new(),
-                        approval: None,
-                        did_you_mean: Vec::new(),
-                        expected: String::new(),
-                        got: String::new(),
-                        extra: serde_json::Map::new(),
-                    },
-                },
-            )?;
+            refuse_metadata_host(builtin, crate::builtins::scp_remote_host(remote))
+                .map_err(|e| anyhow_to_policy_deny(builtin, e))?;
         }
     }
     // `rsync_sync` remote operands (both `host:path` and `host::module`) must
@@ -10570,52 +10908,30 @@ pub fn guard_dispatch(builtin: &str, args: &[crate::value::Value]) -> Result<(),
     if builtin == "rsync_sync" {
         for operand in args_as_strings.iter().take(2) {
             if let Some(host) = crate::builtins::rsync_remote_host(operand) {
-                refuse_metadata_host(builtin, host).map_err(|e| {
-                    match e.downcast::<SafetyError>() {
-                        Ok(se) => se,
-                        Err(other) => SafetyError {
-                            code: ErrorCode::PolicyDeny,
-                            message: other.to_string(),
-                            builtin: builtin.to_string(),
-                            hint: String::new(),
-                            approval: None,
-                            did_you_mean: Vec::new(),
-                            expected: String::new(),
-                            got: String::new(),
-                            extra: serde_json::Map::new(),
-                        },
-                    }
-                })?;
+                refuse_metadata_host(builtin, host)
+                    .map_err(|e| anyhow_to_policy_deny(builtin, e))?;
             }
         }
     }
-    // `mcp_call("curl", {...})` runs curl through MCP; refuse non-http schemes,
-    // SSRF metadata/internal targets, and disallowed `IRONSHELL_NET_ALLOW`
-    // hosts before issuing any approval token.
-    if matches!(builtin, "mcp_call" | "mcp_call_tool")
-        && matches!(args.first(), Some(crate::value::Value::Str(tool)) if tool == "curl")
-    {
-        let mut curl_args = std::collections::HashMap::new();
-        if let Some(crate::value::Value::Record(rec)) = args.get(1) {
-            for (k, v) in rec {
-                curl_args.insert(k.clone(), v.to_json());
+    // `mcp_call(tool, {...})` runs an OS tool through MCP; refuse SSRF
+    // metadata/internal URLs, disallowed `IRONSHELL_NET_ALLOW` hosts, outside-
+    // workspace paths, protected governance/audit/`.git` writes, and private-key
+    // reads/uploads before issuing any approval token.
+    if matches!(builtin, "mcp_call" | "mcp_call_tool") {
+        if let Some(crate::value::Value::Str(tool)) = args.first() {
+            if tool == "curl" {
+                let mut curl_args = std::collections::HashMap::new();
+                if let Some(crate::value::Value::Record(rec)) = args.get(1) {
+                    for (k, v) in rec {
+                        curl_args.insert(k.clone(), v.to_json());
+                    }
+                }
+                if let Err(e) = crate::mcp::preflight_curl_args(&curl_args) {
+                    return Err(anyhow_to_policy_deny(builtin, e));
+                }
+            } else if let Some(crate::value::Value::Record(rec)) = args.get(1) {
+                preflight_mcp_os_tool_args(builtin, tool, rec)?;
             }
-        }
-        if let Err(e) = crate::mcp::preflight_curl_args(&curl_args) {
-            return Err(match e.downcast::<SafetyError>() {
-                Ok(se) => se,
-                Err(other) => SafetyError {
-                    code: ErrorCode::PolicyDeny,
-                    message: other.to_string(),
-                    builtin: builtin.to_string(),
-                    hint: String::new(),
-                    approval: None,
-                    did_you_mean: Vec::new(),
-                    expected: String::new(),
-                    got: String::new(),
-                    extra: serde_json::Map::new(),
-                },
-            });
         }
     }
     if !centrally_enforced(effect) {
@@ -10717,7 +11033,520 @@ pub fn guard_dispatch(builtin: &str, args: &[crate::value::Value]) -> Result<(),
         // approval prompt read as safer than it is.
         reversible: false,
         fs_paths: jailable,
-    })
+    })?;
+    if matches!(builtin, "mcp_call" | "mcp_call_tool") {
+        if let Some(crate::value::Value::Str(tool)) = args.first() {
+            MCP_CALL_OUTER_APPROVED.with(|slot| *slot.borrow_mut() = Some(tool.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn anyhow_to_policy_deny(builtin: &str, e: anyhow::Error) -> SafetyError {
+    match e.downcast::<SafetyError>() {
+        Ok(se) => se,
+        Err(other) => SafetyError {
+            code: ErrorCode::PolicyDeny,
+            message: other.to_string(),
+            builtin: builtin.to_string(),
+            hint: String::new(),
+            approval: None,
+            did_you_mean: Vec::new(),
+            expected: String::new(),
+            got: String::new(),
+            extra: serde_json::Map::new(),
+        },
+    }
+}
+
+fn as_policy_deny(builtin: &str, e: anyhow::Error) -> SafetyError {
+    let mut se = anyhow_to_policy_deny(builtin, e);
+    se.code = ErrorCode::PolicyDeny;
+    se
+}
+
+/// Extract candidate hostnames / IP literals from a URL, `user@host:path`,
+/// `socat` address (`TCP:host:port`, `TCP6:[v6]:port`), container registry ref
+/// (`host:port/repo:tag`), or bare host string for cloud-metadata SSRF checks.
+pub(crate) fn extract_metadata_hosts(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    if let Some(h) = destination_host(trimmed) {
+        out.push(h);
+    }
+    // Strip optional scheme/transport prefix (`docker://`, `ssh://`, `oci://`, etc.).
+    let no_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = no_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_part = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(v6) = host_part.strip_prefix('[') {
+        if let Some(inner) = v6.split(']').next() {
+            if !inner.is_empty() {
+                out.push(inner.to_string());
+            }
+        }
+    } else if !host_part.is_empty() {
+        out.push(host_part.to_string());
+        if let Some((h, p)) = host_part.rsplit_once(':') {
+            if !h.is_empty() && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
+                out.push(h.to_string());
+            }
+        }
+    }
+    // Bracketed IPv6 anywhere inside a socat/tunnel spec (`TCP6:[fe80::1]:80`).
+    let mut scan = trimmed;
+    while let Some(open) = scan.find('[') {
+        let after = &scan[open + 1..];
+        if let Some(close) = after.find(']') {
+            let inner = &after[..close];
+            if !inner.is_empty() {
+                out.push(inner.to_string());
+            }
+            scan = &after[close + 1..];
+        } else {
+            break;
+        }
+    }
+    // Colon-separated socat / ssh tunnel specs (`TCP:169.254.169.254:80`,
+    // `8080:169.254.169.254:80`, `OPENSSL:metadata.google.internal:443`).
+    for seg in trimmed.split([',', ':']) {
+        let seg = seg.trim().trim_start_matches('[').trim_end_matches(']');
+        if !seg.is_empty() && (host_literal_ip(seg).is_some() || seg.contains('.')) {
+            out.push(seg.to_string());
+        }
+    }
+    // Also consider the whole string bare (covers unbracketed IPv6 like `fe80::1`).
+    out.push(trimmed.to_string());
+    out
+}
+
+/// Collect every string leaf from a `Value` (recursing into Arrays and Records).
+fn collect_value_strings(v: &crate::value::Value, out: &mut Vec<String>, depth: usize) {
+    use crate::value::Value;
+    if depth > 8 {
+        return;
+    }
+    match v {
+        Value::Str(s) => out.push(s.clone()),
+        Value::Array(items) => {
+            for item in items {
+                collect_value_strings(item, out, depth + 1);
+            }
+        }
+        Value::Record(map) => {
+            for val in map.values() {
+                collect_value_strings(val, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Refuse literal cloud-metadata / link-local addresses before issuing an
+/// approval token for remote/network/container/git builtins (H-16).
+fn preflight_metadata_refusal(
+    builtin: &str,
+    args: &[crate::value::Value],
+    args_as_strings: &[String],
+) -> Result<(), SafetyError> {
+    if current_mode() != Mode::Agent {
+        return Ok(());
+    }
+    let checks_args = matches!(
+        builtin,
+        "skopeo_copy"
+            | "skopeo_inspect"
+            | "ssh_exec"
+            | "ssh_tunnel"
+            | "ssh_copy_id"
+            | "nc_connect"
+            | "socat_relay"
+            | "iperf3_client"
+            | "git_fetch"
+            | "git_pull"
+            | "git_push"
+            | "trivy_image"
+    ) || builtin.starts_with("nmap_")
+        || builtin.starts_with("docker_")
+        || builtin.starts_with("podman_")
+        || builtin.starts_with("helm_");
+    if !checks_args {
+        return Ok(());
+    }
+    let mut strings = args_as_strings.to_vec();
+    for a in args {
+        if matches!(
+            a,
+            crate::value::Value::Record(_) | crate::value::Value::Array(_)
+        ) {
+            collect_value_strings(a, &mut strings, 0);
+        }
+    }
+    for s in &strings {
+        for host in extract_metadata_hosts(s) {
+            if let Err(e) = refuse_metadata_host(builtin, &host) {
+                return Err(anyhow_to_policy_deny(builtin, e));
+            }
+        }
+    }
+    // For git_fetch/pull/push, also inspect the working repo's configured remote
+    // URLs so a metadata remote in `.git/config` is refused pre-approval.
+    if matches!(builtin, "git_fetch" | "git_pull" | "git_push") {
+        if let Ok(urls) = git_urls_in_working_repo(builtin == "git_push") {
+            for url in urls {
+                if let GitRemote::Host { host, .. } = git_remote_target(&url) {
+                    if let Err(e) = refuse_metadata_host(builtin, &host) {
+                        return Err(anyhow_to_policy_deny(builtin, e));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pre-approval workspace jail, governance/git-control protection, private-key
+/// refusal, SSRF, and `IRONSHELL_NET_ALLOW` checks for non-`curl` MCP OS tools
+/// called through `mcp_call` / `mcp_call_tool` (H-8). Returns `E_POLICY_DENY`
+/// on every refusal.
+fn preflight_mcp_os_tool_args(
+    builtin: &str,
+    tool: &str,
+    rec: &std::collections::BTreeMap<String, crate::value::Value>,
+) -> Result<(), SafetyError> {
+    use crate::value::Value;
+    let mode = current_mode();
+    let jailed = jail_enforced(mode);
+    if !jailed && mode != Mode::Agent {
+        return Ok(());
+    }
+    let t = tool.to_ascii_lowercase();
+    let is_net_tool = matches!(
+        t.as_str(),
+        "wget"
+            | "httpie"
+            | "xh"
+            | "http"
+            | "ssh"
+            | "scp"
+            | "rsync"
+            | "nc"
+            | "ncat"
+            | "socat"
+            | "nmap"
+            | "ping"
+            | "dig"
+            | "nslookup"
+            | "whois"
+            | "telnet"
+            | "ftp"
+            | "sftp"
+            | "gh"
+            | "glab"
+            | "git"
+            | "docker"
+            | "podman"
+            | "skopeo"
+            | "kubectl"
+            | "helm"
+            | "npm"
+            | "pip"
+            | "cargo"
+            | "go"
+    );
+    let is_write_tool = matches!(
+        t.as_str(),
+        "cp" | "mv"
+            | "rm"
+            | "rmdir"
+            | "mkdir"
+            | "touch"
+            | "tee"
+            | "sed"
+            | "chmod"
+            | "chown"
+            | "ln"
+            | "unzip"
+            | "tar"
+            | "zip"
+            | "wget"
+            | "httpie"
+            | "xh"
+            | "dd"
+            | "truncate"
+            | "install"
+            | "patch"
+    );
+    let is_key_read_tool = matches!(
+        t.as_str(),
+        "scp"
+            | "rsync"
+            | "cp"
+            | "mv"
+            | "tar"
+            | "zip"
+            | "gzip"
+            | "bzip2"
+            | "xz"
+            | "zstd"
+            | "grep"
+            | "rg"
+            | "awk"
+            | "sed"
+            | "cat"
+            | "head"
+            | "tail"
+            | "less"
+            | "more"
+            | "tee"
+            | "base64"
+            | "xxd"
+            | "hexdump"
+            | "strings"
+            | "diff"
+            | "python"
+            | "python3"
+            | "node"
+            | "bash"
+            | "sh"
+            | "pwsh"
+            | "powershell"
+            | "wget"
+            | "httpie"
+            | "xh"
+            | "docker"
+            | "podman"
+    );
+    let allow = (!policy_permissive()).then(net_allowlist).flatten();
+
+    let judge_path = |raw: &str, is_write: bool| -> Result<(), SafetyError> {
+        let raw = raw.trim();
+        if raw.is_empty() || raw.contains('\0') {
+            return Ok(());
+        }
+        // Skip URLs or remote specs on network tools (judged by the network check below).
+        if is_net_tool && (raw.contains("://") || raw.contains('@')) {
+            return Ok(());
+        }
+        let resolved = resolve_path_str(raw);
+        if jailed {
+            if !within_workspace(&resolved) {
+                return Err(SafetyError {
+                    code: ErrorCode::PolicyDeny,
+                    message: format!("{builtin}({tool}): '{raw}' is outside the workspace root"),
+                    builtin: builtin.to_string(),
+                    hint: outside_workspace_hint(),
+                    approval: None,
+                    did_you_mean: Vec::new(),
+                    expected: String::new(),
+                    got: String::new(),
+                    extra: serde_json::Map::new(),
+                });
+            }
+            if let Err(e) = crate::security::check_read_jail(builtin, &resolved) {
+                return Err(as_policy_deny(builtin, e));
+            }
+            if is_key_read_tool {
+                if let Err(e) =
+                    crate::security::refuse_private_key_in_path_or_dir(builtin, &resolved)
+                {
+                    return Err(as_policy_deny(builtin, e));
+                }
+            }
+            if is_write || is_write_tool {
+                if is_audit_artifact(&resolved)
+                    || is_governance_file(&resolved)
+                    || (mode == Mode::Agent && is_git_control_path(&resolved))
+                {
+                    return Err(SafetyError {
+                        code: ErrorCode::PolicyDeny,
+                        message: format!(
+                            "{builtin}({tool}): '{raw}' targets a protected audit, governance, or .git control path"
+                        ),
+                        builtin: builtin.to_string(),
+                        hint: "protected paths cannot be written by MCP OS tools in agent mode".to_string(),
+                        approval: None,
+                        did_you_mean: Vec::new(),
+                        expected: String::new(),
+                        got: String::new(),
+                        extra: serde_json::Map::new(),
+                    });
+                }
+                if let Some(e) = crate::security::key_edit_refusal_at(builtin, &resolved) {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    for (key, val) in rec {
+        let kl = key.to_ascii_lowercase();
+        let is_url_key = matches!(
+            kl.as_str(),
+            "url"
+                | "uri"
+                | "endpoint"
+                | "host"
+                | "hostname"
+                | "remote"
+                | "repo"
+                | "repository"
+                | "registry"
+                | "proxy"
+                | "server"
+                | "address"
+        );
+        let is_write_key = matches!(
+            kl.as_str(),
+            "dest"
+                | "destination"
+                | "output"
+                | "out"
+                | "to"
+                | "archive"
+                | "outfile"
+                | "out_file"
+                | "output_file"
+                | "log"
+                | "logfile"
+        );
+        let is_path_key = is_write_key
+            || matches!(
+                kl.as_str(),
+                "path"
+                    | "paths"
+                    | "file"
+                    | "files"
+                    | "src"
+                    | "source"
+                    | "sources"
+                    | "input"
+                    | "inputs"
+                    | "dir"
+                    | "directory"
+                    | "cwd"
+                    | "workdir"
+                    | "working_dir"
+                    | "script"
+                    | "config"
+                    | "manifest"
+                    | "pattern_file"
+                    | "from"
+                    | "member"
+                    | "members"
+                    | "target"
+            );
+        let mut strings = Vec::new();
+        match val {
+            Value::Str(s) => strings.push(s.clone()),
+            Value::Array(items) => {
+                for item in items {
+                    if let Value::Str(s) = item {
+                        strings.push(s.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut expect_flag_path = false;
+        for s in &strings {
+            // 1. Network / SSRF / IRONSHELL_NET_ALLOW checks.
+            if s.contains("://") {
+                let as_http = if let Some(rest) = s.strip_prefix("wss://") {
+                    format!("https://{rest}")
+                } else if let Some(rest) = s.strip_prefix("ws://") {
+                    format!("http://{rest}")
+                } else {
+                    s.clone()
+                };
+                if is_net_tool || is_url_key {
+                    if let Err(e) = crate::security::refuse_literal_internal_url(builtin, &as_http)
+                    {
+                        return Err(as_policy_deny(builtin, e));
+                    }
+                    if let Some(ref a) = allow {
+                        if let Err(detail) = egress_permitted(&[s.clone()], a) {
+                            return Err(egress_denied(builtin, Effect::Exec, s, a, detail));
+                        }
+                    }
+                } else {
+                    for host in extract_metadata_hosts(s) {
+                        if let Err(e) = refuse_metadata_host(builtin, &host) {
+                            return Err(as_policy_deny(builtin, e));
+                        }
+                    }
+                }
+            } else if is_url_key
+                || (is_net_tool && (s.contains('@') || host_literal_ip(s).is_some()))
+            {
+                for host in extract_metadata_hosts(s) {
+                    if let Err(e) = refuse_metadata_host(builtin, &host) {
+                        return Err(as_policy_deny(builtin, e));
+                    }
+                }
+                if let Some(ref a) = allow {
+                    if let Some(h) = destination_host(s) {
+                        if let Err(detail) = egress_permitted(&[h], a) {
+                            return Err(egress_denied(builtin, Effect::Exec, s, a, detail));
+                        }
+                    }
+                }
+            }
+
+            // 2. Filesystem jail / governance / private-key checks.
+            if is_path_key {
+                judge_path(s, is_write_key)?;
+            } else if matches!(kl.as_str(), "args" | "extra_args" | "flags") {
+                if expect_flag_path {
+                    expect_flag_path = false;
+                    judge_path(s, true)?;
+                    continue;
+                }
+                if matches!(
+                    s.as_str(),
+                    "-o" | "-O"
+                        | "--output"
+                        | "--output-document"
+                        | "-f"
+                        | "--file"
+                        | "-T"
+                        | "-K"
+                        | "--config"
+                        | "-d"
+                ) {
+                    expect_flag_path = true;
+                    continue;
+                }
+                if let Some(rest) = s
+                    .strip_prefix("--output=")
+                    .or_else(|| s.strip_prefix("--output-document="))
+                    .or_else(|| s.strip_prefix("--file="))
+                    .or_else(|| s.strip_prefix("--config="))
+                    .or_else(|| s.strip_prefix("-o").filter(|r| !r.is_empty()))
+                    .or_else(|| s.strip_prefix("-O").filter(|r| !r.is_empty()))
+                {
+                    judge_path(rest, true)?;
+                } else if let Some(rest) = s.strip_prefix('@') {
+                    judge_path(rest, false)?;
+                } else if !s.starts_with('-') {
+                    let looks_path = s.contains(['/', '\\'])
+                        || s.starts_with('.')
+                        || s.starts_with('~')
+                        || (!names_a_remote_share(s) && Path::new(s).exists());
+                    if looks_path {
+                        judge_path(s, is_write_tool)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // ════════════════════════════════════════════════════════════════════════
@@ -10796,8 +11625,10 @@ lazy_static! {
     /// distinctive prefix/structure so it can't fire on ordinary prose.
     static ref SECRET_TOKEN_RE: regex::Regex = regex::Regex::new(&[concat!(
         // A block with no END line (a slice that cut it off) is redacted to the
-        // end of the text.
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
+        // end of the text. Accepts digits and hyphens in labels (`ED25519`,
+        // `X25519`, `SSH2`, `PKCS8`, `PGP PRIVATE KEY BLOCK`).
+        r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----|\z)",
+        r"|PuTTY-User-Key-File-[23]:[^\r\n]*(?:\r?\n(?:(?:Encryption|Comment|Public-Lines|Private-Lines|Private-MAC|Key-Derivation|Argon2-[A-Za-z0-9-]+):[^\r\n]*|[A-Za-z0-9+/=]{4,}))*",
         r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", // JWT
         r"|AKIA[0-9A-Z]{16}",                                                 // AWS access key id
         r"|\bsk-[A-Za-z0-9_-]{12,}",                  // OpenAI / Anthropic (sk-, sk-proj-, sk-ant-)
@@ -10836,10 +11667,24 @@ lazy_static! {
         r#"(?m)^([ \t]*)([A-Za-z0-9_.\-]+|"[^"\n]*"|'[^'\n]*')[ \t]*=[ \t]*("""|''')"#
     ).unwrap();
 
-    /// A YAML key whose value is a block scalar (`|`, `>`, `|-`, `>+`, `|2`).
+    /// A YAML key whose value is a block scalar (`|`, `>`, `|-`, `>+`, `|2`, `|2-`, `>2+`).
     /// Group 1 is the indent and any `- `, group 2 the key.
     static ref YAML_BLOCK_KEY_RE: regex::Regex = regex::Regex::new(
-        r#"^([ \t]*(?:-[ \t]+)?)([\p{L}\p{N}_.\-]+|"[^"]*"|'[^']*')[ \t]*:[ \t]*(?:[&!][^\s|>]*[ \t]+)*[|>][+-]?[0-9]?[ \t]*(?:#.*)?$"#
+        r#"^([ \t]*(?:-[ \t]+)?)([\p{L}\p{N}_.\-]+|"[^"]*"|'[^']*')[ \t]*:[ \t]*(?:[&!][^\s|>]*[ \t]+)*[|>](?:[+-]?[0-9]?|[0-9][+-])[ \t]*(?:#.*)?$"#
+    ).unwrap();
+
+    /// Quoted JSON secret string whose value may contain spaces
+    /// (`{"password": "my secret spaced passphrase"}`). Group 1 is key + colon +
+    /// opening quote, group 2 is the key, group 3 is the value, group 4 is the
+    /// closing quote.
+    static ref JSON_QUOTED_SPACED_SECRET_RE: regex::Regex = regex::Regex::new(
+        r#"(?i)("([\p{L}\p{N}_.\-]+)"\s*:\s*")((?:[^"\\\r\n]|\\.)+)(")"#
+    ).unwrap();
+
+    /// Line-start quoted assignment (TOML / YAML / `.env`) whose value may
+    /// contain spaces (`password = "my secret spaced passphrase"`).
+    static ref LINE_QUOTED_SPACED_SECRET_RE: regex::Regex = regex::Regex::new(
+        r#"(?im)^([ \t]*(?:export[ \t]+)?["']?([\p{L}\p{N}_.\-]+)["']?[ \t]*(?:=>|:=|[:=])[ \t]*)(?:"((?:[^"\\\r\n]|\\.)+)"|'([^'\r\n]+)')"#
     ).unwrap();
 
     /// A YAML key with no value on its line, after an optional anchor or tag
@@ -11843,6 +12688,34 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "DEEPSEEK_MODEL",
         "MISTRAL_MODEL",
         "WAYLAND_DISPLAY",
+        // Round 86a1: audit principal spoofing and additional child-steering vars.
+        "USER",
+        "USERNAME",
+        "LOGNAME",
+        "SUDO_USER",
+        "SUDO_UID",
+        "WINDOWSSDKVERSION",
+        "GOAUTH",
+        "SOPS_AGE_KEY",
+        "SOPS_GPG_EXEC",
+        "CCACHE_COMPILERCHECK",
+        "CCACHE_CONFIGPATH",
+        "PERL5DB",
+        "PERL5SHELL",
+        "RUBYSHELL",
+        "RUBYPATH",
+        "RESTIC_PASSWORD_COMMAND",
+        "RCLONE_PASSWORD_COMMAND",
+        "BORG_PASSCOMMAND",
+        "BORG_RSH",
+        "MESON_EXE_WRAPPER",
+        "MAKE",
+        "BASH_LOADABLES_PATH",
+        "WINEDLLOVERRIDES",
+        "GLIBC_TUNABLES",
+        "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+        "RESOLV_HOST_CONF",
+        "_NT_SYMBOL_PATH",
     ];
     const PREFIXES: &[&str] = &[
         "IRONSHELL_",
@@ -11962,6 +12835,10 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "VAULT_",
         "CONSUL_",
         "REDISCLI_",
+        // Round 86a1: SOPS, ccache, and resolver steering families.
+        "SOPS_",
+        "CCACHE_",
+        "RESOLV_",
     ];
     const SUFFIXES: &[&str] = &[
         "_PROXY",
@@ -11992,6 +12869,12 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "_KEY_CMD",
         "_AUTH_FILE",
         "_SDK_ROOT",
+        // Round 86a1: command/passcommand/rsh/emulator/wrapper steering suffixes.
+        "_COMMAND",
+        "_PASSCOMMAND",
+        "_RSH",
+        "_EMULATOR_HOST",
+        "_WRAPPER",
     ];
     let upper = name.trim().to_ascii_uppercase();
     // Names the generic rules and prefixes would block that only select a mode
@@ -12687,9 +13570,34 @@ fn redact_toml_multiline(text: &str) -> (String, usize) {
             continue;
         }
         let start = whole.end();
-        let end = text[start..]
-            .find(delim.as_str())
-            .map_or(text.len(), |i| start + i);
+        let end = if delim.as_str() == "\"\"\"" {
+            // Escape-aware scan for closing `"""` so `"""abc\"""secret"""`
+            // does not terminate prematurely at the escaped quote.
+            let bytes = text.as_bytes();
+            let mut j = start;
+            let mut found = text.len();
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j = (j + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[j..].starts_with(b"\"\"\"") {
+                    // TOML allows up to 2 literal quotes right before closing `"""`.
+                    let mut extra = 0usize;
+                    while extra < 2 && j + 3 + extra < bytes.len() && bytes[j + 3 + extra] == b'"' {
+                        extra += 1;
+                    }
+                    found = j + extra;
+                    break;
+                }
+                j += 1;
+            }
+            found
+        } else {
+            text[start..]
+                .find(delim.as_str())
+                .map_or(text.len(), |i| start + i)
+        };
         let content = &text[start..end];
         if content.trim().is_empty() || content.trim() == REDACTION_MARKER {
             continue;
@@ -12907,10 +13815,10 @@ fn decode_age_escapes_with_offsets(buf: &[u8]) -> (Vec<u8>, Vec<usize>, bool) {
     (out, offsets, changed)
 }
 
-/// Redact JSON `\u`-escaped, hex-escaped (`\xHH`), URL-escaped (`%2d`), HTML-
-/// entity-escaped, or zero-width-interleaved native `age` secret identities in
-/// `text` (`AGE\u002dSECRET-KEY-1...`), mapping each decoded match back to its
-/// exact span in `text`.
+/// Redact JSON `\u`-escaped, hex-escaped (`\xHH`), octal-escaped (`\NNN`),
+/// URL-escaped (`%HH`), HTML-entity-escaped (`&#NN;`), or zero-width-interleaved
+/// native `age` secret identities and self-contained secret tokens in `text`,
+/// mapping each decoded match back to its exact span in `text`.
 fn redact_escaped_age_keys(text: &str) -> (String, usize) {
     if !text.contains([
         '\\', '%', '&', '\u{200B}', '\u{200C}', '\u{200D}', '\u{FEFF}', '\u{2060}',
@@ -12918,17 +13826,6 @@ fn redact_escaped_age_keys(text: &str) -> (String, usize) {
         return (text.to_string(), 0);
     }
     let bytes = text.as_bytes();
-    let has_hint = bytes.windows(3).any(|w| {
-        w.eq_ignore_ascii_case(b"age")
-            || w.eq_ignore_ascii_case(b"key")
-            || w.eq_ignore_ascii_case(b"sec")
-            || w.eq_ignore_ascii_case(b"u00")
-            || w.eq_ignore_ascii_case(b"x2d")
-            || w.eq_ignore_ascii_case(b"%2d")
-    });
-    if !has_hint {
-        return (text.to_string(), 0);
-    }
     let (d1, o1, c1) = decode_age_escapes_with_offsets(bytes);
     if !c1 {
         return (text.to_string(), 0);
@@ -12953,9 +13850,22 @@ fn redact_escaped_age_keys(text: &str) -> (String, usize) {
             spans.push((start, end));
         }
     }
+    if let Ok(decoded_str) = std::str::from_utf8(&decoded) {
+        for m in SECRET_TOKEN_RE.find_iter(decoded_str) {
+            if pem_marker_without_body(m.as_str()) {
+                continue;
+            }
+            let start = offsets[m.start()];
+            let end = offsets[m.end()];
+            if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                spans.push((start, end));
+            }
+        }
+    }
     if spans.is_empty() {
         return (text.to_string(), 0);
     }
+    spans.sort_unstable();
     let mut out = String::with_capacity(text.len());
     let mut at = 0usize;
     let mut replaced = 0usize;
@@ -13081,6 +13991,55 @@ fn redact_str_counted(s: &str) -> (String, usize) {
         let (text, replaced) = redact_secret_expressions(&cur);
         cur = text;
         count += replaced;
+    }
+    // Quoted spaced passphrases under secret keys in JSON (`{"password": "my secret spaced passphrase"}`)
+    // and line-start TOML/YAML/dotenv assignments (`password = "correct horse battery staple"`).
+    if cur.contains('"') && cur.contains(':') && JSON_QUOTED_SPACED_SECRET_RE.is_match(&cur) {
+        let mut hits = 0usize;
+        cur = JSON_QUOTED_SPACED_SECRET_RE
+            .replace_all(&cur, |caps: &regex::Captures| {
+                let name = &caps[2];
+                let val = &caps[3];
+                if val.contains([' ', '\t'])
+                    && !val.contains(REDACTION_MARKER)
+                    && assignment_value_hides(name, val)
+                {
+                    hits += 1;
+                    format!("{}{}{}", &caps[1], REDACTION_MARKER, &caps[4])
+                } else {
+                    caps[0].to_string()
+                }
+            })
+            .into_owned();
+        count += hits;
+    }
+    if cur.contains(['"', '\''])
+        && cur.contains([':', '='])
+        && LINE_QUOTED_SPACED_SECRET_RE.is_match(&cur)
+    {
+        let mut hits = 0usize;
+        cur = LINE_QUOTED_SPACED_SECRET_RE
+            .replace_all(&cur, |caps: &regex::Captures| {
+                let name = &caps[2];
+                let (quote, val) = if let Some(m) = caps.get(3) {
+                    ('"', m.as_str())
+                } else if let Some(m) = caps.get(4) {
+                    ('\'', m.as_str())
+                } else {
+                    return caps[0].to_string();
+                };
+                if val.contains([' ', '\t'])
+                    && !val.contains(REDACTION_MARKER)
+                    && assignment_value_hides(name, val)
+                {
+                    hits += 1;
+                    format!("{}{quote}{REDACTION_MARKER}{quote}", &caps[1])
+                } else {
+                    caps[0].to_string()
+                }
+            })
+            .into_owned();
+        count += hits;
     }
     if SECRET_ASSIGN_RE.is_match(&cur) {
         let (text, replaced) = redact_assignments(&cur);
@@ -14211,6 +15170,60 @@ fn redact_delimited(text: &str) -> Option<(String, usize)> {
         out.push_str(&text[at..]);
         return Some((out, count));
     }
+    // Single-column CSV (`[{password: "singleColCsvSecret123"}] | to_csv`):
+    // line 1 is one bare/quoted secret-named column header followed by 1+ rows.
+    if let Some(records) = delimited_records(text, b',') {
+        let mut rows = records
+            .iter()
+            .filter(|r| !(r.len() == 1 && text[r[0].start..r[0].end].trim().is_empty()));
+        if let Some(header) = rows.next() {
+            if header.len() == 1 {
+                let col_name = delim_cell_text(text, &header[0]);
+                let valid_header = !col_name.is_empty()
+                    && col_name.len() <= 64
+                    && col_name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    && is_secret_name(col_name);
+                if valid_header {
+                    let body: Vec<&Vec<DelimCell>> = rows.collect();
+                    if !body.is_empty() && body.iter().all(|r| r.len() == 1) {
+                        let mut out = String::with_capacity(text.len());
+                        let mut at = 0usize;
+                        let mut count = 0usize;
+                        for row in body {
+                            let cell = &row[0];
+                            let value = delim_cell_text(text, cell);
+                            if value.is_empty()
+                                || value == REDACTION_MARKER
+                                || is_capability_token(value)
+                                || value.starts_with(['-', '{', '['])
+                                || value_is_no_secret_reference(col_name, value)
+                                || (value.chars().all(|c| c.is_ascii_digit() || c == '.')
+                                    && !secret_name_hides_number(col_name))
+                                || (names_a_secret_setting(col_name)
+                                    && !setting_string_looks_secret(value))
+                            {
+                                continue;
+                            }
+                            out.push_str(&text[at..cell.start]);
+                            out.push_str(if cell.quoted {
+                                "\"[REDACTED]\""
+                            } else {
+                                REDACTION_MARKER
+                            });
+                            at = cell.end;
+                            count += 1;
+                        }
+                        if count > 0 {
+                            out.push_str(&text[at..]);
+                            return Some((out, count));
+                        }
+                    }
+                }
+            }
+        }
+    }
     None
 }
 
@@ -14291,6 +15304,7 @@ fn redact_json_under_secret(v: &mut Json, name: &str) {
                     redact_json_under_secret(val, k);
                 }
             }
+            redact_json_object_keys(map);
         }
         _ => {}
     }
@@ -14378,8 +15392,36 @@ pub fn redact_json(v: &mut Json) {
                     redact_json(val);
                 }
             }
+            redact_json_object_keys(map);
         }
         _ => {}
+    }
+}
+
+/// Redact secret shapes embedded inside JSON object keys (e.g.
+/// `{"GITHUB_TOKEN=ghp_...": "..."}`), leaving ordinary bare key names like
+/// `"password"` or `"token"` untouched.
+fn redact_json_object_keys(map: &mut serde_json::Map<String, Json>) {
+    let any_secret_key = map
+        .keys()
+        .any(|k| is_registered_secret(k) || redact_str_counted(k).1 > 0);
+    if !any_secret_key {
+        return;
+    }
+    let old = std::mem::take(map);
+    for (k, val) in old {
+        let new_key = if is_registered_secret(&k) {
+            add_redactions(1);
+            REDACTION_MARKER.to_string()
+        } else {
+            let (rk, changed) = redact_str(&k);
+            if changed {
+                rk
+            } else {
+                k
+            }
+        };
+        map.insert(new_key, val);
     }
 }
 
@@ -16715,7 +17757,7 @@ mod steering_name_tests {
             "DEBUG",
             "RUST_LOG",
             "RUST_BACKTRACE",
-            "USERNAME",
+            "DISPLAY_NAME",
             "PROMPT",
             "MY_SETTING",
             "LDAP_URI_SHOWN",

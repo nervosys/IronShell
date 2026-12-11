@@ -37,6 +37,15 @@ const PROTECTED: &[&str] = &[
     "/", "/proc", "/sys", "/dev", "/run", "/boot", "/usr", "/etc", "/var", "/home",
 ];
 
+/// Sensitive system directory prefixes whose entire subtrees are protected on
+/// Linux (e.g. `/etc/cron.d`, `/etc/sudoers.d`, `/etc/systemd`, `/usr/bin`,
+/// `/boot/...`, `/root/...`). `/var`, `/run` and `/home` stay exact-only so
+/// scratch mounts under `/var/tmp` or user directories remain usable.
+#[cfg(target_os = "linux")]
+const PROTECTED_PREFIXES: &[&str] = &[
+    "/etc", "/boot", "/proc", "/sys", "/dev", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/root",
+];
+
 /// A validated `acl_set` request. `arg` is the normalized entry handed to
 /// `setfacl`: `tag:qualifier:perms` for a change, `tag:qualifier` for a removal.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -412,6 +421,13 @@ fn mount_spec(options: Option<&Value>) -> Result<MountSpec> {
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) =>
         {
+            if name == "overlay" || name == "overlayfs" {
+                return Err(safety::policy_deny(
+                    "fs_mount",
+                    format!("fs_mount: filesystem type `{name}` is refused; NOTHING WAS MOUNTED"),
+                    "overlay mounts can layer arbitrary host directories; mount a concrete filesystem image or block device instead",
+                ));
+            }
             Some(name.clone())
         }
         Some(other) => {
@@ -469,6 +485,19 @@ fn mount_spec(options: Option<&Value>) -> Result<MountSpec> {
                                 "fs_mount: option `{token}` is refused unless bind: true is given"
                             ),
                             "pass bind: true to bind-mount a directory instead of this option",
+                        ));
+                    }
+                    let opt_key = token.split('=').next().unwrap_or(token);
+                    if matches!(
+                        opt_key,
+                        "suid" | "dev" | "lowerdir" | "upperdir" | "workdir"
+                    ) {
+                        return Err(safety::policy_deny(
+                            "fs_mount",
+                            format!(
+                                "fs_mount: dangerous mount option `{token}` is refused; NOTHING WAS MOUNTED"
+                            ),
+                            "mounts default to nosuid,nodev and do not permit suid, dev, or overlay directory options",
                         ));
                     }
                 }
@@ -806,7 +835,7 @@ fn parse_ls_acl(path: &str, text: &str) -> Result<Value> {
 
 #[cfg(target_os = "linux")]
 mod sys {
-    use super::{guard, record, AclSpec, MountSpec, PROTECTED};
+    use super::{guard, record, AclSpec, MountSpec, PROTECTED, PROTECTED_PREFIXES};
     use crate::{safety, value::Value};
     use anyhow::Result;
     use std::os::unix::fs::FileTypeExt;
@@ -855,11 +884,17 @@ mod sys {
     }
 
     fn check_protected(builtin: &str, canonical: &str, verb: &str) -> Result<()> {
-        if PROTECTED.contains(&canonical) {
+        let trimmed = canonical.trim_end_matches('/');
+        let norm = if trimmed.is_empty() { "/" } else { trimmed };
+        let denied = PROTECTED.contains(&norm)
+            || PROTECTED_PREFIXES
+                .iter()
+                .any(|p| norm == *p || norm.starts_with(&format!("{p}/")));
+        if denied {
             return Err(safety::policy_deny(
                 builtin,
                 format!("{builtin}: {canonical} is a protected system path; NOTHING WAS {verb}"),
-                "choose a mount point outside the system paths; these are refused by exact path",
+                "choose a mount point outside the protected system paths and subtrees",
             ));
         }
         Ok(())
@@ -1014,8 +1049,13 @@ mod sys {
     }
 
     pub(super) fn acl_set(path: &str, spec: &AclSpec) -> Result<Value> {
+        check_protected("acl_set", path, "CHANGED")?;
         let metadata =
             std::fs::metadata(path).map_err(|e| safety::fs_error("acl_set", path, &e))?;
+        let canonical =
+            std::fs::canonicalize(path).map_err(|e| safety::fs_error("acl_set", path, &e))?;
+        let canonical = path_text("acl_set", canonical)?;
+        check_protected("acl_set", &canonical, "CHANGED")?;
         if spec.default && !metadata.is_dir() {
             return Err(safety::arg_err(format!(
                 "acl_set: a default ACL applies to directories, and {path} is not one"
@@ -1089,6 +1129,20 @@ mod sys {
         }
         if spec.readonly {
             options.push("ro".to_string());
+        }
+        if !spec.bind {
+            let has_opt = |needle: &str| {
+                options
+                    .iter()
+                    .flat_map(|o| o.split(','))
+                    .any(|tok| tok == needle)
+            };
+            if !has_opt("nosuid") {
+                options.push("nosuid".to_string());
+            }
+            if !has_opt("nodev") {
+                options.push("nodev".to_string());
+            }
         }
 
         let mut args: Vec<String> = Vec::new();
@@ -1241,7 +1295,12 @@ mod sys {
 
     pub(super) fn acl_set(path: &str, spec: &AclSpec) -> Result<Value> {
         plain_path("acl_set", path)?;
+        check_protected("acl_set", path, "CHANGED")?;
         std::fs::metadata(path).map_err(|e| safety::fs_error("acl_set", path, &e))?;
+        let canonical_path =
+            std::fs::canonicalize(path).map_err(|e| safety::fs_error("acl_set", path, &e))?;
+        let canonical = drive_path("acl_set", canonical_path)?;
+        check_protected("acl_set", &canonical, "CHANGED")?;
         guard(
             "acl_set",
             safety::Effect::Privileged,
@@ -1419,7 +1478,10 @@ if ($image -and $image.Attached) { Dismount-DiskImage -DevicePath $device | Out-
     /// folder. The folders come from the environment, with the usual defaults.
     /// Compared case-insensitively, without a trailing separator.
     fn is_protected(canonical: &str) -> bool {
-        let norm = canonical.trim_end_matches('\\').to_ascii_lowercase();
+        let norm = canonical
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
         let b = norm.as_bytes();
         if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
             return true;
@@ -1430,14 +1492,20 @@ if ($image -and $image.Attached) { Dismount-DiskImage -DevicePath $device | Out-
             return true;
         }
         let drive = env_dir("SystemDrive", "C:");
-        [
+        let prefix_protected = [
             env_dir("ProgramFiles", r"C:\Program Files"),
             env_dir("ProgramFiles(x86)", r"C:\Program Files (x86)"),
             env_dir("ProgramData", r"C:\ProgramData"),
-            format!(r"{drive}\Users"),
-        ]
-        .iter()
-        .any(|p| p.trim_end_matches('\\').eq_ignore_ascii_case(&norm))
+        ];
+        if prefix_protected.iter().any(|p| {
+            let base = p.trim_end_matches('\\').to_ascii_lowercase();
+            norm == base || norm.starts_with(&format!("{base}\\"))
+        }) {
+            return true;
+        }
+        format!(r"{drive}\Users")
+            .trim_end_matches('\\')
+            .eq_ignore_ascii_case(&norm)
     }
 
     fn check_protected(builtin: &str, canonical: &str, verb: &str) -> Result<()> {
@@ -1724,13 +1792,8 @@ mod sys {
     }
 
     pub(super) fn acl_set(path: &str, spec: &AclSpec) -> Result<Value> {
+        check_protected("acl_set", path, "CHANGED")?;
         std::fs::metadata(path).map_err(|e| safety::fs_error("acl_set", path, &e))?;
-        guard(
-            "acl_set",
-            safety::Effect::Privileged,
-            "change the ACL of",
-            &[path.to_string()],
-        )?;
         // chmod reads a numeric word after the entry as an ACL index, so the
         // path it is given is absolute, which never is one.
         let target = std::fs::canonicalize(path)
@@ -1738,6 +1801,13 @@ mod sys {
             .into_os_string()
             .into_string()
             .map_err(|_| safety::arg_err("acl_set: the path is not valid UTF-8"))?;
+        check_protected("acl_set", &target, "CHANGED")?;
+        guard(
+            "acl_set",
+            safety::Effect::Privileged,
+            "change the ACL of",
+            &[path.to_string()],
+        )?;
         let flag = if spec.remove { "-a" } else { "+a" };
         let output = execute(
             "acl_set",
@@ -1772,11 +1842,27 @@ mod sys {
     }
 
     fn check_protected(builtin: &str, canonical: &str, verb: &str) -> Result<()> {
-        if PROTECTED.contains(&canonical) {
+        const PREFIXES: &[&str] = &[
+            "/System",
+            "/usr",
+            "/dev",
+            "/etc",
+            "/private/etc",
+            "/Library/LaunchDaemons",
+            "/Library/LaunchAgents",
+            "/Library/StartupItems",
+        ];
+        let trimmed = canonical.trim_end_matches('/');
+        let norm = if trimmed.is_empty() { "/" } else { trimmed };
+        let denied = PROTECTED.contains(&norm)
+            || PREFIXES
+                .iter()
+                .any(|p| norm == *p || norm.starts_with(&format!("{p}/")));
+        if denied {
             return Err(safety::policy_deny(
                 builtin,
                 format!("{builtin}: {canonical} is a protected system path; NOTHING WAS {verb}"),
-                "choose a mount point outside the system paths; these are refused by exact path",
+                "choose a mount point outside the protected system paths and subtrees",
             ));
         }
         Ok(())
