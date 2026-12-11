@@ -893,9 +893,13 @@ fn connect(
         1 => {
             let query = str_arg(0, "the query")?;
             // No rows piped in and no source named: the query runs over an empty
-            // database, so `sql("select 1 as x")` answers its own constant.
-            let subject = subject.unwrap_or_else(|| Value::Array(Vec::new()));
-            let tables = tables_from_subject(builtin, subject)?;
+            // database with no tables, so `sql("select 1 as x")` answers its own
+            // constant and `sql("select * from t")` is "no such table", not `[]`.
+            // Piped rows, even none (`[] | sql(...)`), are the table `t`.
+            let tables = match subject {
+                Some(subject) => tables_from_subject(builtin, subject)?,
+                None => Vec::new(),
+            };
             let conn = memory()?;
             load(&conn, builtin, &tables)?;
             Ok((conn, query, None))
