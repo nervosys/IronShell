@@ -189,6 +189,26 @@ fn step_from_value(v: &Value, index: usize) -> Result<WorkflowStep> {
     };
 
     let retries = match r.get("retries") {
+        Some(Value::Int(n)) if *n < 0 => {
+            return Err(crate::safety::bad_arg(
+                "workflow",
+                &format!(
+                    "retries between 0 and {}",
+                    crate::workflows::MAX_WORKFLOW_RETRIES
+                ),
+                &format!("{n}"),
+            ));
+        }
+        Some(Value::Int(n)) if *n > crate::workflows::MAX_WORKFLOW_RETRIES as i64 => {
+            return Err(crate::safety::bad_arg(
+                "workflow",
+                &format!(
+                    "retries of at most {}",
+                    crate::workflows::MAX_WORKFLOW_RETRIES
+                ),
+                &format!("{n}"),
+            ));
+        }
         Some(Value::Int(n)) if *n > 0 => Some(RetryConfig {
             max_retries: *n as u32,
             ..RetryConfig::default()
@@ -355,9 +375,19 @@ fn start_detached(id: String) -> Result<Value> {
     // than failing unseen inside the spawned run.
     block_on(async { instance_status(&id).await.map(|_| Value::Null) })?;
 
+    // Propagate the caller's remaining deadline (or MAX_WAIT_MS ceiling) onto
+    // the detached run's RunControl so conditions and spawned steps honor it.
+    let deadline = crate::safety::remaining_deadline().unwrap_or(std::time::Duration::from_millis(
+        crate::workflows::MAX_WAIT_MS,
+    ));
+    block_on(async {
+        engine().set_instance_deadline(&id, deadline).await;
+        Ok(Value::Null)
+    })?;
+
     let run_id = id.clone();
     let run = async move {
-        let _ = engine().execute(&run_id).await;
+        let _ = tokio::time::timeout(deadline, engine().execute(&run_id)).await;
     };
     // Always the process-lifetime runtime: a caller's runtime may be a
     // short-lived one, and dropping it would end the run with its status left

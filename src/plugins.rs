@@ -37,16 +37,49 @@ fn plugin_coded(code: crate::safety::ErrorCode, message: String, hint: &str) -> 
     })
 }
 
-/// GET a marketplace URL, following redirects by hand. Each hop is judged by
-/// the guard before it is requested, and the hop count has the same ceiling as
-/// `web_curl`. A connection that fails is a coded network error, so the caller
-/// can tell an unreachable marketplace from one that does not list the plugin.
+/// Validate a marketplace `plugin_id` as a single safe path segment so
+/// joining `{plugin_id}.plugin.toml` onto the plugin directory can never
+/// traverse outside it.
+fn validate_plugin_id_segment(plugin_id: &str) -> Result<()> {
+    let ok = !plugin_id.is_empty()
+        && plugin_id.len() <= 128
+        && plugin_id != "."
+        && plugin_id != ".."
+        && !plugin_id.starts_with(['-', '.'])
+        && !plugin_id
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control());
+    if ok {
+        Ok(())
+    } else {
+        Err(crate::safety::bad_arg(
+            "marketplace_install",
+            "a plugin id that is one safe path segment (no '/', '\\\\', '..', ':', or control chars)",
+            &format!("{plugin_id:?}"),
+        ))
+    }
+}
+
+/// GET a marketplace URL, following redirects by hand. The initial URL and
+/// every redirect hop are validated for SSRF, egress allowlist, network budget,
+/// and DNS IP pinning (`Policy::none()`) BEFORE any HTTP request is issued.
 #[cfg(feature = "native")]
 fn marketplace_fetch(builtin: &str, url: &str) -> Result<reqwest::blocking::Response> {
-    // The first request goes to the fixed registry, unpinned, as it always has.
-    // Every redirect target is judged, and connected to at the address it was
-    // checked at.
-    let mut pin: Option<crate::security::CheckedHttpUrl> = None;
+    crate::security::refuse_literal_internal_url(builtin, url)?;
+    let url_owned = url.to_string();
+    crate::safety::check_egress(builtin, std::slice::from_ref(&url_owned))?;
+    crate::safety::check_net_budget(builtin)?;
+    crate::safety::guard(crate::safety::GuardCtx {
+        builtin,
+        effect: crate::safety::Effect::Network,
+        what: "request",
+        targets: vec![url_owned.clone()],
+        blast_radius: serde_json::json!({ "url": url_owned }),
+        reversible: true,
+        fs_paths: false,
+    })?;
+    let initial = crate::security::check_http_url(builtin, url)?;
+    let mut pin: Option<crate::security::CheckedHttpUrl> = Some(initial);
     let mut hop = url.to_string();
     for _ in 0..=crate::builtins::WEB_MAX_REDIRS {
         let client = crate::security::create_hop_client(pin.as_ref())?;
@@ -564,7 +597,14 @@ pub struct ScriptPlugin {
 impl ScriptPlugin {
     /// Load a script plugin from a .ish file
     pub fn load(path: &Path) -> Result<Self> {
-        let content = std::fs::read_to_string(path).context("Failed to read script plugin")?;
+        let resolved = crate::safety::resolve_path_str(&path.to_string_lossy());
+        crate::security::check_read_jail("plugin_load", &resolved)?;
+        crate::security::refuse_private_key_read("plugin_load", &resolved)?;
+        let resolved_path = Path::new(&resolved);
+        authorize_manifest_code(resolved_path)?;
+
+        let content =
+            std::fs::read_to_string(resolved_path).context("Failed to read script plugin")?;
 
         // Parse the plugin header (special comment format)
         let mut metadata = PluginMetadata {
@@ -706,11 +746,23 @@ struct ManifestBuiltin {
 /// Number of registered manifest builtins, readable without the registry lock.
 ///
 /// `effect_of` asks [`is_manifest_builtin`] about every name it classifies, and
-/// almost none of them are manifest builtins; this keeps that question off the
-/// mutex when there are none.
+/// almost none of them are manifest builtins; keeping both the count and the
+/// set of names in a dedicated lock separate from `PLUGIN_REGISTRY` guarantees
+/// `effect_of` -> `is_manifest_builtin` can never self-deadlock with a caller
+/// holding `PLUGIN_REGISTRY` (such as `check_read_jail` during manifest load).
 static MANIFEST_BUILTIN_COUNT: AtomicUsize = AtomicUsize::new(0);
+static MANIFEST_BUILTIN_NAMES: OnceLock<RwLock<std::collections::HashSet<String>>> =
+    OnceLock::new();
+
+fn manifest_builtin_names() -> &'static RwLock<std::collections::HashSet<String>> {
+    MANIFEST_BUILTIN_NAMES.get_or_init(|| RwLock::new(std::collections::HashSet::new()))
+}
 
 fn sync_manifest_count(registry: &PluginRegistry) {
+    if let Ok(mut names) = manifest_builtin_names().write() {
+        names.clear();
+        names.extend(registry.manifest_builtins.keys().cloned());
+    }
     MANIFEST_BUILTIN_COUNT.store(registry.manifest_builtins.len(), Ordering::Release);
 }
 
@@ -722,8 +774,10 @@ pub struct PluginRegistry {
     ai_backends: HashMap<String, Arc<dyn AIBackendPlugin>>,
     /// Builtin plugins indexed by function name
     builtins: HashMap<String, (String, Arc<dyn BuiltinPlugin>)>, // (plugin_id, plugin)
-    /// Dynamic library plugins
+    /// Dynamic library plugins (keyed by plugin_id)
     dynamic_plugins: HashMap<String, Arc<Mutex<DynamicPlugin>>>,
+    /// Ownership map from dynamic plugin builtin name -> plugin_id
+    dynamic_builtin_owners: HashMap<String, String>,
     /// Script plugins
     script_plugins: HashMap<String, Arc<RwLock<ScriptPlugin>>>,
     /// File handlers indexed by extension
@@ -792,6 +846,7 @@ impl PluginRegistry {
             ai_backends: HashMap::new(),
             builtins: HashMap::new(),
             dynamic_plugins: HashMap::new(),
+            dynamic_builtin_owners: HashMap::new(),
             script_plugins: HashMap::new(),
             file_handlers: HashMap::new(),
             transports: HashMap::new(),
@@ -978,18 +1033,14 @@ impl PluginRegistry {
             },
         );
 
-        // Store the dynamic plugin
+        // Store the dynamic plugin keyed by plugin_id, and track builtin ownership
+        // separately so `unload_plugin` cleanly removes every callable builtin.
         let plugin_arc = Arc::new(Mutex::new(plugin));
-
-        // Register builtins from the dynamic plugin
         if let Ok(guard) = plugin_arc.lock() {
             for name in guard.builtin_names() {
-                // Store reference to dynamic plugin for builtin calls
-                self.dynamic_plugins
-                    .insert(name.clone(), plugin_arc.clone());
+                self.dynamic_builtin_owners.insert(name, plugin_id.clone());
             }
         }
-
         self.dynamic_plugins.insert(plugin_id.clone(), plugin_arc);
 
         Ok(plugin_id)
@@ -1030,10 +1081,27 @@ impl PluginRegistry {
     /// Load all plugins from configured paths
     pub fn load_all_plugins(&mut self) -> Vec<Result<String>> {
         let mut results = Vec::new();
+        let plugins_off = std::env::var("IRONSHELL_PLUGINS")
+            .map(|v| v.eq_ignore_ascii_case("off") || v == "0")
+            .unwrap_or(false);
+        if plugins_off {
+            results.push(Err(crate::safety::policy_deny(
+                "plugin_load",
+                "plugin loading is disabled (IRONSHELL_PLUGINS=off)",
+                "unset IRONSHELL_PLUGINS=off to allow plugin loading",
+            )));
+            return results;
+        }
         let paths = self.load_paths.clone();
 
         for base_path in paths {
             if !base_path.exists() {
+                continue;
+            }
+            if let Err(e) =
+                crate::security::check_read_jail("plugin_load", &base_path.to_string_lossy())
+            {
+                results.push(Err(e));
                 continue;
             }
 
@@ -1043,6 +1111,12 @@ impl PluginRegistry {
                     let path = entry.path();
 
                     if path.is_file() {
+                        if let Err(e) =
+                            crate::security::check_read_jail("plugin_load", &path.to_string_lossy())
+                        {
+                            results.push(Err(e));
+                            continue;
+                        }
                         let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
 
                         match ext {
@@ -1062,23 +1136,25 @@ impl PluginRegistry {
                                     .unwrap_or(false) =>
                             {
                                 results.push(
-                                    load_plugin_from_manifest(path.to_str().unwrap_or("")).map(
-                                        |v| {
-                                            if let Value::Record(r) = v {
-                                                r.get("id")
-                                                    .and_then(|v| {
-                                                        if let Value::Str(s) = v {
-                                                            Some(s.clone())
-                                                        } else {
-                                                            None
-                                                        }
-                                                    })
-                                                    .unwrap_or_default()
-                                            } else {
-                                                String::new()
-                                            }
-                                        },
-                                    ),
+                                    load_plugin_from_manifest_into(
+                                        self,
+                                        path.to_str().unwrap_or(""),
+                                    )
+                                    .map(|v| {
+                                        if let Value::Record(r) = v {
+                                            r.get("id")
+                                                .and_then(|v| {
+                                                    if let Value::Str(s) = v {
+                                                        Some(s.clone())
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                                .unwrap_or_default()
+                                        } else {
+                                            String::new()
+                                        }
+                                    }),
                                 );
                             }
                             _ => {}
@@ -1112,7 +1188,7 @@ impl PluginRegistry {
             PluginSource::Manifest(path) => {
                 let path = path.clone();
                 self.unload_plugin(plugin_id)?;
-                load_plugin_from_manifest(path.to_str().unwrap_or(""))?;
+                load_plugin_from_manifest_into(self, path.to_str().unwrap_or(""))?;
             }
             PluginSource::Builtin => {
                 return Err(crate::safety::policy_deny(
@@ -1149,12 +1225,14 @@ impl PluginRegistry {
             ));
         }
 
-        // Remove from various registries
+        // Remove from various registries (including every dynamic/script/manifest builtin owned by this plugin)
         self.plugins.remove(plugin_id);
         self.builtins.retain(|_, (pid, _)| pid != plugin_id);
         self.manifest_builtins
             .retain(|_, builtin| builtin.plugin_id != plugin_id);
         sync_manifest_count(self);
+        self.dynamic_builtin_owners
+            .retain(|_, pid| pid != plugin_id);
         self.dynamic_plugins.remove(plugin_id);
         self.script_plugins.remove(plugin_id);
         self.ai_backends.remove(plugin_id);
@@ -1212,10 +1290,12 @@ impl PluginRegistry {
         args: Vec<Value>,
         input: Option<Value>,
     ) -> Option<Result<Value>> {
-        // Check dynamic plugins first
-        if let Some(plugin) = self.dynamic_plugins.get(name) {
-            if let Ok(guard) = plugin.lock() {
-                return Some(guard.execute(name, args, input));
+        // Check dynamic plugins first (resolved through ownership map)
+        if let Some(plugin_id) = self.dynamic_builtin_owners.get(name) {
+            if let Some(plugin) = self.dynamic_plugins.get(plugin_id) {
+                if let Ok(guard) = plugin.lock() {
+                    return Some(guard.execute(name, args, input));
+                }
             }
         }
 
@@ -1335,14 +1415,18 @@ impl PluginRegistry {
         Ok(results)
     }
 
-    /// Install a plugin from marketplace
+    /// Download a plugin manifest from configured marketplaces and write it to
+    /// `plugin_dir/{plugin_id}.plugin.toml` without holding the global registry
+    /// lock across network I/O or manifest loading.
     #[cfg(feature = "native")]
-    pub fn install_from_marketplace(&mut self, plugin_id: &str) -> Result<String> {
-        // Marketplaces that could not be asked, or that failed the request. A
-        // plugin missing from the ones that answered may be in one of these,
-        // so it is a network failure, not a plugin that does not exist.
+    fn download_from_marketplaces(
+        marketplaces: &[MarketplaceRegistry],
+        plugin_dir: &Path,
+        plugin_id: &str,
+    ) -> Result<PathBuf> {
+        validate_plugin_id_segment(plugin_id)?;
         let mut down: Vec<String> = Vec::new();
-        for marketplace in &self.marketplaces {
+        for marketplace in marketplaces {
             if !marketplace.enabled {
                 continue;
             }
@@ -1351,22 +1435,39 @@ impl PluginRegistry {
 
             match marketplace_fetch("marketplace_install", &url) {
                 Ok(resp) if resp.status().is_success() => {
-                    // Get the plugin directory
-                    let plugin_dir = self
-                        .load_paths
-                        .first()
-                        .context("No plugin directory configured")?;
+                    let expected_sha256 = resp
+                        .headers()
+                        .get("x-content-sha256")
+                        .or_else(|| resp.headers().get("x-checksum-sha256"))
+                        .or_else(|| resp.headers().get("x-sha256"))
+                        .and_then(|v| v.to_str().ok())
+                        .map(|s| s.trim().to_string());
+                    let content = resp.text_capped()?;
+                    if let Some(ref digest) = expected_sha256 {
+                        if !crate::packages::is_sha256_hex(digest) {
+                            return Err(crate::safety::policy_deny(
+                                "marketplace_install",
+                                format!(
+                                    "marketplace returned malformed SHA-256 header for '{plugin_id}'"
+                                ),
+                                "a valid 64-character hex SHA-256 digest is required when provided",
+                            ));
+                        }
+                        if !crate::packages::sha256_matches(content.as_bytes(), digest)? {
+                            return Err(crate::safety::policy_deny(
+                                "marketplace_install",
+                                format!(
+                                    "SHA-256 checksum mismatch for marketplace plugin '{plugin_id}'"
+                                ),
+                                "refusing to install a corrupted or tampered plugin manifest",
+                            ));
+                        }
+                    }
 
                     std::fs::create_dir_all(plugin_dir)?;
-
-                    // Save the plugin
                     let plugin_path = plugin_dir.join(format!("{}.plugin.toml", plugin_id));
-                    let content = resp.text_capped()?;
                     std::fs::write(&plugin_path, &content)?;
-
-                    // Load it
-                    return load_plugin_from_manifest(plugin_path.to_str().unwrap_or(""))
-                        .map(|_| plugin_id.to_string());
+                    return Ok(plugin_path);
                 }
                 // The index does not list it: this marketplace has no such plugin.
                 Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {}
@@ -1398,6 +1499,21 @@ impl PluginRegistry {
             "Plugin not found in any marketplace".to_string(),
             "no configured marketplace lists this plugin id; search the marketplaces for what is available",
         ))
+    }
+
+    /// Install a plugin from marketplace
+    #[cfg(feature = "native")]
+    pub fn install_from_marketplace(&mut self, plugin_id: &str) -> Result<String> {
+        validate_plugin_id_segment(plugin_id)?;
+        let plugin_dir = self
+            .load_paths
+            .first()
+            .cloned()
+            .context("No plugin directory configured")?;
+        let plugin_path =
+            Self::download_from_marketplaces(&self.marketplaces, &plugin_dir, plugin_id)?;
+        load_plugin_from_manifest_into(self, plugin_path.to_str().unwrap_or(""))
+            .map(|_| plugin_id.to_string())
     }
 
     /// Test hook: replace the configured marketplaces, so a test can point an
@@ -1906,9 +2022,9 @@ pub fn is_manifest_builtin(name: &str) -> bool {
     if MANIFEST_BUILTIN_COUNT.load(Ordering::Acquire) == 0 {
         return false;
     }
-    get_plugin_registry()
-        .lock()
-        .map(|registry| registry.manifest_builtins.contains_key(name))
+    manifest_builtin_names()
+        .read()
+        .map(|names| names.contains(name))
         .unwrap_or(false)
 }
 
@@ -2040,6 +2156,23 @@ fn parse_manifest_builtins(table: &toml::Value) -> Result<Vec<(String, crate::as
 /// """
 /// ```
 pub fn load_plugin_from_manifest(path: &str) -> Result<Value> {
+    let parsed = parse_manifest_file(path)?;
+    let mut registry = get_plugin_registry().lock().unwrap();
+    register_parsed_manifest(&mut registry, parsed)
+}
+
+fn load_plugin_from_manifest_into(registry: &mut PluginRegistry, path: &str) -> Result<Value> {
+    let parsed = parse_manifest_file(path)?;
+    register_parsed_manifest(registry, parsed)
+}
+
+struct ParsedManifest {
+    metadata: PluginMetadata,
+    manifest_path: PathBuf,
+    builtins: Vec<(String, crate::ast::Expr)>,
+}
+
+fn parse_manifest_file(path: &str) -> Result<ParsedManifest> {
     // A manifest is metadata. Anything larger than this is not one.
     const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
     let resolved = crate::safety::resolve_path_str(path);
@@ -2221,10 +2354,24 @@ pub fn load_plugin_from_manifest(path: &str) -> Result<Value> {
         keywords,
     };
 
-    // Register the plugin in the registry
-    let mut registry = get_plugin_registry().lock().unwrap();
+    Ok(ParsedManifest {
+        metadata,
+        manifest_path: manifest_path.to_path_buf(),
+        builtins,
+    })
+}
 
-    // Check if already loaded
+fn register_parsed_manifest(
+    registry: &mut PluginRegistry,
+    parsed: ParsedManifest,
+) -> Result<Value> {
+    let ParsedManifest {
+        metadata,
+        manifest_path,
+        builtins,
+    } = parsed;
+
+    // Check if already loaded (caller already holds the registry lock)
     if registry.plugins.contains_key(&metadata.id) {
         return Err(crate::safety::bad_state(
             "plugin_load",
@@ -2256,13 +2403,13 @@ pub fn load_plugin_from_manifest(path: &str) -> Result<Value> {
             },
         );
     }
-    sync_manifest_count(&registry);
+    sync_manifest_count(registry);
 
     registry.plugins.insert(
         metadata.id.clone(),
         PluginEntry {
             metadata: metadata.clone(),
-            source: PluginSource::Manifest(manifest_path.to_path_buf()),
+            source: PluginSource::Manifest(manifest_path),
             enabled: true,
             load_time: std::time::Instant::now(),
         },
@@ -2292,26 +2439,11 @@ pub fn unload_plugin(plugin_id: &str) -> Result<Value> {
         ));
     }
 
-    // Remove from registry
-    if registry.plugins.remove(plugin_id).is_some() {
-        // Also remove any registered builtins, handlers, etc.
-        registry.builtins.retain(|_key, (pid, _)| pid != plugin_id);
-        registry
-            .manifest_builtins
-            .retain(|_, builtin| builtin.plugin_id != plugin_id);
-        sync_manifest_count(&registry);
-
-        let mut result = std::collections::BTreeMap::new();
-        result.insert("id".to_string(), Value::Str(plugin_id.to_string()));
-        result.insert("status".to_string(), Value::Str("unloaded".to_string()));
-        Ok(Value::Record(result))
-    } else {
-        Err(crate::safety::not_found(
-            "plugin_unload",
-            "plugin",
-            plugin_id,
-        ))
-    }
+    registry.unload_plugin(plugin_id)?;
+    let mut result = std::collections::BTreeMap::new();
+    result.insert("id".to_string(), Value::Str(plugin_id.to_string()));
+    result.insert("status".to_string(), Value::Str("unloaded".to_string()));
+    Ok(Value::Record(result))
 }
 
 // ===================== Additional Plugin Builtins =====================
@@ -2441,14 +2573,26 @@ pub fn bi_marketplace_search(query: &str) -> Result<Value> {
     Ok(Value::Array(list))
 }
 
-/// Install plugin from marketplace
+/// Install plugin from marketplace (releases `PLUGIN_REGISTRY` lock before
+/// network download and manifest loading so it never self-deadlocks).
 #[cfg(feature = "native")]
 pub fn bi_marketplace_install(plugin_id: &str) -> Result<Value> {
-    let mut registry = get_plugin_registry().lock().unwrap();
-    let id = registry.install_from_marketplace(plugin_id)?;
+    validate_plugin_id_segment(plugin_id)?;
+    let (marketplaces, plugin_dir) = {
+        let registry = get_plugin_registry().lock().unwrap();
+        let plugin_dir = registry
+            .load_paths
+            .first()
+            .cloned()
+            .context("No plugin directory configured")?;
+        (registry.marketplaces.clone(), plugin_dir)
+    };
+    let plugin_path =
+        PluginRegistry::download_from_marketplaces(&marketplaces, &plugin_dir, plugin_id)?;
+    load_plugin_from_manifest(plugin_path.to_str().unwrap_or(""))?;
 
     let mut result = std::collections::BTreeMap::new();
-    result.insert("id".to_string(), Value::Str(id));
+    result.insert("id".to_string(), Value::Str(plugin_id.to_string()));
     result.insert("status".to_string(), Value::Str("installed".to_string()));
 
     Ok(Value::Record(result))

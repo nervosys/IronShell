@@ -161,7 +161,11 @@ impl Conversation {
             {
                 let content = &first_user_msg.content;
                 let title = if content.len() > 50 {
-                    format!("{}...", &content[..47])
+                    let mut end = 47.min(content.len());
+                    while end > 0 && !content.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}...", &content[..end])
                 } else {
                     content.clone()
                 };
@@ -452,18 +456,44 @@ impl FileBackend {
         self.base_path.join("checkpoints")
     }
 
-    fn agent_file(&self, agent_id: &str) -> PathBuf {
-        self.agents_path().join(format!("{}.json", agent_id))
+    /// Validate a storage identifier as a single safe path segment so joining
+    /// `{id}.json` onto the storage directory can never traverse outside it.
+    fn validate_storage_id(id: &str, kind: &str) -> Result<()> {
+        let ok = !id.is_empty()
+            && id.len() <= 128
+            && id != "."
+            && id != ".."
+            && !id
+                .chars()
+                .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control());
+        if ok {
+            Ok(())
+        } else {
+            Err(crate::safety::bad_arg(
+                "persistence",
+                &format!("a {kind} that is one safe path segment (no '/', '\\\\', '..', ':', or control chars)"),
+                &format!("{id:?}"),
+            ))
+        }
     }
 
-    fn conversation_file(&self, conversation_id: &str) -> PathBuf {
-        self.conversations_path()
-            .join(format!("{}.json", conversation_id))
+    fn agent_file(&self, agent_id: &str) -> Result<PathBuf> {
+        Self::validate_storage_id(agent_id, "agent_id")?;
+        Ok(self.agents_path().join(format!("{}.json", agent_id)))
     }
 
-    fn checkpoint_file(&self, checkpoint_id: &str) -> PathBuf {
-        self.checkpoints_path()
-            .join(format!("{}.json", checkpoint_id))
+    fn conversation_file(&self, conversation_id: &str) -> Result<PathBuf> {
+        Self::validate_storage_id(conversation_id, "conversation_id")?;
+        Ok(self
+            .conversations_path()
+            .join(format!("{}.json", conversation_id)))
+    }
+
+    fn checkpoint_file(&self, checkpoint_id: &str) -> Result<PathBuf> {
+        Self::validate_storage_id(checkpoint_id, "checkpoint_id")?;
+        Ok(self
+            .checkpoints_path()
+            .join(format!("{}.json", checkpoint_id)))
     }
 }
 
@@ -477,14 +507,14 @@ impl PersistenceBackend for FileBackend {
     }
 
     async fn save_agent_state(&self, state: &AgentState) -> Result<()> {
-        let path = self.agent_file(&state.agent_id);
+        let path = self.agent_file(&state.agent_id)?;
         let json = serde_json::to_string_pretty(state)?;
         tokio::fs::write(path, json).await?;
         Ok(())
     }
 
     async fn load_agent_state(&self, agent_id: &AgentId) -> Result<Option<AgentState>> {
-        let path = self.agent_file(agent_id);
+        let path = self.agent_file(agent_id)?;
         if path.exists() {
             let json = tokio::fs::read_to_string(path).await?;
             let state: AgentState = serde_json::from_str(&json)?;
@@ -495,7 +525,7 @@ impl PersistenceBackend for FileBackend {
     }
 
     async fn delete_agent_state(&self, agent_id: &AgentId) -> Result<()> {
-        let path = self.agent_file(agent_id);
+        let path = self.agent_file(agent_id)?;
         if path.exists() {
             tokio::fs::remove_file(path).await?;
         }
@@ -521,7 +551,7 @@ impl PersistenceBackend for FileBackend {
     }
 
     async fn save_conversation(&self, conversation: &Conversation) -> Result<()> {
-        let path = self.conversation_file(&conversation.id);
+        let path = self.conversation_file(&conversation.id)?;
         let json = serde_json::to_string_pretty(conversation)?;
         tokio::fs::write(path, json).await?;
         Ok(())
@@ -531,7 +561,7 @@ impl PersistenceBackend for FileBackend {
         &self,
         conversation_id: &ConversationId,
     ) -> Result<Option<Conversation>> {
-        let path = self.conversation_file(conversation_id);
+        let path = self.conversation_file(conversation_id)?;
         if path.exists() {
             let json = tokio::fs::read_to_string(path).await?;
             let conv: Conversation = serde_json::from_str(&json)?;
@@ -542,7 +572,7 @@ impl PersistenceBackend for FileBackend {
     }
 
     async fn delete_conversation(&self, conversation_id: &ConversationId) -> Result<()> {
-        let path = self.conversation_file(conversation_id);
+        let path = self.conversation_file(conversation_id)?;
         if path.exists() {
             tokio::fs::remove_file(path).await?;
         }
@@ -574,14 +604,14 @@ impl PersistenceBackend for FileBackend {
     }
 
     async fn save_checkpoint(&self, checkpoint: &Checkpoint) -> Result<()> {
-        let path = self.checkpoint_file(&checkpoint.id);
+        let path = self.checkpoint_file(&checkpoint.id)?;
         let json = serde_json::to_string_pretty(checkpoint)?;
         tokio::fs::write(path, json).await?;
         Ok(())
     }
 
     async fn load_checkpoint(&self, checkpoint_id: &CheckpointId) -> Result<Option<Checkpoint>> {
-        let path = self.checkpoint_file(checkpoint_id);
+        let path = self.checkpoint_file(checkpoint_id)?;
         if path.exists() {
             let json = tokio::fs::read_to_string(path).await?;
             let checkpoint: Checkpoint = serde_json::from_str(&json)?;
@@ -592,7 +622,7 @@ impl PersistenceBackend for FileBackend {
     }
 
     async fn delete_checkpoint(&self, checkpoint_id: &CheckpointId) -> Result<()> {
-        let path = self.checkpoint_file(checkpoint_id);
+        let path = self.checkpoint_file(checkpoint_id)?;
         if path.exists() {
             tokio::fs::remove_file(path).await?;
         }
@@ -667,9 +697,10 @@ impl PersistenceBackend for FileBackend {
                 if let Ok(Some(conv)) = self.load_conversation(&conv_id).await {
                     total_messages += conv.messages.len();
                 }
-                let path = self.conversation_file(&conv_id);
-                if let Ok(meta) = tokio::fs::metadata(&path).await {
-                    total_size += meta.len();
+                if let Ok(path) = self.conversation_file(&conv_id) {
+                    if let Ok(meta) = tokio::fs::metadata(&path).await {
+                        total_size += meta.len();
+                    }
                 }
             }
 
@@ -677,15 +708,17 @@ impl PersistenceBackend for FileBackend {
             checkpoint_count += checkpoints.len();
 
             for cp_id in checkpoints {
-                let path = self.checkpoint_file(&cp_id);
-                if let Ok(meta) = tokio::fs::metadata(&path).await {
-                    total_size += meta.len();
+                if let Ok(path) = self.checkpoint_file(&cp_id) {
+                    if let Ok(meta) = tokio::fs::metadata(&path).await {
+                        total_size += meta.len();
+                    }
                 }
             }
 
-            let agent_path = self.agent_file(agent_id);
-            if let Ok(meta) = tokio::fs::metadata(&agent_path).await {
-                total_size += meta.len();
+            if let Ok(agent_path) = self.agent_file(agent_id) {
+                if let Ok(meta) = tokio::fs::metadata(&agent_path).await {
+                    total_size += meta.len();
+                }
             }
         }
 

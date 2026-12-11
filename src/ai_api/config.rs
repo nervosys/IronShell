@@ -606,6 +606,25 @@ pub fn resolve_auth_requirement(configured: bool, flag: bool) -> bool {
 /// * A host that is not loopback is refused unless `require_api_key` is on and
 ///   at least one key is configured. Its routes download, convert and delete
 ///   models and spend provider keys, so they must not be open to the network.
+/// Resolve `host` into concrete IP addresses without trusting raw hostnames
+/// like `"localhost"` blindly. Returns an empty Vec if parsing/DNS fails.
+fn resolve_bind_ips(host: &str, port: u16) -> Vec<std::net::IpAddr> {
+    use std::net::{IpAddr, ToSocketAddrs};
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if h.is_empty() || h.chars().any(char::is_whitespace) {
+        return Vec::new();
+    }
+    if let Ok(ip) = h.parse::<IpAddr>() {
+        return vec![ip];
+    }
+    // Resolve hostname via OS resolver (only safe loopback hostnames will
+    // resolve strictly to loopback addresses).
+    match (h, port).to_socket_addrs() {
+        Ok(addrs) => addrs.map(|sa| sa.ip()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 pub fn check_startup(server: &ServerConfig, security: &SecurityConfig) -> Result<()> {
     if security.enable_tls {
         anyhow::bail!(
@@ -614,7 +633,9 @@ pub fn check_startup(server: &ServerConfig, security: &SecurityConfig) -> Result
              bind 127.0.0.1, and put a TLS-terminating reverse proxy in front of it."
         );
     }
-    if is_loopback(&server.host) {
+    let resolved_ips = resolve_bind_ips(&server.host, server.port);
+    let all_loopback = !resolved_ips.is_empty() && resolved_ips.iter().all(|ip| ip.is_loopback());
+    if all_loopback {
         return Ok(());
     }
     let mut missing = Vec::new();
@@ -624,34 +645,44 @@ pub fn check_startup(server: &ServerConfig, security: &SecurityConfig) -> Result
     if security.api_keys.is_empty() {
         missing.push("at least one entry in api_keys");
     }
-    if missing.is_empty() {
-        return Ok(());
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "refusing to bind {host}: it is not a loopback address, so every route (model \
+             download, convert, delete, storage cleanup, provider validation) would be \
+             reachable by anything that can route to this host, and provider keys could be \
+             spent by it. To serve it, set [security] {needs}. To keep it local, bind \
+             127.0.0.1.",
+            host = server.host,
+            needs = missing.join(" and ")
+        );
     }
-    anyhow::bail!(
-        "refusing to bind {host}: it is not a loopback address, so every route (model \
-         download, convert, delete, storage cleanup, provider validation) would be \
-         reachable by anything that can route to this host, and provider keys could be \
-         spent by it. To serve it, set [security] {needs}. To keep it local, bind \
-         127.0.0.1.",
-        host = server.host,
-        needs = missing.join(" and ")
-    )
+    // Enforce agent-mode remote-bind policy (`IRONSHELL_ALLOW_REMOTE_BIND=true`)
+    // against every resolved non-loopback IP (or 0.0.0.0 when unresolved).
+    let non_loopback: Vec<std::net::IpAddr> = resolved_ips
+        .into_iter()
+        .filter(|ip| !ip.is_loopback())
+        .collect();
+    if non_loopback.is_empty() {
+        crate::safety::refuse_remote_bind(
+            "ai_api",
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        )?;
+    } else {
+        for ip in non_loopback {
+            crate::safety::refuse_remote_bind("ai_api", ip)?;
+        }
+    }
+    Ok(())
 }
 
-/// Whether `host` names only this machine.
+/// Whether `host` resolves strictly to loopback addresses on this machine.
 ///
-/// Deliberately conservative: anything not recognisably loopback counts as
-/// exposed, so an unfamiliar spelling errs toward warning rather than silence.
-/// `0.0.0.0` and `::` are the wildcards that bind every interface.
+/// Deliberately conservative: never trusts a raw hostname string without
+/// resolving it to concrete `SocketAddr`s, and anything unresolved or resolving
+/// to any non-loopback IP counts as exposed.
 pub fn is_loopback(host: &str) -> bool {
-    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if h.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    match h.parse::<std::net::IpAddr>() {
-        Ok(ip) => ip.is_loopback(),
-        Err(_) => false,
-    }
+    let ips = resolve_bind_ips(host, 0);
+    !ips.is_empty() && ips.iter().all(|ip| ip.is_loopback())
 }
 
 #[cfg(test)]

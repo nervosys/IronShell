@@ -325,6 +325,19 @@ pub enum SafetyLevel {
     Critical,  // Can cause irreversible damage
 }
 
+impl SafetyLevel {
+    /// Severity rank (`Safe` < `Caution` < `Dangerous` < `Critical`) so merging
+    /// duplicate definitions never silently downgrades a tool's classification.
+    pub fn severity(&self) -> u8 {
+        match self {
+            SafetyLevel::Safe => 0,
+            SafetyLevel::Caution => 1,
+            SafetyLevel::Dangerous => 2,
+            SafetyLevel::Critical => 3,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OSToolsDatabase {
     pub tools: HashMap<String, OSTool>,
@@ -848,7 +861,7 @@ impl OSToolsDatabase {
                 command: "awk '{print $1, $3}' file.txt".to_string(),
                 expected_output: None,
             }],
-            safety_level: SafetyLevel::Safe,
+            safety_level: SafetyLevel::Caution,
             requires_admin: false,
             supported_os: vec![
                 OperatingSystem::Linux,
@@ -949,32 +962,6 @@ impl OSToolsDatabase {
                 ),
             }],
             safety_level: SafetyLevel::Safe,
-            requires_admin: false,
-            supported_os: vec![
-                OperatingSystem::Linux,
-                OperatingSystem::MacOS,
-                OperatingSystem::Windows,
-            ],
-            ..Default::default()
-        });
-
-        self.add_tool(OSTool {
-            name: "curl".to_string(),
-            description: "Transfer data from or to servers".to_string(),
-            category: ToolCategory::NetworkTools,
-            command: "curl".to_string(),
-            common_args: vec![
-                "-X".to_string(),
-                "-H".to_string(),
-                "-d".to_string(),
-                "-o".to_string(),
-            ],
-            examples: vec![ToolExample {
-                description: "Download file".to_string(),
-                command: "curl -o output.html https://example.com".to_string(),
-                expected_output: None,
-            }],
-            safety_level: SafetyLevel::Caution,
             requires_admin: false,
             supported_os: vec![
                 OperatingSystem::Linux,
@@ -1200,51 +1187,7 @@ impl OSToolsDatabase {
         });
 
         // Development Tools
-        self.add_tool(OSTool {
-            name: "git".to_string(),
-            description: "Distributed version control system".to_string(),
-            category: ToolCategory::Development,
-            command: "git".to_string(),
-            common_args: vec!["status".to_string(), "log".to_string(), "diff".to_string()],
-            examples: vec![ToolExample {
-                description: "Check repository status".to_string(),
-                command: "git status".to_string(),
-                expected_output: Some(
-                    "On branch main\nnothing to commit, working tree clean".to_string(),
-                ),
-            }],
-            safety_level: SafetyLevel::Caution,
-            requires_admin: false,
-            supported_os: vec![
-                OperatingSystem::Linux,
-                OperatingSystem::MacOS,
-                OperatingSystem::Windows,
-            ],
-            ..Default::default()
-        });
-
         // Media Tools
-        self.add_tool(OSTool {
-            name: "ffmpeg".to_string(),
-            description: "Multimedia framework for processing audio/video".to_string(),
-            category: ToolCategory::Media,
-            command: "ffmpeg".to_string(),
-            common_args: vec!["-i".to_string(), "-c".to_string(), "-f".to_string()],
-            examples: vec![ToolExample {
-                description: "Convert video format".to_string(),
-                command: "ffmpeg -i input.avi output.mp4".to_string(),
-                expected_output: None,
-            }],
-            safety_level: SafetyLevel::Safe,
-            requires_admin: false,
-            supported_os: vec![
-                OperatingSystem::Linux,
-                OperatingSystem::MacOS,
-                OperatingSystem::Windows,
-            ],
-            ..Default::default()
-        });
-
         // Security Tools
         self.add_tool(OSTool {
             name: "chmod".to_string(),
@@ -1285,7 +1228,13 @@ impl OSToolsDatabase {
         });
     }
 
-    fn add_tool(&mut self, tool: OSTool) {
+    fn add_tool(&mut self, mut tool: OSTool) {
+        if let Some(existing) = self.tools.get(&tool.name) {
+            if existing.safety_level.severity() > tool.safety_level.severity() {
+                tool.safety_level = existing.safety_level.clone();
+            }
+            tool.requires_admin |= existing.requires_admin;
+        }
         self.tools.insert(tool.name.clone(), tool);
     }
 
@@ -4589,45 +4538,6 @@ impl OSToolsDatabase {
 
         // JSON/YAML tools
         self.add_tool(OSTool {
-            name: "jq".to_string(),
-            description: "JSON processor".to_string(),
-            category: ToolCategory::DataProcessing,
-            command: "jq".to_string(),
-            common_args: vec![".".to_string()],
-            examples: vec![ToolExample {
-                description: "Pretty print JSON".to_string(),
-                command: "cat data.json | jq '.'".to_string(),
-                expected_output: None,
-            }],
-            safety_level: SafetyLevel::Safe,
-            requires_admin: false,
-            supported_os: vec![
-                OperatingSystem::Linux,
-                OperatingSystem::MacOS,
-                OperatingSystem::Windows,
-            ],
-            cross_platform: None,
-            parameters: vec![
-                ToolParameter {
-                    name: "filter".to_string(),
-                    description: "jq filter expression".to_string(),
-                    param_type: ParameterType::String,
-                    required: false,
-                    default_value: Some(".".to_string()),
-                    enum_values: vec![],
-                },
-                ToolParameter {
-                    name: "file".to_string(),
-                    description: "JSON file".to_string(),
-                    param_type: ParameterType::Path,
-                    required: false,
-                    default_value: None,
-                    enum_values: vec![],
-                },
-            ],
-        });
-
-        self.add_tool(OSTool {
             name: "yq".to_string(),
             description: "YAML processor".to_string(),
             category: ToolCategory::DataProcessing,
@@ -4685,7 +4595,7 @@ impl OSToolsDatabase {
                     expected_output: None,
                 },
             ],
-            safety_level: SafetyLevel::Safe,
+            safety_level: SafetyLevel::Caution,
             requires_admin: false,
             supported_os: vec![
                 OperatingSystem::Linux,
@@ -4795,51 +4705,6 @@ impl OSToolsDatabase {
 
         // HTTP/API tools
         self.add_tool(OSTool {
-            name: "httpie".to_string(),
-            description: "User-friendly HTTP client".to_string(),
-            category: ToolCategory::WebTools,
-            command: "http".to_string(),
-            common_args: vec![],
-            examples: vec![ToolExample {
-                description: "GET request".to_string(),
-                command: "http GET https://api.example.com".to_string(),
-                expected_output: None,
-            }],
-            safety_level: SafetyLevel::Safe,
-            requires_admin: false,
-            supported_os: vec![
-                OperatingSystem::Linux,
-                OperatingSystem::MacOS,
-                OperatingSystem::Windows,
-            ],
-            cross_platform: None,
-            parameters: vec![
-                ToolParameter {
-                    name: "method".to_string(),
-                    description: "HTTP method".to_string(),
-                    param_type: ParameterType::String,
-                    required: false,
-                    default_value: Some("GET".to_string()),
-                    enum_values: vec![
-                        "GET".to_string(),
-                        "POST".to_string(),
-                        "PUT".to_string(),
-                        "DELETE".to_string(),
-                        "PATCH".to_string(),
-                    ],
-                },
-                ToolParameter {
-                    name: "url".to_string(),
-                    description: "URL to request".to_string(),
-                    param_type: ParameterType::String,
-                    required: true,
-                    default_value: None,
-                    enum_values: vec![],
-                },
-            ],
-        });
-
-        self.add_tool(OSTool {
             name: "xh".to_string(),
             description: "Fast HTTPie alternative".to_string(),
             category: ToolCategory::WebTools,
@@ -4850,7 +4715,7 @@ impl OSToolsDatabase {
                 command: "xh GET https://api.example.com".to_string(),
                 expected_output: None,
             }],
-            safety_level: SafetyLevel::Safe,
+            safety_level: SafetyLevel::Caution,
             requires_admin: false,
             supported_os: vec![
                 OperatingSystem::Linux,
@@ -4906,35 +4771,6 @@ impl OSToolsDatabase {
             parameters: vec![ToolParameter {
                 name: "host".to_string(),
                 description: "Target host".to_string(),
-                param_type: ParameterType::String,
-                required: true,
-                default_value: None,
-                enum_values: vec![],
-            }],
-        });
-
-        self.add_tool(OSTool {
-            name: "nmap".to_string(),
-            description: "Network scanner".to_string(),
-            category: ToolCategory::NetworkTools,
-            command: "nmap".to_string(),
-            common_args: vec!["-sV".to_string()],
-            examples: vec![ToolExample {
-                description: "Scan ports".to_string(),
-                command: "nmap -sV localhost".to_string(),
-                expected_output: None,
-            }],
-            safety_level: SafetyLevel::Caution,
-            requires_admin: false,
-            supported_os: vec![
-                OperatingSystem::Linux,
-                OperatingSystem::MacOS,
-                OperatingSystem::Windows,
-            ],
-            cross_platform: None,
-            parameters: vec![ToolParameter {
-                name: "target".to_string(),
-                description: "Target host or network".to_string(),
                 param_type: ParameterType::String,
                 required: true,
                 default_value: None,
@@ -5057,45 +4893,6 @@ impl OSToolsDatabase {
         });
 
         // File transfer
-        self.add_tool(OSTool {
-            name: "rsync".to_string(),
-            description: "Fast incremental file transfer".to_string(),
-            category: ToolCategory::FileSystem,
-            command: "rsync".to_string(),
-            common_args: vec!["-avz".to_string()],
-            examples: vec![ToolExample {
-                description: "Sync directories".to_string(),
-                command: "rsync -avz src/ dest/".to_string(),
-                expected_output: None,
-            }],
-            safety_level: SafetyLevel::Caution,
-            requires_admin: false,
-            supported_os: vec![
-                OperatingSystem::Linux,
-                OperatingSystem::MacOS,
-                OperatingSystem::BSD,
-            ],
-            cross_platform: None,
-            parameters: vec![
-                ToolParameter {
-                    name: "source".to_string(),
-                    description: "Source path".to_string(),
-                    param_type: ParameterType::Path,
-                    required: true,
-                    default_value: None,
-                    enum_values: vec![],
-                },
-                ToolParameter {
-                    name: "destination".to_string(),
-                    description: "Destination path".to_string(),
-                    param_type: ParameterType::Path,
-                    required: true,
-                    default_value: None,
-                    enum_values: vec![],
-                },
-            ],
-        });
-
         self.add_tool(OSTool {
             name: "rclone".to_string(),
             description: "Cloud storage sync".to_string(),
@@ -5635,82 +5432,6 @@ impl OSToolsDatabase {
     /// Security and cryptography tools
     fn populate_security_tools(&mut self) {
         self.add_tool(OSTool {
-            name: "openssl".to_string(),
-            description: "OpenSSL cryptographic toolkit".to_string(),
-            category: ToolCategory::Security,
-            command: "openssl".to_string(),
-            common_args: vec!["version".to_string()],
-            examples: vec![
-                ToolExample {
-                    description: "Generate RSA key".to_string(),
-                    command: "openssl genrsa -out key.pem 2048".to_string(),
-                    expected_output: None,
-                },
-                ToolExample {
-                    description: "Generate self-signed cert".to_string(),
-                    command:
-                        "openssl req -x509 -newkey rsa:4096 -keyout key.pem -out cert.pem -days 365"
-                            .to_string(),
-                    expected_output: None,
-                },
-            ],
-            safety_level: SafetyLevel::Safe,
-            requires_admin: false,
-            supported_os: vec![
-                OperatingSystem::Linux,
-                OperatingSystem::MacOS,
-                OperatingSystem::Windows,
-                OperatingSystem::BSD,
-            ],
-            cross_platform: None,
-            parameters: vec![ToolParameter {
-                name: "command".to_string(),
-                description: "OpenSSL command".to_string(),
-                param_type: ParameterType::String,
-                required: true,
-                default_value: None,
-                enum_values: vec![
-                    "genrsa".to_string(),
-                    "req".to_string(),
-                    "x509".to_string(),
-                    "enc".to_string(),
-                    "dgst".to_string(),
-                    "s_client".to_string(),
-                ],
-            }],
-        });
-
-        self.add_tool(OSTool {
-            name: "ssh".to_string(),
-            description: "Secure shell client".to_string(),
-            category: ToolCategory::Security,
-            command: "ssh".to_string(),
-            common_args: vec!["-v".to_string()],
-            examples: vec![ToolExample {
-                description: "Connect to server".to_string(),
-                command: "ssh user@hostname".to_string(),
-                expected_output: None,
-            }],
-            safety_level: SafetyLevel::Safe,
-            requires_admin: false,
-            supported_os: vec![
-                OperatingSystem::Linux,
-                OperatingSystem::MacOS,
-                OperatingSystem::Windows,
-                OperatingSystem::BSD,
-            ],
-            cross_platform: None,
-            parameters: vec![ToolParameter {
-                name: "destination".to_string(),
-                description: "user@host".to_string(),
-                param_type: ParameterType::String,
-                required: true,
-                default_value: None,
-                enum_values: vec![],
-            }],
-        });
-
-        self.add_tool(OSTool {
             name: "ssh-keygen".to_string(),
             description: "SSH key generator".to_string(),
             category: ToolCategory::Security,
@@ -5740,49 +5461,6 @@ impl OSToolsDatabase {
                     "rsa".to_string(),
                     "ed25519".to_string(),
                     "ecdsa".to_string(),
-                ],
-            }],
-        });
-
-        self.add_tool(OSTool {
-            name: "gpg".to_string(),
-            description: "GNU Privacy Guard".to_string(),
-            category: ToolCategory::Cryptography,
-            command: "gpg".to_string(),
-            common_args: vec!["--list-keys".to_string()],
-            examples: vec![
-                ToolExample {
-                    description: "List keys".to_string(),
-                    command: "gpg --list-keys".to_string(),
-                    expected_output: None,
-                },
-                ToolExample {
-                    description: "Encrypt file".to_string(),
-                    command: "gpg -c file.txt".to_string(),
-                    expected_output: None,
-                },
-            ],
-            safety_level: SafetyLevel::Safe,
-            requires_admin: false,
-            supported_os: vec![
-                OperatingSystem::Linux,
-                OperatingSystem::MacOS,
-                OperatingSystem::Windows,
-                OperatingSystem::BSD,
-            ],
-            cross_platform: None,
-            parameters: vec![ToolParameter {
-                name: "operation".to_string(),
-                description: "GPG operation".to_string(),
-                param_type: ParameterType::String,
-                required: true,
-                default_value: None,
-                enum_values: vec![
-                    "--encrypt".to_string(),
-                    "--decrypt".to_string(),
-                    "--sign".to_string(),
-                    "--verify".to_string(),
-                    "--list-keys".to_string(),
                 ],
             }],
         });
@@ -5880,35 +5558,6 @@ impl OSToolsDatabase {
         });
 
         // Network security tools
-        self.add_tool(OSTool {
-            name: "tcpdump".to_string(),
-            description: "Network packet analyzer".to_string(),
-            category: ToolCategory::NetworkTools,
-            command: "tcpdump".to_string(),
-            common_args: vec!["-i".to_string(), "any".to_string()],
-            examples: vec![ToolExample {
-                description: "Capture packets".to_string(),
-                command: "tcpdump -i eth0 -w capture.pcap".to_string(),
-                expected_output: None,
-            }],
-            safety_level: SafetyLevel::Caution,
-            requires_admin: true,
-            supported_os: vec![
-                OperatingSystem::Linux,
-                OperatingSystem::MacOS,
-                OperatingSystem::BSD,
-            ],
-            cross_platform: None,
-            parameters: vec![ToolParameter {
-                name: "interface".to_string(),
-                description: "Network interface".to_string(),
-                param_type: ParameterType::String,
-                required: false,
-                default_value: Some("any".to_string()),
-                enum_values: vec![],
-            }],
-        });
-
         self.add_tool(OSTool {
             name: "wireshark".to_string(),
             description: "Network protocol analyzer (CLI: tshark)".to_string(),
@@ -6116,31 +5765,6 @@ impl OSToolsDatabase {
         });
 
         self.add_tool(OSTool {
-            name: "strace".to_string(),
-            description: "System call tracer".to_string(),
-            category: ToolCategory::Development,
-            command: "strace".to_string(),
-            common_args: vec!["-f".to_string()],
-            examples: vec![ToolExample {
-                description: "Trace process".to_string(),
-                command: "strace -f -p 1234".to_string(),
-                expected_output: None,
-            }],
-            safety_level: SafetyLevel::Caution,
-            requires_admin: true,
-            supported_os: vec![OperatingSystem::Linux],
-            cross_platform: None,
-            parameters: vec![ToolParameter {
-                name: "pid".to_string(),
-                description: "Process ID".to_string(),
-                param_type: ParameterType::Integer,
-                required: false,
-                default_value: None,
-                enum_values: vec![],
-            }],
-        });
-
-        self.add_tool(OSTool {
             name: "perf".to_string(),
             description: "Linux profiling tool".to_string(),
             category: ToolCategory::Development,
@@ -6241,74 +5865,6 @@ impl OSToolsDatabase {
         });
 
         // Text processing
-        self.add_tool(OSTool {
-            name: "sed".to_string(),
-            description: "Stream editor".to_string(),
-            category: ToolCategory::TextProcessing,
-            command: "sed".to_string(),
-            common_args: vec!["-i".to_string()],
-            examples: vec![ToolExample {
-                description: "Replace text".to_string(),
-                command: "sed 's/old/new/g' file.txt".to_string(),
-                expected_output: None,
-            }],
-            safety_level: SafetyLevel::Safe,
-            requires_admin: false,
-            supported_os: vec![
-                OperatingSystem::Linux,
-                OperatingSystem::MacOS,
-                OperatingSystem::BSD,
-            ],
-            cross_platform: None,
-            parameters: vec![
-                ToolParameter {
-                    name: "expression".to_string(),
-                    description: "Sed expression".to_string(),
-                    param_type: ParameterType::String,
-                    required: true,
-                    default_value: None,
-                    enum_values: vec![],
-                },
-                ToolParameter {
-                    name: "file".to_string(),
-                    description: "Input file".to_string(),
-                    param_type: ParameterType::Path,
-                    required: false,
-                    default_value: None,
-                    enum_values: vec![],
-                },
-            ],
-        });
-
-        self.add_tool(OSTool {
-            name: "awk".to_string(),
-            description: "Pattern scanning and processing".to_string(),
-            category: ToolCategory::TextProcessing,
-            command: "awk".to_string(),
-            common_args: vec![],
-            examples: vec![ToolExample {
-                description: "Print column".to_string(),
-                command: "awk '{print $1}' file.txt".to_string(),
-                expected_output: None,
-            }],
-            safety_level: SafetyLevel::Safe,
-            requires_admin: false,
-            supported_os: vec![
-                OperatingSystem::Linux,
-                OperatingSystem::MacOS,
-                OperatingSystem::BSD,
-            ],
-            cross_platform: None,
-            parameters: vec![ToolParameter {
-                name: "program".to_string(),
-                description: "AWK program".to_string(),
-                param_type: ParameterType::String,
-                required: true,
-                default_value: None,
-                enum_values: vec![],
-            }],
-        });
-
         self.add_tool(OSTool {
             name: "tr".to_string(),
             description: "Translate characters".to_string(),
@@ -6575,7 +6131,7 @@ impl OSToolsDatabase {
                 command: "unzip archive.zip".to_string(),
                 expected_output: None,
             }],
-            safety_level: SafetyLevel::Safe,
+            safety_level: SafetyLevel::Caution,
             requires_admin: false,
             supported_os: vec![
                 OperatingSystem::Linux,
@@ -6664,7 +6220,7 @@ impl OSToolsDatabase {
                 command: "watch -n 1 ls -la".to_string(),
                 expected_output: None,
             }],
-            safety_level: SafetyLevel::Safe,
+            safety_level: SafetyLevel::Dangerous,
             requires_admin: false,
             supported_os: vec![
                 OperatingSystem::Linux,
@@ -6725,7 +6281,7 @@ impl OSToolsDatabase {
                 command: "command | tee output.log".to_string(),
                 expected_output: None,
             }],
-            safety_level: SafetyLevel::Safe,
+            safety_level: SafetyLevel::Caution,
             requires_admin: false,
             supported_os: vec![
                 OperatingSystem::Linux,
@@ -6784,7 +6340,7 @@ impl OSToolsDatabase {
                 command: "hyperfine 'fd .' 'find .'".to_string(),
                 expected_output: None,
             }],
-            safety_level: SafetyLevel::Safe,
+            safety_level: SafetyLevel::Dangerous,
             requires_admin: false,
             supported_os: vec![
                 OperatingSystem::Linux,
@@ -7825,7 +7381,7 @@ impl OSToolsDatabase {
                 command: "websocat ws://localhost:8080/ws".to_string(),
                 expected_output: None,
             }],
-            safety_level: SafetyLevel::Safe,
+            safety_level: SafetyLevel::Caution,
             requires_admin: false,
             supported_os: vec![
                 OperatingSystem::Linux,

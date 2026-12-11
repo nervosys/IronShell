@@ -17,7 +17,35 @@ use serde_json::{json, Value as JsonValue};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::os_tools::{OSTool, OSToolsDatabase, OperatingSystem, SafetyLevel, ToolCategory};
+use crate::os_tools::{
+    OSTool, OSToolsDatabase, OperatingSystem, ParameterType, SafetyLevel, ToolCategory,
+};
+
+/// RAII scope that resets `safety::ENV_BOUND` on entry and restores the
+/// previous state on drop (even on panic or early return).
+struct BuiltinCallScope(bool);
+
+impl BuiltinCallScope {
+    fn enter() -> Self {
+        Self(crate::safety::begin_builtin_call())
+    }
+}
+
+impl Drop for BuiltinCallScope {
+    fn drop(&mut self) {
+        crate::safety::end_builtin_call(self.0);
+    }
+}
+
+fn mcp_redact(text: String) -> String {
+    if crate::safety::current_mode() == crate::safety::Mode::Agent
+        && crate::safety::redaction_enabled()
+    {
+        crate::safety::redact_str(&text).0
+    } else {
+        text
+    }
+}
 
 /// A coded error for the MCP module (`builtin` = "mcp"). The remote client and
 /// the serve command build these so a caller can tell a failed remote call (`Io`)
@@ -67,11 +95,55 @@ fn validate_tool_args(tool: &OSTool, args: &HashMap<String, JsonValue>) -> Resul
         if param.name.starts_with('-') {
             continue;
         }
+        // Reject negative numeric arguments: rendered as `-N` without `--`, CLI
+        // tools parse them as flags (e.g., `-5`, `-1`).
+        let has_negative_number = match value {
+            JsonValue::Number(n) => {
+                n.as_i64().is_some_and(|v| v < 0) || n.as_f64().is_some_and(|v| v < 0.0)
+            }
+            JsonValue::Array(items) => items.iter().any(|v| {
+                v.as_number().is_some_and(|n| {
+                    n.as_i64().is_some_and(|i| i < 0) || n.as_f64().is_some_and(|f| f < 0.0)
+                })
+            }),
+            _ => false,
+        };
+        if has_negative_number {
+            return Err(mcp_coded(
+                crate::safety::ErrorCode::BadArg,
+                format!(
+                    "{}: '{}' must not be negative (tools parse a leading '-' as a flag)",
+                    tool.name, param.name
+                ),
+                "pass a non-negative number for this parameter",
+            ));
+        }
         let strings: Vec<&str> = match value {
             JsonValue::String(s) => vec![s.as_str()],
             JsonValue::Array(items) => items.iter().filter_map(|v| v.as_str()).collect(),
             _ => Vec::new(),
         };
+        let allow_multiline = matches!(
+            param.name.as_str(),
+            "data" | "program" | "expression" | "query" | "filter" | "prompt" | "code"
+        );
+        for s in &strings {
+            let bad_ctrl = if allow_multiline {
+                s.contains('\0')
+            } else {
+                s.chars().any(char::is_control)
+            };
+            if bad_ctrl {
+                return Err(mcp_coded(
+                    crate::safety::ErrorCode::BadArg,
+                    format!(
+                        "{}: '{}' contains a control character, which is not permitted",
+                        tool.name, param.name
+                    ),
+                    "remove CR, LF, NUL, and other control characters from this parameter",
+                ));
+            }
+        }
         if let Some(bad) = strings.iter().find(|s| s.starts_with('-')) {
             return Err(mcp_coded(
                 crate::safety::ErrorCode::BadArg,
@@ -82,8 +154,40 @@ fn validate_tool_args(tool: &OSTool, args: &HashMap<String, JsonValue>) -> Resul
                 "pass a value that does not begin with '-'; a path that does is reachable as ./-name",
             ));
         }
+        // On Windows (or Windows-only tools), guard against `/` option switches
+        // on non-Path, non-Url parameters.
+        let windows_tool = cfg!(windows)
+            || (tool.supported_os.len() == 1
+                && tool.supported_os.contains(&OperatingSystem::Windows));
+        if windows_tool
+            && !matches!(param.param_type, ParameterType::Path | ParameterType::Url)
+            && !matches!(tool.name.as_str(), "sed" | "awk")
+        {
+            if let Some(bad) = strings.iter().find(|s| {
+                s.starts_with('/') && s.len() >= 2 && s.as_bytes()[1].is_ascii_alphanumeric()
+            }) {
+                return Err(mcp_coded(
+                    crate::safety::ErrorCode::BadArg,
+                    format!(
+                        "{}: '{}' looks like a Windows '/' switch ({:?}), which is not permitted",
+                        tool.name, param.name, bad
+                    ),
+                    "pass a plain value without a leading '/' switch",
+                ));
+            }
+        }
     }
     Ok(())
+}
+
+/// Allowed HTTP methods for the MCP `curl` OS tool.
+const ALLOWED_CURL_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+
+/// Mandatory leading flags passed to `curl` before any caller arguments.
+/// `-q` MUST be the very first argument so curl does not read `~/.curlrc`.
+/// `-g` (`--globoff`) disables `[1-100000]` URL glob amplification.
+pub(crate) fn curl_spawn_prefix() -> &'static [&'static str] {
+    &["-q", "-g", "--proto", "=http,https"]
 }
 
 /// The argv of a call to the `curl` OS tool, built from its declared parameters
@@ -118,8 +222,18 @@ fn curl_argv(args: &HashMap<String, JsonValue>) -> Result<Vec<String>> {
     };
     let mut argv = Vec::new();
     if let Some(method) = args.get("method") {
+        let m = text("method", method)?;
+        if m.chars().any(char::is_control) {
+            return Err(curl_refusal("method", "contains a control character"));
+        }
+        if !ALLOWED_CURL_METHODS.contains(&m.as_str()) {
+            return Err(curl_refusal(
+                "method",
+                &format!("must be one of [{}]", ALLOWED_CURL_METHODS.join(", ")),
+            ));
+        }
         argv.push("-X".to_string());
-        argv.push(text("method", method)?);
+        argv.push(m);
     }
     let headers: Vec<&JsonValue> = match args.get("headers") {
         None => Vec::new(),
@@ -128,6 +242,9 @@ fn curl_argv(args: &HashMap<String, JsonValue>) -> Result<Vec<String>> {
     };
     for header in headers {
         let line = text("headers", header)?;
+        if line.chars().any(char::is_control) {
+            return Err(curl_refusal("headers", "contains a control character"));
+        }
         if line.starts_with('@') {
             return Err(curl_refusal(
                 "headers",
@@ -142,6 +259,9 @@ fn curl_argv(args: &HashMap<String, JsonValue>) -> Result<Vec<String>> {
             JsonValue::Number(n) => text("data", &JsonValue::String(n.to_string()))?,
             other => text("data", other)?,
         };
+        if body.contains('\0') {
+            return Err(curl_refusal("data", "contains a NUL byte"));
+        }
         argv.push("--data-raw".to_string());
         argv.push(body);
     }
@@ -149,6 +269,9 @@ fn curl_argv(args: &HashMap<String, JsonValue>) -> Result<Vec<String>> {
         Some(value) => text("url", value)?,
         None => return Err(curl_refusal("url", "is required")),
     };
+    if url.chars().any(char::is_control) {
+        return Err(curl_refusal("url", "contains a control character"));
+    }
     // Only HTTP(S): curl also reads file://, dict://, gopher:// and others, and
     // a file:// URL would return a local file as the tool's output.
     let lower = url.to_ascii_lowercase();
@@ -175,6 +298,292 @@ pub(crate) fn preflight_curl_args(args: &HashMap<String, JsonValue>) -> Result<S
     crate::security::refuse_literal_internal_url("curl", &url)?;
     crate::safety::check_egress("curl", std::slice::from_ref(&url))?;
     Ok(url)
+}
+
+fn is_network_os_tool(tool: &OSTool) -> bool {
+    matches!(
+        tool.category,
+        ToolCategory::NetworkTools
+            | ToolCategory::WebTools
+            | ToolCategory::Reconnaissance
+            | ToolCategory::CyberSecurity
+    ) || matches!(
+        tool.name.as_str(),
+        "wget"
+            | "httpie"
+            | "xh"
+            | "curl"
+            | "websocat"
+            | "nc"
+            | "netcat"
+            | "socat"
+            | "nmap"
+            | "ssh"
+            | "scp"
+            | "rsync"
+            | "grpcurl"
+            | "hey"
+            | "wrk"
+            | "vegeta"
+            | "yt-dlp"
+            | "dig"
+            | "nslookup"
+            | "traceroute"
+            | "ping"
+            | "mtr"
+            | "ngrok"
+            | "cloudflared"
+            | "openssl"
+    )
+}
+
+fn is_remote_scp_spec(s: &str) -> bool {
+    if let Some((before, _)) = s.split_once(':') {
+        // A single ASCII letter followed by ':' is a Windows drive path, not user@host:path.
+        before.len() > 1 && !before.contains('/') && !before.contains('\\')
+    } else {
+        false
+    }
+}
+
+fn extract_host_from_target(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let after_user = s.rsplit_once('@').map(|(_, h)| h).unwrap_or(s);
+    if let Some(rest) = after_user.strip_prefix('[') {
+        let host = rest.split(']').next()?;
+        return (!host.is_empty()).then(|| host.to_string());
+    }
+    let before_path = after_user.split('/').next().unwrap_or(after_user);
+    // Strip single :port or :remote_path, while keeping bare IPv6 literals intact.
+    let host = if before_path.matches(':').count() == 1 {
+        before_path.split(':').next().unwrap_or(before_path)
+    } else {
+        before_path
+    };
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+fn check_network_url_or_host(
+    builtin: &str,
+    raw: &str,
+    allow_ws: bool,
+    urls_out: &mut Vec<String>,
+) -> Result<()> {
+    if raw.chars().any(char::is_control) {
+        return Err(crate::safety::bad_arg(
+            builtin,
+            "a URL or host without control characters",
+            raw,
+        ));
+    }
+    if let Some((scheme, rest)) = raw.split_once("://") {
+        let scheme_lc = scheme.to_ascii_lowercase();
+        let http_url = match scheme_lc.as_str() {
+            "http" | "https" => raw.to_string(),
+            "ws" if allow_ws => format!("http://{rest}"),
+            "wss" if allow_ws => format!("https://{rest}"),
+            _ => {
+                return Err(crate::safety::policy_deny(
+                    builtin,
+                    format!("{builtin}: URL scheme '{scheme}://' is not permitted"),
+                    "only http:// and https:// URLs are permitted",
+                ));
+            }
+        };
+        url::Url::parse(&http_url)
+            .map_err(|e| crate::safety::bad_arg(builtin, "a valid absolute URL", &e.to_string()))?;
+        crate::security::refuse_literal_internal_url(builtin, &http_url)?;
+        crate::safety::check_egress(builtin, std::slice::from_ref(&http_url))?;
+        urls_out.push(http_url);
+        return Ok(());
+    }
+    if let Some(host) = extract_host_from_target(raw) {
+        crate::safety::refuse_metadata_host(builtin, &host)?;
+        let synth = if host.contains(':') {
+            format!("http://[{host}]/")
+        } else {
+            format!("http://{host}/")
+        };
+        crate::security::refuse_literal_internal_url(builtin, &synth)?;
+        crate::safety::check_egress(builtin, std::slice::from_ref(&synth))?;
+    }
+    Ok(())
+}
+
+fn check_os_tool_write_path(builtin: &str, path: &str) -> Result<()> {
+    let resolved = crate::safety::resolve_path_str(path);
+    crate::safety::check_write_jail_target(builtin, crate::safety::Effect::WriteLocal, &resolved)?;
+    crate::security::refuse_key_edit(builtin, &resolved)?;
+    if cfg!(windows) {
+        if let Some(e) = crate::safety::windows_name_refusal(builtin, &resolved) {
+            return Err(e.into());
+        }
+    }
+    Ok(())
+}
+
+/// Pre-approval validation across ALL MCP OS tools: enforces SSRF / egress on
+/// network tools and URL arguments, plus workspace read/write jail, private-key
+/// refusal, and governance/`.git` protection on filesystem/text/archive tools
+/// BEFORE any approval token is issued. Returns any HTTP(S) URLs discovered so
+/// the caller can also run DNS-resolution checks right before spawn.
+fn preflight_os_tool_args(tool: &OSTool, args: &HashMap<String, JsonValue>) -> Result<Vec<String>> {
+    if tool.name == "curl" {
+        return Ok(vec![preflight_curl_args(args)?]);
+    }
+    let is_net = is_network_os_tool(tool);
+    let allow_ws = matches!(tool.name.as_str(), "websocat");
+    let mut urls = Vec::new();
+    let mut keys: Vec<&String> = args.keys().collect();
+    keys.sort();
+
+    let sed_in_place = tool.name == "sed"
+        && matches!(
+            args.get("in_place"),
+            Some(JsonValue::Bool(true)) | Some(JsonValue::String(_))
+        );
+
+    for key in keys {
+        let param = tool.parameters.iter().find(|p| &p.name == key);
+        let param_type = param.map(|p| &p.param_type);
+        let values: Vec<&str> = match &args[key] {
+            JsonValue::String(s) => vec![s.as_str()],
+            JsonValue::Array(items) => items.iter().filter_map(|v| v.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        if values.is_empty() {
+            continue;
+        }
+
+        let is_url_param = matches!(
+            param_type,
+            Some(ParameterType::Url) | Some(ParameterType::IpAddr)
+        ) || (is_net
+            && matches!(
+                key.as_str(),
+                "url"
+                    | "uri"
+                    | "host"
+                    | "hostname"
+                    | "target"
+                    | "address"
+                    | "domain"
+                    | "endpoint"
+                    | "server"
+                    | "proxy"
+            ));
+        let is_remote_transfer_param = matches!(tool.name.as_str(), "scp" | "rsync")
+            && matches!(key.as_str(), "source" | "destination" | "dest");
+
+        let is_path_param = matches!(param_type, Some(ParameterType::Path))
+            || matches!(
+                key.as_str(),
+                "path"
+                    | "file"
+                    | "file1"
+                    | "file2"
+                    | "files"
+                    | "source"
+                    | "destination"
+                    | "dest"
+                    | "output"
+                    | "out"
+                    | "input"
+                    | "dir"
+                    | "directory"
+                    | "logdir"
+                    | "database"
+                    | "identity_file"
+                    | "archive"
+                    | "collection"
+                    | "script"
+                    | "config"
+            );
+
+        for raw in values {
+            if raw.is_empty() {
+                continue;
+            }
+            if raw.contains("://")
+                || is_url_param
+                || (is_remote_transfer_param && is_remote_scp_spec(raw))
+            {
+                check_network_url_or_host(&tool.name, raw, allow_ws, &mut urls)?;
+                continue;
+            }
+            if is_path_param {
+                let is_write = matches!(key.as_str(), "destination" | "dest" | "output" | "out")
+                    || (key == "file"
+                        && (matches!(
+                            tool.name.as_str(),
+                            "tee" | "chmod" | "icacls" | "zip" | "tar" | "7z" | "unzip"
+                        ) || sed_in_place))
+                    || (key == "path"
+                        && matches!(
+                            tool.name.as_str(),
+                            "chmod" | "icacls" | "rm" | "del" | "mkdir"
+                        ))
+                    || (key == "source" && matches!(tool.name.as_str(), "mv"));
+
+                let is_read = !(key == "file" && tool.name == "tee")
+                    && !matches!(key.as_str(), "destination" | "dest" | "output" | "out");
+
+                if is_read {
+                    crate::security::check_read_jail(&tool.name, raw)?;
+                    crate::security::refuse_private_key_in_path_or_dir(&tool.name, raw)?;
+                }
+                if is_write {
+                    check_os_tool_write_path(&tool.name, raw)?;
+                }
+            }
+        }
+    }
+
+    // Archive extraction tools write into the current directory when no explicit
+    // output directory is supplied; verify the working target is inside the jail.
+    if matches!(tool.name.as_str(), "unzip" | "tar" | "7z") {
+        check_os_tool_write_path(&tool.name, ".")?;
+    }
+
+    Ok(urls)
+}
+
+/// Render the exact positional/flag argv that will be passed to the OS tool
+/// process (excluding the binary name itself). Used both to bind approval
+/// context (`blast_radius["args"]` -> `safety::bind_exec_context`) and to build
+/// the spawned `Command`.
+fn render_tool_argv(tool: &OSTool, args: &HashMap<String, JsonValue>) -> Result<Vec<String>> {
+    if tool.name == "curl" {
+        return curl_argv(args);
+    }
+    let mut argv = Vec::new();
+    for param in &tool.parameters {
+        if let Some(value) = args.get(&param.name) {
+            match value {
+                JsonValue::String(s) => argv.push(s.clone()),
+                JsonValue::Bool(true) => {
+                    if let Some(ref default) = param.default_value {
+                        if default == "false" {
+                            argv.push(format!("-{}", param.name.chars().next().unwrap_or('?')));
+                        }
+                    }
+                }
+                JsonValue::Number(n) => argv.push(n.to_string()),
+                JsonValue::Array(arr) => {
+                    for item in arr {
+                        if let JsonValue::String(s) = item {
+                            argv.push(s.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(argv)
 }
 
 fn curl_refusal(param: &str, why: &str) -> anyhow::Error {
@@ -622,10 +1031,13 @@ impl McpServer {
         crate::modules::builtin_for_member(module, member)
     }
 
-    /// An error result whose text is the error as the builtin raised it.
+    /// An error result whose text is the error as the builtin raised it,
+    /// scrubbed of secrets in agent mode.
     fn error_result(text: String) -> McpToolResult {
         McpToolResult {
-            content: vec![McpContent::Text { text }],
+            content: vec![McpContent::Text {
+                text: mcp_redact(text),
+            }],
             is_error: Some(true),
             structured_content: None,
         }
@@ -692,6 +1104,7 @@ impl McpServer {
         values: Vec<crate::value::Value>,
         input: Option<crate::value::Value>,
     ) -> McpToolResult {
+        let _scope = BuiltinCallScope::enter();
         let mut env = crate::env::Env::new();
         match crate::builtins::call_with_input(name, values, input, &mut env) {
             Ok(v) => {
@@ -1173,27 +1586,18 @@ impl McpServer {
             };
         }
 
-        // Execute the tool, scrubbing secrets from output and errors in agent mode.
-        let redact = |text: String| {
-            if crate::safety::current_mode() == crate::safety::Mode::Agent
-                && crate::safety::redaction_enabled()
-            {
-                crate::safety::redact_str(&text).0
-            } else {
-                text
-            }
-        };
+        let _scope = BuiltinCallScope::enter();
         match self.execute_tool(tool, &call.arguments) {
             Ok(output) => McpToolResult {
                 content: vec![McpContent::Text {
-                    text: redact(output),
+                    text: mcp_redact(output),
                 }],
                 is_error: Some(false),
                 structured_content: None,
             },
             Err(e) => McpToolResult {
                 content: vec![McpContent::Text {
-                    text: redact(format!("Tool execution failed: {}", e)),
+                    text: mcp_redact(format!("Tool execution failed: {}", e)),
                 }],
                 is_error: Some(true),
                 structured_content: None,
@@ -1211,18 +1615,18 @@ impl McpServer {
         // Malformed input is refused first, so a bad call never reaches the
         // approval step.
         validate_tool_args(tool, args)?;
-        // For `curl`, enforce scheme, SSRF literal-host policy, and
-        // `IRONSHELL_NET_ALLOW` before issuing any approval token.
-        let curl_url = if tool.name == "curl" {
-            Some(preflight_curl_args(args)?)
-        } else {
-            None
-        };
+        // Enforce SSRF / `IRONSHELL_NET_ALLOW` / workspace read+write jail /
+        // private-key / governance/`.git` protections across ALL OS tools
+        // before issuing any approval token.
+        let preflight_urls = preflight_os_tool_args(tool, args)?;
+        let rendered_argv = render_tool_argv(tool, args)?;
 
         // The effect gate every program-running builtin passes (see
         // `safety::guard_exec`). The targets are the program and the caller's
-        // argument values; the blast radius is the argument object. In agent
-        // mode this returns E_NEEDS_APPROVAL unless the call is approved.
+        // argument values; `blast_radius` carries both the caller map AND
+        // `"program"`/`"args"` so `safety::bind_exec_context` binds every
+        // existing workspace script/file operand by its content hash (preventing
+        // TOCTOU script swaps between approval and execution).
         let cmd_name = tool.command_for_current_os();
         let mut targets = vec![cmd_name.clone()];
         let mut keys: Vec<&String> = args.keys().collect();
@@ -1233,65 +1637,52 @@ impl McpServer {
                 other => other.to_string(),
             });
         }
+        let mut radius_map = serde_json::Map::new();
+        for (k, v) in args {
+            radius_map.insert(k.clone(), v.clone());
+        }
+        radius_map.insert("program".to_string(), json!(cmd_name));
+        radius_map.insert("args".to_string(), json!(rendered_argv));
+
         crate::safety::guard(crate::safety::GuardCtx {
             builtin: &tool.name,
             effect: crate::safety::Effect::Exec,
             what: "exec",
             targets,
-            blast_radius: serde_json::to_value(args).unwrap_or(JsonValue::Null),
+            blast_radius: JsonValue::Object(radius_map),
             reversible: false,
-            // The targets are a program and its arguments, not a jailed path.
+            // The targets are a program and its arguments, not a jailed path
+            // (path jail & key checks were enforced per-parameter above).
             fs_paths: false,
         })?;
 
         // Build command
         let mut cmd = crate::safety::child_command(&cmd_name);
 
-        if let Some(url) = curl_url {
+        if tool.name == "curl" {
+            let url = preflight_urls
+                .first()
+                .ok_or_else(|| curl_refusal("url", "is required"))?;
             // Re-check DNS + IP reachability right before spawn and pin curl's
             // protocol and DNS resolution, matching `web_curl_once`.
-            let checked = crate::security::check_http_url("curl", &url)?;
-            cmd.args(["--proto", "=http,https"]);
+            // `-q` MUST be the very first argument to disable `.curlrc`, and
+            // `-g` (`--globoff`) disables URL glob amplification.
+            let checked = crate::security::check_http_url("curl", url)?;
+            cmd.args(curl_spawn_prefix());
             if let Some(pin) = checked.curl_resolve() {
                 cmd.args(["--resolve", &pin]);
             }
-            // curl's declared parameters map to its own flags; see `curl_argv`.
-            for arg in curl_argv(args)? {
+            for arg in rendered_argv {
                 cmd.arg(arg);
             }
         } else {
-            // Add arguments based on tool parameters. Values were validated above:
-            // strings are never option-like and enum parameters hold a declared value.
-            for param in &tool.parameters {
-                if let Some(value) = args.get(&param.name) {
-                    match value {
-                        JsonValue::String(s) => {
-                            cmd.arg(s);
-                        }
-                        JsonValue::Bool(true) => {
-                            // Add flag for boolean true
-                            if let Some(ref default) = param.default_value {
-                                if default == "false" {
-                                    // This is a flag that should be added
-                                    let flag =
-                                        format!("-{}", param.name.chars().next().unwrap_or('?'));
-                                    cmd.arg(flag);
-                                }
-                            }
-                        }
-                        JsonValue::Number(n) => {
-                            cmd.arg(n.to_string());
-                        }
-                        JsonValue::Array(arr) => {
-                            for item in arr {
-                                if let JsonValue::String(s) = item {
-                                    cmd.arg(s);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+            // Re-check DNS + IP reachability right before spawn for every
+            // URL-bearing network tool (prevents DNS rebinding TOCTOU).
+            for url in &preflight_urls {
+                crate::security::check_http_url(&tool.name, url)?;
+            }
+            for arg in rendered_argv {
+                cmd.arg(arg);
             }
         }
 
@@ -1314,7 +1705,7 @@ impl McpServer {
                     bytes.len() - take
                 ));
             }
-            text
+            mcp_redact(text)
         };
         let stdout = capped(&output.stdout);
         let stderr = capped(&output.stderr);
@@ -1439,6 +1830,11 @@ impl McpServer {
                 let tool_name = args
                     .get("tool_name")
                     .ok_or_else(|| anyhow!("Missing 'tool_name' argument"))?;
+                // Respect blocked_tools, safety_level, and allow_admin_tools so
+                // disallowed/admin tool metadata is not disclosed.
+                if !self.registered_tools.contains_key(tool_name) {
+                    return Err(anyhow!("Tool '{}' is not available", tool_name));
+                }
                 let tool = self
                     .tools_db
                     .get_tool(tool_name)
@@ -1849,21 +2245,19 @@ pub mod server {
         Ok(URL_SAFE_NO_PAD.encode(bytes))
     }
 
-    /// Constant-time comparison, so a token cannot be recovered a byte at a
-    /// time by timing the response.
+    /// Constant-time comparison without length early-return, so a token cannot
+    /// be recovered a byte or length at a time by timing the response.
     fn mcp_tokens_match(presented: &str, expected: &str) -> bool {
-        let (a, b) = (presented.as_bytes(), expected.as_bytes());
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for (x, y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
-        }
-        diff == 0
+        crate::agent_api::constant_time_token_eq(presented, expected)
     }
 
     pub async fn start_mcp_server(config: McpServerConfig) -> Result<()> {
+        if let Some(root) = crate::safety::enter_workspace_if_outside() {
+            println!(
+                "   Working directory moved to the workspace root {}",
+                root.display()
+            );
+        }
         // Resolved first so the bind is refused before anything else happens --
         // in particular before a bearer token is minted and printed for a server
         // that is not going to start.
@@ -1911,7 +2305,7 @@ pub mod server {
             max_safety_level: config.safety_level.clone(),
             allow_admin_tools: config.allow_admin,
             allowed_categories: None,
-            blocked_tools: vec![],
+            blocked_tools: McpConfig::default().blocked_tools,
             execution_timeout: 30,
         };
 
@@ -2145,18 +2539,64 @@ pub mod server {
     async fn handle_call_tool(
         State(state): State<Arc<AppState>>,
         axum::extract::Path(name): axum::extract::Path<String>,
-        Json(payload): Json<ToolCallRequest>,
+        body: String,
     ) -> impl IntoResponse {
-        // If `name` is a registered OS tool, run it; otherwise treat it as an
-        // IronShell builtin and route through the safety-guarded dispatch
-        // (effect policy, approval, jail, audit all apply). Builtin args come
-        // from the conventional `args` array in the request.
+        // Reject duplicate JSON object keys (matching `agent_api` and MCP stdio)
+        // so ambiguous payloads cannot bypass validation via last-key-wins.
+        if let Some(repeated) = crate::agent_api::first_repeated_key(&body) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(McpServer::error_result(format!(
+                    "{}",
+                    mcp_coded(
+                        crate::safety::ErrorCode::BadArg,
+                        format!("duplicate JSON key '{repeated}' in request body"),
+                        "send each key at most once in a JSON object",
+                    )
+                ))),
+            );
+        }
+        let payload: ToolCallRequest = match serde_json::from_str(&body) {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(McpServer::error_result(format!(
+                        "{}",
+                        mcp_coded(
+                            crate::safety::ErrorCode::BadArg,
+                            format!("invalid tool call JSON body: {e}"),
+                            "send a JSON object of the form {\"arguments\": {...}}",
+                        )
+                    ))),
+                );
+            }
+        };
+
+        // Prefer safe in-process IronShell builtins over OS tools so OS tools
+        // cannot shadow built-in IronShell tool names (`ls`, `grep`, `find`,
+        // `jq`, `where`, etc.). OS tools without a declared IronShell builtin
+        // signature (such as `curl`, `wget`, `git`, `cp`) still dispatch to the
+        // gated OS tool runner unless invoked with the builtin `args` array.
         //
-        // Running a tool blocks on a child process for up to its deadline, so it
-        // runs on the blocking pool rather than an async worker.
+        // Running a tool blocks on a child process or interpreter evaluation
+        // for up to its deadline, so it runs on the blocking pool with an
+        // active `safety::enter_deadline` and `BuiltinCallScope`.
         let mcp = Arc::clone(&state.mcp);
+        let timeout_secs = mcp.config.execution_timeout.max(1);
         let result = tokio::task::spawn_blocking(move || {
-            if mcp.get_tool(&name).is_some() {
+            let _deadline = crate::safety::enter_deadline(Duration::from_secs(timeout_secs));
+            let _scope = BuiltinCallScope::enter();
+            let prefer_builtin = name == McpServer::META_INVOKE_TOOL
+                || McpServer::module_member_target(&name).is_some()
+                || (crate::builtins::is_served(&name)
+                    && (payload.arguments.contains_key("args")
+                        || crate::signature::signature_of(&name)
+                            .is_some_and(|sig| sig.name == name)));
+            if prefer_builtin {
+                let arguments = serde_json::json!(payload.arguments);
+                mcp.route_tool_call(&name, &arguments)
+            } else if mcp.get_tool(&name).is_some() {
                 mcp.call_tool(McpToolCall {
                     name,
                     arguments: payload.arguments,
@@ -2167,13 +2607,7 @@ pub mod server {
             }
         })
         .await
-        .unwrap_or_else(|e| McpToolResult {
-            content: vec![McpContent::Text {
-                text: format!("tool task failed: {e}"),
-            }],
-            is_error: Some(true),
-            structured_content: None,
-        });
+        .unwrap_or_else(|e| McpServer::error_result(format!("tool task failed: {e}")));
 
         if result.is_error.unwrap_or(false) {
             (StatusCode::BAD_REQUEST, Json(result))
@@ -2203,7 +2637,7 @@ pub mod server {
             Ok(content) => (StatusCode::OK, Json(json!({ "content": content }))),
             Err(e) => (
                 StatusCode::NOT_FOUND,
-                Json(json!({ "error": e.to_string() })),
+                Json(json!({ "error": mcp_redact(e.to_string()) })),
             ),
         }
     }
@@ -2223,14 +2657,31 @@ pub mod server {
     async fn handle_get_prompt(
         State(state): State<Arc<AppState>>,
         axum::extract::Path(name): axum::extract::Path<String>,
-        Json(payload): Json<PromptRequest>,
+        body: String,
     ) -> impl IntoResponse {
+        if let Some(repeated) = crate::agent_api::first_repeated_key(&body) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!("duplicate JSON key '{repeated}' in request body")
+                })),
+            );
+        }
+        let payload: PromptRequest = match serde_json::from_str(&body) {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("invalid prompt request JSON: {e}") })),
+                );
+            }
+        };
         let mcp = &state.mcp;
         match mcp.get_prompt(&name, &payload.arguments) {
             Ok(content) => (StatusCode::OK, Json(json!({ "messages": content }))),
             Err(e) => (
                 StatusCode::BAD_REQUEST,
-                Json(json!({ "error": e.to_string() })),
+                Json(json!({ "error": mcp_redact(e.to_string()) })),
             ),
         }
     }

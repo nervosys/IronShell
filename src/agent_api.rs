@@ -584,11 +584,72 @@ fn deterministic_scrub(resp: &mut AgentResponse) {
 pub fn process_request(request: &AgentRequest) -> AgentResponse {
     let mut resp = dispatch_request(request);
     annotate_error_fields(&mut resp);
+    redact_response_for_agent(&mut resp);
     if deterministic_mode() {
         deterministic_scrub(&mut resp);
     }
     annotate_token_accounting(request, &mut resp);
     resp
+}
+
+/// Whether agent-mode secret redaction is active.
+fn agent_redaction_active() -> bool {
+    crate::safety::current_mode() == crate::safety::Mode::Agent
+        && crate::safety::redaction_enabled()
+}
+
+/// Redact a string when agent-mode redaction is active.
+fn redact_text_for_agent(s: String) -> String {
+    if agent_redaction_active() {
+        crate::safety::redact_str(&s).0
+    } else {
+        s
+    }
+}
+
+/// Scrub secrets from an [`AgentResponse`] (`error`, `hint`, `result`, and
+/// `metadata`) whenever agent-mode redaction is active.
+fn redact_response_for_agent(resp: &mut AgentResponse) {
+    if !agent_redaction_active() {
+        return;
+    }
+    if let Some(err) = resp.error.take() {
+        resp.error = Some(crate::safety::redact_str(&err).0);
+    }
+    if let Some(hint) = resp.hint.take() {
+        resp.hint = Some(crate::safety::redact_str(&hint).0);
+    }
+    if let Some(result) = resp.result.as_mut() {
+        crate::safety::redact_json(result);
+    }
+    if let Some(metadata) = resp.metadata.as_mut() {
+        crate::safety::redact_json(metadata);
+    }
+}
+
+/// Constant-time bearer/API token comparison that never early-returns on
+/// length mismatch (preventing token-length timing side channels).
+/// Both inputs are hashed with SHA-256 to fixed 32-byte digests and compared
+/// via `ironcrypto::core_types::ct::verify`.
+pub fn constant_time_token_eq(presented: &str, expected: &str) -> bool {
+    use ironcrypto::core_types::traits::Digest;
+    match (
+        ironcrypto::hash::Sha256::digest(presented.as_bytes()),
+        ironcrypto::hash::Sha256::digest(expected.as_bytes()),
+    ) {
+        (Ok(a), Ok(b)) => ironcrypto::core_types::ct::verify(a.as_ref(), b.as_ref()),
+        _ => {
+            let (a, b) = (presented.as_bytes(), expected.as_bytes());
+            let max_len = a.len().max(b.len());
+            let mut diff: u8 = if a.len() == b.len() { 0 } else { 1 };
+            for i in 0..max_len {
+                let x = *a.get(i).unwrap_or(&0);
+                let y = *b.get(i).unwrap_or(&0);
+                diff |= std::hint::black_box(x ^ y);
+            }
+            std::hint::black_box(diff) == 0
+        }
+    }
 }
 
 fn dispatch_request(request: &AgentRequest) -> AgentResponse {
@@ -2036,26 +2097,33 @@ fn value_to_json(value: &Value) -> JsonValue {
             json!({
                 "_type": "Lambda",
                 "params": lambda.params,
-                "body": format!("{:?}", lambda.body)
+                "body": "<lambda>"
             })
         }
         Value::AsyncLambda(lambda) => {
             json!({
                 "_type": "AsyncLambda",
                 "params": lambda.params,
-                "body": format!("{:?}", lambda.body)
+                "body": "<async-lambda>"
             })
         }
-        Value::Future(future) => {
+        Value::Future(_) => {
             json!({
                 "_type": "Future",
-                "args": future.args.iter().map(value_to_json).collect::<Vec<_>>()
+                "state": "<future>"
             })
         }
-        Value::Error(e) => json!({
-            "_type": "Error",
-            "message": e
-        }),
+        Value::Error(e) => {
+            let msg = if agent_redaction_active() {
+                crate::safety::redact_str(e).0
+            } else {
+                e.clone()
+            };
+            json!({
+                "_type": "Error",
+                "message": msg
+            })
+        }
         Value::Builtin(b) => json!({
             "_type": "Builtin",
             "name": b.name
@@ -5258,6 +5326,37 @@ pub mod server {
     /// streams and run an evaluation in each.
     const MAX_CONCURRENT_STREAMS: usize = 16;
 
+    /// Maximum simultaneous WebSocket connections accepted by the Agent API.
+    pub const MAX_WS_CONNECTIONS: usize = 64;
+    /// Maximum active pub/sub channel subscriptions per WebSocket connection.
+    pub const MAX_WS_SUBSCRIPTIONS: usize = 64;
+    /// Maximum entries in each OrchestratorState collection (`agents`, `channels`,
+    /// `task_queue`, `workflows`).
+    pub const MAX_ORCHESTRATOR_ENTRIES: usize = 1_024;
+
+    /// Connection slots shared by all live WebSocket connections in this process.
+    fn ws_slots() -> Arc<tokio::sync::Semaphore> {
+        static SLOTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+        SLOTS
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_WS_CONNECTIONS)))
+            .clone()
+    }
+
+    fn ws_limit_response() -> Response {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "5")],
+            Json(bad_request(
+                "E_BUDGET_EXCEEDED",
+                format!(
+                    "all {MAX_WS_CONNECTIONS} simultaneous WebSocket connection slots are in use; retry later"
+                ),
+                "close idle WebSocket connections before opening new ones".to_string(),
+            )),
+        )
+            .into_response()
+    }
+
     /// The stream slots, shared by every SSE and WebSocket evaluation in this
     /// process.
     fn stream_slots() -> Arc<tokio::sync::Semaphore> {
@@ -5505,7 +5604,11 @@ pub mod server {
             agent_id: String,
             capabilities: Vec<String>,
             sender: mpsc::Sender<WsServerMessage>,
-        ) {
+        ) -> bool {
+            let mut agents = self.agents.write().await;
+            if !agents.contains_key(&agent_id) && agents.len() >= MAX_ORCHESTRATOR_ENTRIES {
+                return false;
+            }
             let info = AgentInfo {
                 id: agent_id.clone(),
                 capabilities,
@@ -5515,7 +5618,8 @@ pub mod server {
                     .as_secs(),
             };
             let conn = AgentConnection { info, sender };
-            self.agents.write().await.insert(agent_id, conn);
+            agents.insert(agent_id, conn);
+            true
         }
 
         pub async fn unregister_agent(&self, agent_id: &str) {
@@ -5564,19 +5668,37 @@ pub mod server {
                 .retain(|_, tx| tx.receiver_count() > 0);
         }
 
-        pub async fn subscribe_to_channel(&self, channel: &str) -> broadcast::Receiver<JsonValue> {
+        pub async fn subscribe_to_channel(
+            &self,
+            channel: &str,
+        ) -> Option<broadcast::Receiver<JsonValue>> {
             let mut channels = self.channels.write().await;
             if let Some(tx) = channels.get(channel) {
-                tx.subscribe()
+                Some(tx.subscribe())
             } else {
+                if channels.len() >= MAX_ORCHESTRATOR_ENTRIES {
+                    channels.retain(|_, tx| tx.receiver_count() > 0);
+                }
+                if channels.len() >= MAX_ORCHESTRATOR_ENTRIES {
+                    return None;
+                }
                 let (tx, rx) = broadcast::channel(100);
                 channels.insert(channel.to_string(), tx);
-                rx
+                Some(rx)
             }
         }
 
-        pub async fn add_task(&self, task: Task) {
-            self.task_queue.write().await.push(task);
+        pub async fn add_task(&self, task: Task) -> bool {
+            let mut queue = self.task_queue.write().await;
+            if queue.len() >= MAX_ORCHESTRATOR_ENTRIES {
+                // Evict finished tasks first to make room for new work.
+                queue.retain(|t| !matches!(t.status, TaskStatus::Completed | TaskStatus::Failed));
+            }
+            if queue.len() >= MAX_ORCHESTRATOR_ENTRIES {
+                return false;
+            }
+            queue.push(task);
+            true
         }
 
         pub async fn get_pending_tasks(&self) -> Vec<Task> {
@@ -5614,11 +5736,14 @@ pub mod server {
             }
         }
 
-        pub async fn add_workflow(&self, workflow: Workflow) {
-            self.workflows
-                .write()
-                .await
-                .insert(workflow.id.clone(), workflow);
+        pub async fn add_workflow(&self, workflow: Workflow) -> bool {
+            let mut workflows = self.workflows.write().await;
+            if !workflows.contains_key(&workflow.id) && workflows.len() >= MAX_ORCHESTRATOR_ENTRIES
+            {
+                return false;
+            }
+            workflows.insert(workflow.id.clone(), workflow);
+            true
         }
 
         pub async fn get_workflow(&self, workflow_id: &str) -> Option<Workflow> {
@@ -5900,18 +6025,10 @@ pub mod server {
         bad_request(code, message, hint.to_string())
     }
 
-    /// Constant-time comparison, so a token cannot be recovered a byte at a time
-    /// by timing the response.
+    /// Constant-time comparison without length early-return, so a token cannot
+    /// be recovered a byte or length at a time by timing the response.
     fn tokens_match(presented: &str, expected: &str) -> bool {
-        let (a, b) = (presented.as_bytes(), expected.as_bytes());
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for (x, y) in a.iter().zip(b.iter()) {
-            diff |= x ^ y;
-        }
-        diff == 0
+        super::constant_time_token_eq(presented, expected)
     }
 
     /// Start the Agent API HTTP server
@@ -6384,12 +6501,13 @@ pub mod server {
     /// as data rather than propagated, so one bad request cannot take down the
     /// listener or the connection.
     fn handler_failure(error: String) -> AgentResponse {
+        let msg = super::redact_text_for_agent(format!("request handler failed: {error}"));
         AgentResponse {
             code: None,
             hint: None,
             success: false,
             result: None,
-            error: Some(format!("request handler failed: {error}")),
+            error: Some(msg),
             result_type: None,
             metadata: None,
         }
@@ -6498,9 +6616,9 @@ pub mod server {
             let _slot = slot;
             match evaluate_off_thread(request, deadline).await {
                 Ok(response) => stream_events_from_response(response, 50),
-                Err(error) => vec![StreamEvent::error(&format!(
+                Err(error) => vec![StreamEvent::error(&super::redact_text_for_agent(format!(
                     "request handler failed: {error}"
-                ))],
+                )))],
             }
         })
         .into_response()
@@ -6511,9 +6629,10 @@ pub mod server {
     /// and can early-stop instead of buffering the whole result; smaller results
     /// and non-arrays emit a single `complete` event; failures emit `error`.
     pub fn stream_events_from_response(
-        response: AgentResponse,
+        mut response: AgentResponse,
         chunk_rows: usize,
     ) -> Vec<StreamEvent> {
+        super::redact_response_for_agent(&mut response);
         let mut events = vec![StreamEvent::start("Processing request...")];
         if !response.success {
             events.push(StreamEvent::failure(
@@ -6571,11 +6690,23 @@ pub mod server {
         });
         match outcome {
             Ok((value, code)) => {
-                let response = response_from_value(value, &code);
-                events.push(StreamEvent::complete(
-                    response.result.unwrap_or(JsonValue::Null),
-                    response.result_type.as_deref(),
-                ));
+                let mut response = response_from_value(value, &code);
+                super::annotate_error_fields(&mut response);
+                super::redact_response_for_agent(&mut response);
+                if !response.success {
+                    events.push(StreamEvent::failure(
+                        &response
+                            .error
+                            .unwrap_or_else(|| "Unknown error".to_string()),
+                        response.code.as_deref(),
+                        response.hint.as_deref(),
+                    ));
+                } else {
+                    events.push(StreamEvent::complete(
+                        response.result.unwrap_or(JsonValue::Null),
+                        response.result_type.as_deref(),
+                    ));
+                }
             }
             Err(failure) => {
                 let code = failure.code;
@@ -6589,14 +6720,15 @@ pub mod server {
                     ),
                     None => failure.message,
                 };
-                let message = if crate::safety::current_mode() == crate::safety::Mode::Agent
-                    && crate::safety::redaction_enabled()
-                {
-                    crate::safety::redact_str(&raw_message).0
-                } else {
-                    raw_message
-                };
-                events.push(StreamEvent::failure(&message, Some(code.as_str()), None));
+                let hint = super::structured_error_fields(&raw_message)
+                    .and_then(|(_, h)| h)
+                    .map(super::redact_text_for_agent);
+                let message = super::redact_text_for_agent(raw_message);
+                events.push(StreamEvent::failure(
+                    &message,
+                    Some(code.as_str()),
+                    hint.as_deref(),
+                ));
             }
         }
         events
@@ -6623,7 +6755,9 @@ pub mod server {
             .await
             {
                 Ok(events) => events,
-                Err(e) => vec![StreamEvent::error(&format!("request handler failed: {e}"))],
+                Err(e) => vec![StreamEvent::error(&super::redact_text_for_agent(format!(
+                    "request handler failed: {e}"
+                )))],
             }
         })
         .into_response()
@@ -6646,7 +6780,13 @@ pub mod server {
         let mut items: Vec<JsonValue> = Vec::new();
         let started = std::time::Instant::now();
         let result = {
-            let mut emit = |v: crate::value::Value| items.push(redact_for_agent(v).to_json());
+            let mut emit = |v: crate::value::Value| {
+                let mut json = redact_for_agent(v).to_json();
+                if super::agent_redaction_active() {
+                    crate::safety::redact_json(&mut json);
+                }
+                items.push(json);
+            };
             crate::eval::eval_stream(code, &mut env, &mut emit)
         };
         crate::record::note(
@@ -6668,14 +6808,15 @@ pub mod server {
             Err(e) => {
                 let code = crate::safety::code_of(&e);
                 let raw = format!("{}", e);
-                let msg = if crate::safety::current_mode() == crate::safety::Mode::Agent
-                    && crate::safety::redaction_enabled()
-                {
-                    crate::safety::redact_str(&raw).0
-                } else {
-                    raw
-                };
-                events.push(StreamEvent::failure(&msg, Some(code.as_str()), None));
+                let hint = super::structured_error_fields(&raw)
+                    .and_then(|(_, h)| h)
+                    .map(super::redact_text_for_agent);
+                let msg = super::redact_text_for_agent(raw);
+                events.push(StreamEvent::failure(
+                    &msg,
+                    Some(code.as_str()),
+                    hint.as_deref(),
+                ));
             }
         }
         events
@@ -6698,7 +6839,9 @@ pub mod server {
             // Evaluation is synchronous: keep it off the async workers, as run_blocking does.
             match tokio::task::spawn_blocking(move || stream_eval_events(&code, deadline)).await {
                 Ok(events) => events,
-                Err(e) => vec![StreamEvent::error(&format!("request handler failed: {e}"))],
+                Err(e) => vec![StreamEvent::error(&super::redact_text_for_agent(format!(
+                    "request handler failed: {e}"
+                )))],
             }
         })
         .into_response()
@@ -6907,9 +7050,12 @@ pub mod server {
             }
         }
 
-        #[cfg(test)]
         fn len(&self) -> usize {
             self.tasks.len()
+        }
+
+        fn contains(&self, channel: &str) -> bool {
+            self.tasks.contains_key(channel)
         }
     }
 
@@ -6941,7 +7087,7 @@ pub mod server {
     pub fn parse_ws_text(text: &str) -> Result<WsClientMessage, WsServerMessage> {
         let refuse = |id: Option<String>, why: String| WsServerMessage::Error {
             id,
-            message: format!("{why}; {WS_SHAPES}"),
+            message: super::redact_text_for_agent(format!("{why}; {WS_SHAPES}")),
         };
         let value: JsonValue = match serde_json::from_str(text) {
             Ok(v) => v,
@@ -7007,11 +7153,15 @@ pub mod server {
         format!("{kept}... ({} more characters)", total - max)
     }
 
-    async fn handle_websocket(
-        ws: WebSocketUpgrade,
-        state: Arc<OrchestratorState>,
-    ) -> impl IntoResponse {
-        ws.on_upgrade(move |socket| handle_websocket_connection(socket, state))
+    async fn handle_websocket(ws: WebSocketUpgrade, state: Arc<OrchestratorState>) -> Response {
+        let Some(ws_slot) = try_take_stream_slot(&ws_slots()) else {
+            return ws_limit_response();
+        };
+        ws.on_upgrade(move |socket| async move {
+            let _ws_slot = ws_slot;
+            handle_websocket_connection(socket, state).await;
+        })
+        .into_response()
     }
 
     async fn handle_websocket_connection(socket: WebSocket, state: Arc<OrchestratorState>) {
@@ -7070,31 +7220,40 @@ pub mod server {
                                 agent_id: aid,
                                 capabilities,
                             } => {
-                                agent_id = Some(aid.clone());
-                                state
+                                if !state
                                     .register_agent(aid.clone(), capabilities.clone(), tx.clone())
-                                    .await;
+                                    .await
+                                {
+                                    Some(WsServerMessage::Error {
+                                        id: None,
+                                        message: format!(
+                                            "E_BUDGET_EXCEEDED: agent registry is at capacity ({MAX_ORCHESTRATOR_ENTRIES})"
+                                        ),
+                                    })
+                                } else {
+                                    agent_id = Some(aid.clone());
 
-                                // Broadcast agent connection to subscribers
-                                state
-                                    .broadcast_to_channel(
-                                        "agents",
-                                        json!({
-                                            "type": "agent_connected",
-                                            "agent": {
-                                                "id": aid,
-                                                "capabilities": capabilities,
-                                                "status": "online",
-                                                "connectedAt": std::time::SystemTime::now()
-                                                    .duration_since(std::time::UNIX_EPOCH)
-                                                    .unwrap()
-                                                    .as_millis() as u64
-                                            }
-                                        }),
-                                    )
-                                    .await;
+                                    // Broadcast agent connection to subscribers
+                                    state
+                                        .broadcast_to_channel(
+                                            "agents",
+                                            json!({
+                                                "type": "agent_connected",
+                                                "agent": {
+                                                    "id": aid,
+                                                    "capabilities": capabilities,
+                                                    "status": "online",
+                                                    "connectedAt": std::time::SystemTime::now()
+                                                        .duration_since(std::time::UNIX_EPOCH)
+                                                        .unwrap()
+                                                        .as_millis() as u64
+                                                }
+                                            }),
+                                        )
+                                        .await;
 
-                                Some(WsServerMessage::Registered { agent_id: aid })
+                                    Some(WsServerMessage::Registered { agent_id: aid })
+                                }
                             }
                             WsClientMessage::AgentMessage { to, payload } => {
                                 if let Some(ref from) = agent_id {
@@ -7111,13 +7270,36 @@ pub mod server {
                                 None
                             }
                             WsClientMessage::Subscribe { channel } => {
-                                // Re-subscribing replaces the old forwarder rather than doubling it.
-                                subscriptions.remove(&channel).await;
-                                let rx = state.subscribe_to_channel(&channel).await;
-                                let task =
-                                    tokio::spawn(forward_channel(rx, tx.clone(), channel.clone()));
-                                subscriptions.insert(channel, task);
-                                None
+                                if !subscriptions.contains(&channel)
+                                    && subscriptions.len() >= MAX_WS_SUBSCRIPTIONS
+                                {
+                                    Some(WsServerMessage::Error {
+                                        id: None,
+                                        message: format!(
+                                            "E_BUDGET_EXCEEDED: at most {MAX_WS_SUBSCRIPTIONS} subscriptions per WebSocket connection"
+                                        ),
+                                    })
+                                } else {
+                                    // Re-subscribing replaces the old forwarder rather than doubling it.
+                                    subscriptions.remove(&channel).await;
+                                    match state.subscribe_to_channel(&channel).await {
+                                        Some(rx) => {
+                                            let task = tokio::spawn(forward_channel(
+                                                rx,
+                                                tx.clone(),
+                                                channel.clone(),
+                                            ));
+                                            subscriptions.insert(channel, task);
+                                            None
+                                        }
+                                        None => Some(WsServerMessage::Error {
+                                            id: None,
+                                            message: format!(
+                                                "E_BUDGET_EXCEEDED: channel registry is at capacity ({MAX_ORCHESTRATOR_ENTRIES})"
+                                            ),
+                                        }),
+                                    }
+                                }
                             }
                             WsClientMessage::Unsubscribe { channel } => {
                                 subscriptions.remove(&channel).await;
@@ -7210,7 +7392,16 @@ pub mod server {
             priority: body.get("priority").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
         };
         let task_id = task.id.clone();
-        state.add_task(task).await;
+        if !state.add_task(task).await {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "success": false,
+                    "code": "E_BUDGET_EXCEEDED",
+                    "error": format!("task queue is at capacity ({MAX_ORCHESTRATOR_ENTRIES})")
+                })),
+            );
+        }
 
         (
             StatusCode::CREATED,
@@ -7261,7 +7452,16 @@ pub mod server {
         let workflow_id = workflow.id.clone();
         let workflow_name = workflow.name.clone();
         let total_steps = workflow.steps.len();
-        state.add_workflow(workflow).await;
+        if !state.add_workflow(workflow).await {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "success": false,
+                    "code": "E_BUDGET_EXCEEDED",
+                    "error": format!("workflow store is at capacity ({MAX_ORCHESTRATOR_ENTRIES})")
+                })),
+            );
+        }
 
         // Broadcast workflow creation
         state
@@ -7480,7 +7680,8 @@ pub mod server {
         body.insert("code".to_string(), json!(se.code.as_str()));
         body.insert("error".to_string(), json!(message));
         if !se.hint.is_empty() {
-            body.insert("hint".to_string(), json!(se.hint));
+            let hint = super::redact_text_for_agent(se.hint);
+            body.insert("hint".to_string(), json!(hint));
         }
         if let Some(approval) = se.approval {
             body.insert("approval".to_string(), json!(approval));
@@ -7592,8 +7793,8 @@ pub mod server {
                     );
                 }
                 Err(e) => {
-                    // Fall through to the local-only response, which carries the error
-                    registry_error = Some(e.to_string());
+                    // Fall through to the local-only response, which carries the redacted error
+                    registry_error = Some(super::redact_text_for_agent(e.to_string()));
                 }
             }
         }
@@ -7782,7 +7983,6 @@ pub mod server {
                         "agent": {
                             "name": installed.manifest.name,
                             "version": installed.manifest.version,
-                            "path": installed.path.to_string_lossy(),
                         }
                     })),
                 )
@@ -7791,7 +7991,7 @@ pub mod server {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({
                     "success": false,
-                    "error": format!("Failed to install {}: {}", name, e)
+                    "error": super::redact_text_for_agent(format!("Failed to install {}: {}", name, e))
                 })),
             ),
         }
@@ -7867,7 +8067,7 @@ pub mod server {
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({
                     "success": false,
-                    "error": format!("Failed to uninstall {}: {}", name, e)
+                    "error": super::redact_text_for_agent(format!("Failed to uninstall {}: {}", name, e))
                 })),
             ),
         }
@@ -8068,8 +8268,14 @@ pub mod server {
         #[tokio::test]
         async fn channel_with_no_subscribers_is_pruned_on_broadcast() {
             let state = test_state();
-            let idle = state.subscribe_to_channel("idle").await;
-            let live = state.subscribe_to_channel("live").await;
+            let idle = state
+                .subscribe_to_channel("idle")
+                .await
+                .expect("idle channel");
+            let live = state
+                .subscribe_to_channel("live")
+                .await
+                .expect("live channel");
             drop(idle);
 
             state.broadcast_to_channel("idle", json!(1)).await;

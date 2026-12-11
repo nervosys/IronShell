@@ -237,9 +237,37 @@ fn haversine_distance(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     EARTH_RADIUS_KM * c
 }
 
+/// Gate binding a distributed TUI socket: non-loopback binds require
+/// `IRONSHELL_ALLOW_REMOTE_BIND=true`, and every bind goes through
+/// `safety::refuse_remote_bind` and `safety::guard(Effect::Network)`.
+fn guard_distributed_bind(builtin: &str, listen_addr: SocketAddr) -> Result<()> {
+    if !listen_addr.ip().is_loopback() && !crate::safety::truthy_env("IRONSHELL_ALLOW_REMOTE_BIND")
+    {
+        return Err(crate::safety::policy_deny(
+            builtin,
+            format!(
+                "{builtin}: refusing to bind non-loopback address {listen_addr} without IRONSHELL_ALLOW_REMOTE_BIND=true"
+            ),
+            "bind to 127.0.0.1, or set IRONSHELL_ALLOW_REMOTE_BIND=true if network exposure is intended",
+        ));
+    }
+    crate::safety::refuse_remote_bind(builtin, listen_addr.ip())?;
+    crate::safety::guard(crate::safety::GuardCtx {
+        builtin,
+        effect: crate::safety::Effect::Network,
+        what: "bind",
+        targets: vec![listen_addr.to_string()],
+        blast_radius: serde_json::json!({ "listen_addr": listen_addr.to_string() }),
+        reversible: true,
+        fs_paths: false,
+    })?;
+    Ok(())
+}
+
 impl DistributedSwarm {
     /// Create a new distributed swarm
     pub async fn new(listen_addr: SocketAddr) -> Result<Self> {
+        guard_distributed_bind("distributed_swarm", listen_addr)?;
         let (message_tx, message_rx) = mpsc::unbounded_channel();
         let listener = TcpListener::bind(listen_addr).await?;
 
@@ -861,7 +889,9 @@ impl ServiceDiscovery {
     }
 
     async fn start_multicast_discovery(&self) -> Result<()> {
-        let socket = UdpSocket::bind("0.0.0.0:0").await?;
+        let bind_addr: SocketAddr = "0.0.0.0:0".parse()?;
+        guard_distributed_bind("distributed_discovery", bind_addr)?;
+        let socket = UdpSocket::bind(bind_addr).await?;
 
         // Join multicast group
         let multicast_addr = self.config.multicast_addr.ip();
@@ -1105,6 +1135,7 @@ impl GossipCluster {
 
     /// Start the gossip protocol
     pub async fn start(&self, listen_addr: SocketAddr) -> Result<()> {
+        guard_distributed_bind("distributed_gossip", listen_addr)?;
         *self.running.write().await = true;
 
         // Add self to members
@@ -1336,7 +1367,13 @@ impl GossipCluster {
 
     /// Join an existing cluster
     pub async fn join(&self, seed_addr: SocketAddr) -> Result<()> {
-        let socket = UdpSocket::bind("0.0.0.0:0").await?;
+        let bind_addr: SocketAddr = if seed_addr.ip().is_loopback() {
+            "127.0.0.1:0".parse()?
+        } else {
+            "0.0.0.0:0".parse()?
+        };
+        guard_distributed_bind("distributed_gossip_join", bind_addr)?;
+        let socket = UdpSocket::bind(bind_addr).await?;
 
         let join_msg = GossipMessage::Join {
             member: self.local_member.clone(),
@@ -1483,6 +1520,7 @@ impl LeaderElection {
 
     /// Start the leader election protocol
     pub async fn start(&self, listen_addr: SocketAddr) -> Result<()> {
+        guard_distributed_bind("distributed_election", listen_addr)?;
         *self.running.write().await = true;
 
         let socket = Arc::new(UdpSocket::bind(listen_addr).await?);
