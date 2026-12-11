@@ -50,10 +50,10 @@ enum Part {
     /// `$((…))`: the expression as a word (its `$` expansions come first), and
     /// whether quoted.
     Arith(Vec<Part>, bool),
-    /// A parameter expansion whose ANSI-C-expanded body holds an unbalanced
-    /// quote (`"${u:-$'a\'b'}"`), deferred to runtime as bash 5.2's `bad
-    /// substitution: no closing \`}' in ...` error (status 1).
-    BadSubst(String),
+    /// A parameter expansion error deferred to runtime (`${s:}` or an
+    /// unbalanced quote expanded inside a double-quoted `${var<op>...}`):
+    /// `(subject, reason)` reported as bash 5.2's `bad substitution` (status 1).
+    BadSubst(String, String),
 }
 
 type Word = Vec<Part>;
@@ -1208,6 +1208,17 @@ impl<'a> Lexer<'a> {
                             self.i += 1;
                         }
                     }
+                    // `${name:}` (empty offset with no colon or operand): bash
+                    // parses the script and fails at runtime with `bad
+                    // substitution` (status 1).
+                    Some('}') if op == ":" => {
+                        self.i += 1;
+                        parts.push(Part::BadSubst(
+                            format!("${{{name}:}}"),
+                            "bad substitution".to_string(),
+                        ));
+                        return Ok(());
+                    }
                     // `${name:offset}` and `${name:offset:length}`: `op` stays a
                     // bare `:`, its word the offset and the length (see
                     // `Shell::substring`). A `-` right after the colon is the
@@ -1263,7 +1274,10 @@ impl<'a> Lexer<'a> {
                                 // with `bad substitution: no closing `}' in …`
                                 // (status 1).
                                 let shown: String = expanded.iter().collect();
-                                parts.push(Part::BadSubst(format!("${{{name}{op}{shown}")));
+                                parts.push(Part::BadSubst(
+                                    "bad substitution".to_string(),
+                                    format!("no closing `}}' in \"${{{name}{op}{shown}\""),
+                                ));
                                 return Ok(());
                             }
                         }
@@ -1720,7 +1734,7 @@ fn token_text(t: &Tok) -> String {
                 Part::Len(name) => format!("${{#{name}}}"),
                 Part::Cmd(..) => "$(...)".to_string(),
                 Part::Arith(..) => "$((...))".to_string(),
-                Part::BadSubst(detail) => detail.clone(),
+                Part::BadSubst(subject, _) => subject.clone(),
             })
             .collect(),
         Tok::Pipe => "|".into(),
@@ -1925,6 +1939,17 @@ impl Parser {
         Ok(list)
     }
 
+    /// The body of a compound command (`if`/`elif`/`else`, `for`, `while`,
+    /// `until`, `{ ... }`): bash needs at least one command in it, so an empty
+    /// body is a syntax error at the closing keyword (`fi`, `done`, `}`).
+    fn nonempty_list(&mut self, stop: &[&str], hint: &str) -> PResult<List> {
+        let list = self.list(stop)?;
+        if list.is_empty() {
+            return self.syntax(hint.to_string());
+        }
+        Ok(list)
+    }
+
     /// A list, stopping before any of `stop` (reserved words) or the end.
     fn list(&mut self, stop: &[&str]) -> PResult<List> {
         let mut out = Vec::new();
@@ -2037,7 +2062,10 @@ impl Parser {
                 let mut branches = Vec::new();
                 let cond = self.condition(&["then"])?;
                 self.expect_keyword("then")?;
-                let body = self.list(&["elif", "else", "fi"])?;
+                let body = self.nonempty_list(
+                    &["elif", "else", "fi"],
+                    "an `if` body needs at least one command",
+                )?;
                 branches.push((cond, body));
                 let mut otherwise = None;
                 loop {
@@ -2047,12 +2075,18 @@ impl Parser {
                             self.i += 1;
                             let c = self.condition(&["then"])?;
                             self.expect_keyword("then")?;
-                            let b = self.list(&["elif", "else", "fi"])?;
+                            let b = self.nonempty_list(
+                                &["elif", "else", "fi"],
+                                "an `elif` body needs at least one command",
+                            )?;
                             branches.push((c, b));
                         }
                         Some("else") => {
                             self.i += 1;
-                            otherwise = Some(self.list(&["fi"])?);
+                            otherwise = Some(self.nonempty_list(
+                                &["fi"],
+                                "an `else` body needs at least one command",
+                            )?);
                         }
                         Some("fi") => {
                             self.i += 1;
@@ -2077,18 +2111,7 @@ impl Parser {
                     return unsupported_at("arithmetic `for ((...))` loop", at);
                 }
                 let var = match self.peek() {
-                    Some(Tok::Word(w)) => match plain(w) {
-                        Some(n)
-                            if n.chars().next().is_some_and(is_name_start)
-                                && n.chars().all(is_name_char) =>
-                        {
-                            n.to_string()
-                        }
-                        _ => {
-                            return self
-                                .syntax("a `for` needs a variable name to loop with".to_string())
-                        }
-                    },
+                    Some(Tok::Word(w)) => for_var_name(w),
                     _ => {
                         return self
                             .syntax("a `for` needs a variable name to loop with".to_string())
@@ -2117,7 +2140,8 @@ impl Parser {
                     _ => {}
                 }
                 self.expect_keyword("do")?;
-                let body = self.list(&["done"])?;
+                let body =
+                    self.nonempty_list(&["done"], "a `for` body needs at least one command")?;
                 self.expect_keyword("done")?;
                 self.open.pop();
                 Ok(Cmd::For {
@@ -2135,7 +2159,8 @@ impl Parser {
                 self.i += 1;
                 let cond = self.condition(&["do"])?;
                 self.expect_keyword("do")?;
-                let body = self.list(&["done"])?;
+                let body =
+                    self.nonempty_list(&["done"], "a loop body needs at least one command")?;
                 self.expect_keyword("done")?;
                 self.open.pop();
                 Ok(Cmd::While {
@@ -2149,7 +2174,8 @@ impl Parser {
                 let at = self.offset();
                 self.open.push(("{", at));
                 self.i += 1;
-                let body = self.list(&["}"])?;
+                let body =
+                    self.nonempty_list(&["}"], "a `{ ... }` group needs at least one command")?;
                 self.expect_keyword("}")?;
                 self.open.pop();
                 Ok(Cmd::Group {
@@ -2937,9 +2963,34 @@ fn word_source(w: &Word) -> String {
             Part::Len(n) => format!("${{#{n}}}"),
             Part::Cmd(..) => "$(...)".to_string(),
             Part::Arith(..) => "$((...))".to_string(),
-            Part::BadSubst(detail) => detail.clone(),
+            Part::BadSubst(subject, _) => subject.clone(),
         })
         .collect()
+}
+
+/// Raw display text of a `for` loop variable word so invalid identifiers (like
+/// `1bad`, `a-b`, `"x"`, `$x`) are validated at runtime matching bash 5.2.
+fn for_var_name(w: &Word) -> String {
+    if let Some(n) = plain(w) {
+        return n.to_string();
+    }
+    w.iter()
+        .map(|p| match p {
+            Part::Lit(s, true) => format!("\"{s}\""),
+            Part::Lit(s, false) => s.clone(),
+            Part::Var(n, None, _) => format!("${n}"),
+            Part::Var(n, Some(_), _) => format!("${{{n}}}"),
+            Part::Len(n) => format!("${{#{n}}}"),
+            Part::Cmd(..) => "$(...)".to_string(),
+            Part::Arith(..) => "$((...))".to_string(),
+            Part::BadSubst(subject, _) => subject.clone(),
+        })
+        .collect()
+}
+
+/// Variables bash marks read-only at shell start-up.
+fn is_readonly_var(name: &str) -> bool {
+    matches!(name, "UID" | "EUID" | "PPID")
 }
 
 /// What a redirected command's redirections do, in the order they are written:
@@ -3105,7 +3156,7 @@ fn wrapped_env_refusal(argv: &[String], depth: usize) -> Option<String> {
         }
         if matches!(program.as_str(), "sudo" | "doas") {
             if let Some((name, value)) = a.split_once('=') {
-                if valid_name(name) && crate::safety::env_set_refusal(name, Some(value)).is_some() {
+                if env_name_refused(name, Some(value)) {
                     return Some(steering_refusal_text(name));
                 }
                 i += 1;
@@ -3164,67 +3215,160 @@ fn env_split_string(s: &str) -> Vec<String> {
     words
 }
 
+/// Whether `name` is a bash exported-function variable (`BASH_FUNC_*`),
+/// which carries a non-identifier name like `BASH_FUNC_ls%%` and must never
+/// bypass steering checks.
+fn is_bash_func_name(name: &str) -> bool {
+    name.to_ascii_uppercase().starts_with("BASH_FUNC_")
+}
+
+/// Whether setting or unsetting `name` (with optional `value`) through `env`
+/// (or `sudo`/`doas`) is refused in agent mode, regardless of whether `name`
+/// is a valid POSIX identifier.
+fn env_name_refused(name: &str, value: Option<&str>) -> bool {
+    !name.is_empty()
+        && (is_bash_func_name(name) || crate::safety::env_set_refusal(name, value).is_some())
+}
+
+/// Refusal text for `env -i` / `--ignore-environment` / `-` in agent mode,
+/// which would strip `IRONSHELL_MODE=agent` and confining settings.
+fn env_ignore_refusal_text(flag: &str) -> String {
+    crate::safety::policy_deny(
+        "posix",
+        format!(
+            "env {flag}: an agent may not clear the inherited environment: doing so strips IRONSHELL_MODE and other confining settings from child processes"
+        ),
+        "pass only ordinary variables without -i, --ignore-environment or -",
+    )
+    .to_string()
+}
+
 /// [`env_program_refusal`] for the words after `env`: its options (a `-S`
 /// string is split and read in place, as env does), its `NAME=value`
 /// assignments, and an `env` it runs in turn (`env env X=v prog`), to a depth
 /// of 16.
 fn env_words_refusal(args: &[String], depth: usize) -> Option<String> {
-    if depth > 16 {
+    if depth > 16 || crate::safety::current_mode() != crate::safety::Mode::Agent {
         return None;
     }
+    let mut opts_ended = false;
     let mut i = 0usize;
-    while i < args.len() {
+    'outer: while i < args.len() {
         let a = args[i].as_str();
-        if a == "-" {
-            i += 1;
-            continue;
-        }
-        // `-S STRING`, `-SSTRING`, `--split-string=STRING`, `--split-string
-        // STRING`, and `-S` at the end of a cluster of flags (`-iS STRING`):
-        // the words of STRING stand in its place.
-        let split = if let Some(s) = a.strip_prefix("--split-string=") {
-            Some((s.to_string(), 1))
-        } else if a == "--split-string" {
-            Some((args.get(i + 1).cloned().unwrap_or_default(), 2))
-        } else if a.starts_with('-') && !a.starts_with("--") && a.len() > 1 {
-            // The first of `S`, `u` or `C` in a cluster takes the rest of the
-            // word, or the next word, as its value.
-            let flags = &a[1..];
-            match flags.find(['S', 'u', 'C']) {
-                Some(k) if flags.as_bytes()[k] == b'S' => {
-                    let rest = &flags[k + 1..];
-                    if rest.is_empty() {
-                        Some((args.get(i + 1).cloned().unwrap_or_default(), 2))
-                    } else {
-                        Some((rest.to_string(), 1))
+        if !opts_ended {
+            if a == "-" {
+                // POSIX shorthand for `-i` (`--ignore-environment`).
+                return Some(env_ignore_refusal_text("-"));
+            }
+            if a == "--" {
+                opts_ended = true;
+                i += 1;
+                continue;
+            }
+            if a == "--ignore-environment" {
+                return Some(env_ignore_refusal_text("--ignore-environment"));
+            }
+            if let Some(name) = a.strip_prefix("--unset=") {
+                if env_name_refused(name, None) {
+                    return Some(steering_refusal_text(name));
+                }
+                i += 1;
+                continue;
+            }
+            if a == "--unset" {
+                if let Some(name) = args.get(i + 1) {
+                    if env_name_refused(name, None) {
+                        return Some(steering_refusal_text(name));
                     }
                 }
-                Some(k) => {
-                    i += if k + 1 == flags.len() { 2 } else { 1 };
-                    continue;
-                }
-                None => {
+                i += 2;
+                continue;
+            }
+            if let Some(s) = a.strip_prefix("--split-string=") {
+                let mut words = env_split_string(s);
+                words.extend(args[(i + 1).min(args.len())..].iter().cloned());
+                return env_words_refusal(&words, depth + 1);
+            }
+            if a == "--split-string" {
+                let s = args.get(i + 1).cloned().unwrap_or_default();
+                let mut words = env_split_string(&s);
+                words.extend(args[(i + 2).min(args.len())..].iter().cloned());
+                return env_words_refusal(&words, depth + 1);
+            }
+            if matches!(a, "--argv0" | "--chdir") {
+                i += 2;
+                continue;
+            }
+            if a.starts_with("--") {
+                if a.contains('=')
+                    || matches!(
+                        a,
+                        "--null"
+                            | "--debug"
+                            | "--list-signal-handling"
+                            | "--help"
+                            | "--version"
+                            | "--block-signal"
+                            | "--default-signal"
+                            | "--ignore-signal"
+                    )
+                {
                     i += 1;
                     continue;
                 }
+                // An unrecognized long option may take either 0 or 1 separate
+                // argument; inspect both continuations so a value-taking flag
+                // cannot hide a steering assignment behind its operand.
+                return env_words_refusal(&args[i + 1..], depth + 1).or_else(|| {
+                    args.get(i + 2..)
+                        .and_then(|rest| env_words_refusal(rest, depth + 1))
+                });
             }
-        } else if a.starts_with("--") {
-            i += if matches!(a, "--unset" | "--chdir") {
-                2
-            } else {
-                1
-            };
-            continue;
-        } else {
-            None
-        };
-        if let Some((text, used)) = split {
-            let mut words = env_split_string(&text);
-            words.extend(args[(i + used).min(args.len())..].iter().cloned());
-            return env_words_refusal(&words, depth + 1);
+            if a.starts_with('-') && a.len() > 1 {
+                let flags = &a[1..];
+                for (k, ch) in flags.char_indices() {
+                    let rest = &flags[k + ch.len_utf8()..];
+                    match ch {
+                        'i' => return Some(env_ignore_refusal_text("-i")),
+                        // BSD/macOS `env -P altpath` replaces PATH lookup.
+                        'P' => return Some(steering_refusal_text("PATH")),
+                        'S' => {
+                            let (text, used) = if rest.is_empty() {
+                                (args.get(i + 1).cloned().unwrap_or_default(), 2)
+                            } else {
+                                (rest.to_string(), 1)
+                            };
+                            let mut words = env_split_string(&text);
+                            words.extend(args[(i + used).min(args.len())..].iter().cloned());
+                            return env_words_refusal(&words, depth + 1);
+                        }
+                        'u' => {
+                            let (name, used) = if rest.is_empty() {
+                                (args.get(i + 1).map(String::as_str), 2)
+                            } else {
+                                (Some(rest), 1)
+                            };
+                            if let Some(name) = name {
+                                if env_name_refused(name, None) {
+                                    return Some(steering_refusal_text(name));
+                                }
+                            }
+                            i += used;
+                            continue 'outer;
+                        }
+                        'a' | 'C' => {
+                            i += if rest.is_empty() { 2 } else { 1 };
+                            continue 'outer;
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+                continue;
+            }
         }
         if let Some((name, value)) = a.split_once('=') {
-            if valid_name(name) && crate::safety::env_set_refusal(name, Some(value)).is_some() {
+            if env_name_refused(name, Some(value)) {
                 return Some(steering_refusal_text(name));
             }
             i += 1;
@@ -3564,9 +3708,7 @@ impl Sink {
     }
     fn ewrite(&mut self, b: &[u8]) {
         match self.err_mode {
-            ErrMode::Real => {
-                let _ = std::io::stderr().write_all(&redacted(b));
-            }
+            ErrMode::Real => write_real_stderr(b),
             ErrMode::Null => {}
             ErrMode::Merge => self.out.extend_from_slice(b),
             ErrMode::Capture => self.err.extend_from_slice(b),
@@ -3586,8 +3728,51 @@ impl Sink {
     /// approve or rewrite the command reads it. A `2>` file around a group or
     /// loop is opened before it runs, as bash opens it, and stays empty.
     fn refusal_line(&mut self, s: &str) {
+        flush_real_stderr();
         let _ = std::io::stderr().write_all(&redacted(format!("{s}\n").as_bytes()));
     }
+}
+
+thread_local! {
+    /// Trailing partial line buffered for real stderr when output redaction is
+    /// enabled, so a secret split across sequential stderr writes is redacted
+    /// whole once a newline arrives or the script ends.
+    static REAL_STDERR_PENDING: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn write_real_stderr(b: &[u8]) {
+    if b.is_empty() {
+        return;
+    }
+    if !crate::safety::redaction_enabled() {
+        let _ = std::io::stderr().write_all(b);
+        return;
+    }
+    REAL_STDERR_PENDING.with(|cell| {
+        let mut pending = cell.borrow_mut();
+        if pending.is_empty() && b.last() == Some(&b'\n') {
+            let _ = std::io::stderr().write_all(&redacted(b));
+            return;
+        }
+        pending.extend_from_slice(b);
+        if let Some(nl) = pending.iter().rposition(|&x| x == b'\n') {
+            let end = nl + 1;
+            let _ = std::io::stderr().write_all(&redacted(&pending[..end]));
+            pending.drain(..end);
+        }
+    });
+}
+
+fn flush_real_stderr() {
+    REAL_STDERR_PENDING.with(|cell| {
+        let mut pending = cell.borrow_mut();
+        if !pending.is_empty() {
+            let data = std::mem::take(&mut *pending);
+            let _ = std::io::stderr().write_all(&redacted(&data));
+            let _ = std::io::stderr().flush();
+        }
+    });
 }
 
 enum Flow {
@@ -3903,6 +4088,9 @@ impl Shell {
     }
 
     fn set_var(&mut self, name: &str, value: String) {
+        if is_readonly_var(name) {
+            return;
+        }
         let value = rejoin_held(value);
         if let Some(e) = string_cap_refusal(&format!("variable {name}"), value.len()) {
             stop_run(&e);
@@ -3954,16 +4142,13 @@ impl Shell {
         format!("{}: line {}: {name}: {text}", self.script_name, self.line)
     }
 
-    /// Note a deferred `bad substitution` from an unbalanced quote expanded
-    /// inside a double-quoted `${var<op>...}`. Fails the command with status 1
-    /// and discards the rest of the line, continuing on the next line unless
-    /// `set -e` is active (matching bash 5.2).
-    fn note_bad_subst(&mut self, detail: &str) {
+    /// Note a deferred `bad substitution` error (`${s:}` or an unbalanced quote
+    /// expanded inside a double-quoted `${var<op>...}`). Fails the command with
+    /// status 1 and discards the rest of the line, continuing on the next line
+    /// unless `set -e` is active (matching bash 5.2).
+    fn note_bad_subst(&mut self, subject: &str, reason: &str) {
         if self.unbound.is_none() {
-            self.unbound = Some(self.expansion_message(
-                "bad substitution",
-                &format!("no closing `}}' in \"{detail}\""),
-            ));
+            self.unbound = Some(self.expansion_message(subject, reason));
             if !self.errexit || self.errexit_off > 0 {
                 self.arith_failed = true;
             }
@@ -3985,7 +4170,7 @@ impl Shell {
             1
         } else if self.subst_depth > 0 || self.errexit {
             1
-        } else if self.script_name == SHELL_NAME {
+        } else if self.script_name == SHELL_NAME || crate::builtins::run_under_c() {
             127
         } else {
             1
@@ -4166,8 +4351,8 @@ impl Shell {
                         &mut pending_ws,
                     );
                 }
-                Part::BadSubst(detail) => {
-                    self.note_bad_subst(detail);
+                Part::BadSubst(subject, reason) => {
+                    self.note_bad_subst(subject, reason);
                 }
             }
         }
@@ -4404,6 +4589,12 @@ impl Shell {
             "=" => {
                 if unset_or_null {
                     let v = operand(self, stdin);
+                    if is_readonly_var(name) {
+                        if self.unbound.is_none() {
+                            self.unbound = Some(self.expansion_message(name, "readonly variable"));
+                        }
+                        return String::new();
+                    }
                     self.set_var(name, v.clone());
                     v
                 } else {
@@ -4585,8 +4776,8 @@ impl Shell {
                     let text = self.expand_assign(&vec![part.clone()], stdin);
                     out.push_str(&text);
                 }
-                Part::BadSubst(detail) => {
-                    self.note_bad_subst(detail);
+                Part::BadSubst(subject, reason) => {
+                    self.note_bad_subst(subject, reason);
                 }
             }
         }
@@ -4600,7 +4791,7 @@ impl Shell {
         let mut input = Input::buf(Vec::new());
         let fields = self.expand(w, &mut input);
         let fail = |this: &mut Self, msg: String| {
-            let _ = writeln!(std::io::stderr(), "{msg}");
+            write_real_stderr(&name_bytes(&format!("{msg}\n")));
             this.last = 1;
             String::new()
         };
@@ -4615,9 +4806,11 @@ impl Shell {
                 self.last = 0;
                 if d.contains(&0) {
                     d.retain(|&b| b != 0);
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "{SHELL_NAME}: warning: command substitution: ignored null byte in input"
+                    write_real_stderr(
+                        format!(
+                            "{SHELL_NAME}: warning: command substitution: ignored null byte in input\n"
+                        )
+                        .as_bytes(),
                     );
                 }
                 let mut s = shell_text(d);
@@ -4649,10 +4842,9 @@ impl Shell {
         let list = match parse(body) {
             Ok(l) => l,
             Err(Unsupported { what, .. }) => {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "{SHELL_NAME}: command substitution uses {what}, which this shell does not run"
-                );
+                write_real_stderr(&name_bytes(&format!(
+                    "{SHELL_NAME}: command substitution uses {what}, which this shell does not run\n"
+                )));
                 self.last = 2;
                 return String::new();
             }
@@ -4674,9 +4866,11 @@ impl Shell {
         // not end the script. `set -u` is inherited. An unbound parameter the
         // substitution's own commands meet is theirs; the caller's is kept.
         // A command substitution is a subshell: what it assigns, exports,
-        // unsets, `cd`s into or `shift`s is gone when it ends.
+        // unsets, `cd`s into or `shift`s is gone when it ends. Preserve
+        // `loop_depth` so `break`/`continue` inside `$(...)` within a loop
+        // exits the command substitution cleanly with status 0 without warning
+        // or affecting the outer loop (matching bash 5.2).
         let saved = self.subshell_state();
-        self.loop_depth = 0;
         let errexit = std::mem::replace(&mut self.errexit, false);
         let unbound = self.unbound.take();
         let arith_failed = std::mem::take(&mut self.arith_failed);
@@ -4705,9 +4899,11 @@ impl Shell {
         let mut out = std::mem::take(&mut sink.out);
         if out.contains(&0) {
             out.retain(|&b| b != 0);
-            let _ = writeln!(
-                std::io::stderr(),
-                "{SHELL_NAME}: warning: command substitution: ignored null byte in input"
+            write_real_stderr(
+                format!(
+                    "{SHELL_NAME}: warning: command substitution: ignored null byte in input\n"
+                )
+                .as_bytes(),
             );
         }
         let mut s = shell_text(out);
@@ -4841,8 +5037,8 @@ impl Shell {
                     let value = self.arith_expand(expr, stdin);
                     out.push_str(&value);
                 }
-                Part::BadSubst(detail) => {
-                    self.note_bad_subst(detail);
+                Part::BadSubst(subject, reason) => {
+                    self.note_bad_subst(subject, reason);
                 }
             }
         }
@@ -5850,7 +6046,7 @@ impl Shell {
         sink.expansion_eline(&msg);
         let status = if self.subst_depth > 0 || self.errexit {
             1
-        } else if self.script_name == SHELL_NAME {
+        } else if self.script_name == SHELL_NAME || crate::builtins::run_under_c() {
             127
         } else {
             1
@@ -5954,6 +6150,13 @@ impl Shell {
             Cmd::For {
                 var, items, body, ..
             } => {
+                if !valid_name(var) {
+                    sink.eline(
+                        &self.expansion_message(&format!("`{var}'"), "not a valid identifier"),
+                    );
+                    self.last = 1;
+                    return Flow::Next(1);
+                }
                 bash_time::tick(bash_time::WORD * items.len() as f64);
                 let mut values = Vec::new();
                 for w in items {
@@ -5971,6 +6174,15 @@ impl Shell {
                 for v in values {
                     if let Some(flow) = self.deadline_stop(sink) {
                         out_flow = Some(flow);
+                        break;
+                    }
+                    if is_readonly_var(var) {
+                        sink.eline(&self.expansion_message(var, "readonly variable"));
+                        if self.errexit && self.errexit_off == 0 {
+                            out_flow = Some(Flow::Exit(1));
+                        } else {
+                            status = 1;
+                        }
                         break;
                     }
                     self.set_var(var, v);
@@ -6113,6 +6325,7 @@ impl Shell {
         stdin: &mut Input,
         sink: &mut Sink,
     ) -> Flow {
+        self.cmd_sub_status = None;
         // bash runs every command substitution of the words before it
         // expands a glob among them, and the substitution forks: the later
         // stages of a pipeline have opened their files by then, so
@@ -6143,7 +6356,6 @@ impl Shell {
             argv.extend(self.expand(w, stdin));
         }
         let mut env_overrides = Vec::new();
-        self.cmd_sub_status = None;
         for (name, w) in assigns {
             let (name, append) = match name.strip_suffix('+') {
                 Some(base) => (base.to_string(), true),
@@ -6163,11 +6375,30 @@ impl Shell {
                 v = self.var(name).unwrap_or_default() + &v;
             }
             if argv.is_empty() {
+                if self.unbound.is_some() {
+                    continue;
+                }
+                if is_readonly_var(name) {
+                    sink.expansion_eline(&self.expansion_message(name, "readonly variable"));
+                    self.last = 1;
+                    if !self.errexit || self.errexit_off > 0 {
+                        self.discarded = true;
+                    }
+                    return Flow::Exit(1);
+                }
                 // A failed arithmetic expansion discards the assignment.
                 if !self.arith_failed {
                     self.set_var(name, v);
                 }
             } else {
+                if is_readonly_var(name) {
+                    sink.expansion_eline(&self.expansion_message(name, "readonly variable"));
+                    if self.errexit {
+                        self.last = 1;
+                        return Flow::Exit(1);
+                    }
+                    continue;
+                }
                 env_overrides.push((name.clone(), v));
             }
         }
@@ -6214,6 +6445,10 @@ impl Shell {
     ) -> Flow {
         let name = argv[0].as_str();
         let args = &argv[1..];
+        if name.is_empty() {
+            sink.eline(&format!("{SHELL_NAME}: : command not found"));
+            return Flow::Next(127);
+        }
         // Shell builtins: they act on the shell itself.
         match name {
             "true" | ":" => return Flow::Next(0),
@@ -6313,6 +6548,11 @@ impl Shell {
                         return Flow::Next(POLICY_DENY_STATUS);
                     }
                     if let Some(mut v) = v {
+                        if is_readonly_var(&n) {
+                            sink.eline(&self.expansion_message(&n, "readonly variable"));
+                            status = 1;
+                            continue;
+                        }
                         if appends {
                             v = self.var(&n).unwrap_or_default() + &v;
                         }
@@ -6381,7 +6621,7 @@ impl Shell {
                         continue;
                     }
                     // Bash marks UID, EUID and PPID read-only at start-up.
-                    if matches!(a.as_str(), "UID" | "EUID" | "PPID") {
+                    if is_readonly_var(a) {
                         sink.eline(&format!(
                             "{SHELL_NAME}: unset: {a}: cannot unset: readonly variable"
                         ));
@@ -6522,6 +6762,7 @@ impl Shell {
                     },
                 };
                 let target_was_empty = raw_target.is_empty();
+                let raw_target_print = raw_target.clone();
                 // An empty directory name is the current directory, as in bash.
                 let target = if target_was_empty {
                     ".".to_string()
@@ -6568,11 +6809,11 @@ impl Shell {
                     }
                     _ => target,
                 };
-                // With --workspace set, a cd may not leave the workspace. Otherwise
-                // pwd reports the outside folder while a relative write still
-                // lands inside the jail, and the two disagree. The check is only
-                // for an explicit workspace; the pinned agent root is unchanged.
-                if std::env::var_os("IRONSHELL_WORKSPACE").is_some() {
+                // Under the workspace jail (agent mode or --workspace), a cd
+                // may not leave the workspace. Otherwise pwd reports the
+                // outside folder while relative writes still land inside the
+                // jail, and the two disagree.
+                if crate::safety::jail_enforced(crate::safety::current_mode()) {
                     let dest = match std::env::current_dir() {
                         Ok(here) => here.join(&target),
                         Err(_) => std::path::PathBuf::from(&target),
@@ -6585,22 +6826,31 @@ impl Shell {
                         return Flow::Next(1);
                     }
                 }
-                let old = std::env::current_dir().ok();
+                let old_pwd = self.var("PWD");
                 return match std::env::set_current_dir(&target) {
                     Ok(()) => {
-                        if let Some(o) = old {
-                            self.set_var("OLDPWD", posix_path(&o.to_string_lossy()));
+                        // Bash sets OLDPWD from the shell's PWD variable; when
+                        // PWD is unset, OLDPWD is left/made unset rather than
+                        // populated from current_dir().
+                        if let Some(o) = old_pwd {
+                            self.set_var("OLDPWD", o);
+                        } else {
+                            self.vars.remove("OLDPWD");
+                            self.exported.retain(|n| n != "OLDPWD");
+                            self.unset_env.retain(|n| n != "OLDPWD");
+                            self.unset_env.push("OLDPWD".to_string());
                         }
                         if let Ok(d) = std::env::current_dir() {
                             self.set_var("PWD", posix_path(&d.to_string_lossy()));
                         }
-                        // `cd -` says where it went, as bash does. When OLDPWD
-                        // was set to the empty string, bash stays in cwd and
-                        // prints a blank line.
-                        if cdpath_print || dash {
-                            if !(dash && target_was_empty) {
-                                sink.out.extend_from_slice(logical_pwd().as_bytes());
-                            }
+                        // `cd -` prints the OLDPWD spelling it moved to (including
+                        // non-canonical components or an empty line when OLDPWD
+                        // was empty); CDPATH prints the canonicalized new PWD.
+                        if dash {
+                            sink.out.extend_from_slice(raw_target_print.as_bytes());
+                            sink.out.push(b'\n');
+                        } else if cdpath_print {
+                            sink.out.extend_from_slice(logical_pwd().as_bytes());
                             sink.out.push(b'\n');
                         }
                         Flow::Next(0)
@@ -6611,7 +6861,7 @@ impl Shell {
                     }
                 };
             }
-            "test" | "[" if env.is_empty() => {
+            "test" | "[" => {
                 let is_bracket = name == "[";
                 let operands = if is_bracket {
                     match args.split_last() {
@@ -6625,11 +6875,11 @@ impl Shell {
                     args
                 };
                 let prev = TEST_AS_BRACKET.with(|b| b.replace(is_bracket));
-                let code = test(operands, sink, Some(&*self));
+                let code = test(operands, sink, Some(&*self), env);
                 TEST_AS_BRACKET.with(|b| b.set(prev));
                 return Flow::Next(code);
             }
-            "read" => return Flow::Next(self.read_builtin(args, env, stdin)),
+            "read" => return Flow::Next(self.read_builtin(args, env, stdin, sink)),
             // `printf -v VAR` sets a variable, and bash reads options before the
             // format: `--` ends them and any other is an error.
             "printf"
@@ -6639,7 +6889,7 @@ impl Shell {
             {
                 return Flow::Next(self.printf_options(args, env, stdin, sink));
             }
-            "command" if env.is_empty() && args.first().map(String::as_str) == Some("-v") => {
+            "command" if args.first().map(String::as_str) == Some("-v") => {
                 let path = self.command_path(env);
                 return Flow::Next(command_v(&args[1..], path.as_deref(), sink));
             }
@@ -6648,8 +6898,14 @@ impl Shell {
                     return flow;
                 }
             }
-            "mktemp" if env.is_empty() => {
-                if let Util::Done(c) = mktemp(args, self.var("TMPDIR"), sink) {
+            "mktemp" => {
+                let tmpdir = env
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "TMPDIR")
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| self.var("TMPDIR"));
+                if let Util::Done(c) = mktemp(args, tmpdir, sink) {
                     return Flow::Next(c);
                 }
             }
@@ -7030,6 +7286,10 @@ impl Shell {
         sink.ewrite(&cap.err);
         match done {
             Util::Done(c) => {
+                if is_readonly_var(&name) {
+                    sink.eline(&self.expansion_message(&name, "readonly variable"));
+                    return 1;
+                }
                 self.set_var(&name, shell_text(cap.out));
                 c
             }
@@ -7051,6 +7311,7 @@ impl Shell {
         args: &[String],
         env: &[(String, String)],
         stdin: &mut Input,
+        sink: &mut Sink,
     ) -> i32 {
         let mut raw = false;
         let mut names = Vec::new();
@@ -7083,10 +7344,9 @@ impl Shell {
                             match args.get(k - 1) {
                                 Some(v) => v.clone(),
                                 None => {
-                                    let _ = writeln!(
-                                        std::io::stderr(),
+                                    sink.eline(&format!(
                                         "{SHELL_NAME}: read: -{c}: option requires an argument"
-                                    );
+                                    ));
                                     return 2;
                                 }
                             }
@@ -7101,19 +7361,17 @@ impl Shell {
                             'n' => match value.parse::<usize>() {
                                 Ok(n) => nchars = Some(n),
                                 Err(_) => {
-                                    let _ = writeln!(
-                                        std::io::stderr(),
+                                    sink.eline(&format!(
                                         "{SHELL_NAME}: read: {value}: invalid number"
-                                    );
+                                    ));
                                     return 1;
                                 }
                             },
                             _ if value == "0" => {}
                             _ => {
-                                let _ = writeln!(
-                                    std::io::stderr(),
+                                sink.eline(&format!(
                                     "{SHELL_NAME}: read: -u {value}: unsupported option"
-                                );
+                                ));
                                 return 2;
                             }
                         }
@@ -7121,10 +7379,7 @@ impl Shell {
                     }
                     other => {
                         // Refused before the script ran; this is a guard only.
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "{SHELL_NAME}: read: -{other}: unsupported option"
-                        );
+                        sink.eline(&format!("{SHELL_NAME}: read: -{other}: unsupported option"));
                         return 2;
                     }
                 }
@@ -7133,19 +7388,10 @@ impl Shell {
         names.extend(args[k.min(args.len())..].iter().cloned());
         // `-d` and `-n` are run only with `-r` (see `read_refusal`).
         if !raw && (delim != b'\n' || nchars.is_some()) {
-            let _ = writeln!(
-                std::io::stderr(),
+            sink.eline(&format!(
                 "{SHELL_NAME}: read: -d and -n need -r in this shell"
-            );
+            ));
             return 2;
-        }
-        // A name that is no identifier is an error before anything is read.
-        if let Some(bad) = names.iter().find(|n| !valid_name(n)) {
-            let _ = writeln!(
-                std::io::stderr(),
-                "{SHELL_NAME}: read: `{bad}': not a valid identifier"
-            );
-            return 1;
         }
         // With no name, the line goes to REPLY whole, without field splitting.
         let default_reply = names.is_empty();
@@ -7158,7 +7404,7 @@ impl Shell {
             use std::io::IsTerminal;
             if !stdin.is_buffered() && std::io::stdin().is_terminal() {
                 let mut err = std::io::stderr();
-                let _ = err.write_all(p.as_bytes());
+                let _ = err.write_all(&redacted(p.as_bytes()));
                 let _ = err.flush();
             }
         }
@@ -7170,12 +7416,22 @@ impl Shell {
             Ok(Some(found)) => found,
             Ok(None) => {
                 for n in &names {
+                    if !valid_name(n) {
+                        sink.eline(&format!(
+                            "{SHELL_NAME}: read: `{n}': not a valid identifier"
+                        ));
+                        return 1;
+                    }
+                    if is_readonly_var(n) {
+                        sink.eline(&self.expansion_message(n, "readonly variable"));
+                        return 1;
+                    }
                     self.set_var(n, String::new());
                 }
                 return 1;
             }
             Err(why) => {
-                let _ = writeln!(std::io::stderr(), "{SHELL_NAME}: read: {why}");
+                sink.eline(&format!("{SHELL_NAME}: read: {why}"));
                 return 2;
             }
         };
@@ -7235,7 +7491,19 @@ impl Shell {
                 .cloned()
                 .unwrap_or_else(|| " \t\n".to_string()),
         };
+        // Validate and assign names left-to-right, stopping at the first
+        // invalid identifier or readonly variable (matching bash 5.2).
         for (n, v) in names.iter().zip(read_fields(&chars, &ifs, names.len())) {
+            if !valid_name(n) {
+                sink.eline(&format!(
+                    "{SHELL_NAME}: read: `{n}': not a valid identifier"
+                ));
+                return 1;
+            }
+            if is_readonly_var(n) {
+                sink.eline(&self.expansion_message(n, "readonly variable"));
+                return 1;
+            }
             self.set_var(n, v);
         }
         status
@@ -7553,6 +7821,7 @@ impl Shell {
     ) -> i32 {
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(match sink.err_mode {
+            ErrMode::Real if crate::safety::redaction_enabled() => std::process::Stdio::piped(),
             ErrMode::Real => std::process::Stdio::inherit(),
             ErrMode::Null => std::process::Stdio::null(),
             _ => std::process::Stdio::piped(),
@@ -10407,12 +10676,124 @@ fn redacted(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
         }
         out.extend_from_slice(chunk.invalid());
     }
+    // Also redact secrets straddling invalid UTF-8 bytes (e.g. `gh\xffp_...`,
+    // `API_KEY=\xffsecret`) while leaving pure binary data without secrets
+    // byte-for-byte untouched.
+    if let Some(span_scrubbed) = redact_non_utf8_spans(&out) {
+        any_changed = true;
+        out = span_scrubbed;
+    }
     crate::safety::note_redactions_on_stderr();
     if any_changed {
         std::borrow::Cow::Owned(out)
     } else {
         std::borrow::Cow::Borrowed(bytes)
     }
+}
+
+/// Build a stripped UTF-8 view of `orig` (dropping invalid UTF-8 bytes while
+/// recording the original byte index of every kept byte), redact it, and if
+/// redaction finds a secret straddling invalid UTF-8 bytes, map each redacted
+/// span back to `orig` and replace that original byte range with `[REDACTED]`.
+/// Returns `None` when nothing changed so non-secret binary bytes stay intact.
+fn redact_non_utf8_spans(orig: &[u8]) -> Option<Vec<u8>> {
+    let mut stripped = String::with_capacity(orig.len());
+    let mut map: Vec<usize> = Vec::with_capacity(orig.len());
+    let mut off = 0usize;
+    for chunk in orig.utf8_chunks() {
+        let valid = chunk.valid();
+        if !valid.is_empty() {
+            stripped.push_str(valid);
+            for j in 0..valid.len() {
+                map.push(off + j);
+            }
+            off += valid.len();
+        }
+        off += chunk.invalid().len();
+    }
+    if stripped.is_empty() {
+        return None;
+    }
+    let (scrubbed, changed) = crate::safety::redact_str(&stripped);
+    if !changed {
+        return None;
+    }
+    const MARKER: &[u8] = b"[REDACTED]";
+    let s = stripped.as_bytes();
+    let r = scrubbed.as_bytes();
+    let mut out = Vec::with_capacity(orig.len());
+    let mut orig_pos = 0usize;
+    let mut si = 0usize;
+    let mut ri = 0usize;
+    while ri < r.len() {
+        if r[ri..].starts_with(MARKER) && s[si..].starts_with(MARKER) {
+            si += MARKER.len();
+            ri += MARKER.len();
+            continue;
+        }
+        if r[ri..].starts_with(MARKER) {
+            let span_start = si;
+            while r[ri..].starts_with(MARKER) && !s[si..].starts_with(MARKER) {
+                ri += MARKER.len();
+            }
+            let next_marker = r[ri..]
+                .windows(MARKER.len())
+                .position(|w| w == MARKER)
+                .map(|p| ri + p);
+            let anchor = match next_marker {
+                Some(pos) => &r[ri..pos],
+                None => &r[ri..],
+            };
+            let s_end = if anchor.is_empty() {
+                s.len()
+            } else if next_marker.is_none()
+                && s.len() >= si + anchor.len()
+                && &s[s.len() - anchor.len()..] == anchor
+            {
+                s.len() - anchor.len()
+            } else if let Some(rel) = s[si..].windows(anchor.len()).position(|w| w == anchor) {
+                si + rel
+            } else {
+                // Alignment fallback (fail-closed): emit redacted remainder.
+                let cut = map.get(span_start).copied().unwrap_or(orig.len());
+                if cut > orig_pos {
+                    out.extend_from_slice(&orig[orig_pos..cut]);
+                }
+                out.extend_from_slice(MARKER);
+                out.extend_from_slice(&r[ri..]);
+                return Some(out);
+            };
+            let orig_start = map.get(span_start).copied().unwrap_or(orig.len());
+            let orig_end = if s_end > span_start {
+                map[s_end - 1] + 1
+            } else {
+                orig_start
+            };
+            if orig_start > orig_pos {
+                out.extend_from_slice(&orig[orig_pos..orig_start]);
+            }
+            out.extend_from_slice(MARKER);
+            orig_pos = orig_end.max(orig_pos);
+            si = s_end;
+            continue;
+        }
+        if si < s.len() && s[si] == r[ri] {
+            si += 1;
+            ri += 1;
+            continue;
+        }
+        // Non-marker rewrite fallback (fail-closed): emit redacted remainder.
+        let cut = map.get(si).copied().unwrap_or(orig.len());
+        if cut > orig_pos {
+            out.extend_from_slice(&orig[orig_pos..cut]);
+        }
+        out.extend_from_slice(&r[ri..]);
+        return Some(out);
+    }
+    if orig_pos < orig.len() {
+        out.extend_from_slice(&orig[orig_pos..]);
+    }
+    Some(out)
 }
 
 /// The bytes of `path`. `/dev/null` reads as an empty file on every platform
@@ -11102,7 +11483,7 @@ fn utility(name: &str, args: &[String], stdin: &mut Input, sink: &mut Sink) -> U
     match name {
         "echo" => echo(args, sink),
         "printf" => printf(args, sink),
-        "test" => Util::Done(test(args, sink, None)),
+        "test" => Util::Done(test(args, sink, None, &[])),
         "[" => {
             if args.last().map(String::as_str) != Some("]") {
                 sink.eline(&format!("{SHELL_NAME}: [: missing `]'"));
@@ -11110,7 +11491,7 @@ fn utility(name: &str, args: &[String], stdin: &mut Input, sink: &mut Sink) -> U
             }
             // Its messages are written as `[: ...`, not `test: ...`.
             TEST_AS_BRACKET.with(|b| b.set(true));
-            let c = test(&args[..args.len() - 1], sink, None);
+            let c = test(&args[..args.len() - 1], sink, None, &[]);
             TEST_AS_BRACKET.with(|b| b.set(false));
             Util::Done(c)
         }
@@ -12657,8 +13038,8 @@ fn test_binary_op(op: &str) -> bool {
 /// follows them), with more a recursive parse (`!` over `-a` over `-o`, and
 /// parentheses). Both sides of `-a` and `-o` are always evaluated, so an
 /// error on the right still shows when the left already decides.
-fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>) -> i32 {
-    fn unary(op: &str, a: &str, shell: Option<&Shell>) -> Option<bool> {
+fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>, env: &[(String, String)]) -> i32 {
+    fn unary(op: &str, a: &str, shell: Option<&Shell>, env: &[(String, String)]) -> Option<bool> {
         let a = &*fsn(a);
         let md = std::fs::metadata(a);
         // The devices bash always has, which Windows lacks: they exist, can
@@ -12703,7 +13084,9 @@ fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>) -> i32 {
             "-n" => !a.is_empty(),
             // A variable that is set (an array element is not in the subset).
             "-v" => {
-                valid_name(a) && shell.is_some_and(|s| s.var(a).is_some())
+                valid_name(a)
+                    && (env.iter().any(|(k, _)| k == a)
+                        || shell.is_some_and(|s| s.var(a).is_some()))
                     || (!a.is_empty()
                         && a.bytes().all(|b| b.is_ascii_digit())
                         && shell.is_some_and(|s| s.var(a).is_some()))
@@ -12777,6 +13160,7 @@ fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>) -> i32 {
         a: &'a [String],
         pos: usize,
         shell: Option<&'a Shell>,
+        env: &'a [(String, String)],
         sink: &'a mut Sink,
         expr_used: bool,
     }
@@ -12822,7 +13206,7 @@ fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>) -> i32 {
                 self.sink.eline(&refusal);
                 return Err(2);
             }
-            match unary(op, arg, self.shell) {
+            match unary(op, arg, self.shell, self.env) {
                 Some(v) => Ok(v),
                 None => self.syntax(&format!("{op}: unary operator expected")),
             }
@@ -13002,6 +13386,7 @@ fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>) -> i32 {
         a: args,
         pos: 0,
         shell,
+        env,
         sink,
         expr_used: false,
     };
@@ -13191,6 +13576,11 @@ fn mkdir(args: &[String], sink: &mut Sink) -> Util {
     let parents = flags.contains(&'p');
     let mut status = 0;
     for d in &dirs {
+        if d.is_empty() {
+            sink.eline("mkdir: cannot create directory '': No such file or directory");
+            status = 1;
+            continue;
+        }
         let resolved = match check_write(d) {
             Ok(p) => p,
             Err(msg) => {
@@ -13969,6 +14359,18 @@ fn rm_operand(
         )));
     }
     let remote = crate::safety::names_a_remote_share(operand);
+    // Enforce the workspace jail BEFORE calling symlink_metadata so `rm -f`
+    // cannot act as an existence oracle on paths outside the workspace.
+    if crate::safety::jail_enforced(crate::safety::current_mode()) {
+        let _link_scope = crate::safety::link_leaf_scope();
+        let resolved = crate::safety::resolve_path_str(operand);
+        if remote || !crate::safety::within_workspace(&resolved) {
+            return Err((
+                1,
+                format!("{name}: {verb} '{operand}': outside the workspace"),
+            ));
+        }
+    }
     let meta = if remote {
         None
     } else {
@@ -14023,8 +14425,17 @@ fn rm_operand(
 /// character of several bytes is that many members (`tr é e` maps both bytes
 /// of `é`). `None` for anything else (`[=c=]`, `[c*n]`), so the caller
 /// declines.
-fn tr_set(spec: &str) -> Option<Vec<u8>> {
-    Some(tr_items(spec)?.into_iter().flat_map(|(_, c)| c).collect())
+fn tr_set(spec: &str) -> Result<Vec<u8>, Option<String>> {
+    Ok(tr_items(spec)?.into_iter().flat_map(|(_, c)| c).collect())
+}
+
+/// Format a byte endpoint for GNU `tr`'s reverse-range diagnostic.
+fn tr_range_char(b: u8) -> String {
+    if b.is_ascii_graphic() || b == b' ' {
+        (b as char).to_string()
+    } else {
+        format!("\\{b:03o}")
+    }
 }
 
 /// One member of a `tr` set at `i`: a byte or an escape, and its width.
@@ -14059,8 +14470,10 @@ fn tr_byte(s: &[u8], i: usize) -> Option<(u8, usize)> {
 }
 
 /// A set as its items: a character class (with its name) or a run of plain
-/// bytes, each with the bytes it stands for.
-fn tr_items(spec: &str) -> Option<Vec<(Option<String>, Vec<u8>)>> {
+/// bytes, each with the bytes it stands for. `Err(Some(msg))` is GNU tr's own
+/// error (status 1); `Err(None)` declines an unsupported construct (`[=c=]`,
+/// `[c*n]`).
+fn tr_items(spec: &str) -> Result<Vec<(Option<String>, Vec<u8>)>, Option<String>> {
     // A held character in the set is the byte it stands for.
     let bytes = shell_bytes(spec.as_bytes());
     let s: &[u8] = &bytes;
@@ -14069,8 +14482,8 @@ fn tr_items(spec: &str) -> Option<Vec<(Option<String>, Vec<u8>)>> {
     while i < s.len() {
         if s[i] == b'[' && s.get(i + 1) == Some(&b':') {
             let rest = &s[i..];
-            let end = rest.windows(2).position(|w| w == b":]")?;
-            let class = std::str::from_utf8(&rest[2..end]).ok()?;
+            let end = rest.windows(2).position(|w| w == b":]").ok_or(None)?;
+            let class = std::str::from_utf8(&rest[2..end]).ok().ok_or(None)?;
             // Each class in byte order, as GNU tr walks it in the C locale, so
             // a class in SET1 pairs with SET2 the way GNU tr pairs it.
             let test: fn(&u8) -> bool = match class {
@@ -14086,7 +14499,7 @@ fn tr_items(spec: &str) -> Option<Vec<(Option<String>, Vec<u8>)>> {
                 "cntrl" => |b| b.is_ascii_control(),
                 "graph" => |b| b.is_ascii_graphic(),
                 "print" => |b| b.is_ascii_graphic() || *b == b' ',
-                _ => return None,
+                _ => return Err(None),
             };
             let members: Vec<u8> = (0u8..=127).filter(test).collect();
             out.push((Some(class.to_string()), members));
@@ -14096,14 +14509,18 @@ fn tr_items(spec: &str) -> Option<Vec<(Option<String>, Vec<u8>)>> {
         if s[i] == b'[' {
             // `[c*n]` and `[=c=]` are not supported.
             if s.get(i + 1) == Some(&b'=') || s[i + 1..].contains(&b'*') {
-                return None;
+                return Err(None);
             }
         }
-        let (c, width) = tr_byte(s, i)?;
+        let (c, width) = tr_byte(s, i).ok_or(None)?;
         if s.get(i + width) == Some(&b'-') && i + width + 1 < s.len() {
-            let (hi, hw) = tr_byte(s, i + width + 1)?;
+            let (hi, hw) = tr_byte(s, i + width + 1).ok_or(None)?;
             if hi < c {
-                return None;
+                return Err(Some(format!(
+                    "tr: range-endpoints of '{}-{}' are in reverse collating sequence order",
+                    tr_range_char(c),
+                    tr_range_char(hi)
+                )));
             }
             out.push((None, (c..=hi).collect()));
             i += width + 1 + hw;
@@ -14112,14 +14529,14 @@ fn tr_items(spec: &str) -> Option<Vec<(Option<String>, Vec<u8>)>> {
             i += width;
         }
     }
-    Some(out)
+    Ok(out)
 }
 
 /// GNU tr's refusals when translating with classes: SET2 may hold only
 /// `[:upper:]` and `[:lower:]`, and each must stand where SET1 has the other.
 fn tr_class_error(sets: &[String]) -> Option<&'static str> {
     let [a, b] = sets else { return None };
-    let (items1, items2) = (tr_items(a)?, tr_items(b)?);
+    let (items1, items2) = (tr_items(a).ok()?, tr_items(b).ok()?);
     if items2.iter().any(|(class, _)| {
         class
             .as_deref()
@@ -14199,9 +14616,13 @@ fn tr(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         sink.eline(&msg);
         return Util::Done(1);
     }
-    let parsed: Option<Vec<Vec<u8>>> = sets.iter().map(|s| tr_set(s)).collect();
-    let Some(parsed) = parsed else {
-        return Util::Decline;
+    let parsed: Vec<Vec<u8>> = match sets.iter().map(|s| tr_set(s)).collect() {
+        Ok(p) => p,
+        Err(Some(msg)) => {
+            sink.eline(&msg);
+            return Util::Done(1);
+        }
+        Err(None) => return Util::Decline,
     };
     if !delete {
         if let Some(msg) = tr_class_error(&sets) {
@@ -17195,34 +17616,52 @@ fn uniq(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     Util::Done(status)
 }
 
+enum CutListErr {
+    Zero,
+    Decreasing,
+    NoEndpoint,
+    Other,
+}
+
 /// A `cut` list: `1,3-5,7-` as inclusive 1-based ranges.
-fn cut_list(s: &str) -> Option<Vec<(usize, usize)>> {
+fn cut_list(s: &str) -> Result<Vec<(usize, usize)>, CutListErr> {
     let mut v = Vec::new();
     for part in s.split(',') {
-        // A lone `-` names no endpoint; `cut` says so itself (see `cut`).
         if part == "-" {
-            return None;
+            return Err(CutListErr::NoEndpoint);
         }
         let (a, b) = match part.split_once('-') {
-            Some((a, b)) => (
-                if a.is_empty() { 1 } else { a.parse().ok()? },
-                if b.is_empty() {
+            Some((a_str, b_str)) => {
+                let a = if a_str.is_empty() {
+                    1
+                } else {
+                    let n = a_str.parse::<usize>().map_err(|_| CutListErr::Other)?;
+                    if n == 0 {
+                        return Err(CutListErr::Zero);
+                    }
+                    n
+                };
+                let b = if b_str.is_empty() {
                     usize::MAX
                 } else {
-                    b.parse().ok()?
-                },
-            ),
+                    b_str.parse::<usize>().map_err(|_| CutListErr::Other)?
+                };
+                (a, b)
+            }
             None => {
-                let n = part.parse().ok()?;
+                let n = part.parse::<usize>().map_err(|_| CutListErr::Other)?;
+                if n == 0 {
+                    return Err(CutListErr::Zero);
+                }
                 (n, n)
             }
         };
-        if a == 0 {
-            return None;
+        if a > b {
+            return Err(CutListErr::Decreasing);
         }
         v.push((a, b));
     }
-    Some(v)
+    Ok(v)
 }
 
 fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
@@ -17304,38 +17743,56 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             );
             return Util::Done(1);
         } else if a.starts_with("-f") {
-            let list = take(&mut i, "-f");
-            if list
-                .as_ref()
-                .is_some_and(|l| l.split(',').any(|p| p == "-"))
-            {
-                sink.eline("cut: invalid range with no endpoint: -\nTry 'cut --help' for more information.");
-                return Util::Done(1);
-            }
-            fields = list.and_then(|l| cut_list(&l));
-            if fields.is_none() {
+            let Some(list) = take(&mut i, "-f") else {
                 return Util::Decline;
-            }
-            if fields.iter().flatten().any(|&(a, b)| a > b) {
-                sink.eline("cut: invalid decreasing range\nTry 'cut --help' for more information.");
-                return Util::Done(1);
+            };
+            match cut_list(&list) {
+                Ok(v) => fields = Some(v),
+                Err(CutListErr::Zero) => {
+                    sink.eline(
+                        "cut: fields are numbered from 1\nTry 'cut --help' for more information.",
+                    );
+                    return Util::Done(1);
+                }
+                Err(CutListErr::Decreasing) => {
+                    sink.eline(
+                        "cut: invalid decreasing range\nTry 'cut --help' for more information.",
+                    );
+                    return Util::Done(1);
+                }
+                Err(CutListErr::NoEndpoint) => {
+                    sink.eline(
+                        "cut: invalid range with no endpoint: -\nTry 'cut --help' for more information.",
+                    );
+                    return Util::Done(1);
+                }
+                Err(CutListErr::Other) => return Util::Decline,
             }
         } else if a.starts_with("-c") || a.starts_with("-b") {
-            let list = take(&mut i, "-c");
-            if list
-                .as_ref()
-                .is_some_and(|l| l.split(',').any(|p| p == "-"))
-            {
-                sink.eline("cut: invalid range with no endpoint: -\nTry 'cut --help' for more information.");
-                return Util::Done(1);
-            }
-            chars = list.and_then(|l| cut_list(&l));
-            if chars.is_none() {
+            let Some(list) = take(&mut i, "-c") else {
                 return Util::Decline;
-            }
-            if chars.iter().flatten().any(|&(a, b)| a > b) {
-                sink.eline("cut: invalid decreasing range\nTry 'cut --help' for more information.");
-                return Util::Done(1);
+            };
+            match cut_list(&list) {
+                Ok(v) => chars = Some(v),
+                Err(CutListErr::Zero) => {
+                    sink.eline(
+                        "cut: byte/character positions are numbered from 1\nTry 'cut --help' for more information.",
+                    );
+                    return Util::Done(1);
+                }
+                Err(CutListErr::Decreasing) => {
+                    sink.eline(
+                        "cut: invalid decreasing range\nTry 'cut --help' for more information.",
+                    );
+                    return Util::Done(1);
+                }
+                Err(CutListErr::NoEndpoint) => {
+                    sink.eline(
+                        "cut: invalid range with no endpoint: -\nTry 'cut --help' for more information.",
+                    );
+                    return Util::Done(1);
+                }
+                Err(CutListErr::Other) => return Util::Decline,
             }
         } else if a == "-s" || a == "--only-delimited" {
             only_delimited = true;
@@ -18548,8 +19005,18 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                     }
                 }
                 let pat = unescape_delim(&pat, sep, ere);
-                let digits: String = fl.chars().take_while(char::is_ascii_digit).collect();
-                let tail = &fl[digits.len()..];
+                let first_flag = k - fl.chars().count();
+                let mut digits = String::new();
+                let mut digits_end = first_flag;
+                let mut tail = String::new();
+                for (idx, ch) in fl.chars().enumerate() {
+                    if ch.is_ascii_digit() {
+                        digits.push(ch);
+                        digits_end = first_flag + idx + 1;
+                    } else {
+                        tail.push(ch);
+                    }
+                }
                 let multiline = tail.contains(['M', 'm']);
                 let icase = tail.contains(['I', 'i']);
                 if let Some(f) = tail
@@ -18564,6 +19031,11 @@ fn sed_parse(script: &str, ere: bool) -> Result<Vec<SedLine>, String> {
                 }
                 let nth = if digits.is_empty() {
                     1
+                } else if digits.bytes().all(|b| b == b'0') {
+                    return Err(bad(
+                        "number option to `s' command may not be zero",
+                        digits_end,
+                    ));
                 } else {
                     match digits.parse::<usize>() {
                         Ok(n) if n >= 1 => n,
@@ -19824,6 +20296,7 @@ fn run_named(src: &str, script_name: &str, args: &[String]) -> Option<i32> {
     SHELL_START.get_or_init(std::time::Instant::now);
     RUN_TIMEOUT_STATUS.store(0, std::sync::atomic::Ordering::SeqCst);
     PENDING_REFUSAL.with(|p| p.borrow_mut().take());
+    REAL_STDERR_PENDING.with(|p| p.borrow_mut().clear());
     let mut sh = Shell {
         vars: HashMap::from([("IFS".to_string(), " \t\n".to_string())]),
         exported: Vec::new(),
@@ -19850,6 +20323,35 @@ fn run_named(src: &str, script_name: &str, args: &[String]) -> Option<i32> {
     let mut status = 0;
     // The line whose rest bash discarded after an arithmetic error.
     let mut discarded_line: Option<usize> = None;
+    let flush_stdout = |buf: &mut Vec<u8>, final_flush: bool| -> bool {
+        if buf.is_empty() {
+            return false;
+        }
+        // When redaction is active, flush complete lines immediately and hold
+        // any partial trailing line until a newline arrives or the script ends,
+        // so a secret split across sequential commands is redacted whole.
+        let end = if !final_flush && crate::safety::redaction_enabled() {
+            match buf.iter().rposition(|&b| b == b'\n') {
+                Some(nl) => nl + 1,
+                None => return false,
+            }
+        } else {
+            buf.len()
+        };
+        let written = std::io::stdout()
+            .write_all(&redacted(&buf[..end]))
+            .and_then(|()| std::io::stdout().flush());
+        buf.drain(..end);
+        if let Err(e) = written {
+            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                write_real_stderr(
+                    format!("{SHELL_NAME}: write error: {}\n", io_reason(&e)).as_bytes(),
+                );
+                return true;
+            }
+        }
+        false
+    };
     // Output reaches the terminal as each top-level command finishes, not at
     // the end -- but only here: a loop body inside a pipeline must feed the
     // next stage, not the terminal.
@@ -19869,30 +20371,29 @@ fn run_named(src: &str, script_name: &str, args: &[String]) -> Option<i32> {
         };
         // A failed write is this command's failure. A closed pipe (`| head`)
         // is not reported: nobody is reading, as before.
-        let mut write_failed = false;
-        let written = std::io::stdout()
-            .write_all(&redacted(&sink.out))
-            .and_then(|()| std::io::stdout().flush());
-        if let Err(e) = written {
-            if e.kind() != std::io::ErrorKind::BrokenPipe {
-                write_failed = true;
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "{SHELL_NAME}: write error: {}",
-                    io_reason(&e)
-                );
-            }
-        }
-        sink.out.clear();
+        let write_failed = flush_stdout(&mut sink.out, false);
         match flow {
             Flow::Next(c) => status = c,
-            Flow::Exit(c) => return Some(if write_failed && c == 0 { 1 } else { c }),
+            Flow::Exit(c) => {
+                let final_failed = flush_stdout(&mut sink.out, true);
+                flush_real_stderr();
+                return Some(if (write_failed || final_failed) && c == 0 {
+                    1
+                } else {
+                    c
+                });
+            }
             Flow::Break(_) | Flow::Continue(_) => {}
             Flow::BreakFail => status = 1,
         }
         if write_failed && status == 0 {
             status = 1;
         }
+    }
+    let final_failed = flush_stdout(&mut sink.out, true);
+    flush_real_stderr();
+    if final_failed && status == 0 {
+        status = 1;
     }
     Some(status)
 }
@@ -19959,10 +20460,10 @@ pub fn in_process_declines(name: &str, args: &[String]) -> bool {
 }
 
 /// Whether `name` still runs in-process when the command has prefix
-/// assignments (`X=1 cmd`): the shell's own builtins do, while a utility
-/// (`ls`, `cat`, `echo`...), `test`, `command -v` and `mktemp` run as the
-/// program of that name, as `Shell` dispatches them. `printf` with an option
-/// first (`printf -v v x`) stays in-process; plain `printf` does not.
+/// assignments (`X=1 cmd`): the shell's own builtins, `test`/`[`, `mktemp`,
+/// and `command -v` do, while external utilities (`ls`, `cat`, `echo`...) run
+/// as the program of that name, as `Shell` dispatches them. `printf` with an
+/// option first (`printf -v v x`) stays in-process; plain `printf` does not.
 pub fn in_process_with_env(name: &str, args: &[String]) -> bool {
     matches!(
         name,
@@ -19979,10 +20480,14 @@ pub fn in_process_with_env(name: &str, args: &[String]) -> bool {
             | "cd"
             | "read"
             | "pwd"
-    ) || (name == "printf"
-        && args
-            .first()
-            .is_some_and(|a| a.len() > 1 && a.starts_with('-')))
+            | "test"
+            | "["
+            | "mktemp"
+    ) || (name == "command" && args.first().map(String::as_str) == Some("-v"))
+        || (name == "printf"
+            && args
+                .first()
+                .is_some_and(|a| a.len() > 1 && a.starts_with('-')))
 }
 
 /// Whether `src` is inside the subset, without running it.
@@ -20798,10 +21303,20 @@ impl ArithEval<'_> {
         inner.run()
     }
 
-    fn store(&mut self, name: &str, value: i64) {
+    fn store(&mut self, name: &str, value: i64) -> Result<(), String> {
         if self.dead == 0 {
+            if is_readonly_var(name) {
+                if self.sh.unbound.is_none() {
+                    self.sh.unbound = Some(self.sh.expansion_message(name, "readonly variable"));
+                    if !self.sh.errexit || self.sh.errexit_off > 0 {
+                        self.sh.arith_failed = true;
+                    }
+                }
+                return Err(String::new());
+            }
             self.sh.set_var(name, value.to_string());
         }
+        Ok(())
     }
 
     /// `a op b` for the arithmetic operators; `tok` is where `b` starts, for the
@@ -20860,7 +21375,7 @@ impl ArithEval<'_> {
                     } else {
                         self.binary(&op[..op.len() - 1], cur, rhs, tok)?
                     };
-                    self.store(&name, new);
+                    self.store(&name, new)?;
                     return Ok(new);
                 }
             }
@@ -21105,7 +21620,7 @@ impl ArithEval<'_> {
                 ));
             };
             let v = self.ident_value(&name)?.wrapping_add(delta);
-            self.store(&name, v);
+            self.store(&name, v)?;
             return Ok(v);
         }
         match self.s.get(self.i).copied() {
@@ -21218,7 +21733,7 @@ impl ArithEval<'_> {
                 if self.starts("++") || self.starts("--") {
                     let delta = if self.starts("++") { 1 } else { -1 };
                     self.i += 2;
-                    self.store(&name, v.wrapping_add(delta));
+                    self.store(&name, v.wrapping_add(delta))?;
                 }
                 Ok(v)
             }
