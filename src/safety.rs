@@ -13030,6 +13030,13 @@ pub(crate) fn env_set_refusal(name: &str, value: Option<&str>) -> Option<EnvRefu
     if current_mode() != Mode::Agent {
         return None;
     }
+    env_set_refusal_as_agent(name, value)
+}
+
+/// [`env_set_refusal`] as agent mode decides it, whatever the current mode:
+/// `--explain` predicts agent mode's decision from a human session, and must
+/// reach it by the same rule the run applies, not a copy of it.
+pub(crate) fn env_set_refusal_as_agent(name: &str, value: Option<&str>) -> Option<EnvRefusal> {
     if env_name_steers_children(name) {
         return Some(EnvRefusal::Name);
     }
