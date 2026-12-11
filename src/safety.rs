@@ -4700,19 +4700,19 @@ impl SafetyError {
     /// a secret-shaped name (`AWS_SECRET_ACCESS_KEY=AKIA….txt`) reaches them
     /// verbatim. They get the same redaction as the output of a successful call,
     /// when redaction is on.
+    ///
+    /// The whole object is redacted once, after it is built, so that no carrier
+    /// is missed: a secret used as the *key* of a script's extra field, a secret
+    /// in `did_you_mean` (an unknown field named after one) and the `targets`
+    /// and `blast_radius` of an approval record (which echo the call's
+    /// arguments) are scrubbed like the prose fields. The approval token itself
+    /// is a capability, not a secret, and is kept.
     pub fn to_json(&self) -> Json {
-        let scrub = |s: &str| {
-            if redaction_enabled() {
-                redact_str(s).0
-            } else {
-                s.to_string()
-            }
-        };
         let mut err = json!({
             "code": self.code.as_str(),
-            "message": scrub(&self.message),
+            "message": self.message,
             "builtin": self.builtin,
-            "hint": scrub(&self.hint),
+            "hint": self.hint,
             "retryable": self.is_retryable(),
         });
         if let Some(a) = &self.approval {
@@ -4724,8 +4724,8 @@ impl SafetyError {
         // Emitted only as a pair, and only when populated — a lone `expected` tells
         // an agent nothing it cannot already read in `hint`, and costs tokens.
         if !self.expected.is_empty() && !self.got.is_empty() {
-            err["expected"] = Json::String(scrub(&self.expected));
-            err["got"] = Json::String(scrub(&self.got));
+            err["expected"] = Json::String(self.expected.clone());
+            err["got"] = Json::String(self.got.clone());
         }
         // A script's own fields go in after the standard ones and never replace
         // them. `error` refuses such a field before it gets here (E_BAD_ARG), so
@@ -4735,18 +4735,14 @@ impl SafetyError {
                 if object.contains_key(key) {
                     continue;
                 }
-                // Redacted by its field name too: `{token: "abc"}` is a secret
-                // whatever its text looks like. The field is judged inside an
-                // object of its own, as it is in a Record result.
-                let value = if redaction_enabled() {
-                    let mut one = json!({ key.as_str(): value });
-                    redact_json(&mut one);
-                    one[key.as_str()].take()
-                } else {
-                    value.clone()
-                };
-                object.insert(key.clone(), value);
+                object.insert(key.clone(), value.clone());
             }
+        }
+        if redaction_enabled() {
+            // Each field is judged by its name too (`{token: "abc"}` is a secret
+            // whatever its text looks like), and a key with a secret's shape is
+            // renamed, as in a Record result.
+            redact_json(&mut err);
         }
         json!({ "error": err })
     }
