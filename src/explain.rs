@@ -1672,6 +1672,28 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                     None => {}
                 }
             }
+            // A program given a file that holds a private key is refused
+            // before the approval gate (round 88c), as the run refuses it.
+            if matches!(effect, Effect::Exec) {
+                for f in crate::posix::exec_operand_candidates(&cmd.args) {
+                    if let Some(reason) =
+                        crate::security::explain_key_refusal("cat", Effect::ReadLocal, &f)
+                    {
+                        let mut fr = BTreeMap::new();
+                        fr.insert("call".to_string(), Value::Str(format!("{head} {f}")));
+                        fr.insert(
+                            "effect".to_string(),
+                            Value::Str(Effect::ReadLocal.as_str().to_string()),
+                        );
+                        fr.insert("target".to_string(), Value::Str(f.clone()));
+                        fr.insert("decision".to_string(), Value::Str("deny".to_string()));
+                        fr.insert("reason".to_string(), Value::Str(reason));
+                        effects.insert(Effect::ReadLocal as u8, Effect::ReadLocal.as_str());
+                        decision = "deny";
+                        calls.push(Value::Record(fr));
+                    }
+                }
+            }
             effects.insert(effect as u8, effect.as_str());
             if rank(decision) > rank(verdict) {
                 verdict = decision;

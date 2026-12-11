@@ -3265,56 +3265,65 @@ fn env_words_refusal(args: &[String], depth: usize) -> Option<String> {
                 i += 1;
                 continue;
             }
-            if a == "--ignore-environment" {
-                return Some(env_ignore_refusal_text("--ignore-environment"));
-            }
-            if let Some(name) = a.strip_prefix("--unset=") {
-                if env_name_refused(name, None) {
-                    return Some(steering_refusal_text(name));
-                }
-                i += 1;
-                continue;
-            }
-            if a == "--unset" {
-                if let Some(name) = args.get(i + 1) {
-                    if env_name_refused(name, None) {
-                        return Some(steering_refusal_text(name));
+            if let Some(long) = a.strip_prefix("--") {
+                // GNU `env` reads a long option as getopt_long does: the
+                // exact name, or any prefix of one name only (`--unse=X` is
+                // `--unset=X`, `--s=...` is `--split-string=...`). It is
+                // judged as the option it names.
+                let (body, value) = match long.split_once('=') {
+                    Some((b, v)) => (b, Some(v)),
+                    None => (long, None),
+                };
+                match env_long_option(body) {
+                    Ok("ignore-environment") => {
+                        return Some(env_ignore_refusal_text(a));
                     }
-                }
-                i += 2;
-                continue;
-            }
-            if let Some(s) = a.strip_prefix("--split-string=") {
-                let mut words = env_split_string(s);
-                words.extend(args[(i + 1).min(args.len())..].iter().cloned());
-                return env_words_refusal(&words, depth + 1);
-            }
-            if a == "--split-string" {
-                let s = args.get(i + 1).cloned().unwrap_or_default();
-                let mut words = env_split_string(&s);
-                words.extend(args[(i + 2).min(args.len())..].iter().cloned());
-                return env_words_refusal(&words, depth + 1);
-            }
-            if matches!(a, "--argv0" | "--chdir") {
-                i += 2;
-                continue;
-            }
-            if a.starts_with("--") {
-                if a.contains('=')
-                    || matches!(
-                        a,
-                        "--null"
-                            | "--debug"
-                            | "--list-signal-handling"
-                            | "--help"
-                            | "--version"
-                            | "--block-signal"
-                            | "--default-signal"
-                            | "--ignore-signal"
-                    )
-                {
-                    i += 1;
-                    continue;
+                    Ok("unset") => {
+                        let (name, used) = match value {
+                            Some(v) => (Some(v), 1),
+                            None => (args.get(i + 1).map(String::as_str), 2),
+                        };
+                        if let Some(name) = name {
+                            if env_name_refused(name, None) {
+                                return Some(steering_refusal_text(name));
+                            }
+                        }
+                        i += used;
+                        continue;
+                    }
+                    Ok("split-string") => {
+                        let (text, used) = match value {
+                            Some(v) => (v.to_string(), 1),
+                            None => (args.get(i + 1).cloned().unwrap_or_default(), 2),
+                        };
+                        let mut words = env_split_string(&text);
+                        words.extend(args[(i + used).min(args.len())..].iter().cloned());
+                        return env_words_refusal(&words, depth + 1);
+                    }
+                    Ok("argv0" | "chdir") => {
+                        i += if value.is_some() { 1 } else { 2 };
+                        continue;
+                    }
+                    // The options that take no operand, or one only after `=`.
+                    Ok(_) => {
+                        i += 1;
+                        continue;
+                    }
+                    // A prefix of several names is an error in GNU `env`,
+                    // which then runs nothing; one that could clear the
+                    // environment is refused all the same, in case another
+                    // `env` reads it otherwise.
+                    Err(names) if names.contains(&"ignore-environment") => {
+                        return Some(env_ignore_refusal_text(a));
+                    }
+                    Err(names) if names.contains(&"unset") || names.contains(&"split-string") => {
+                        return Some(steering_refusal_text(a));
+                    }
+                    Err(names) if !names.is_empty() => {
+                        i += 1;
+                        continue;
+                    }
+                    Err(_) => {}
                 }
                 // An unrecognized long option may take either 0 or 1 separate
                 // argument; inspect both continuations so a value-taking flag
@@ -3432,6 +3441,88 @@ struct Need {
     slow: bool,
     /// Bytes of the stage's output already passed on, lines (or bytes) the
     /// reader has of them, and the bytes the chain gave.
+/// The paths the words of a program's command may name as files: each word,
+/// the value after `=` of an option or an operand (`--input=k`, `if=k`), the
+/// text after a short option letter (`-fk`) and after a `@` (`@k`). Only those
+/// that name an existing file count; see [`exec_key_operand_refusal`].
+pub(crate) fn exec_operand_candidates(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in args {
+        let mut push = |c: &str| {
+            if !c.is_empty() && !out.iter().any(|o| o == c) {
+                out.push(c.to_string());
+            }
+        };
+        push(w);
+        if let Some((_, v)) = w.split_once('=') {
+            push(v);
+        }
+        if let Some(rest) = w.strip_prefix('-').filter(|r| !r.starts_with('-')) {
+            if rest.len() > 1 {
+                push(&rest[1..]);
+            }
+        }
+        if let Some(rest) = w.strip_prefix('@') {
+            push(rest);
+        }
+    }
+    out.retain(|c| has_file(c));
+    out
+}
+
+/// The refusal, in agent mode, of a program whose words name a file that
+/// holds a private key, a PKCS#12 container or a registry hive (the check
+/// `cat` makes before it reads): `None` when there is none.
+fn exec_key_operand_refusal(program: &str, args: &[String]) -> Option<String> {
+    if crate::safety::current_mode() != crate::safety::Mode::Agent {
+        return None;
+    }
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    exec_operand_candidates(args)
+        .iter()
+        .find_map(|f| crate::security::refuse_private_key_read(name, f).err())
+        .map(|e| e.to_string())
+}
+
+/// The long options of GNU `env` (coreutils 9).
+const ENV_LONG_OPTIONS: [&str; 13] = [
+    "argv0",
+    "block-signal",
+    "chdir",
+    "debug",
+    "default-signal",
+    "help",
+    "ignore-environment",
+    "ignore-signal",
+    "list-signal-handling",
+    "null",
+    "split-string",
+    "unset",
+    "version",
+];
+
+/// The GNU `env` long option `name` (the text after `--`, before any `=`)
+/// stands for, as getopt_long resolves it: an exact name, else the one name
+/// it is a prefix of. `Err` with the names it is a prefix of when that is not
+/// exactly one (none: no such option).
+fn env_long_option(name: &str) -> Result<&'static str, Vec<&'static str>> {
+    if let Some(exact) = ENV_LONG_OPTIONS.iter().find(|o| **o == name) {
+        return Ok(exact);
+    }
+    if name.is_empty() {
+        return Err(Vec::new());
+    }
+    let hits: Vec<&'static str> = ENV_LONG_OPTIONS
+        .iter()
+        .copied()
+        .filter(|o| o.starts_with(name))
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one),
+        _ => Err(hits),
+    }
+}
+
     scanned: usize,
     seen: usize,
     chain_bytes: usize,
@@ -7772,6 +7863,14 @@ impl Shell {
         let depth = match std::env::var_os(SCRIPT_DEPTH_ENV) {
             None => 0,
             // A depth that cannot be read is treated as the limit: when unsure, refuse.
+        // A program given a file that holds a private key (`xxd k.der`,
+        // `od -c id_ed25519`) is refused before the approval gate, as `cat`
+        // and the OS tools of `mcp_call` are: an approved dump of the key
+        // would reach the output, which redaction does not recognise.
+        if let Some(refusal) = exec_key_operand_refusal(&argv[0], &argv[1..]) {
+            sink.refusal_line(&refusal);
+            return POLICY_DENY_STATUS;
+        }
             Some(text) => text
                 .to_str()
                 .and_then(|t| t.parse::<u32>().ok())
