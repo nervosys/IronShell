@@ -12730,6 +12730,14 @@ fn printf_zone(tz: Option<&str>) -> (jiff::tz::TimeZone, Option<String>) {
     if let Ok(z) = jiff::tz::TimeZone::posix(name) {
         return (z, None);
     }
+    // A rule with a DST name but no dates (`PST8PDT`, `EST5EDT`, where the
+    // system has no zoneinfo file of that name, as on Ubuntu without
+    // tzdata-legacy): glibc applies its default dates, the US rule.
+    if !name.contains(',') {
+        if let Ok(z) = jiff::tz::TimeZone::posix(&format!("{name},M3.2.0,M11.1.0")) {
+            return (z, None);
+        }
+    }
     // glibc names the zone by the letters the value starts with.
     let letters: String = name
         .chars()

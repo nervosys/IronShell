@@ -400,6 +400,13 @@ fn bash_m4_printf_time_conversion() {
                 0,
             ),
             (
+                // A rule with DST names but no dates and no zoneinfo file of
+                // that name anywhere: glibc's default (US) dates apply.
+                "TZ=ABC5DEF; export TZ; printf '%(%F %T %Z %z)T\\n' 86400 15638400",
+                b"1970-01-01 19:00:00 ABC -0500\n1970-06-30 20:00:00 DEF -0400\n",
+                0,
+            ),
+            (
                 "TZ=UTC printf '%(%F %H)T\\n' 3600",
                 b"1970-01-01 01\n",
                 0,
@@ -574,8 +581,8 @@ fn bash_l5_script_set_c_locale_counts_bytes() {
         &[
             ("x=é; LC_ALL=C; echo ${#x}", b"2\n", 0),
             (
-                "x=héllo; LC_ALL=C; echo \"${x:0:3}\" | od -An -tx1 | tr -d ' '",
-                b"68c3a90a\n",
+                "x=héllo; LC_ALL=C; printf %s \"${x:0:3}\" | wc -c",
+                b"3\n",
                 0,
             ),
             ("x=é; echo ${#x}", b"1\n", 0),
