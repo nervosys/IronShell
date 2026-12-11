@@ -180,16 +180,44 @@ pub fn run(env: &mut Env) -> Result<()> {
             }
             Ok(v) => {
                 last_status = 0;
+                let redact = crate::safety::current_mode() == crate::safety::Mode::Agent
+                    && crate::safety::redaction_enabled();
+                let v = if redact {
+                    let _ = crate::safety::take_redaction_count();
+                    let redacted = crate::builtins::redact_value(&v);
+                    crate::safety::note_redactions_on_stderr();
+                    redacted
+                } else {
+                    v
+                };
                 if let Some(out) = render_for_repl(&v) {
+                    let out = if redact {
+                        let _ = crate::safety::take_redaction_count();
+                        let scrubbed = crate::safety::redact_str(&out).0;
+                        crate::safety::note_redactions_on_stderr();
+                        scrubbed
+                    } else {
+                        out
+                    };
                     writeln!(stdout, "{out}")?;
                 }
             }
             Err(e) => {
                 last_status = 1;
-                if config.colors.enabled {
-                    writeln!(stdout, "{} {e}", "error:".red().bold())?;
+                let msg = if crate::safety::current_mode() == crate::safety::Mode::Agent
+                    && crate::safety::redaction_enabled()
+                {
+                    let _ = crate::safety::take_redaction_count();
+                    let scrubbed = crate::safety::redact_str(&e.to_string()).0;
+                    crate::safety::note_redactions_on_stderr();
+                    scrubbed
                 } else {
-                    writeln!(stdout, "error: {e}")?;
+                    e.to_string()
+                };
+                if config.colors.enabled {
+                    writeln!(stdout, "{} {msg}", "error:".red().bold())?;
+                } else {
+                    writeln!(stdout, "error: {msg}")?;
                 }
             }
         }

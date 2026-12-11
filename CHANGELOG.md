@@ -7,6 +7,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (round 86a1)
+
+- **Fixed (value/stream/REPL/key redaction bypasses, H-1/H-2):** `redact_value`
+  and `redact_under_secret` now recursively scrub `Value::Future`,
+  `Value::Lambda`, `Value::AsyncLambda`, `Table.schema` column names, and
+  Record/Map keys (and `safety::redact_json` scrubs JSON object keys);
+  `repl_serve`, interactive `ish --agent` REPL (`src/repl.rs`), `bi_trace`,
+  `bi_input_progress`, and `bi_input_spinner` now redact outputs and errors in
+  agent mode.
+- **Fixed (Git key leaks & workspace escape, H-3/H-4):** Routed
+  `session_diff_since` and `session_export` through `redact_git_diff_private_keys`;
+  resolved repo root via `git rev-parse --show-toplevel`, scanned raw `index`
+  blob OIDs and `git_show` bytes prior to UTF-8 conversion (covering deleted
+  keys, DER/P12/KDBX, `diff --cc`/`--combined`, `:0:` stage specs, and
+  `core.quotepath=false` / `diff.noprefix=false` / `diff.mnemonicPrefix=false`);
+  rejected `:` pathspec magic and private-key reads in `git_blame`; and set
+  `GIT_CEILING_DIRECTORIES` in `git_command` when jailed to stop traversal into
+  parent repositories.
+- **Fixed (`egress_permitted` port & decoy URL bypasses, H-5):** Matched
+  `(host, port)` per URL rather than stripping allowlist ports globally, and
+  moved config/loopback-addressed network builtins (`mcp_detect`, `ai`, `agent`,
+  `swarm`, `rlm_agent`, `gh_*`, `glab_*`, `k8s_*`, `helm_list`/`search`/`status`)
+  into `EGRESS_JUDGED_BY_BODY` with body-level egress enforcement.
+- **Fixed (SQLite escape & WAL sidecar key exfiltration, H-6):** Installed a
+  strict `rusqlite` authorizer denying `Attach`, `Detach`, and dangerous SQL
+  functions (`load_extension`, `readfile`, `writefile`, `edit`,
+  `fts3_tokenizer`), enforced `SQLITE_LIMIT_ATTACHED=0` and `VACUUM INTO`
+  refusal in `exec_bound`, passed `-safe` in `bi_db_sqlite_exec`, and scanned
+  SQLite `-wal` and `-journal` sidecars in `protected_content`.
+- **Fixed (TOCTOU approval binding & MCP/tool execution hardening, H-7/H-8/L-1):**
+  Recursively bound nested JSON object/array operands and `ctx.targets` in
+  `bind_exec_context`; enforced pre-approval workspace jail, private-key refusal,
+  SSRF/`IRONSHELL_NET_ALLOW`, and agent output redaction in `bi_tool_exec` and
+  for all non-`curl` MCP OS tools in `guard_dispatch`; preserved inner
+  `SafetyError` (`E_NEEDS_APPROVAL`) and eliminated double-gating in
+  `bi_mcp_call`.
+- **Fixed (key walk, key detection, upload archive scanner, and governance,
+  H-10..H-15):** Restricted `.ironshell` directory skipping to canonical
+  `<workspace>/.ironshell`, followed directory symlinks/junctions with cycle
+  detection and jail checks, and failed closed on `read_dir` errors; broadened
+  PEM/PGP/PuTTY/escaped-`age`/folded-YAML/multiline-TOML/spaced-JSON/1-column-CSV
+  key detection and redaction (and fixed the `b"\\n"`/`\\r`/`\\t` escape-skip
+  bug); added fail-closed magic and chunked SFX/ZIP-region scanning for opaque
+  and embedded archives; pinned relative governance/audit env paths and audit
+  principals (`OnceLock`), followed dangling symlinks and `.git` `gitdir:`
+  pointers in `is_git_control_path`, expanded `CONFINING_ENV` (13 vars) and
+  `env_name_steers_children`.
+- **Fixed (SSRF IPv6, container/forge/implicit writes, dispatch, `pkg_add_source`,
+  and parity/defense-in-depth, H-16..H-19/H-21/M-1..M-5/M-8/M-10..M-12/L-4):**
+  Blocked NAT64/IPv4-compat/6to4 metadata addresses and pre-approval SSRF across
+  network/browser/ops builtins; allowlisted safe `container_run_flags`, scanned
+  container build/copy sources and `ops_forge` file flags, jailed agent-mode
+  implicit writes (`config_set`/`init`, `platform_db_*`, `syntax_add`) and
+  ambient `age_decrypt`/`gpg_decrypt` keys; fixed piped `ai`, `ai_convert_model`,
+  and variadic `read_jail_dispatch`; hardened `pkg_add_source` APT options, URL
+  validation, and unconditional egress checks; aligned `--explain` parity
+  (POSIX jail, non-archive Record walks, SSRF, `ai_convert_model`,
+  `db_json_to_sqlite`); hardened `tar_extract` protected-target checks, symlink
+  policy, colon-local args, and bounded decompressor reads; enforced remote-bind
+  checks in `iperf3_server`, pre-probe jailing in `module_loader`, Windows ADS
+  tag exemptions and `skopeo` colon parsing, `agent_with_mcp` pre-connect guard
+  and `.`/`..` MCP tool name rejection, `IRONSHELL_SESSION` segment validation,
+  `IRONSHELL_RECORD=full` redaction, `services` UNC/BatBadBut defense,
+  `acl_mount` protected prefixes and mount option hardening, `rga_search` /
+  `logrotate` / legacy CBC / rebased relative symlink move / `packages`
+  symlink-safe moves, and nonce temp files + 16 MiB output caps in `pkg_admin`.
+
 ### Security (round 84a)
 
 - **Fixed (`POST /api/v1/stream/eval` secret redaction & `/api/v1/marketplace/*`

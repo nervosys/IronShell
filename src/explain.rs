@@ -280,7 +280,7 @@ fn literal_args_for(
                 }
             }
         }
-        Some("vault_convert" | "vault-convert") => {
+        Some("vault_convert" | "vault-convert" | "ai_convert_model" | "ai-convert-model") => {
             if let Some(Expr::Record(fields)) = args.first() {
                 for (k, v) in fields {
                     if k == "output" {
@@ -378,6 +378,11 @@ impl Walk<'_> {
         args: &[Expr],
         named: &[(String, Expr)],
     ) {
+        let record_computed = self.record_path_is_computed(builtin, args);
+        if record_computed {
+            self.unknown(format!("{shown}: path is computed at run time"));
+            return;
+        }
         if !matches!(
             effect_of(builtin),
             Effect::ReadLocal | Effect::WriteLocal | Effect::Destructive
@@ -399,6 +404,60 @@ impl Walk<'_> {
         });
         if positional || by_name {
             self.unknown(format!("{shown}: path is computed at run time"));
+        }
+    }
+
+    /// Whether a Record-typed path option (such as `ai`'s `{images}`, `vault_convert` /
+    /// `ai_convert_model`'s `{output}`, `marketplace_publish`'s `{path}`, `make_run`'s
+    /// `{dir, file}`, or `plan_diff`'s `[{path, dest}]`) holds a path computed at run time.
+    fn record_path_is_computed(&self, builtin: &str, args: &[Expr]) -> bool {
+        let field_computed = |expr: &Expr| -> bool {
+            match expr {
+                Expr::Array(items) => items.iter().any(|it| is_computed(&self.consts, it)),
+                other => is_computed(&self.consts, other),
+            }
+        };
+        match builtin {
+            "ai" => args.iter().any(|a| match a {
+                Expr::Record(fields) => fields.iter().any(|(k, v)| {
+                    matches!(k.as_str(), "images" | "audio" | "video") && field_computed(v)
+                }),
+                _ => false,
+            }),
+            "vault_convert" | "vault-convert" | "ai_convert_model" | "ai-convert-model" => {
+                match args.first() {
+                    Some(Expr::Record(fields)) => fields
+                        .iter()
+                        .any(|(k, v)| k == "output" && field_computed(v)),
+                    Some(other) => is_computed(&self.consts, other),
+                    None => false,
+                }
+            }
+            "marketplace_publish" => match args.first() {
+                Some(Expr::Record(fields)) => {
+                    fields.iter().any(|(k, v)| k == "path" && field_computed(v))
+                }
+                Some(other) => is_computed(&self.consts, other),
+                None => false,
+            },
+            "make_run" => match args.get(1) {
+                Some(Expr::Record(fields)) => fields
+                    .iter()
+                    .any(|(k, v)| matches!(k.as_str(), "dir" | "file") && field_computed(v)),
+                Some(other) => is_computed(&self.consts, other),
+                None => false,
+            },
+            "plan_diff" => match args.first() {
+                Some(Expr::Array(items)) => items.iter().any(|item| match item {
+                    Expr::Record(fields) => fields
+                        .iter()
+                        .any(|(k, v)| matches!(k.as_str(), "path" | "dest") && field_computed(v)),
+                    other => is_computed(&self.consts, other),
+                }),
+                Some(other) => is_computed(&self.consts, other),
+                None => false,
+            },
+            _ => false,
         }
     }
 
@@ -928,7 +987,10 @@ fn protected_write_refusal(
                 | "wget_download"
                 | "vault_convert"
                 | "vault-convert"
+                | "ai_convert_model"
+                | "ai-convert-model"
                 | "skopeo_copy"
+                | "docker_cp"
         )
     {
         return None;
@@ -1057,9 +1119,9 @@ fn extraction_refusal(builtin: &str, literals: &[String]) -> Option<String> {
 /// read or edit because of what it holds: a private key, a PKCS#12 container or
 /// a registry hive, judged by the same function the run uses (round 77: the
 /// explanation said `allow` for a call the run refused with E_POLICY_DENY). A
-/// folder given to an archive or copy builtin is walked for such a file, unless
-/// the call has an argument that is not a literal (an `{exclude: [...]}` Record
-/// may leave the file out).
+/// folder given to an archive or copy builtin is walked for such a file; only
+/// archive creators (`tar_create`, `zip_create`, `zip_add`) skip directory walks
+/// when a non-literal `{exclude: [...]}` Record argument is present.
 fn key_refusal(
     builtin: &str,
     effect: Effect,
@@ -1067,13 +1129,115 @@ fn key_refusal(
     piped: bool,
     positional: Option<&Vec<Option<String>>>,
 ) -> Option<String> {
-    let opaque = positional.is_some_and(|p| p.iter().any(Option::is_none));
+    let opaque = matches!(builtin, "tar_create" | "zip_create" | "zip_add")
+        && positional.is_some_and(|p| p.iter().any(Option::is_none));
     for path in crate::security::judged_path_literals(builtin, literals, piped) {
         if opaque && std::path::Path::new(&crate::safety::resolve_path_str(&path)).is_dir() {
             continue;
         }
         if let Some(why) = crate::security::explain_key_refusal(builtin, effect, &path) {
             return Some(why);
+        }
+    }
+    // Container builds and `rga_search` default their context/path to `.` when
+    // the second arg is omitted.
+    if matches!(
+        builtin,
+        "docker_build" | "podman_build" | "buildah_build" | "rga_search"
+    ) && positional.is_some_and(|p| p.len() < 2)
+    {
+        if let Some(why) = crate::security::explain_key_refusal(builtin, effect, ".") {
+            return Some(why);
+        }
+    }
+    None
+}
+
+/// The refusal of a call naming a literal internal/metadata SSRF URL or
+/// link-local/cloud-metadata host, judged as agent mode judges it (M-1).
+fn ssrf_refusal(builtin: &str, literals: &[(LiteralSlot, String)]) -> Option<String> {
+    let is_http_builtin = matches!(
+        builtin,
+        "web_get"
+            | "web_post"
+            | "web_fetch"
+            | "web_download"
+            | "web_json_get"
+            | "web_json_post"
+            | "web_headers"
+            | "web_check_url"
+            | "web_cookies"
+            | "web_form_submit"
+            | "web_graphql"
+            | "web_rest_api"
+            | "web_scrape"
+            | "web_upload_file"
+            | "web_robots_txt"
+            | "web_sitemap"
+            | "web_websocket"
+            | "web_open_url"
+            | "web_browser_open"
+            | "http_get"
+            | "wget_download"
+    );
+    if is_http_builtin {
+        if let Some((_, first)) = literals
+            .iter()
+            .find(|(slot, _)| matches!(slot, LiteralSlot::Position(0)))
+        {
+            let as_http = if let Some(rest) = first.strip_prefix("wss://") {
+                format!("https://{rest}")
+            } else if let Some(rest) = first.strip_prefix("ws://") {
+                format!("http://{rest}")
+            } else {
+                first.clone()
+            };
+            if let Err(e) = crate::security::refuse_literal_internal_url(builtin, &as_http) {
+                return Some(format!("{e}"));
+            }
+        }
+    }
+    let is_metadata_host_builtin = matches!(
+        builtin,
+        "scp_upload"
+            | "scp_download"
+            | "rsync_sync"
+            | "ssh_exec"
+            | "ssh_tunnel"
+            | "ssh_copy_id"
+            | "nc_connect"
+            | "socat_relay"
+            | "skopeo_copy"
+            | "skopeo_inspect"
+            | "iperf3_client"
+            | "trivy_image"
+            | "git_fetch"
+            | "git_pull"
+            | "git_push"
+    ) || builtin.starts_with("nmap_")
+        || builtin.starts_with("docker_")
+        || builtin.starts_with("podman_")
+        || builtin.starts_with("helm_");
+    if is_metadata_host_builtin {
+        for (_, lit) in literals {
+            for host in crate::safety::extract_metadata_hosts(lit) {
+                let bare = host.trim().trim_start_matches('[').trim_end_matches(']');
+                let bare = bare.split('%').next().unwrap_or(bare);
+                let named = matches!(
+                    bare.to_ascii_lowercase().trim_end_matches('.'),
+                    "metadata.google.internal"
+                        | "metadata.goog"
+                        | "instance-data"
+                        | "metadata.azure.internal"
+                );
+                let literal = crate::safety::host_literal_ip(&host)
+                    .is_some_and(crate::safety::is_metadata_address);
+                if named || literal {
+                    return Some(format!(
+                        "{builtin}: {host} is a link-local or cloud-metadata address, which agent mode never reaches"
+                    ));
+                }
+            }
         }
     }
     None
@@ -1169,7 +1333,8 @@ pub fn explain(code: &str) -> Result<Value> {
                     .or_else(|| glob_refusal(b, w.positional.get(&i)))
                     .or_else(|| rm_separator_refusal(b, w.positional.get(&i)))
                     .or_else(|| extraction_refusal(b, &plain))
-                    .or_else(|| key_refusal(b, effect, literals, piped, w.positional.get(&i)));
+                    .or_else(|| key_refusal(b, effect, literals, piped, w.positional.get(&i)))
+                    .or_else(|| ssrf_refusal(b, literals));
                 let decision = if refused.is_some() {
                     "deny"
                 } else {
@@ -1332,7 +1497,7 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                 }
                 continue;
             }
-            let reason = if crate::security::outside_read_jail(&f) {
+            let reason = if crate::security::outside_read_jail_as_agent(&f) {
                 Some(format!("'{f}' is outside the workspace root"))
             } else if shown.starts_with('<') {
                 // A `<` file is read whole, as `cat` reads it (round 77).
@@ -1478,7 +1643,7 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                                 decision = "unknown";
                                 continue;
                             }
-                            let reason = if crate::security::outside_read_jail(f) {
+                            let reason = if crate::security::outside_read_jail_as_agent(f) {
                                 Some(format!("'{f}' is outside the workspace root"))
                             } else {
                                 posix_key_read_refusal(&head, f)

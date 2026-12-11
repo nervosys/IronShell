@@ -431,8 +431,38 @@ fn module_path(source: &str) -> PathBuf {
 /// Resolve a source string to the canonical file it names, guarded as a read.
 fn resolve(source: &str) -> Result<PathBuf> {
     let mut candidate = module_path(source);
-    if !candidate.exists() && candidate.extension().is_none() {
-        candidate = PathBuf::from(format!("{}.ish", candidate.display()));
+    let cand_shown = display(&candidate);
+    // Refuse disallowed Windows UNC shares and out-of-workspace paths BEFORE
+    // probing `.exists()` or `.ish`, so `import` has no existence oracle and
+    // triggers no pre-jail SMB traffic.
+    crate::security::check_share_egress("import", &cand_shown)?;
+    let jailed = safety::jail_enforced(safety::current_mode());
+    let outside_err = |shown: &str| {
+        anyhow::Error::new(SafetyError {
+            code: ErrorCode::OutsideWorkspace,
+            message: format!("import: '{shown}' is outside the workspace root"),
+            builtin: "import".to_string(),
+            hint: safety::outside_workspace_hint(),
+            approval: None,
+            did_you_mean: Vec::new(),
+            expected: String::new(),
+            got: String::new(),
+            extra: serde_json::Map::new(),
+        })
+    };
+    if jailed && !safety::within_workspace(&cand_shown) {
+        return Err(outside_err(&cand_shown));
+    }
+    if candidate.extension().is_none() {
+        let with_ext = PathBuf::from(format!("{}.ish", candidate.display()));
+        let ext_shown = display(&with_ext);
+        crate::security::check_share_egress("import", &ext_shown)?;
+        if jailed && !safety::within_workspace(&ext_shown) {
+            return Err(outside_err(&ext_shown));
+        }
+        if !candidate.exists() {
+            candidate = with_ext;
+        }
     }
     // Canonicalize when the file exists so a symlink cannot lead the jail
     // check somewhere the lexical path does not show.
@@ -456,20 +486,8 @@ fn resolve(source: &str) -> Result<PathBuf> {
     // builtins.rs beside `web_upload_file`). A module is code the importer runs,
     // so an import is held to the workspace whenever the jail is on: agent mode,
     // or an explicit IRONSHELL_WORKSPACE.
-    let jailed = safety::current_mode() == safety::Mode::Agent
-        || std::env::var_os("IRONSHELL_WORKSPACE").is_some();
     if jailed && !safety::within_workspace(&shown) {
-        return Err(anyhow::Error::new(SafetyError {
-            code: ErrorCode::OutsideWorkspace,
-            message: format!("import: '{shown}' is outside the workspace root"),
-            builtin: "import".to_string(),
-            hint: safety::outside_workspace_hint(),
-            approval: None,
-            did_you_mean: Vec::new(),
-            expected: String::new(),
-            got: String::new(),
-            extra: serde_json::Map::new(),
-        }));
+        return Err(outside_err(&shown));
     }
 
     if !target.exists() {

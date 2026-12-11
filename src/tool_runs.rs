@@ -314,6 +314,7 @@ pub(super) fn iperf3_server(args: Vec<Value>, input: Option<Value>) -> Result<Va
             )
         })?;
     }
+    safety::refuse_remote_bind(IPERF3, bind)?;
     let port = match opts.get("port") {
         Some(v) => int_in(IPERF3, "port", v, 1024, 65535)?,
         None => 5201,

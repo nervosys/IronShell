@@ -322,8 +322,8 @@ fn run(builtin: &str, args: &[&str]) -> Result<Output> {
         cmd,
         None,
         Duration::from_secs(RUN_TIMEOUT_SECS),
-        super::super::Keep::Head(usize::MAX),
-        super::super::Keep::Head(usize::MAX),
+        super::super::Keep::Head(super::MAX_TOOL_OUTPUT_BYTES),
+        super::super::Keep::Head(super::MAX_TOOL_OUTPUT_BYTES),
     )
     .map_err(|e| match e {
         super::super::TreeError::Spawn(e) | super::super::TreeError::Wait(e) => {

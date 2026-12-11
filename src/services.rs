@@ -292,15 +292,39 @@ fn parse_create(args: &[Value], input: &Option<Value>) -> Result<CreateSpec> {
     })
 }
 
+/// Whether `path` is a local drive-letter absolute path on Windows (`C:\...`
+/// or `C:/...`), rejecting UNC (`\\server\share`) and Windows device (`\\?\`,
+/// `\\.\`) paths.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_local_windows_drive_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'\\' | b'/')
+        && !path.starts_with(r"\\")
+        && !path.starts_with("//")
+}
+
 /// Whether argv[0] is an absolute program path on this platform: a leading `/`
-/// on Unix, a drive-letter or UNC path on Windows. On Windows a path containing
-/// a double quote is refused, since the quote is what delimits the binary path.
+/// on Unix, or a local drive-letter path on Windows (UNC and `\\?\` / `\\.\`
+/// device paths are refused). On Windows a path containing a double quote is
+/// refused, since the quote is what delimits the binary path.
 fn absolute_program(path: &str) -> bool {
     if cfg!(windows) {
-        std::path::Path::new(path).is_absolute() && !path.contains('"')
+        is_local_windows_drive_path(path) && !path.contains('"')
     } else {
         path.starts_with('/') && path.len() >= 2
     }
+}
+
+/// Monotonic nonce combined with PID so concurrent temporary unit/plist writes
+/// cannot collide on the same filename.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn next_tmp_nonce() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    NONCE.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A Windows service runs one program. Its binary path is built from argv[0]
@@ -660,24 +684,54 @@ mod win_sudo {
     pub(super) fn sudo(spec: SudoSpec) -> Result<Value> {
         const BUILTIN: &str = "sudo_exec";
         let program = spec.argv[0].clone();
-        if !Path::new(&program).is_absolute() {
+        if !absolute_program(&program) {
             return Err(crate::safety::bad_arg(
                 BUILTIN,
-                r"an argv[0] that is an absolute path, such as C:\Windows\System32\whoami.exe",
+                r"an argv[0] that is a local drive-letter absolute path, such as C:\Windows\System32\whoami.exe (UNC and device paths are refused)",
+                &format!("{program:?}"),
+            ));
+        }
+        // Windows strips trailing dots and spaces when opening a file, and
+        // treats `:` after the drive prefix as an alternate data stream.
+        // Normalize trailing dots/spaces before checking script/batch extensions
+        // (BatBadBut defense), and refuse trailing dots/spaces or ADS outright.
+        let trimmed = program.trim_end_matches(['.', ' ']);
+        let has_ads = trimmed.get(2..).is_some_and(|rest| rest.contains(':'));
+        if trimmed.len() != program.len() || has_ads {
+            return Err(crate::safety::bad_arg(
+                BUILTIN,
+                r"an argv[0] without trailing dots, spaces or alternate data streams",
                 &format!("{program:?}"),
             ));
         }
         // Rust starts a .bat or .cmd file through cmd.exe, which re-parses its
-        // arguments: a shell after all, and the BatBadBut injection class. A
-        // batch file is refused; run cmd.exe by its path to mean it.
-        let batch = Path::new(&program)
+        // arguments: a shell after all, and the BatBadBut injection class.
+        // Script extensions (.bat, .cmd, .com, .vbs, .vbe, .js, .jse, .wsf,
+        // .wsh, .ps1, .hta, .scr) are refused; run the interpreter by path.
+        let forbidden_ext = Path::new(trimmed)
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"));
-        if batch {
+            .is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "bat"
+                        | "cmd"
+                        | "com"
+                        | "vbs"
+                        | "vbe"
+                        | "js"
+                        | "jse"
+                        | "wsf"
+                        | "wsh"
+                        | "ps1"
+                        | "hta"
+                        | "scr"
+                )
+            });
+        if forbidden_ext {
             return Err(crate::safety::bad_arg(
                 BUILTIN,
-                r"an argv[0] that is a program, not a .bat or .cmd file (run C:\Windows\System32\cmd.exe with /c to mean a batch file)",
+                r"an argv[0] that is a program, not a .bat, .cmd or script file (run C:\Windows\System32\cmd.exe with /c to mean a batch file)",
                 &format!("{program:?}"),
             ));
         }
@@ -965,25 +1019,32 @@ mod scm {
         Ok(Handle(raw))
     }
 
-    /// The program must be an existing .exe file: the path is the service's
+    /// The program must be an existing local .exe file: the path is the service's
     /// binary, and the manager runs nothing else.
     fn check_executable(argv0: &str) -> Result<()> {
         let refuse = |why: &str| {
             crate::safety::bad_arg(
                 "svc_create",
-                "an existing .exe file as argv[0]",
+                "an existing local .exe file as argv[0]",
                 &format!("{argv0:?} ({why})"),
             )
         };
-        let meta = std::fs::metadata(argv0).map_err(|_| refuse("does not exist"))?;
-        if !meta.is_file() {
-            return Err(refuse("not a regular file"));
+        if !is_local_windows_drive_path(argv0) {
+            return Err(refuse("not a local drive-letter path"));
         }
-        let is_exe = std::path::Path::new(argv0)
+        let trimmed = argv0.trim_end_matches(['.', ' ']);
+        if trimmed.len() != argv0.len() || trimmed.get(2..).is_some_and(|r| r.contains(':')) {
+            return Err(refuse("trailing dots/spaces or alternate data stream"));
+        }
+        let is_exe = std::path::Path::new(trimmed)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
         if !is_exe {
             return Err(refuse("not an .exe file"));
+        }
+        let meta = std::fs::metadata(argv0).map_err(|_| refuse("does not exist"))?;
+        if !meta.is_file() {
+            return Err(refuse("not a regular file"));
         }
         Ok(())
     }
@@ -1422,7 +1483,11 @@ mod linux {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let tmp = path.with_file_name(format!(".{file}.tmp-{}", std::process::id()));
+        let tmp = path.with_file_name(format!(
+            ".{file}.tmp-{}-{}",
+            std::process::id(),
+            next_tmp_nonce()
+        ));
         let result: std::io::Result<()> = (|| {
             let mut handle = std::fs::OpenOptions::new()
                 .write(true)
@@ -1826,7 +1891,11 @@ mod launchd {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let tmp = path.with_file_name(format!(".{file}.tmp-{}", std::process::id()));
+        let tmp = path.with_file_name(format!(
+            ".{file}.tmp-{}-{}",
+            std::process::id(),
+            next_tmp_nonce()
+        ));
         let result = (|| -> Result<()> {
             let mut handle = std::fs::OpenOptions::new()
                 .write(true)
