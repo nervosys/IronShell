@@ -3084,7 +3084,9 @@ fn refuse_steering(sink: &mut Sink, name: &str, value: Option<&str>) -> bool {
 /// The refusal, in agent mode, for `env NAME=value ... program`: the program
 /// `env` starts gets those variables, so each is judged by the rule `set_env`
 /// applies. `None` when `argv` is no `env` command or nothing in it is refused.
-fn env_program_refusal(argv: &[String]) -> Option<String> {
+/// Like the run, it judges only in agent mode (`--explain` must call it with
+/// the agent mode in effect to get the agent's answer).
+pub(crate) fn env_program_refusal(argv: &[String]) -> Option<String> {
     wrapped_env_refusal(argv, 0)
 }
 
@@ -21344,6 +21346,12 @@ pub struct ExplainCommand {
     /// Whether the command has prefix assignments (`X=1 ls`): a utility the
     /// subset runs itself then runs as the program of that name instead.
     pub env: bool,
+    /// The prefix assignments themselves, in order, as `(name, value)`: the
+    /// value is `None` when it is not literal text (`X=$y cmd`), so the
+    /// steering-variable rule can be applied to each as the run applies it.
+    /// (Read by `src/explain.rs` once its S-H3 check is wired in.)
+    #[allow(dead_code)]
+    pub(crate) assigns: Vec<(String, Option<String>)>,
 }
 
 /// Every command in `src` in source order, including those inside `if`, loops
@@ -21724,6 +21732,7 @@ fn walk_substitutions(cmd: &Cmd, out: &mut Vec<ExplainCommand>) {
                 writes: Vec::new(),
                 reads: Vec::new(),
                 env: false,
+                assigns: Vec::new(),
             }),
         }
     }
@@ -21777,6 +21786,13 @@ fn walk_pipeline(p: &Pipeline, out: &mut Vec<ExplainCommand>) {
             | Cmd::While { redirs, .. }
             | Cmd::Group { redirs, .. } => (redirs.as_slice(), no_words, false),
         };
+        let prefix: Vec<(String, Option<String>)> = match cmd {
+            Cmd::Simple { assigns, .. } => assigns
+                .iter()
+                .map(|(name, value)| (name.clone(), lit_text(value)))
+                .collect(),
+            _ => Vec::new(),
+        };
         let head = words.first().map(literal_text);
         let writes: Vec<(String, String)> = redirs.iter().filter_map(write_of).collect();
         let reads: Vec<String> = redirs
@@ -21802,6 +21818,7 @@ fn walk_pipeline(p: &Pipeline, out: &mut Vec<ExplainCommand>) {
                 writes,
                 reads,
                 env,
+                assigns: prefix,
             });
         }
         match cmd {
