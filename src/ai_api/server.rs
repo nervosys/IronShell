@@ -155,6 +155,7 @@ impl APIServer {
             start_time: std::time::Instant::now(),
         };
 
+        let auth_config = self.config.clone();
         let api_routes = Router::new()
             // OpenAI-compatible endpoints
             .route("/models", get(list_models))
@@ -174,6 +175,10 @@ impl APIServer {
             // Health and status
             .route("/health", get(health_check))
             .route("/status", get(server_status))
+            .layer(axum::middleware::from_fn_with_state(
+                auth_config,
+                api_key_auth_middleware,
+            ))
             .with_state(state);
 
         let mut app = Router::new()
@@ -258,6 +263,11 @@ async fn list_models(
                 models.retain(|m| m.local_path.is_some());
             }
 
+            // Omit local filesystem path disclosure from API listings.
+            for m in &mut models {
+                m.local_path = None;
+            }
+
             Ok(Json(models))
         }
         Err(e) => Err((
@@ -282,7 +292,9 @@ async fn get_model(
     match state.api.list_models().await {
         Ok(models) => {
             if let Some(model) = models.iter().find(|m| m.id == model_id) {
-                Ok(Json(model.clone()))
+                let mut sanitized = model.clone();
+                sanitized.local_path = None;
+                Ok(Json(sanitized))
             } else {
                 Err((
                     StatusCode::NOT_FOUND,
@@ -1095,6 +1107,27 @@ async fn stream_chat_completion(
 
 // Helper functions
 
+/// Route-wide authentication middleware for `/v1/*`: enforces API-key
+/// authentication on EVERY route except `/health` (and `/v1/health`) whenever
+/// `config.security.require_api_key` is enabled, protecting `/v1/models`,
+/// `/v1/models/:id`, `/v1/providers`, `/v1/status`, and all other endpoints.
+async fn api_key_auth_middleware(
+    State(config): State<APIConfig>,
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path();
+    if path == "/health" || path == "/v1/health" {
+        return next.run(req).await;
+    }
+    if config.security.require_api_key {
+        if let Err((status, body)) = validate_api_key(req.headers(), &config) {
+            return (status, body).into_response();
+        }
+    }
+    next.run(req).await
+}
+
 /// Validate API key from request headers
 fn validate_api_key(
     headers: &HeaderMap,
@@ -1148,17 +1181,22 @@ fn key_accepted(presented: &str, keys: &[String]) -> bool {
     accepted
 }
 
-/// Constant-time byte comparison. A length mismatch is decided first, so the
-/// length of a key can be learned, not its contents.
+/// Constant-time token comparison without length early-return, preventing
+/// secret-length timing side channels.
 fn token_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    match (std::str::from_utf8(a), std::str::from_utf8(b)) {
+        (Ok(sa), Ok(sb)) => crate::agent_api::constant_time_token_eq(sa, sb),
+        _ => {
+            use ironcrypto::core_types::traits::Digest;
+            match (
+                ironcrypto::hash::Sha256::digest(a),
+                ironcrypto::hash::Sha256::digest(b),
+            ) {
+                (Ok(ha), Ok(hb)) => ironcrypto::core_types::ct::verify(ha.as_ref(), hb.as_ref()),
+                _ => false,
+            }
+        }
     }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// The peer address a handler was served from, if the server attached it.

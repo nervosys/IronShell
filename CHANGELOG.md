@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (round 86a2)
+
+- **Fixed (Agent API & MCP secret redaction, constant-time auth, WS/orchestrator caps):**
+  `value_to_json` no longer dumps raw `Debug` AST bodies or captured `Future`
+  arguments (rendering opaque `<lambda>`, `<async-lambda>`, and `<future>`
+  markers); `safety::redact_str` / `redact_for_agent` now scrub every
+  `AgentResponse` error, hint, SSE event, WebSocket frame, marketplace error
+  (omitting host cache paths), and MCP tool/builtin error/output in agent mode;
+  `Agent API`, `MCP`, and `AIModelAPI` bearer token checks now use constant-time
+  SHA-256 digest comparison (`ironcrypto::core_types::ct::verify`) without
+  length early-returns; and Agent API caps simultaneous WebSocket connections
+  (64), subscriptions per socket (64), and `OrchestratorState` collections
+  (1,024) while surfacing `stream_pipeline_events` tabular failures as error
+  events.
+- **Fixed (MCP OS tools pre-approval SSRF/jail/key/TOCTOU, builtin precedence,
+  curl hardening, OS tools catalog dedup):** `McpServer::execute_tool` now
+  runs pre-approval SSRF, `IRONSHELL_NET_ALLOW`, workspace read/write jail,
+  `.git`/`.ironshell` governance, and private-key checks across ALL OS tools
+  (not only `curl`), binds rendered `args` into `blast_radius` so
+  `bind_exec_context` content-hashes script operands (closing TOCTOU approval
+  swaps), passes `-q` first and `-g` (`--globoff`) with strict HTTP method and
+  control-char checks on `curl`, rejects negative numeric args and Windows `/`
+  switches in `validate_tool_args`, preserves default `blocked_tools` and
+  enters the workspace + deadline + RAII `BuiltinCallScope` in `ish mcp serve`,
+  rejects duplicate JSON keys, prevents OS tools from shadowing canonical
+  in-process builtins, hides blocked/admin tools from `explain-tool`, and
+  deduplicates the 14 duplicate entries in `OSToolsDatabase` while retaining
+  strictest `SafetyLevel`/`requires_admin` classifications.
+- **Fixed (AI/Swarm/RLM redaction, subagent permission enforcement, canonical
+  path containment, backend endpoint gating):** `Agent::run_sync`,
+  `Swarm::run_sync`, and `RecursiveAgent::execute_tool` redact tool outputs and
+  errors before appending to LLM dialogue/blackboard in agent mode; `rlm.rs`
+  enforces `SubagentPermissions` (`allowed_tools`, `denied_tools`,
+  `can_spawn_subagents`, `can_write_files`, `max_depth`) and `SubagentPolicy`
+  with parent-child intersection to prevent privilege escalation, replaces raw
+  string prefix checks in `is_path_allowed` with canonical component-boundary
+  containment, and passes the real `LlmBackend::endpoint_url()` to
+  `safety::guard`; and `McpClient::health_check` validates endpoints with
+  IP-pinned SSRF checks and refuses redirects.
+- **Fixed (Plugins, Persistence, External Tools, Marketplace, AIModelAPI,
+  Distributed TUI, Workflows, UTF-8 slicing):** `plugins.rs` gates
+  `marketplace_fetch` with SSRF/egress/budget/IP-pinning, validates
+  `plugin_id` segments and optional SHA-256 headers, eliminates the
+  `PLUGIN_REGISTRY` deadlock during manifest/marketplace load, enforces
+  `IRONSHELL_PLUGINS=off`/`IRONSHELL_PLUGIN_ALLOW`/read-jail on script and
+  directory loads, and removes plugin builtins on `unload_plugin`;
+  `FileBackend` validates storage IDs as single safe segments;
+  `ExternalToolRegistry` enforces `enabled`, capability permissions,
+  `rate_limit`, workspace jailing, raw JSON array arg validation,
+  `safety::guard`, and agent-mode output redaction; `marketplace.rs` and
+  `ai_api/downloader.rs` pin DNS-validated IPs with `Policy::none()`, while
+  `marketplace::RegistryClient::install` enforces cycle detection, depth cap
+  (16), per-dependency gating/budget, and jailed agent-mode cache paths;
+  `ai_api/server.rs` applies API-key middleware to all `/v1/*` routes except
+  `/health` and omits `local_path`; `ai_api/config.rs` and
+  `tui/distributed.rs` enforce resolved-address loopback and
+  `IRONSHELL_ALLOW_REMOTE_BIND` checks; `workflows.rs` /
+  `workflow_builtins.rs` propagate `safety::enter_deadline` into steps,
+  conditions, and detached runs and cap retries (10) and parallel fan-out
+  (32); and multi-byte UTF-8 truncation in `rlm.rs`, `agent.rs`, and
+  `persistence.rs` uses char-boundary-safe slicing.
+
 ### Security (round 84a)
 
 - **Fixed (`POST /api/v1/stream/eval` secret redaction & `/api/v1/marketplace/*`

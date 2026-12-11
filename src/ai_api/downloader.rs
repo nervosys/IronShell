@@ -220,17 +220,13 @@ impl ModelDownloader {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("URL required for URL source"))?;
 
-        // The first URL and every redirect hop must pass the same SSRF rules as
-        // the other fetch builtins: no loopback, private or link-local target.
-        // reqwest's default client follows redirects without looking at them,
-        // so this download uses a client whose redirect policy checks each hop.
-        crate::security::validate_public_http_url("download_model", &url)?;
-        let client = url_download_client()?;
-
+        // The first URL and every redirect hop must pass public-only SSRF
+        // validation AND connect only to the DNS-validated public IP addresses
+        // (preventing DNS rebinding TOCTOU between check and connect).
         let temp_path = self
             .cache_dir
             .join(format!("temp_{}", uuid::Uuid::new_v4()));
-        let downloaded_size = download_capped(&client, &url, &temp_path, MODEL_FILE_MAX).await?;
+        let downloaded_size = download_public_url_pinned(&url, &temp_path, MODEL_FILE_MAX).await?;
 
         let checksum = crate::ai_api::storage::sha256_file(&temp_path)?;
 
@@ -577,26 +573,96 @@ impl ModelDownloader {
     }
 }
 
-/// The client for a direct-URL download. It has the timeouts of the shared
-/// secure client, and every redirect target must pass `validate_http_url`
-/// before it is followed, with the same ten-hop ceiling reqwest uses.
-fn url_download_client() -> Result<Client> {
+/// Build a single-hop async HTTP client with automatic redirects disabled and
+/// DNS resolution pinned to the validated public addresses in `checked`
+/// (preventing DNS rebinding TOCTOU between validation and connection).
+pub(crate) fn pinned_public_download_client(
+    checked: &crate::security::CheckedHttpUrl,
+) -> Result<Client> {
     crate::tls::install_provider();
-    Client::builder()
+    let mut builder = Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .connect_timeout(std::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 10 {
-                return attempt.error("too many redirects");
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some((host, addrs)) = checked.pin() {
+        for sa in &addrs {
+            if !matches!(
+                crate::security::reach_of_ip(&sa.ip()),
+                crate::security::Reach::Public
+            ) {
+                return Err(crate::safety::policy_deny(
+                    "download_model",
+                    format!(
+                        "refusing download from {host}: resolved address {} is not public",
+                        sa.ip()
+                    ),
+                    "only public HTTP(S) destinations are permitted for model downloads",
+                ));
             }
-            let next = attempt.url().to_string();
-            match redirect_hop_refusal(&next) {
-                None => attempt.follow(),
-                Some(reason) => attempt.error(reason),
+        }
+        builder = builder.resolve_to_addrs(host, &addrs);
+    }
+    builder.build().map_err(Into::into)
+}
+
+/// Download a direct public URL hop-by-hop: each hop is validated against
+/// public-only SSRF rules, resolved once, IP-pinned via `resolve_to_addrs`,
+/// and streamed with the `max` byte cap (partial file removed on error).
+async fn download_public_url_pinned(url: &str, local_path: &Path, max: u64) -> Result<u64> {
+    let mut hop = url.to_string();
+    for _ in 0..10 {
+        crate::security::validate_public_http_url("download_model", &hop)?;
+        let checked = crate::security::check_http_url("download_model", &hop)?;
+        let client = pinned_public_download_client(&checked)?;
+        let response = client
+            .get(&checked.url)
+            .header("User-Agent", "ai-model-api/1.0")
+            .send()
+            .await?;
+
+        if response.status().is_redirection() {
+            let Some(loc) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Err(anyhow::anyhow!(
+                    "Failed to download file: redirect HTTP {} without Location header",
+                    response.status()
+                ));
+            };
+            let next = Url::parse(&hop)
+                .and_then(|base| base.join(loc))
+                .map(|u| u.to_string())
+                .unwrap_or_else(|_| loc.to_string());
+            if let Some(reason) = redirect_hop_refusal(&next) {
+                return Err(anyhow::anyhow!("{reason}"));
             }
-        }))
-        .build()
-        .map_err(Into::into)
+            hop = next;
+            continue;
+        }
+
+        if !response.status().is_success() {
+            return Err(anyhow::anyhow!(
+                "Failed to download file: HTTP {}",
+                response.status()
+            ));
+        }
+
+        if let Some(declared) = response.content_length() {
+            if declared > max {
+                return Err(too_large(&hop, max));
+            }
+        }
+        let mut file = tokio::fs::File::create(local_path).await?;
+        let written = copy_capped(response, &mut file, &hop, max).await;
+        drop(file);
+        if written.is_err() {
+            let _ = tokio::fs::remove_file(local_path).await;
+        }
+        return written;
+    }
+    Err(anyhow::anyhow!("too many redirects"))
 }
 
 /// The decision for one redirect hop: `None` to follow it, or the reason to

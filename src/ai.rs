@@ -1341,8 +1341,27 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// Redact a tool observation or error string before placing it into an LLM
+/// dialogue, trace, or swarm blackboard in agent mode.
+pub(crate) fn redact_for_llm_context(s: String) -> String {
+    if crate::safety::current_mode() == crate::safety::Mode::Agent
+        && crate::safety::redaction_enabled()
+    {
+        crate::safety::redact_str(&s).0
+    } else {
+        s
+    }
+}
+
 pub trait LlmBackend: Send + Sync {
     fn chat(&self, messages: &[ChatMessage]) -> Result<String>;
+
+    /// The configured HTTP(S) endpoint URL this backend contacts, if any.
+    /// Used by callers such as `rlm` to populate `safety::GuardCtx.targets`
+    /// with the real destination for egress allowlist and audit checks.
+    fn endpoint_url(&self) -> Option<String> {
+        None
+    }
 }
 
 struct StubBackend;
@@ -1357,6 +1376,15 @@ impl LlmBackend for StubBackend {
 }
 struct OpenAiBackend;
 impl LlmBackend for OpenAiBackend {
+    fn endpoint_url(&self) -> Option<String> {
+        let base = std::env::var("OPENAI_BASE_URL")
+            .unwrap_or_else(|_| "https://api.openai.com".to_string());
+        Some(format!(
+            "{}/v1/chat/completions",
+            base.trim_end_matches('/')
+        ))
+    }
+
     fn chat(&self, messages: &[ChatMessage]) -> Result<String> {
         // SECURITY FIX (HIGH-002): Use SecureApiConfig for memory-safe key handling
         let config = SecureApiConfig::from_keyring_or_env(
@@ -1413,6 +1441,13 @@ impl LlmBackend for OpenAiBackend {
 }
 struct OllamaBackend;
 impl LlmBackend for OllamaBackend {
+    fn endpoint_url(&self) -> Option<String> {
+        let base = std::env::var("OLLAMA_URL")
+            .or_else(|_| std::env::var("OLLAMA_HOST"))
+            .unwrap_or_else(|_| "http://localhost:11434".to_string());
+        Some(base)
+    }
+
     fn chat(&self, messages: &[ChatMessage]) -> Result<String> {
         let prompt = render_prompt(messages);
         ollama::complete_sync(&prompt)
@@ -1420,6 +1455,12 @@ impl LlmBackend for OllamaBackend {
 }
 struct OpenAiCompatBackend;
 impl LlmBackend for OpenAiCompatBackend {
+    fn endpoint_url(&self) -> Option<String> {
+        let base = std::env::var("IRONSHELL_COMPAT_BASE")
+            .unwrap_or_else(|_| "http://localhost:8000/v1".into());
+        Some(format!("{}/chat/completions", base.trim_end_matches('/')))
+    }
+
     fn chat(&self, messages: &[ChatMessage]) -> Result<String> {
         let base = std::env::var("IRONSHELL_COMPAT_BASE")
             .unwrap_or_else(|_| "http://localhost:8000/v1".into());
@@ -1448,6 +1489,11 @@ impl LlmBackend for OpenAiCompatBackend {
 }
 struct TgiBackend;
 impl LlmBackend for TgiBackend {
+    fn endpoint_url(&self) -> Option<String> {
+        let base = std::env::var("TGI_URL").unwrap_or_else(|_| "http://localhost:8080".into());
+        Some(format!("{}/generate", base.trim_end_matches('/')))
+    }
+
     fn chat(&self, messages: &[ChatMessage]) -> Result<String> {
         let base = std::env::var("TGI_URL").unwrap_or_else(|_| "http://localhost:8080".into());
         let url = format!("{}/generate", base.trim_end_matches('/'));
@@ -1490,6 +1536,11 @@ struct IronGateBackend {
 }
 
 impl LlmBackend for IronGateBackend {
+    fn endpoint_url(&self) -> Option<String> {
+        let base = crate::model_plane::gate_url();
+        Some(format!("{}/chat/completions", base.trim_end_matches('/')))
+    }
+
     fn chat(&self, messages: &[ChatMessage]) -> Result<String> {
         let base = crate::model_plane::gate_url();
         let url = format!("{}/chat/completions", base.trim_end_matches('/'));
@@ -1548,6 +1599,11 @@ impl LlmBackend for IronGateBackend {
 
 struct VLlmBackend;
 impl LlmBackend for VLlmBackend {
+    fn endpoint_url(&self) -> Option<String> {
+        let base = std::env::var("VLLM_URL").unwrap_or_else(|_| "http://localhost:8000/v1".into());
+        Some(format!("{}/chat/completions", base.trim_end_matches('/')))
+    }
+
     fn chat(&self, messages: &[ChatMessage]) -> Result<String> {
         // vLLM uses OpenAI-compatible API by default (http://localhost:8000/v1)
         let base = std::env::var("VLLM_URL").unwrap_or_else(|_| "http://localhost:8000/v1".into());
@@ -1577,6 +1633,12 @@ impl LlmBackend for VLlmBackend {
 
 struct LlamaCppBackend;
 impl LlmBackend for LlamaCppBackend {
+    fn endpoint_url(&self) -> Option<String> {
+        let base =
+            std::env::var("LLAMACPP_URL").unwrap_or_else(|_| "http://localhost:8080/v1".into());
+        Some(format!("{}/chat/completions", base.trim_end_matches('/')))
+    }
+
     fn chat(&self, messages: &[ChatMessage]) -> Result<String> {
         // llama.cpp server uses OpenAI-compatible API (http://localhost:8080/v1)
         let base =
@@ -2441,8 +2503,14 @@ pub mod agents {
                     } else {
                         if let Some(tool) = self.tools.iter().find(|t| t.name() == tool_name) {
                             match tool.call(&input, env) {
-                                Ok(val) => format!("OK: {}", super::display_value(&val)),
-                                Err(e) => format!("ERROR: {}", e),
+                                Ok(val) => {
+                                    let val = crate::agent_api::redact_for_agent(val);
+                                    super::redact_for_llm_context(format!(
+                                        "OK: {}",
+                                        super::display_value(&val)
+                                    ))
+                                }
+                                Err(e) => super::redact_for_llm_context(format!("ERROR: {}", e)),
                             }
                         } else {
                             format!("ERROR: unknown tool {}", tool_name)
@@ -2841,8 +2909,17 @@ pub mod agents {
                                 cfg.tools.iter().find(|t| t.name() == tool_name)
                             {
                                 match tool.call(&input, env) {
-                                    Ok(v) => format!("OK: {}", super::super::display_value(&v)),
-                                    Err(e) => format!("ERROR: {}", e),
+                                    Ok(v) => {
+                                        let v = crate::agent_api::redact_for_agent(v);
+                                        super::super::redact_for_llm_context(format!(
+                                            "OK: {}",
+                                            super::super::display_value(&v)
+                                        ))
+                                    }
+                                    Err(e) => super::super::redact_for_llm_context(format!(
+                                        "ERROR: {}",
+                                        e
+                                    )),
                                 }
                             } else {
                                 format!("ERROR: unknown tool {}", tool_name)
@@ -3127,14 +3204,22 @@ pub mod mcp {
                 .map_err(|e| anyhow!("MCP tool '{tool_name}' input validation failed: {e}"))
         }
 
-        /// Health check for MCP server
+        /// Health check for MCP server (SSRF-validated, IP-pinned, no redirects).
         pub fn health_check(&self) -> bool {
             let url = format!("{}/health", self.endpoint.trim_end_matches('/'));
-            self.client
-                .get(&url)
-                .send()
-                .map(|r| r.status().is_success())
-                .unwrap_or(false)
+            let Ok(checked) = crate::security::check_http_url("mcp", &url) else {
+                return false;
+            };
+            let Ok(client) = crate::security::create_hop_client(Some(&checked)) else {
+                return false;
+            };
+            match client.get(&checked.url).send() {
+                Ok(r) => {
+                    crate::security::refuse_http_redirect("mcp", &r).is_ok()
+                        && r.status().is_success()
+                }
+                Err(_) => false,
+            }
         }
 
         /// Get tool description from cache

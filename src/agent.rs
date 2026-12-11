@@ -62,6 +62,19 @@ pub struct Plan {
 /// - Uses pattern matching for common task types
 /// - Decomposes complex goals into atomic steps
 /// - Each step has validated tool name and arguments
+/// Return a prefix of `s` at most `max_bytes` bytes long on a valid UTF-8
+/// character boundary, so multi-byte text never panics.
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 pub fn plan(goal: &str) -> Result<Plan> {
     // Validate goal for prompt injection
     let sanitized_goal =
@@ -74,7 +87,7 @@ pub fn plan(goal: &str) -> Result<Plan> {
     eprintln!(
         "[AGENT] Creating plan for goal: {}",
         if sanitized_goal.len() > 100 {
-            format!("{}...", &sanitized_goal[..100])
+            format!("{}...", truncate_utf8_prefix(&sanitized_goal, 100))
         } else {
             sanitized_goal.clone()
         }
@@ -443,7 +456,7 @@ fn execute_step_within(tool: &str, args: &[String], timeout_secs: u64) -> Result
     // Log output (truncated for security)
     if !stdout_str.is_empty() {
         let preview = if stdout_str.len() > 200 {
-            format!("{}...", &stdout_str[..200])
+            format!("{}...", truncate_utf8_prefix(&stdout_str, 200))
         } else {
             stdout_str.to_string()
         };

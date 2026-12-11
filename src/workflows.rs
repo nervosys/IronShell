@@ -110,6 +110,7 @@ pub struct WorkflowContext {
 struct RunControl {
     cancelled: AtomicBool,
     paused: AtomicBool,
+    deadline_at: std::sync::Mutex<Option<Instant>>,
 }
 
 impl RunControl {
@@ -120,12 +121,37 @@ impl RunControl {
     fn is_paused(&self) -> bool {
         self.paused.load(Ordering::SeqCst)
     }
+
+    fn set_deadline(&self, limit: Duration) {
+        let target = Instant::now() + limit;
+        let mut guard = self.deadline_at.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(match *guard {
+            Some(existing) if existing < target => existing,
+            _ => target,
+        });
+    }
+
+    fn remaining_deadline(&self) -> Option<Duration> {
+        let guard = self.deadline_at.lock().unwrap_or_else(|e| e.into_inner());
+        guard.map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
+    fn deadline_expired(&self) -> bool {
+        let guard = self.deadline_at.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_some_and(|at| Instant::now() >= at)
+    }
 }
 
 /// The longest any single wait may last: one hour. A `Delay` or a step or
 /// `WaitForEvent` timeout above it refuses the whole workflow before it starts,
 /// and a `WaitForEvent` with no timeout waits this long before it gives up.
 pub const MAX_WAIT_MS: u64 = 3_600_000;
+
+/// Maximum retries permitted on any single workflow step.
+pub const MAX_WORKFLOW_RETRIES: u32 = 10;
+
+/// Maximum concurrent parallel fan-out branches permitted in a workflow.
+pub const MAX_PARALLEL_CONCURRENCY: usize = 32;
 
 /// How often a wait wakes to look at cancellation, pause and the evaluation
 /// deadline. A cancel lands within about this long.
@@ -1128,19 +1154,17 @@ pub fn __test_http_send(method: &str, url: &str, body: Option<Value>) -> Result<
     http_send(method, url, body)
 }
 
-/// Call a builtin off the async runtime.
-///
-/// Builtins are synchronous and some of them block for a long time -- an HTTP
-/// request, a spawned process, a model round-trip -- so they run on the
-/// blocking pool rather than stalling a runtime worker. `Value` and `Env` are
-/// both `Send`, which is what makes this possible.
+/// Call a builtin off the async runtime, propagating the workflow / caller
+/// evaluation deadline via `safety::enter_deadline` into the worker thread.
 async fn call_builtin_off_runtime(
     name: String,
     args: Vec<Value>,
     input: Option<Value>,
     vars: HashMap<String, Value>,
+    deadline: Option<Duration>,
 ) -> Result<Value> {
     tokio::task::spawn_blocking(move || {
+        let _deadline = deadline.map(crate::safety::enter_deadline);
         let mut env = Env::new();
         for (k, v) in vars {
             let _ = env.set_var(k, v);
@@ -1149,6 +1173,23 @@ async fn call_builtin_off_runtime(
     })
     .await
     .map_err(|e| anyhow!("workflow step panicked: {e}"))?
+}
+
+/// Shortest remaining deadline from the workflow run's `RunControl`, the
+/// calling thread's active `safety::enter_deadline`, and an optional step cap.
+fn effective_step_deadline(
+    context: &WorkflowContext,
+    step_timeout_ms: Option<u64>,
+) -> Option<Duration> {
+    let mut best: Option<Duration> = context.control.remaining_deadline();
+    if let Some(thread_rem) = crate::safety::remaining_deadline() {
+        best = Some(best.map_or(thread_rem, |b| b.min(thread_rem)));
+    }
+    if let Some(ms) = step_timeout_ms {
+        let step_d = Duration::from_millis(ms);
+        best = Some(best.map_or(step_d, |b| b.min(step_d)));
+    }
+    best
 }
 
 // =============================================================================
@@ -1202,6 +1243,16 @@ fn prefixed_error(prefix: String, e: anyhow::Error) -> anyhow::Error {
 fn check_run(context: &WorkflowContext) -> Result<()> {
     if context.control.is_cancelled() {
         return Err(cancelled_error(&context.workflow_id));
+    }
+    if context.control.deadline_expired() {
+        return Err(crate::safety::budget_exceeded(
+            "workflow",
+            format!(
+                "workflow `{}` exceeded its execution deadline",
+                context.workflow_id
+            ),
+            "increase the workflow timeout or reduce step work",
+        ));
     }
     crate::safety::check_deadline()
 }
@@ -1273,6 +1324,15 @@ fn check_step_waits(step: &WorkflowStep) -> Result<()> {
         Ok(())
     };
 
+    if let Some(cfg) = &step.retry_config {
+        if cfg.max_retries > MAX_WORKFLOW_RETRIES {
+            return Err(crate::safety::bad_arg(
+                "workflow_execute",
+                &format!("at most {MAX_WORKFLOW_RETRIES} retries per step"),
+                &format!("{} retries on step `{}`", cfg.max_retries, step.id),
+            ));
+        }
+    }
     if let Some(ms) = step.timeout_ms {
         over("timeout_ms", ms)?;
     }
@@ -1282,7 +1342,20 @@ fn check_step_waits(step: &WorkflowStep) -> Result<()> {
             timeout_ms: Some(ms),
             ..
         } => over("timeout_ms", *ms)?,
-        StepType::Parallel { steps } => check_wait_limits(steps)?,
+        StepType::Parallel { steps } => {
+            if steps.len() > MAX_PARALLEL_CONCURRENCY {
+                return Err(crate::safety::budget_exceeded(
+                    "workflow_execute",
+                    format!(
+                        "parallel step `{}` fans out to {} branches, exceeding maximum concurrency {MAX_PARALLEL_CONCURRENCY}",
+                        step.id,
+                        steps.len()
+                    ),
+                    "split the parallel fan-out into batches of at most 32 branches",
+                ));
+            }
+            check_wait_limits(steps)?;
+        }
         StepType::Branch {
             conditions,
             default,
@@ -1422,8 +1495,29 @@ impl WorkflowEngine {
             (template, instance)
         };
 
-        // Refuse a wait the engine will not honour before any step runs.
+        // Refuse a wait, retry count, or parallel fan-out the engine will not
+        // honour before any step runs.
+        if matches!(template.pattern, WorkflowPattern::Parallel)
+            && template.steps.len() > MAX_PARALLEL_CONCURRENCY
+        {
+            return Err(crate::safety::budget_exceeded(
+                "workflow_execute",
+                format!(
+                    "parallel workflow `{}` has {} branches, exceeding maximum concurrency {MAX_PARALLEL_CONCURRENCY}",
+                    template.id,
+                    template.steps.len()
+                ),
+                "split the parallel workflow into batches of at most 32 branches",
+            ));
+        }
         check_wait_limits(&template.steps)?;
+
+        // Propagate any active caller evaluation deadline onto this run's
+        // shared RunControl so every spawned step, parallel branch, condition,
+        // and sub-workflow observes it.
+        if let Some(rem) = crate::safety::remaining_deadline() {
+            instance.context.control.set_deadline(rem);
+        }
 
         // The stored record says Running for the whole run, so `pause` and
         // `status` see it. Before this the stored status was never Running, and
@@ -1598,6 +1692,17 @@ impl WorkflowEngine {
         steps: &[WorkflowStep],
         context: &mut WorkflowContext,
     ) -> Result<Value> {
+        if steps.len() > MAX_PARALLEL_CONCURRENCY {
+            return Err(crate::safety::budget_exceeded(
+                "workflow_execute",
+                format!(
+                    "parallel fan-out of {} branches exceeds maximum concurrency {MAX_PARALLEL_CONCURRENCY}",
+                    steps.len()
+                ),
+                "split the parallel fan-out into batches of at most 32 branches",
+            ));
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_CONCURRENCY));
         let mut handles = Vec::new();
 
         for step in steps {
@@ -1606,8 +1711,10 @@ impl WorkflowEngine {
             let mut branch_ctx = context.clone();
             let event_tx = self.event_tx.clone();
             let workflow_id = context.workflow_id.clone();
+            let sem = Arc::clone(&sem);
 
             handles.push(tokio::spawn(async move {
+                let _permit = sem.acquire_owned().await.ok();
                 let _ = event_tx.send(WorkflowEvent::StepStarted {
                     workflow_id,
                     step_id: step.id.clone(),
@@ -1823,17 +1930,27 @@ impl WorkflowEngine {
                 .as_deref()
                 .and_then(|path| resolve_path(context, path));
 
-            // Apply retry logic if configured
+            // Apply retry logic if configured (bounded by MAX_WORKFLOW_RETRIES)
             let mut retries = 0;
-            let max_retries = step
+            let raw_retries = step
                 .retry_config
                 .as_ref()
                 .map(|c| c.max_retries)
                 .unwrap_or(0);
+            if raw_retries > MAX_WORKFLOW_RETRIES {
+                return Err(crate::safety::bad_arg(
+                    "workflow_execute",
+                    &format!("at most {MAX_WORKFLOW_RETRIES} retries per step"),
+                    &format!("{raw_retries} retries on step `{}`", step.id),
+                ));
+            }
+            let max_retries = raw_retries.min(MAX_WORKFLOW_RETRIES);
 
             loop {
                 check_run(context)?;
-                let attempt = self.execute_step_type(&step.step_type, input.clone(), context);
+                let step_deadline = effective_step_deadline(context, step.timeout_ms);
+                let attempt =
+                    self.execute_step_type(&step.step_type, input.clone(), context, step_deadline);
                 let result = match step.timeout_ms {
                     Some(ms) => {
                         match tokio::time::timeout(Duration::from_millis(ms), attempt).await {
@@ -1883,13 +2000,21 @@ impl WorkflowEngine {
         step_type: &'a StepType,
         input: Option<Value>,
         context: &'a mut WorkflowContext,
+        step_deadline: Option<Duration>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send + 'a>> {
         Box::pin(async move {
             match step_type {
                 StepType::Execute { function, args } => {
                     let function = resolve_string(context, function);
                     let args = args.iter().map(|a| resolve_value(context, a)).collect();
-                    call_builtin_off_runtime(function, args, input, context.variables.clone()).await
+                    call_builtin_off_runtime(
+                        function,
+                        args,
+                        input,
+                        context.variables.clone(),
+                        step_deadline,
+                    )
+                    .await
                 }
 
                 StepType::Agent { agent_id, prompt } => {
@@ -1908,6 +2033,7 @@ impl WorkflowEngine {
                         args,
                         input,
                         context.variables.clone(),
+                        step_deadline,
                     )
                     .await?;
                     // `agent_id` names the worker a scatter-gather step was
@@ -2073,10 +2199,25 @@ impl WorkflowEngine {
         let Ok(stmts) = crate::parser::parse_program(condition) else {
             return false;
         };
+        // Bound condition evaluation with `safety::enter_deadline` so an
+        // adversarial condition (e.g. infinite loop / deep recursion) cannot
+        // stall the workflow engine.
+        let limit = effective_step_deadline(context, Some(5_000))
+            .unwrap_or(Duration::from_secs(5))
+            .min(Duration::from_secs(5));
+        let _deadline = crate::safety::enter_deadline(limit);
         let mut env = context_env(context);
         match crate::eval::eval_program(&stmts, &mut env) {
             Ok(v) => truthy(&v),
             Err(_) => false,
+        }
+    }
+
+    /// Propagate an execution deadline onto a workflow instance's shared
+    /// `RunControl` (used by detached runs so the caller's deadline is not lost).
+    pub async fn set_instance_deadline(&self, workflow_id: &WorkflowId, limit: Duration) {
+        if let Some(inst) = self.instances.read().await.get(workflow_id) {
+            inst.context.control.set_deadline(limit);
         }
     }
 

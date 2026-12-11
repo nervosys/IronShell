@@ -39,6 +39,7 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as J;
 use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -48,6 +49,82 @@ use crate::ai::{backend_from_env, backend_from_model, ChatMessage, LlmBackend};
 use crate::env::Env;
 
 // ===================== Configuration =====================
+
+/// Truncate `s` to at most `max_bytes` bytes on a valid UTF-8 character
+/// boundary so multi-byte text never panics.
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Normalize a path for component-boundary containment checks: resolves `.`
+/// and `..`, rejects NUL bytes and `..` escapes past root/start, and
+/// canonicalizes the deepest existing ancestor when on-disk resolution applies.
+fn normalize_path_for_containment(raw: &str, try_canonicalize: bool) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let path = Path::new(raw);
+    if try_canonicalize {
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            return Some(canon);
+        }
+        // Walk up to canonicalize the deepest existing ancestor so symlinks
+        // inside an allowed directory cannot escape containment.
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        let mut cur = path;
+        while let Some(parent) = cur.parent() {
+            if let Some(name) = cur.file_name() {
+                suffix.push(name.to_os_string());
+            } else {
+                break;
+            }
+            if !parent.as_os_str().is_empty() {
+                if let Ok(mut canon) = std::fs::canonicalize(parent) {
+                    for seg in suffix.into_iter().rev() {
+                        if seg == ".." {
+                            if !canon.pop() {
+                                return None;
+                            }
+                        } else if seg != "." {
+                            canon.push(seg);
+                        }
+                    }
+                    return Some(canon);
+                }
+            }
+            cur = parent;
+        }
+    }
+
+    let mut out = PathBuf::new();
+    let mut normal_depth: usize = 0;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                out.push(seg);
+                normal_depth += 1;
+            }
+            Component::ParentDir => {
+                if normal_depth == 0 {
+                    return None;
+                }
+                out.pop();
+                normal_depth -= 1;
+            }
+        }
+    }
+    Some(out)
+}
 
 /// Default maximum recursion depth
 const DEFAULT_MAX_DEPTH: usize = 5;
@@ -308,6 +385,9 @@ pub struct HierarchyStats {
 pub struct SubagentPermissions {
     /// Tools the subagent is allowed to use
     pub allowed_tools: HashSet<String>,
+    /// Tools explicitly denied to the subagent (takes precedence over allowed_tools/allow_all_tools)
+    #[serde(default)]
+    pub denied_tools: HashSet<String>,
     /// Whether all tools are allowed (wildcard)
     pub allow_all_tools: bool,
     /// Filesystem paths the subagent can access
@@ -345,6 +425,7 @@ impl SubagentPermissions {
     pub fn new() -> Self {
         Self {
             allowed_tools: HashSet::new(),
+            denied_tools: HashSet::new(),
             allow_all_tools: false,
             allowed_paths: HashSet::new(),
             allowed_hosts: HashSet::new(),
@@ -406,6 +487,14 @@ impl SubagentPermissions {
         self
     }
 
+    /// Explicitly deny specific tools (overrides allowed_tools and allow_all_tools)
+    pub fn with_denied_tools(mut self, tools: Vec<&str>) -> Self {
+        for tool in tools {
+            self.denied_tools.insert(tool.to_string());
+        }
+        self
+    }
+
     /// Add allowed filesystem paths
     pub fn with_allowed_paths(mut self, paths: Vec<&str>) -> Self {
         for path in paths {
@@ -455,19 +544,144 @@ impl SubagentPermissions {
         self
     }
 
-    /// Check if a tool is allowed
+    /// Check if a tool is allowed by name (denied_tools always wins).
     pub fn is_tool_allowed(&self, tool: &str) -> bool {
+        if self.denied_tools.contains(tool) {
+            return false;
+        }
         self.allow_all_tools || self.allowed_tools.contains(tool)
     }
 
-    /// Check if a path is allowed
+    /// Check both tool allowlist/denylist AND capability flags (`can_write_files`,
+    /// `can_execute_shell`, `can_access_network`) against `safety::effect_of`.
+    pub fn check_tool_permission(&self, tool: &str) -> Result<()> {
+        if self.denied_tools.contains(tool) {
+            return Err(anyhow!(
+                "permission denied: tool '{}' is explicitly denied",
+                tool
+            ));
+        }
+        if !self.is_tool_allowed(tool) {
+            return Err(anyhow!(
+                "permission denied: tool '{}' is not in allowed_tools",
+                tool
+            ));
+        }
+        match crate::safety::effect_of(tool) {
+            crate::safety::Effect::WriteLocal | crate::safety::Effect::Destructive
+                if !self.can_write_files =>
+            {
+                return Err(anyhow!(
+                    "permission denied: tool '{}' requires can_write_files",
+                    tool
+                ));
+            }
+            crate::safety::Effect::Exec if !self.can_execute_shell => {
+                return Err(anyhow!(
+                    "permission denied: tool '{}' requires can_execute_shell",
+                    tool
+                ));
+            }
+            crate::safety::Effect::Network if !self.can_access_network => {
+                return Err(anyhow!(
+                    "permission denied: tool '{}' requires can_access_network",
+                    tool
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Check if a path is allowed using canonical / component-boundary containment
+    /// (rejects sibling prefix tricks like `/tmp_evil` and `..` escapes).
     pub fn is_path_allowed(&self, path: &str) -> bool {
+        if path.is_empty() || path.contains('\0') {
+            return false;
+        }
         if self.allowed_paths.contains("*") {
             return true;
         }
-        self.allowed_paths
-            .iter()
-            .any(|allowed| path.starts_with(allowed))
+        let lexical_target = match normalize_path_for_containment(path, false) {
+            Some(p) => p,
+            None => return false,
+        };
+        let canon_target = normalize_path_for_containment(path, true);
+        self.allowed_paths.iter().any(|allowed| {
+            let allowed_exists = Path::new(allowed).exists();
+            if allowed_exists {
+                if let (Some(ct), Some(ca)) = (
+                    canon_target.as_ref(),
+                    normalize_path_for_containment(allowed, true),
+                ) {
+                    return ct.starts_with(&ca);
+                }
+            }
+            normalize_path_for_containment(allowed, false)
+                .is_some_and(|la| lexical_target.starts_with(&la))
+        })
+    }
+
+    /// Intersect two permission sets so the result never exceeds either parent
+    /// or policy permissions.
+    pub fn intersect(&self, other: &SubagentPermissions) -> SubagentPermissions {
+        let mut denied = self.denied_tools.clone();
+        denied.extend(other.denied_tools.iter().cloned());
+
+        let (allow_all_tools, mut allowed_tools) =
+            match (self.allow_all_tools, other.allow_all_tools) {
+                (true, true) => (true, HashSet::new()),
+                (true, false) => (false, other.allowed_tools.clone()),
+                (false, true) => (false, self.allowed_tools.clone()),
+                (false, false) => (
+                    false,
+                    self.allowed_tools
+                        .intersection(&other.allowed_tools)
+                        .cloned()
+                        .collect(),
+                ),
+            };
+        allowed_tools.retain(|t| !denied.contains(t));
+
+        let allowed_paths = if self.allowed_paths.contains("*") {
+            other.allowed_paths.clone()
+        } else if other.allowed_paths.contains("*") {
+            self.allowed_paths.clone()
+        } else {
+            self.allowed_paths
+                .iter()
+                .filter(|p| other.is_path_allowed(p))
+                .cloned()
+                .collect()
+        };
+
+        let allowed_hosts = if self.allowed_hosts.contains("*") {
+            other.allowed_hosts.clone()
+        } else if other.allowed_hosts.contains("*") {
+            self.allowed_hosts.clone()
+        } else {
+            self.allowed_hosts
+                .intersection(&other.allowed_hosts)
+                .cloned()
+                .collect()
+        };
+
+        SubagentPermissions {
+            allowed_tools,
+            denied_tools: denied,
+            allow_all_tools,
+            allowed_paths,
+            allowed_hosts,
+            can_write_files: self.can_write_files && other.can_write_files,
+            can_execute_shell: self.can_execute_shell && other.can_execute_shell,
+            can_access_network: self.can_access_network && other.can_access_network,
+            can_access_env: self.can_access_env && other.can_access_env,
+            can_spawn_subagents: self.can_spawn_subagents && other.can_spawn_subagents,
+            max_spawn_depth: self.max_spawn_depth.min(other.max_spawn_depth),
+            max_children: self.max_children.min(other.max_children),
+            timeout_secs: self.timeout_secs.min(other.timeout_secs),
+            max_memory_mb: self.max_memory_mb.min(other.max_memory_mb),
+        }
     }
 
     /// Check if a host is allowed
@@ -496,14 +710,39 @@ impl SubagentPermissions {
                 "Child cannot have network access when parent doesn't"
             ));
         }
+        if child.can_spawn_subagents && !self.can_spawn_subagents {
+            return Err(anyhow!("Child cannot spawn subagents when parent doesn't"));
+        }
+        if child.allow_all_tools && !self.allow_all_tools {
+            return Err(anyhow!(
+                "Child cannot allow all tools when parent is restricted"
+            ));
+        }
 
-        // Check spawn depth
+        // Check spawn depth and child count
         if child.max_spawn_depth > self.max_spawn_depth {
             return Err(anyhow!(
                 "Child spawn depth ({}) exceeds parent ({})",
                 child.max_spawn_depth,
                 self.max_spawn_depth
             ));
+        }
+        if child.max_children > self.max_children {
+            return Err(anyhow!(
+                "Child max_children ({}) exceeds parent ({})",
+                child.max_children,
+                self.max_children
+            ));
+        }
+
+        // Denied tools must be inherited
+        for denied in &self.denied_tools {
+            if !child.denied_tools.contains(denied) || child.allowed_tools.contains(denied) {
+                return Err(anyhow!(
+                    "Child must inherit denied tool '{}' from parent",
+                    denied
+                ));
+            }
         }
 
         // Check tools (if parent has restrictions)
@@ -639,6 +878,10 @@ pub struct RecursiveAgent {
     backend: Box<dyn LlmBackend>,
     /// Available tools (including spawn_agent)
     pub tools: Vec<Box<dyn Tool>>,
+    /// Effective permissions enforced on tool execution and child spawning
+    pub permissions: SubagentPermissions,
+    /// Number of children spawned directly by this agent
+    children_spawned: usize,
     /// Maximum steps for this agent
     pub max_steps: usize,
     /// Execution trace
@@ -654,8 +897,57 @@ pub struct RecursiveAgent {
 }
 
 impl RecursiveAgent {
+    /// Derive initial root permissions from explicit `RlmConfig` permissions/policy
+    /// or, when neither is configured, from the explicitly passed tool list.
+    fn initial_root_permissions(
+        tools: &[Box<dyn Tool>],
+        config: &RlmConfig,
+    ) -> SubagentPermissions {
+        let policy = config.subagent_policy.clone();
+        let mut perms = match (&config.root_permissions, &policy) {
+            (Some(root), Some(pol)) if !pol.allow_custom_permissions => {
+                root.intersect(&pol.default_permissions)
+            }
+            (Some(root), _) => root.clone(),
+            (None, Some(pol)) => pol.default_permissions.clone(),
+            (None, None) => {
+                let mut p = SubagentPermissions::new();
+                p.max_spawn_depth = config.max_depth;
+                p.max_children = config.max_concurrent_children;
+                for tool in tools {
+                    let name = tool.name();
+                    p.allowed_tools.insert(name.to_string());
+                    match crate::safety::effect_of(name) {
+                        crate::safety::Effect::WriteLocal | crate::safety::Effect::Destructive => {
+                            p.can_write_files = true;
+                        }
+                        crate::safety::Effect::Exec => p.can_execute_shell = true,
+                        crate::safety::Effect::Network => p.can_access_network = true,
+                        _ => {}
+                    }
+                }
+                p
+            }
+        };
+        if let Some(pol) = policy {
+            perms.max_spawn_depth = perms.max_spawn_depth.min(pol.global_max_depth);
+            perms.max_children = perms.max_children.min(pol.global_max_agents);
+        }
+        perms
+    }
+
     /// Create a root recursive agent
     pub fn new(tools: Vec<Box<dyn Tool>>, config: RlmConfig) -> Self {
+        let permissions = Self::initial_root_permissions(&tools, &config);
+        let tools = if config.root_permissions.is_some() || config.subagent_policy.is_some() {
+            tools
+                .into_iter()
+                .filter(|t| permissions.check_tool_permission(t.name()).is_ok())
+                .collect()
+        } else {
+            tools
+        };
+
         let state = Arc::new(HierarchyState::new(config.clone()));
         let id = AgentId::root();
 
@@ -679,6 +971,8 @@ impl RecursiveAgent {
             id,
             backend,
             tools,
+            permissions,
+            children_spawned: 0,
             max_steps: 10,
             trace: Vec::new(),
             state,
@@ -696,15 +990,81 @@ impl RecursiveAgent {
         agent
     }
 
-    /// Create a child agent (internal use)
+    /// Replace the LLM backend (useful for custom backends and testing).
+    pub fn with_backend(mut self, backend: Box<dyn LlmBackend>) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    /// Create a child agent (internal use), enforcing `SubagentPermissions` and
+    /// `SubagentPolicy` and intersecting child permissions with parent permissions.
     fn create_child(
-        &self,
+        &mut self,
         name: &str,
         goal: &str,
         tools: Vec<Box<dyn Tool>>,
+        child_permissions: SubagentPermissions,
     ) -> Result<RecursiveAgent> {
-        // Check if we can spawn
-        self.state.can_spawn(self.id.depth + 1)?;
+        let policy = self.state.config.effective_policy();
+
+        // Enforce parent spawn capability, depth, and child count limits
+        if !self.permissions.can_spawn_subagents {
+            return Err(anyhow!(
+                "Agent {} is not permitted to spawn subagents (can_spawn_subagents=false)",
+                self.id
+            ));
+        }
+        if self.permissions.max_spawn_depth == 0 {
+            return Err(anyhow!(
+                "Agent {} reached its permission max_spawn_depth limit",
+                self.id
+            ));
+        }
+        if self.children_spawned >= self.permissions.max_children {
+            return Err(anyhow!(
+                "Agent {} reached its max_children limit ({})",
+                self.id,
+                self.permissions.max_children
+            ));
+        }
+        let next_depth = self.id.depth + 1;
+        if next_depth > policy.global_max_depth {
+            return Err(anyhow!(
+                "Global policy max_depth ({}) reached at depth {}",
+                policy.global_max_depth,
+                next_depth
+            ));
+        }
+        let total = self.state.total_agents.load(Ordering::SeqCst);
+        if total >= policy.global_max_agents {
+            return Err(anyhow!(
+                "Global policy max_agents ({}) reached",
+                policy.global_max_agents
+            ));
+        }
+
+        // Check hierarchy state limits
+        self.state.can_spawn(next_depth)?;
+
+        // Validate that child permissions never exceed parent permissions
+        self.permissions.validate_child(&child_permissions)?;
+
+        // Enforce spawn approval policy if required
+        if policy.require_spawn_approval {
+            crate::safety::guard(crate::safety::GuardCtx {
+                builtin: "rlm_spawn",
+                effect: crate::safety::Effect::Exec,
+                what: "spawn",
+                targets: vec![name.to_string()],
+                blast_radius: serde_json::json!({
+                    "parent": self.id.to_string(),
+                    "child": name,
+                    "depth": next_depth,
+                }),
+                reversible: false,
+                fs_paths: false,
+            })?;
+        }
 
         // Generate child ID
         static CHILD_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -714,13 +1074,14 @@ impl RecursiveAgent {
 
         // Register the child
         self.state.register_agent(&child_id)?;
+        self.children_spawned += 1;
 
         if self.state.config.trace_enabled {
             eprintln!(
                 "[RLM] {} spawning child {} for: {}",
                 self.id,
                 child_id,
-                if goal.len() > 50 { &goal[..50] } else { goal }
+                truncate_utf8_prefix(goal, 50)
             );
         }
 
@@ -749,6 +1110,8 @@ impl RecursiveAgent {
             id: child_id,
             backend,
             tools,
+            permissions: child_permissions,
+            children_spawned: 0,
             max_steps: self.max_steps,
             trace: Vec::new(),
             state: Arc::clone(&self.state),
@@ -756,6 +1119,53 @@ impl RecursiveAgent {
             parent_id: Some(self.id.clone()),
             child_results: Vec::new(),
         })
+    }
+
+    /// Execute a single tool call under this agent's `SubagentPermissions`,
+    /// redacting both returned values and errors in agent mode before they
+    /// enter the LLM dialogue or trace.
+    pub fn execute_tool(&self, tool_name: &str, input: &J, env: &mut Env) -> Result<String> {
+        self.permissions.check_tool_permission(tool_name)?;
+
+        // Enforce path allowlist when configured (non-empty allowed_paths).
+        if !self.permissions.allowed_paths.is_empty() {
+            if let Some(obj) = input.as_object() {
+                for key in [
+                    "path",
+                    "file",
+                    "source",
+                    "destination",
+                    "dest",
+                    "dir",
+                    "output",
+                    "input",
+                ] {
+                    if let Some(p) = obj.get(key).and_then(|v| v.as_str()) {
+                        if !self.permissions.is_path_allowed(p) {
+                            return Err(anyhow!(
+                                "permission denied: path '{}' is not in allowed_paths",
+                                p
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some(tool) = self.tools.iter().find(|t| t.name() == tool_name) else {
+            return Err(anyhow!("unknown tool {}", tool_name));
+        };
+
+        match tool.call(&input.to_string(), env) {
+            Ok(val) => {
+                let val = crate::agent_api::redact_for_agent(val);
+                Ok(crate::ai::redact_for_llm_context(format!(
+                    "OK: {}",
+                    crate::ai::display_value(&val)
+                )))
+            }
+            Err(e) => Ok(crate::ai::redact_for_llm_context(format!("ERROR: {}", e))),
+        }
     }
 
     /// Spawn a subagent and run it synchronously
@@ -768,12 +1178,34 @@ impl RecursiveAgent {
     ) -> Result<SubagentResult> {
         let start_time = Instant::now();
 
-        // Resolve tools for the subagent
+        // Build restricted child permissions intersected with parent & policy
+        // so subagents can NEVER escalate privileges or request tools the
+        // parent does not possess.
+        let mut child_perms = self.permissions.create_child_permissions();
+        if let Some(ref policy) = self.state.config.subagent_policy {
+            if !policy.allow_custom_permissions {
+                child_perms = child_perms.intersect(&policy.default_permissions);
+            }
+            child_perms.max_spawn_depth = child_perms.max_spawn_depth.min(policy.global_max_depth);
+            child_perms.max_children = child_perms.max_children.min(policy.global_max_agents);
+        }
+
+        // Validate every requested tool against parent & child permissions
+        let mut granted_tools = HashSet::new();
+        for &t in tool_names {
+            self.permissions.check_tool_permission(t)?;
+            child_perms.check_tool_permission(t)?;
+            granted_tools.insert(t.to_string());
+        }
+        child_perms.allow_all_tools = false;
+        child_perms.allowed_tools = granted_tools;
+
+        // Resolve only the approved tools for the subagent
         let reg = ToolRegistry::with_builtins();
         let tools = reg.resolve_many(tool_names);
 
-        // Create the child
-        let mut child = self.create_child(name, goal, tools)?;
+        // Create the child (also enforces depth, child count, policy, and validate_child)
+        let mut child = self.create_child(name, goal, tools, child_perms)?;
 
         // Run the child
         let output = child.run_sync(goal, false, env)?;
@@ -903,16 +1335,23 @@ Spawning rules:
                 ));
             }
 
-            // Every model call is a network request in its own right. The
-            // outer builtin is charged once; without this, a run of up to
-            // `max_agents * max_steps` model calls cost the governor one
-            // `IRONSHELL_MAX_NET` unit and no audit entry each.
+            // Every model call is a network request in its own right. Pass the
+            // actual configured LLM backend endpoint URL so `IRONSHELL_NET_ALLOW`
+            // and the audit trail judge the real destination rather than `"root[0]"`.
+            let target_endpoint = self
+                .backend
+                .endpoint_url()
+                .or_else(|| self.model_uri.clone())
+                .unwrap_or_else(|| self.id.to_string());
             crate::safety::guard(crate::safety::GuardCtx {
                 builtin: "rlm_agent",
                 effect: crate::safety::Effect::Network,
                 what: "request",
-                targets: vec![self.id.to_string()],
-                blast_radius: serde_json::json!({ "agent": self.id.to_string() }),
+                targets: vec![target_endpoint.clone()],
+                blast_radius: serde_json::json!({
+                    "agent": self.id.to_string(),
+                    "endpoint": target_endpoint,
+                }),
                 reversible: true,
                 fs_paths: false,
             })?;
@@ -943,7 +1382,7 @@ Spawning rules:
                         eprintln!(
                             "[RLM] {} final output: {}",
                             self.id,
-                            if out.len() > 100 { &out[..100] } else { &out }
+                            truncate_utf8_prefix(&out, 100)
                         );
                     }
 
@@ -975,14 +1414,12 @@ Spawning rules:
                     format!("[dry_run] would call {} with {}", tool_name, input)
                 } else if tool_name == "spawn_subagent" {
                     // Handle spawn_subagent specially
-                    self.handle_spawn_subagent(input, env)?
-                } else if let Some(tool) = self.tools.iter().find(|t| t.name() == tool_name) {
-                    match tool.call(&input.to_string(), env) {
-                        Ok(val) => format!("OK: {}", crate::ai::display_value(&val)),
-                        Err(e) => format!("ERROR: {}", e),
-                    }
+                    crate::ai::redact_for_llm_context(self.handle_spawn_subagent(input, env)?)
                 } else {
-                    format!("ERROR: unknown tool {}", tool_name)
+                    match self.execute_tool(tool_name, input, env) {
+                        Ok(out) => out,
+                        Err(e) => crate::ai::redact_for_llm_context(format!("ERROR: {}", e)),
+                    }
                 };
 
                 dialogue.push(ChatMessage {
@@ -1032,29 +1469,52 @@ Spawning rules:
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("spawn_subagent requires 'goal' field"))?;
 
-        let tools: Vec<&str> = input
+        let default_tools: Vec<String> = if self.permissions.allow_all_tools {
+            vec!["ls", "cat", "grep", "find"]
+                .into_iter()
+                .filter(|t| self.permissions.check_tool_permission(t).is_ok())
+                .map(str::to_string)
+                .collect()
+        } else {
+            self.permissions
+                .allowed_tools
+                .iter()
+                .filter(|t| self.permissions.check_tool_permission(t).is_ok())
+                .cloned()
+                .collect()
+        };
+        let requested_tools: Vec<String> = input
             .get("tools")
             .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-            .unwrap_or_else(|| vec!["ls", "cat", "grep", "find"]);
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or(default_tools);
+        let tools_refs: Vec<&str> = requested_tools.iter().map(String::as_str).collect();
 
-        match self.spawn_subagent(name, goal, &tools, env) {
+        match self.spawn_subagent(name, goal, &tools_refs, env) {
             Ok(result) => {
+                let redacted_out = crate::ai::redact_for_llm_context(result.output.clone());
                 let summary = format!(
                     "Subagent {} completed:\n- Success: {}\n- Steps: {}\n- Time: {}ms\n- Output: {}",
                     result.agent_id,
                     result.success,
                     result.steps_taken,
                     result.execution_time_ms,
-                    if result.output.len() > 200 {
-                        format!("{}...", &result.output[..200])
+                    if redacted_out.len() > 200 {
+                        format!("{}...", truncate_utf8_prefix(&redacted_out, 200))
                     } else {
-                        result.output.clone()
+                        redacted_out
                     }
                 );
                 Ok(summary)
             }
-            Err(e) => Ok(format!("ERROR spawning subagent: {}", e)),
+            Err(e) => Ok(crate::ai::redact_for_llm_context(format!(
+                "ERROR spawning subagent: {}",
+                e
+            ))),
         }
     }
 

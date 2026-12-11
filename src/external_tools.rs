@@ -36,10 +36,43 @@ const MANIFEST_PROBE_SECS: u64 = 10;
 /// Most stdout or stderr one manifest probe may print. More is a coded budget error.
 const MANIFEST_PROBE_MAX_OUTPUT: usize = 1024 * 1024;
 
+fn ext_tool_jailed() -> bool {
+    crate::safety::current_mode() == crate::safety::Mode::Agent
+        || std::env::var_os("IRONSHELL_WORKSPACE").is_some()
+}
+
+fn check_ext_tool_path_jail(builtin: &str, label: &str, path: &Path) -> Result<()> {
+    if !ext_tool_jailed() {
+        return Ok(());
+    }
+    let resolved = crate::safety::resolve_path_str(&path.to_string_lossy());
+    if !crate::safety::within_workspace(&resolved) {
+        return Err(crate::safety::outside_workspace(
+            builtin,
+            &format!("{label}: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 /// Run a tool-provided manifest command with argv (never a shell), bounded in
 /// time and output. A breach is a coded budget error; a failure to start is
 /// the io error with its context.
 fn run_manifest_probe(exe: &Path, args: &[&str]) -> Result<std::process::Output> {
+    check_ext_tool_path_jail("external_tool_manifest", "executable", exe)?;
+    let exe_str = exe.to_string_lossy().into_owned();
+    crate::safety::guard(crate::safety::GuardCtx {
+        builtin: "external_tool_manifest",
+        effect: crate::safety::Effect::Exec,
+        what: "exec",
+        targets: vec![exe_str.clone()],
+        blast_radius: json!({
+            "program": exe_str,
+            "args": args,
+        }),
+        reversible: false,
+        fs_paths: false,
+    })?;
     let mut cmd = crate::safety::child_command(exe);
     cmd.args(args);
     let run = crate::builtins::run_tree_cmd(
@@ -339,6 +372,7 @@ impl ExternalToolRegistry {
 
     /// Register a tool from a local path
     pub fn register_from_path(&self, tool_path: &Path) -> Result<String> {
+        check_ext_tool_path_jail("external_tool_register", "tool_path", tool_path)?;
         let manifest = Self::load_manifest(tool_path)?;
         let tool_name = manifest.tool.name.clone();
 
@@ -371,6 +405,7 @@ impl ExternalToolRegistry {
 
             let found_path = possible_paths.iter().find(|p| p.exists());
             if let Some(found) = found_path {
+                check_ext_tool_path_jail(&tool_name, "executable", found)?;
                 let registered = RegisteredTool {
                     manifest: manifest.clone(),
                     root_path: tool_path.to_path_buf(),
@@ -390,6 +425,8 @@ impl ExternalToolRegistry {
                 tool_path.display()
             ));
         }
+
+        check_ext_tool_path_jail(&tool_name, "executable", &executable_path)?;
 
         let registered = RegisteredTool {
             manifest,
@@ -779,26 +816,106 @@ impl ExternalToolRegistry {
             .find(|c| c.name == capability_name)
             .ok_or_else(|| anyhow!("Capability not found: {}.{}", tool_name, capability_name))?;
 
+        // 1. Enforce manifest `enabled` flag.
+        if !tool.manifest.agent.enabled {
+            return Err(crate::safety::policy_deny(
+                tool_name,
+                format!("external tool '{tool_name}' is disabled (agent.enabled = false)"),
+                "set [agent] enabled = true in the tool manifest to allow execution",
+            ));
+        }
+
+        // 2. Enforce manifest `permission` level (Admin capabilities are denied
+        //    in agent mode unless IRONSHELL_ALLOW_ADMIN_TOOLS is enabled).
+        if matches!(capability.permission, PermissionLevel::Admin)
+            && crate::safety::current_mode() == crate::safety::Mode::Agent
+            && !crate::safety::truthy_env("IRONSHELL_ALLOW_ADMIN_TOOLS")
+        {
+            return Err(crate::safety::policy_deny(
+                tool_name,
+                format!(
+                    "capability '{tool_name}.{capability_name}' requires Admin permission, which is refused in agent mode"
+                ),
+                "run outside agent mode or set IRONSHELL_ALLOW_ADMIN_TOOLS=true",
+            ));
+        }
+
+        // 3. Enforce manifest `rate_limit` (calls per minute).
+        if let Some(rpm) = tool.manifest.agent.rate_limit {
+            if rpm == 0 {
+                return Err(crate::safety::budget_exceeded(
+                    tool_name,
+                    format!("rate limit for external tool '{tool_name}' is 0 calls/minute"),
+                    "raise [agent] rate_limit in the tool manifest",
+                ));
+            }
+            crate::security::check_rate_limit(
+                &format!("external_tool:{tool_name}"),
+                rpm as usize,
+                Duration::from_secs(60),
+            )
+            .map_err(|e| {
+                crate::safety::budget_exceeded(
+                    tool_name,
+                    format!("rate limit exceeded for external tool '{tool_name}': {e}"),
+                    "wait for the rate-limit window to reset before retrying",
+                )
+            })?;
+        }
+
+        // 4. Jail executable and working_dir to the workspace in agent / jailed mode.
+        let working_dir = tool
+            .manifest
+            .agent
+            .working_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| tool.root_path.clone());
+        check_ext_tool_path_jail(tool_name, "executable", &tool.executable_path)?;
+        check_ext_tool_path_jail(tool_name, "working_dir", &working_dir)?;
+
+        // 5. Process & validate arguments BEFORE the effect gate (including raw
+        //    JSON array arguments: control chars / NUL / parameter constraints).
+        let processed_args =
+            Self::process_args(tool_name, &capability.args, &capability.parameters, args)?;
+
+        let mut full_args = Vec::new();
+        if !capability.command.is_empty() {
+            if capability.command.chars().any(char::is_control) {
+                return Err(crate::safety::bad_arg(
+                    tool_name,
+                    "a subcommand without control characters",
+                    &capability.command,
+                ));
+            }
+            full_args.push(capability.command.clone());
+        }
+        full_args.extend(processed_args.iter().cloned());
+
+        // 6. Enforce the process execution safety gate before spawning.
+        let exe_str = tool.executable_path.to_string_lossy().into_owned();
+        crate::safety::guard(crate::safety::GuardCtx {
+            builtin: tool_name,
+            effect: crate::safety::Effect::Exec,
+            what: "exec",
+            targets: vec![exe_str.clone(), capability_name.to_string()],
+            blast_radius: json!({
+                "program": exe_str,
+                "capability": capability_name,
+                "permission": format!("{:?}", capability.permission),
+                "working_dir": working_dir.to_string_lossy(),
+                "args": full_args,
+            }),
+            reversible: false,
+            fs_paths: false,
+        })?;
+
         let start = Instant::now();
 
         // Build command
         let mut cmd = crate::safety::child_command(&tool.executable_path);
-
-        // Set working directory
-        if let Some(ref wd) = tool.manifest.agent.working_dir {
-            cmd.current_dir(wd);
-        } else {
-            cmd.current_dir(&tool.root_path);
-        }
-
-        // Add subcommand if specified
-        if !capability.command.is_empty() {
-            cmd.arg(&capability.command);
-        }
-
-        // Process arguments from the capability template and provided args
-        let processed_args = Self::process_args(&capability.args, &capability.parameters, args)?;
-        for arg in processed_args {
+        cmd.current_dir(&working_dir);
+        for arg in &full_args {
             cmd.arg(arg);
         }
 
@@ -844,16 +961,30 @@ impl ExternalToolRegistry {
 
         let duration_ms = start.elapsed().as_millis() as u64;
 
-        // Parse output
-        let stdout = String::from_utf8_lossy(&run.stdout);
-        let stderr = String::from_utf8_lossy(&run.stderr);
+        // Parse output, redacting secrets in agent mode
+        let redact = |s: String| {
+            if crate::safety::current_mode() == crate::safety::Mode::Agent
+                && crate::safety::redaction_enabled()
+            {
+                crate::safety::redact_str(&s).0
+            } else {
+                s
+            }
+        };
+        let stdout = redact(String::from_utf8_lossy(&run.stdout).into_owned());
+        let stderr = redact(String::from_utf8_lossy(&run.stderr).into_owned());
 
         if run.success {
             // Try to parse as JSON if expected
-            let parsed_output = match capability.output_format {
+            let mut parsed_output = match capability.output_format {
                 OutputFormat::Json => serde_json::from_str(&stdout).unwrap_or(json!(stdout.trim())),
                 _ => json!(stdout.trim()),
             };
+            if crate::safety::current_mode() == crate::safety::Mode::Agent
+                && crate::safety::redaction_enabled()
+            {
+                crate::safety::redact_json(&mut parsed_output);
+            }
 
             Ok(ExternalToolResult {
                 tool: tool_name.to_string(),
@@ -866,9 +997,9 @@ impl ExternalToolRegistry {
             })
         } else {
             let error_msg = if !stderr.is_empty() {
-                stderr.to_string()
+                stderr
             } else if !stdout.is_empty() {
-                stdout.to_string()
+                stdout
             } else {
                 format!("Command failed with exit code {:?}", run.code)
             };
@@ -885,32 +1016,120 @@ impl ExternalToolRegistry {
         }
     }
 
-    /// Process argument templates with provided values
+    fn validate_arg_value(tool_name: &str, label: &str, value: &str) -> Result<()> {
+        if value.chars().any(char::is_control) {
+            return Err(crate::safety::bad_arg(
+                tool_name,
+                &format!("'{label}' without NUL or control characters"),
+                &format!("{value:?}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Process argument templates with provided values, validating every value
+    /// (including raw JSON arrays) against control characters, NUL bytes,
+    /// declared enum constraints, and option injection.
     fn process_args(
+        tool_name: &str,
         template_args: &[String],
         parameters: &[CapabilityParameter],
         provided: &JsonValue,
     ) -> Result<Vec<String>> {
         let mut result = Vec::new();
 
-        // If provided is an array, use as positional arguments
+        // If provided is an array, validate every positional item before accepting.
         if let Some(arr) = provided.as_array() {
-            for item in arr {
-                match item {
-                    JsonValue::String(s) => result.push(s.clone()),
-                    JsonValue::Number(n) => result.push(n.to_string()),
-                    JsonValue::Bool(b) => result.push(b.to_string()),
-                    _ => result.push(item.to_string()),
+            for (idx, item) in arr.iter().enumerate() {
+                let s = match item {
+                    JsonValue::String(s) => s.clone(),
+                    JsonValue::Number(n) => n.to_string(),
+                    JsonValue::Bool(b) => b.to_string(),
+                    _ => item.to_string(),
+                };
+                Self::validate_arg_value(tool_name, &format!("args[{idx}]"), &s)?;
+                if let Some(param) = parameters.get(idx) {
+                    if let Some(ref allowed) = param.enum_values {
+                        if !allowed.iter().any(|v| v == &s) {
+                            return Err(crate::safety::bad_arg(
+                                tool_name,
+                                &format!("one of [{}]", allowed.join(", ")),
+                                &s,
+                            ));
+                        }
+                    }
+                    if !param.name.starts_with('-') && s.starts_with('-') {
+                        return Err(crate::safety::bad_arg(
+                            tool_name,
+                            &format!("non-option value for '{}'", param.name),
+                            &s,
+                        ));
+                    }
+                } else if s.starts_with('-') {
+                    return Err(crate::safety::bad_arg(
+                        tool_name,
+                        "a positional argument that does not begin with '-'",
+                        &s,
+                    ));
                 }
+                result.push(s);
             }
             return Ok(result);
         }
 
         // If provided is an object, match to parameters
         if let Some(obj) = provided.as_object() {
+            // Validate required parameters and declared enum constraints
+            for param in parameters {
+                match obj.get(&param.name) {
+                    None if param.required && param.default.is_none() => {
+                        return Err(crate::safety::bad_arg(
+                            tool_name,
+                            &format!("required parameter '{}'", param.name),
+                            "missing",
+                        ));
+                    }
+                    Some(val) => {
+                        let check_one = |s: &str| -> Result<()> {
+                            Self::validate_arg_value(tool_name, &param.name, s)?;
+                            if let Some(ref allowed) = param.enum_values {
+                                if !allowed.iter().any(|v| v == s) {
+                                    return Err(crate::safety::bad_arg(
+                                        tool_name,
+                                        &format!("one of [{}]", allowed.join(", ")),
+                                        s,
+                                    ));
+                                }
+                            }
+                            Ok(())
+                        };
+                        match val {
+                            JsonValue::String(s) => check_one(s)?,
+                            JsonValue::Array(items) => {
+                                for it in items {
+                                    if let Some(s) = it.as_str() {
+                                        check_one(s)?;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    None => {}
+                }
+            }
+
+            // Validate every raw string value in `obj` against control chars
+            for (k, v) in obj {
+                if let Some(s) = v.as_str() {
+                    Self::validate_arg_value(tool_name, k, s)?;
+                }
+            }
+
             // First process template args with substitution
             for arg in template_args {
                 let processed = Self::substitute_arg(arg, obj);
+                Self::validate_arg_value(tool_name, "template_arg", &processed)?;
                 result.push(processed);
             }
 
@@ -1195,9 +1414,15 @@ mod tests {
 
     #[test]
     fn test_process_args_array() {
-        let args = json!(["--verbose", "-n", "5"]);
-        let result = ExternalToolRegistry::process_args(&[], &[], &args).unwrap();
-        assert_eq!(result, vec!["--verbose", "-n", "5"]);
+        let safe_args = json!(["input.txt", "5"]);
+        let result = ExternalToolRegistry::process_args("demo", &[], &[], &safe_args).unwrap();
+        assert_eq!(result, vec!["input.txt", "5"]);
+
+        let smuggled = json!(["--verbose", "-n", "5"]);
+        assert!(ExternalToolRegistry::process_args("demo", &[], &[], &smuggled).is_err());
+
+        let ctrl = json!(["ok\ninjected"]);
+        assert!(ExternalToolRegistry::process_args("demo", &[], &[], &ctrl).is_err());
     }
 
     #[test]
@@ -1221,7 +1446,7 @@ mod tests {
             },
         ];
         let args = json!({"verbose": true, "count": 5});
-        let result = ExternalToolRegistry::process_args(&[], &params, &args).unwrap();
+        let result = ExternalToolRegistry::process_args("demo", &[], &params, &args).unwrap();
         assert!(result.contains(&"--verbose".to_string()));
         assert!(result.contains(&"--count".to_string()));
         assert!(result.contains(&"5".to_string()));

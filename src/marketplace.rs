@@ -77,34 +77,45 @@ fn registry_coded(code: crate::safety::ErrorCode, message: String, hint: &str) -
 
 /// A registry client that cannot hang: 10 s to connect, and `total_secs` for
 /// the whole request, the body included. It does not follow redirects itself:
-/// `registry_get` follows them and judges each hop.
-fn registry_client(total_secs: u64) -> Result<reqwest::Client> {
+/// Maximum dependency recursion depth during `RegistryClient::install`.
+const MAX_INSTALL_DEPTH: usize = 16;
+
+/// HTTP client for one registry hop: connects only to the DNS-validated
+/// addresses in `hop` (preventing DNS rebinding TOCTOU) with automatic
+/// redirects disabled so `registry_get` judges every redirect hop by hand.
+fn registry_client(
+    total_secs: u64,
+    hop: Option<&crate::security::CheckedHttpUrl>,
+) -> Result<reqwest::Client> {
     crate::tls::install_provider();
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(total_secs))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| {
-            registry_coded(
-                crate::safety::ErrorCode::Io,
-                format!("registry HTTP client could not be built: {}", e),
-                "the local HTTP stack could not start; a TLS or network configuration problem on this host",
-            )
-        })
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some((host, addrs)) = hop.and_then(crate::security::CheckedHttpUrl::pin) {
+        builder = builder.resolve_to_addrs(host, &addrs);
+    }
+    builder.build().map_err(|e| {
+        registry_coded(
+            crate::safety::ErrorCode::Io,
+            format!("registry HTTP client could not be built: {}", e),
+            "the local HTTP stack could not start; a TLS or network configuration problem on this host",
+        )
+    })
 }
 
-/// GET a registry URL, following redirects by hand. Each hop is judged by the
-/// guard before it is requested, and the hop count has the same ceiling as
+/// GET a registry URL, validating and IP-pinning the initial request and every
+/// redirect hop before issuing it. The hop count has the same ceiling as
 /// `web_curl`. A connection that fails is a coded network error, not an I/O
 /// fault on this machine and not a missing agent.
-async fn registry_get(client: &reqwest::Client, url: &str) -> Result<reqwest::Response> {
-    let mut hop = url.to_string();
+async fn registry_get(total_secs: u64, url: &str) -> Result<reqwest::Response> {
+    let mut checked = crate::security::check_http_url("marketplace", url)?;
     for _ in 0..=crate::builtins::WEB_MAX_REDIRS {
-        let response = client.get(&hop).send().await.map_err(|e| {
+        let client = registry_client(total_secs, Some(&checked))?;
+        let response = client.get(&checked.url).send().await.map_err(|e| {
             registry_coded(
                 crate::safety::ErrorCode::Network,
-                format!("could not reach the registry at {hop}: {e}"),
+                format!("could not reach the registry at {}: {e}", checked.url),
                 "the registry is down or the network is unavailable; nothing was changed, so retry later",
             )
         })?;
@@ -114,13 +125,11 @@ async fn registry_get(client: &reqwest::Client, url: &str) -> Result<reqwest::Re
             .and_then(|v| v.to_str().ok());
         match crate::security::judged_redirect(
             "marketplace",
-            &hop,
+            &checked.url,
             response.status().as_u16(),
             location,
         )? {
-            // The registry's own requests are not pinned (see the report): each
-            // hop is judged, and the next request goes to the URL that was judged.
-            Some(next) => hop = next.url,
+            Some(next) => checked = next,
             None => return Ok(response),
         }
     }
@@ -293,18 +302,28 @@ pub struct InstalledAgent {
 }
 
 impl RegistryClient {
-    /// Create a new registry client over the user's agent cache
+    /// Create a new registry client over the user's agent cache (or the
+    /// workspace's `.ironshell/cache/agents` directory when jailed/agent mode).
     pub fn new(registry_url: Option<String>) -> Result<Self> {
-        let cache_dir = dirs::cache_dir()
-            .ok_or_else(|| {
-                registry_coded(
-                    crate::safety::ErrorCode::Io,
-                    "Could not determine cache directory".to_string(),
-                    "this host reports no cache directory; set HOME (or XDG_CACHE_HOME on Linux) and retry",
-                )
-            })?
-            .join("ironshell")
-            .join("agents");
+        let jailed = crate::safety::current_mode() == crate::safety::Mode::Agent
+            || std::env::var_os("IRONSHELL_WORKSPACE").is_some();
+        let cache_dir = if jailed {
+            crate::safety::workspace_root()
+                .join(".ironshell")
+                .join("cache")
+                .join("agents")
+        } else {
+            dirs::cache_dir()
+                .ok_or_else(|| {
+                    registry_coded(
+                        crate::safety::ErrorCode::Io,
+                        "Could not determine cache directory".to_string(),
+                        "this host reports no cache directory; set HOME (or XDG_CACHE_HOME on Linux) and retry",
+                    )
+                })?
+                .join("ironshell")
+                .join("agents")
+        };
         Self::with_cache_dir(registry_url, cache_dir)
     }
 
@@ -333,8 +352,6 @@ impl RegistryClient {
 
     /// Search for agents in the registry
     pub async fn search(&self, query: SearchQuery) -> Result<SearchResults> {
-        let client = registry_client(30)?;
-
         let mut url = format!("{}/api/v1/agents/search", self.registry_url);
         let mut params = vec![];
 
@@ -364,7 +381,7 @@ impl RegistryClient {
             url = format!("{}?{}", url, params.join("&"));
         }
 
-        let response = registry_get(&client, &url).await?;
+        let response = registry_get(30, &url).await?;
         let results: SearchResults =
             crate::http_body::body_json_capped(response, crate::http_body::AI_BODY_MAX).await?;
         Ok(results)
@@ -376,7 +393,6 @@ impl RegistryClient {
         if let Some(v) = version {
             validate_package_name(v, "agent version")?;
         }
-        let client = registry_client(30)?;
 
         let version_suffix = version
             .map(|v| format!("/{}", urlencoding::encode(v)))
@@ -388,7 +404,7 @@ impl RegistryClient {
             version_suffix
         );
 
-        let response = registry_get(&client, &url).await?;
+        let response = registry_get(30, &url).await?;
         if !response.status().is_success() {
             return Err(registry_status_error(
                 response.status(),
@@ -402,7 +418,8 @@ impl RegistryClient {
         Ok(agent)
     }
 
-    /// Install an agent
+    /// Install an agent (with cycle detection, max recursion depth, and
+    /// per-dependency safety gating & network budget enforcement).
     pub fn install<'a>(
         &'a mut self,
         name: &'a str,
@@ -410,33 +427,107 @@ impl RegistryClient {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<InstalledAgent>> + Send + 'a>>
     {
         Box::pin(async move {
+            let mut active = std::collections::HashSet::new();
+            self.install_inner(name, version, &mut active, 0).await
+        })
+    }
+
+    fn install_inner<'a>(
+        &'a mut self,
+        name: &'a str,
+        version: Option<&'a str>,
+        active: &'a mut std::collections::HashSet<String>,
+        depth: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<InstalledAgent>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            if depth > MAX_INSTALL_DEPTH {
+                return Err(crate::safety::budget_exceeded(
+                    "marketplace_install",
+                    format!(
+                        "dependency recursion depth exceeded {MAX_INSTALL_DEPTH} while installing '{name}'"
+                    ),
+                    "check the agent dependency graph for excessive depth",
+                ));
+            }
             // The name selects a cache directory, so it is checked before the
             // installed list, the registry, or the disk is touched.
             validate_package_name(name, "agent name")?;
             if let Some(v) = version {
                 validate_package_name(v, "agent version")?;
             }
+            if !active.insert(name.to_string()) {
+                return Err(crate::safety::bad_arg(
+                    "marketplace_install",
+                    "an acyclic agent dependency graph",
+                    &format!("dependency cycle involving '{name}'"),
+                ));
+            }
 
             // Check if already installed
             if let Some(installed) = self.installed.get(name) {
                 if version.is_none() || version == Some(&installed.manifest.version) {
+                    active.remove(name);
                     return Ok(installed.clone());
                 }
             }
 
             // Fetch agent from registry
-            let agent = self.get(name, version).await?;
+            let agent = match self.get(name, version).await {
+                Ok(a) => a,
+                Err(e) => {
+                    active.remove(name);
+                    return Err(e);
+                }
+            };
 
             // The version in the registry's reply names a directory too.
-            validate_package_name(&agent.manifest.version, "agent version from the registry")?;
+            if let Err(e) =
+                validate_package_name(&agent.manifest.version, "agent version from the registry")
+            {
+                active.remove(name);
+                return Err(e);
+            }
 
-            // Install dependencies first
+            // Install dependencies first, gating and budgeting every dependency.
             for dep in &agent.manifest.dependencies {
-                self.install(&dep.name, Some(&dep.version)).await?;
+                if let Err(e) = validate_package_name(&dep.name, "dependency name")
+                    .and_then(|()| validate_package_name(&dep.version, "dependency version"))
+                {
+                    active.remove(name);
+                    return Err(e);
+                }
+                if let Err(se) = crate::safety::check_net_budget("marketplace_install") {
+                    active.remove(name);
+                    return Err(se.into());
+                }
+                if let Err(se) = crate::safety::guard(crate::safety::GuardCtx {
+                    builtin: "marketplace_install",
+                    effect: crate::safety::Effect::Exec,
+                    what: "install_dependency",
+                    targets: vec![dep.name.clone(), self.registry_url.clone()],
+                    blast_radius: serde_json::json!({
+                        "name": dep.name,
+                        "version": dep.version,
+                        "parent": name,
+                        "url": self.registry_url,
+                    }),
+                    reversible: false,
+                    fs_paths: false,
+                }) {
+                    active.remove(name);
+                    return Err(se.into());
+                }
+                if let Err(e) = self
+                    .install_inner(&dep.name, Some(&dep.version), active, depth + 1)
+                    .await
+                {
+                    active.remove(name);
+                    return Err(e);
+                }
             }
 
             // Download and install
-            let client = registry_client(120)?;
             let url = format!(
                 "{}/api/v1/agents/{}/{}/download",
                 self.registry_url,
@@ -444,8 +535,15 @@ impl RegistryClient {
                 urlencoding::encode(&agent.manifest.version)
             );
 
-            let response = registry_get(&client, &url).await?;
+            let response = match registry_get(120, &url).await {
+                Ok(r) => r,
+                Err(e) => {
+                    active.remove(name);
+                    return Err(e);
+                }
+            };
             if !response.status().is_success() {
+                active.remove(name);
                 return Err(registry_status_error(
                     response.status(),
                     format!("Agent not found: {}", name),
@@ -462,6 +560,7 @@ impl RegistryClient {
             // anything is written. Only a 64-hex SHA-256 passes: MD5 is
             // collision-broken, and a missing or other-shaped digest is refused.
             if !is_sha256_hex(&agent.checksum) {
+                active.remove(name);
                 return Err(registry_coded(
                     crate::safety::ErrorCode::Io,
                     format!(
@@ -473,6 +572,7 @@ impl RegistryClient {
                 ));
             }
             if !sha256_matches(&bytes, &agent.checksum)? {
+                active.remove(name);
                 return Err(registry_coded(
                     crate::safety::ErrorCode::Io,
                     format!("Checksum mismatch for agent {}", name),
@@ -480,8 +580,20 @@ impl RegistryClient {
                 ));
             }
 
-            // Save to local cache
+            // Save to local cache (enforcing workspace jail in agent/jailed mode)
             let agent_dir = self.cache_dir.join(name).join(&agent.manifest.version);
+            if crate::safety::current_mode() == crate::safety::Mode::Agent
+                || std::env::var_os("IRONSHELL_WORKSPACE").is_some()
+            {
+                let resolved_dir = crate::safety::resolve_path_str(&agent_dir.to_string_lossy());
+                if !crate::safety::within_workspace(&resolved_dir) {
+                    active.remove(name);
+                    return Err(crate::safety::outside_workspace(
+                        "marketplace_install",
+                        &agent_dir.to_string_lossy(),
+                    ));
+                }
+            }
             std::fs::create_dir_all(&agent_dir)?;
 
             let manifest_path = agent_dir.join("manifest.json");
@@ -503,6 +615,7 @@ impl RegistryClient {
 
             self.installed.insert(name.to_string(), installed.clone());
             self.save_installed()?;
+            active.remove(name);
 
             Ok(installed)
         })
@@ -558,7 +671,7 @@ impl RegistryClient {
         self.installed.values().collect()
     }
 
-    /// Publish an agent to the registry
+    /// Publish an agent to the registry (DNS-validated & IP-pinned, redirects refused)
     pub async fn publish(
         &self,
         manifest: &AgentManifest,
@@ -567,12 +680,13 @@ impl RegistryClient {
     ) -> Result<PublishedAgent> {
         validate_package_name(&manifest.name, "agent name")?;
         validate_package_name(&manifest.version, "agent version")?;
-        let client = registry_client(30)?;
 
         let url = format!("{}/api/v1/agents/publish", self.registry_url);
+        let checked = crate::security::check_http_url("marketplace_publish", &url)?;
+        let client = registry_client(30, Some(&checked))?;
 
         let response = client
-            .post(&url)
+            .post(&checked.url)
             .header("Authorization", format!("Bearer {}", api_key))
             .json(&serde_json::json!({
                 "manifest": manifest,
@@ -580,6 +694,17 @@ impl RegistryClient {
             }))
             .send()
             .await?;
+        if response.status().is_redirection() {
+            return Err(crate::safety::policy_deny(
+                "marketplace_publish",
+                format!(
+                    "marketplace_publish refused HTTP {} redirect from {}",
+                    response.status().as_u16(),
+                    checked.url
+                ),
+                "publish directly to the canonical registry URL without redirects",
+            ));
+        }
 
         if !response.status().is_success() {
             let error: serde_json::Value =
