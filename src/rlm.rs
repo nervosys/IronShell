@@ -1335,14 +1335,24 @@ Spawning rules:
                 ));
             }
 
-            // Every model call is a network request in its own right. Pass the
-            // actual configured LLM backend endpoint URL so `IRONSHELL_NET_ALLOW`
-            // and the audit trail judge the real destination rather than `"root[0]"`.
-            let target_endpoint = self
+            // Every model call is a network request in its own right. Enforce
+            // `IRONSHELL_NET_ALLOW` against the actual configured LLM backend
+            // endpoint URL (because `rlm_agent` is in `EGRESS_JUDGED_BY_BODY`
+            // so prompt text cannot act as a decoy URL) and pass the real
+            // destination to `safety::guard` rather than `"root[0]"`.
+            let configured_endpoint = self
                 .backend
                 .endpoint_url()
-                .or_else(|| self.model_uri.clone())
-                .unwrap_or_else(|| self.id.to_string());
+                .or_else(|| self.model_uri.clone());
+            if let Some(ref dest) = configured_endpoint {
+                crate::safety::check_egress("rlm_agent", std::slice::from_ref(dest))?;
+            } else {
+                crate::safety::check_egress_unknown(
+                    "rlm_agent",
+                    "the AI provider endpoint comes from configuration or environment, not the call arguments",
+                )?;
+            }
+            let target_endpoint = configured_endpoint.unwrap_or_else(|| self.id.to_string());
             crate::safety::guard(crate::safety::GuardCtx {
                 builtin: "rlm_agent",
                 effect: crate::safety::Effect::Network,
