@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Data & Ops (round 88b)
+
+- `to_yaml` and `config_edit` quote a String that starts with `]` or `}` (it
+  was written bare, which PyYAML refuses), one that starts with `...`, one
+  with a BOM, C1 control or U+FFFE/U+FFFF (written escaped), and one that
+  PyYAML's YAML 1.1 resolvers read as another type (`0b1_0`, `0x1_F`,
+  `1_0.5`, `._5`), checked against PyYAML on 165 Strings.
+- A Float with an exponent is written `1.0e+16` by `to_yaml` and
+  `config_edit` (`1.0e16` and `1e16` were Strings to PyYAML); `to_csv` writes
+  a Float as the shortest text that reads back as it (`1e300`, `5e-324`, not
+  hundreds of digits).
+- `%YAML 1.x` and `%TAG` directives before `---` are read by `open`,
+  `from_yaml` and `from_yaml_all` and are no document (they were returned as
+  the String `"%YAML 1.2"` beside the real one); a directive with no `---`
+  after it, a second `%YAML`, or a `%YAML 2.x` is `E_BAD_VALUE`.
+- A plain scalar that goes on over more-indented lines (a Chart.yaml
+  description, a workflow `if:`) is folded as PyYAML folds it, where it was
+  refused with a hint about indentation; a `key: value` line inside one is
+  refused by name. A plain scalar that starts with `@`, a backtick, `%`, `,`,
+  `]` or `}` is refused, as PyYAML refuses it.
+- A `.csv` whose one header field splits on `;` (or a tab) into three or more
+  columns is `E_BAD_ARG` with the delimiter hint whatever its rows hold; it
+  was read as one column, exit 0, unless a row held a comma.
+- `config_edit` names a list item by its index in every format: a YAML block
+  sequence (`jobs.build.steps.1.with.node-version`) and a TOML array of tables
+  (`bin.1.name`, `[bin.extra]` under the latest `[[bin]]`) are edited as JSON
+  arrays were; `deps[0].v` offers `deps.0.v` in all three, and an index past
+  the end names the list's length. A TOML null is `E_BAD_ARG` with the same
+  message as any other value TOML cannot hold.
+- `gzip_read`, `open` of a `.gz` and `gzip_decompress` read a file that ends
+  in NUL padding, as `gzip -dc` does; other trailing bytes are still refused.
+  A file that is not gzip, is cut off inside a member or has such trailing
+  bytes is not retryable, and the cut-off message no longer suggests a retry.
+- `csv_columns("x.tsv")` reads the header tab-separated with no quoting, as
+  `open` reads the file (it returned one tab-joined column).
+- JSON nesting: the refusal says 128 or more levels (127 are read), and the
+  lone-surrogate message no longer suggests the non-JSON `\u{1F600}`.
+- `semver_valid` is false for white space around a version; `avg`, `stddev`
+  and `variance` of large finite numbers (`[1e308, 1e308]`) no longer
+  overflow; `json_set` of a scalar that replaces one keeps every other byte
+  (an inline object was reformatted); `sql` with no rows and no source has no
+  table `t` ("no such table", not `[]`); `date_parse` reads RFC 2822 stamps
+  (`Thu, 29 Feb 2024 10:00:00 GMT`) and an ISO datetime with a space before
+  its offset.
+
 ### Security (round 86a1)
 
 - **Fixed (value/stream/REPL/key redaction bypasses, H-1/H-2):** `redact_value`
