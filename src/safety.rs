@@ -5139,6 +5139,97 @@ fn dot_git_file_targets(dot_git: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Whether `dir` looks like a git directory to git's discovery: a `HEAD` file
+/// with an `objects` and a `refs` directory beside it. Over-approximates git's
+/// own test (which also reads `HEAD`), so it errs toward a refusal.
+fn looks_like_git_dir(dir: &Path) -> bool {
+    dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+}
+
+/// Whether the last component of `dir` is `.git` (any case on Windows).
+fn is_dot_git_dir(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy();
+        if cfg!(windows) {
+            n.eq_ignore_ascii_case(".git")
+        } else {
+            n == ".git"
+        }
+    })
+}
+
+/// The git directory that `git`, started in `start`, would discover as a bare
+/// repository, when that directory is not a `.git` folder: one the agent could
+/// have built itself (a `HEAD`, `objects/` and `refs/` with its own `config`,
+/// whose `core.worktree` points back at the workspace). `None` when discovery
+/// would find a `.git` folder or file first, or nothing inside the workspace.
+///
+/// Only a path named `.git`, or a `gitdir:` target, is write-protected
+/// ([`is_git_control_path`]), so only those hold a config the agent cannot have
+/// written. A config the agent wrote can name programs git runs on its own
+/// (`diff.<x>.textconv`, `filter.<y>.clean`, `core.fsmonitor`,
+/// `core.hooksPath`, `gpg.program`, ...): `git_blame` ran a textconv command
+/// with no approval that way (round 87 S-H5). The walk mirrors git's: at each
+/// directory up to the workspace root, a `.git` entry wins, then the directory
+/// itself as a bare repository.
+pub(crate) fn untrusted_git_dir(start: &Path) -> Option<PathBuf> {
+    let ws = workspace_root();
+    let ws = std::fs::canonicalize(&ws).unwrap_or(ws);
+    let ws = PathBuf::from(strip_verbatim_prefix(&ws));
+    let start = if start.is_absolute() {
+        start.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(start)
+    };
+    let start = std::fs::canonicalize(&start).unwrap_or(start);
+    let start = PathBuf::from(strip_verbatim_prefix(&start));
+    let mut cursor = Some(start.as_path());
+    let mut depth = 0usize;
+    while let Some(dir) = cursor {
+        if depth >= 64 || !dir.starts_with(&ws) {
+            return None;
+        }
+        depth += 1;
+        if is_dot_git_dir(dir) || dir.join(".git").exists() {
+            return None;
+        }
+        if looks_like_git_dir(dir) {
+            return Some(dir.to_path_buf());
+        }
+        if dir == ws {
+            return None;
+        }
+        cursor = dir.parent();
+    }
+    None
+}
+
+/// In agent mode, refuse to run `git` where it would read a repository whose
+/// config the agent could have written: see [`untrusted_git_dir`]. The `git`
+/// builtins also pass `-c safe.bareRepository=explicit`, which makes git 2.38
+/// and later refuse the same layout; this check does not depend on the version.
+pub(crate) fn refuse_untrusted_git_dir(builtin: &str, start: &Path) -> anyhow::Result<()> {
+    if current_mode() != Mode::Agent {
+        return Ok(());
+    }
+    let Some(dir) = untrusted_git_dir(start) else {
+        return Ok(());
+    };
+    let shown = dir
+        .strip_prefix(workspace_root())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| dir.display().to_string());
+    Err(policy_deny(
+        builtin,
+        format!(
+            "{builtin}: '{shown}' is a git directory that is not a .git folder, so its config \
+             could have been written by the agent and could make git run a program; NOTHING WAS RUN"
+        ),
+        "run the git builtins in a work tree whose repository is its .git folder (git_init \
+         makes one), not inside a bare repository or a folder laid out as one",
+    ))
+}
+
 /// Whether `path` is a `.git` entry or lies under one (or under the `gitdir:`
 /// target of a `.git` file), with dangling symlinks resolved.
 ///

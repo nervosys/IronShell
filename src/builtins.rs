@@ -63926,9 +63926,19 @@ fn bi_nanda_quorum(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 /// Under a workspace jail (H-4), also sets `GIT_CEILING_DIRECTORIES` to the
 /// parent of the canonical workspace root so `git` stops repository discovery
 /// at the workspace root and cannot traverse into a parent `.git` repo.
+///
+/// In agent mode git is also told `safe.bareRepository=explicit`: a folder laid
+/// out as a git directory that is not named `.git` (so not write-protected) is
+/// not discovered as a repository. Its config is one the agent could have
+/// written, naming a textconv, a clean filter or another program git runs on
+/// its own (round 87 S-H5). `bounded_cmd_output` makes the same refusal for
+/// git older than 2.38, which does not know the setting.
 fn git_command() -> std::process::Command {
     let mut cmd = crate::safety::child_command("git");
     cmd.args(["-c", "core.fsmonitor=false"]);
+    if crate::safety::current_mode() == crate::safety::Mode::Agent {
+        cmd.args(["-c", "safe.bareRepository=explicit"]);
+    }
     if crate::safety::jail_enforced(crate::safety::current_mode()) {
         let root = crate::safety::workspace_root();
         let canon = std::fs::canonicalize(&root).unwrap_or(root);
@@ -64551,7 +64561,7 @@ fn bi_git_blame(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         crate::security::refuse_private_key_read("git_blame", &repo_file.to_string_lossy())?;
     }
     let mut cmd = git_command();
-    cmd.args(["blame", "--", &file]);
+    cmd.args(["blame", "--no-textconv", "--", &file]);
     let output = bounded_cmd_output("git_blame", "git", cmd, TOOL_DEADLINE_SECS)?;
     git_succeeded("git_blame", &output, ".")?;
     if crate::security::key_rules_active() {
@@ -74431,8 +74441,39 @@ pub(crate) fn bounded_cmd_output(
     cmd: std::process::Command,
     deadline_secs: u64,
 ) -> Result<std::process::Output> {
+    if tool == "git" {
+        refuse_untrusted_git_start(builtin, &cmd)?;
+    }
     crate::safety::output_with_timeout(cmd, deadline_secs)
         .map_err(|e| crate::safety::spawn_error(builtin, tool, &e))
+}
+
+/// In agent mode, refuse a `git` command that would discover a repository the
+/// agent could have built (`safety::untrusted_git_dir`), judged from where it
+/// starts: its working directory, moved by each `-C DIR` before the verb.
+fn refuse_untrusted_git_start(builtin: &str, cmd: &std::process::Command) -> Result<()> {
+    if crate::safety::current_mode() != crate::safety::Mode::Agent {
+        return Ok(());
+    }
+    let mut start = match cmd.get_current_dir() {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir().unwrap_or_default(),
+    };
+    let mut args = cmd.get_args();
+    while let Some(a) = args.next() {
+        match a.to_str() {
+            Some("-C") => match args.next() {
+                Some(dir) => start = start.join(dir),
+                None => break,
+            },
+            Some("-c") => {
+                args.next();
+            }
+            Some(a) if a.starts_with('-') => {}
+            _ => break,
+        }
+    }
+    crate::safety::refuse_untrusted_git_dir(builtin, &start)
 }
 
 /// Run `tool` (executed as `program`) through [`run_tree`] and return the
