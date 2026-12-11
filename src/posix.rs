@@ -1083,6 +1083,36 @@ impl<'a> Lexer<'a> {
         let dollar_at = self.i;
         self.i += 1;
         match self.peek() {
+            // `$[expr]`, bash's older spelling of `$((expr))`, which it still
+            // evaluates: read as the same arithmetic expansion.
+            Some('[') => {
+                let start = self.i + 1;
+                let mut depth = 0usize;
+                let mut j = start;
+                let end = loop {
+                    match self.s.get(j) {
+                        None => break None,
+                        Some('[') => depth += 1,
+                        Some(']') if depth == 0 => break Some(j),
+                        Some(']') => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                };
+                let Some(end) = end else {
+                    // Never closed: the text stays as it is.
+                    parts.push(Part::Lit("$".into(), quoted));
+                    return Ok(());
+                };
+                let inner: Vec<char> = self.s[start..end].to_vec();
+                if inner.contains(&'"') || inner.contains(&'`') || inner.contains(&'\'') {
+                    return unsupported_at("arithmetic expansion $[...]", dollar_at);
+                }
+                let mut w = Vec::new();
+                lex_quoted(&inner, &mut w).map_err(|e| relocate(e, start, dollar_at))?;
+                self.i = end + 1;
+                parts.push(Part::Arith(w, quoted));
+            }
             Some('(') => {
                 if self.peek_at(1) == Some('(') {
                     if let Some(end) = self.arith_end() {
@@ -2039,6 +2069,10 @@ impl Parser {
             while matches!(self.peek(), Some(Tok::Nl)) {
                 self.i += 1;
             }
+            // `!` negates a whole pipeline: after `|` it is bash's syntax error.
+            if self.peek_keyword() == Some("!") {
+                return self.syntax("`!` goes before the whole pipeline: `! a | b`".into());
+            }
             cmds.push(self.command()?);
         }
         Ok(Pipeline { negate, cmds, line })
@@ -2138,6 +2172,23 @@ impl Parser {
                     }
                     Some(Tok::Nl) => self.skip_newlines(),
                     _ => {}
+                }
+                // bash also takes a `{ ...; }` body in place of `do ... done`.
+                if self.peek_keyword() == Some("{") {
+                    let brace = self.offset();
+                    self.open.push(("{", brace));
+                    self.i += 1;
+                    let body =
+                        self.nonempty_list(&["}"], "a `for` body needs at least one command")?;
+                    self.expect_keyword("}")?;
+                    self.open.pop();
+                    self.open.pop();
+                    return Ok(Cmd::For {
+                        var,
+                        items,
+                        body,
+                        redirs: self.trailing_redirs(),
+                    });
                 }
                 self.expect_keyword("do")?;
                 let body =
@@ -3033,7 +3084,33 @@ fn refuse_steering(sink: &mut Sink, name: &str, value: Option<&str>) -> bool {
 /// The refusal, in agent mode, for `env NAME=value ... program`: the program
 /// `env` starts gets those variables, so each is judged by the rule `set_env`
 /// applies. `None` when `argv` is no `env` command or nothing in it is refused.
-fn env_program_refusal(argv: &[String]) -> Option<String> {
+/// Like the run, it judges only in agent mode (`--explain` must call it with
+/// the agent mode in effect to get the agent's answer).
+pub(crate) fn env_program_refusal(argv: &[String]) -> Option<String> {
+    wrapped_env_refusal(argv, 0)
+}
+
+thread_local! {
+    /// Set while `--explain` asks for agent mode's decision from any mode.
+    static JUDGE_AS_AGENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the steering rules below judge as agent mode does: in agent mode,
+/// or while [`env_program_refusal_as_agent`] runs.
+fn judging_as_agent() -> bool {
+    JUDGE_AS_AGENT.with(|c| c.get()) || crate::safety::current_mode() == crate::safety::Mode::Agent
+}
+
+/// [`env_program_refusal`] as agent mode decides it, whatever the current
+/// mode: `--explain` predicts the agent's decision by the rule the run applies.
+pub(crate) fn env_program_refusal_as_agent(argv: &[String]) -> Option<String> {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            JUDGE_AS_AGENT.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(JUDGE_AS_AGENT.with(|c| c.replace(true)));
     wrapped_env_refusal(argv, 0)
 }
 
@@ -3227,7 +3304,9 @@ fn is_bash_func_name(name: &str) -> bool {
 /// is a valid POSIX identifier.
 fn env_name_refused(name: &str, value: Option<&str>) -> bool {
     !name.is_empty()
-        && (is_bash_func_name(name) || crate::safety::env_set_refusal(name, value).is_some())
+        && (is_bash_func_name(name)
+            || (judging_as_agent()
+                && crate::safety::env_set_refusal_as_agent(name, value).is_some()))
 }
 
 /// Refusal text for `env -i` / `--ignore-environment` / `-` in agent mode,
@@ -3248,7 +3327,7 @@ fn env_ignore_refusal_text(flag: &str) -> String {
 /// assignments, and an `env` it runs in turn (`env env X=v prog`), to a depth
 /// of 16.
 fn env_words_refusal(args: &[String], depth: usize) -> Option<String> {
-    if depth > 16 || crate::safety::current_mode() != crate::safety::Mode::Agent {
+    if depth > 16 || !judging_as_agent() {
         return None;
     }
     let mut opts_ended = false;
@@ -3265,56 +3344,65 @@ fn env_words_refusal(args: &[String], depth: usize) -> Option<String> {
                 i += 1;
                 continue;
             }
-            if a == "--ignore-environment" {
-                return Some(env_ignore_refusal_text("--ignore-environment"));
-            }
-            if let Some(name) = a.strip_prefix("--unset=") {
-                if env_name_refused(name, None) {
-                    return Some(steering_refusal_text(name));
-                }
-                i += 1;
-                continue;
-            }
-            if a == "--unset" {
-                if let Some(name) = args.get(i + 1) {
-                    if env_name_refused(name, None) {
-                        return Some(steering_refusal_text(name));
+            if let Some(long) = a.strip_prefix("--") {
+                // GNU `env` reads a long option as getopt_long does: the
+                // exact name, or any prefix of one name only (`--unse=X` is
+                // `--unset=X`, `--s=...` is `--split-string=...`). It is
+                // judged as the option it names.
+                let (body, value) = match long.split_once('=') {
+                    Some((b, v)) => (b, Some(v)),
+                    None => (long, None),
+                };
+                match env_long_option(body) {
+                    Ok("ignore-environment") => {
+                        return Some(env_ignore_refusal_text(a));
                     }
-                }
-                i += 2;
-                continue;
-            }
-            if let Some(s) = a.strip_prefix("--split-string=") {
-                let mut words = env_split_string(s);
-                words.extend(args[(i + 1).min(args.len())..].iter().cloned());
-                return env_words_refusal(&words, depth + 1);
-            }
-            if a == "--split-string" {
-                let s = args.get(i + 1).cloned().unwrap_or_default();
-                let mut words = env_split_string(&s);
-                words.extend(args[(i + 2).min(args.len())..].iter().cloned());
-                return env_words_refusal(&words, depth + 1);
-            }
-            if matches!(a, "--argv0" | "--chdir") {
-                i += 2;
-                continue;
-            }
-            if a.starts_with("--") {
-                if a.contains('=')
-                    || matches!(
-                        a,
-                        "--null"
-                            | "--debug"
-                            | "--list-signal-handling"
-                            | "--help"
-                            | "--version"
-                            | "--block-signal"
-                            | "--default-signal"
-                            | "--ignore-signal"
-                    )
-                {
-                    i += 1;
-                    continue;
+                    Ok("unset") => {
+                        let (name, used) = match value {
+                            Some(v) => (Some(v), 1),
+                            None => (args.get(i + 1).map(String::as_str), 2),
+                        };
+                        if let Some(name) = name {
+                            if env_name_refused(name, None) {
+                                return Some(steering_refusal_text(name));
+                            }
+                        }
+                        i += used;
+                        continue;
+                    }
+                    Ok("split-string") => {
+                        let (text, used) = match value {
+                            Some(v) => (v.to_string(), 1),
+                            None => (args.get(i + 1).cloned().unwrap_or_default(), 2),
+                        };
+                        let mut words = env_split_string(&text);
+                        words.extend(args[(i + used).min(args.len())..].iter().cloned());
+                        return env_words_refusal(&words, depth + 1);
+                    }
+                    Ok("argv0" | "chdir") => {
+                        i += if value.is_some() { 1 } else { 2 };
+                        continue;
+                    }
+                    // The options that take no operand, or one only after `=`.
+                    Ok(_) => {
+                        i += 1;
+                        continue;
+                    }
+                    // A prefix of several names is an error in GNU `env`,
+                    // which then runs nothing; one that could clear the
+                    // environment is refused all the same, in case another
+                    // `env` reads it otherwise.
+                    Err(names) if names.contains(&"ignore-environment") => {
+                        return Some(env_ignore_refusal_text(a));
+                    }
+                    Err(names) if names.contains(&"unset") || names.contains(&"split-string") => {
+                        return Some(steering_refusal_text(a));
+                    }
+                    Err(names) if !names.is_empty() => {
+                        i += 1;
+                        continue;
+                    }
+                    Err(_) => {}
                 }
                 // An unrecognized long option may take either 0 or 1 separate
                 // argument; inspect both continuations so a value-taking flag
@@ -3379,6 +3467,88 @@ fn env_words_refusal(args: &[String], depth: usize) -> Option<String> {
         return wrapped_env_refusal(&args[i..], depth + 1);
     }
     None
+}
+
+/// The paths the words of a program's command may name as files: each word,
+/// the value after `=` of an option or an operand (`--input=k`, `if=k`), the
+/// text after a short option letter (`-fk`) and after a `@` (`@k`). Only those
+/// that name an existing file count; see [`exec_key_operand_refusal`].
+pub(crate) fn exec_operand_candidates(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for w in args {
+        let mut push = |c: &str| {
+            if !c.is_empty() && !out.iter().any(|o| o == c) {
+                out.push(c.to_string());
+            }
+        };
+        push(w);
+        if let Some((_, v)) = w.split_once('=') {
+            push(v);
+        }
+        if let Some(rest) = w.strip_prefix('-').filter(|r| !r.starts_with('-')) {
+            if rest.len() > 1 {
+                push(&rest[1..]);
+            }
+        }
+        if let Some(rest) = w.strip_prefix('@') {
+            push(rest);
+        }
+    }
+    out.retain(|c| has_file(c));
+    out
+}
+
+/// The refusal, in agent mode, of a program whose words name a file that
+/// holds a private key, a PKCS#12 container or a registry hive (the check
+/// `cat` makes before it reads): `None` when there is none.
+fn exec_key_operand_refusal(program: &str, args: &[String]) -> Option<String> {
+    if crate::safety::current_mode() != crate::safety::Mode::Agent {
+        return None;
+    }
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    exec_operand_candidates(args)
+        .iter()
+        .find_map(|f| crate::security::refuse_private_key_read(name, f).err())
+        .map(|e| e.to_string())
+}
+
+/// The long options of GNU `env` (coreutils 9).
+const ENV_LONG_OPTIONS: [&str; 13] = [
+    "argv0",
+    "block-signal",
+    "chdir",
+    "debug",
+    "default-signal",
+    "help",
+    "ignore-environment",
+    "ignore-signal",
+    "list-signal-handling",
+    "null",
+    "split-string",
+    "unset",
+    "version",
+];
+
+/// The GNU `env` long option `name` (the text after `--`, before any `=`)
+/// stands for, as getopt_long resolves it: an exact name, else the one name
+/// it is a prefix of. `Err` with the names it is a prefix of when that is not
+/// exactly one (none: no such option).
+fn env_long_option(name: &str) -> Result<&'static str, Vec<&'static str>> {
+    if let Some(exact) = ENV_LONG_OPTIONS.iter().find(|o| **o == name) {
+        return Ok(exact);
+    }
+    if name.is_empty() {
+        return Err(Vec::new());
+    }
+    let hits: Vec<&'static str> = ENV_LONG_OPTIONS
+        .iter()
+        .copied()
+        .filter(|o| o.starts_with(name))
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one),
+        _ => Err(hits),
+    }
 }
 
 // The refusal text for a variable a child may not be given.
@@ -3935,6 +4105,13 @@ struct Shell {
     /// Whether `unbound` came from an arithmetic expansion. Bash does not end
     /// the script for that error: it discards the command line it was on.
     arith_failed: bool,
+    /// Whether the command now running got past its redirections to its
+    /// body (see `run_cmd`).
+    body_entered: bool,
+    /// Set when the redirections of a compound command (loop, group, `if`)
+    /// failed, so its body never ran: errexit applies to that failure, though
+    /// not to the body's own status (see `run_pipeline`).
+    compound_redir_failed: bool,
     /// Set when a command was refused for an arithmetic error: the top level
     /// reads it, skips the rest of that line and goes on with the next.
     discarded: bool,
@@ -4257,7 +4434,7 @@ impl Shell {
                     if value.is_none() {
                         self.note_unbound(name);
                     }
-                    let n = shell_len(&value.unwrap_or_default());
+                    let n = self.param_len(&value.unwrap_or_default());
                     for c in n.to_string().chars() {
                         cur.push(c);
                         mask.push(false);
@@ -4566,6 +4743,16 @@ impl Shell {
         if value.is_none() && !supplies && name != "@" && name != "*" {
             self.note_unbound(name);
         }
+        // `${x:o:l}` of an unset parameter is empty in bash 5.2, with its
+        // offset and length not evaluated (so `${x:0:-1}` is no error); under
+        // `set -u` it is still the unbound error (noted above).
+        let substring_of_unset = value.is_none()
+            && name != "@"
+            && name != "*"
+            && matches!(op, Some((o, _)) if o.as_str() == ":");
+        if substring_of_unset {
+            return String::new();
+        }
         let Some((op, word)) = op else {
             return value.unwrap_or_default();
         };
@@ -4701,8 +4888,19 @@ impl Shell {
                 }
             }
         };
-        let chars: Vec<char> = value.chars().collect();
-        let n = chars.len() as i64;
+        // In the C locale bash counts bytes, in a UTF-8 one characters.
+        let bytes_mode = self.byte_locale();
+        let held: Vec<u8> = if bytes_mode {
+            shell_bytes(value.as_bytes()).into_owned()
+        } else {
+            Vec::new()
+        };
+        let chars: Vec<char> = if bytes_mode {
+            Vec::new()
+        } else {
+            value.chars().collect()
+        };
+        let n = if bytes_mode { held.len() } else { chars.len() } as i64;
         let start = if offset < 0 {
             n.saturating_add(offset)
         } else {
@@ -4728,7 +4926,36 @@ impl Shell {
             }
             return String::new();
         }
+        if bytes_mode {
+            return shell_text(held[start as usize..end as usize].to_vec());
+        }
         chars[start as usize..end as usize].iter().collect()
+    }
+
+    /// Whether the script itself set the locale to C or POSIX (`LC_ALL=C`,
+    /// else `LC_CTYPE`, else `LANG`, the first that is set and not empty), in
+    /// which bash counts `${#x}` and `${x:o:l}` in bytes. A locale this
+    /// process inherited is not read: the shell counts characters, as in a
+    /// UTF-8 locale, unless the script asks otherwise.
+    fn byte_locale(&self) -> bool {
+        for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+            match self.var(name) {
+                Some(v) if !v.is_empty() => {
+                    return self.vars.contains_key(name) && matches!(v.as_str(), "C" | "POSIX");
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// `${#x}` of `value`: its characters, or its bytes in the C locale.
+    fn param_len(&self, value: &str) -> usize {
+        if self.byte_locale() {
+            shell_bytes(value.as_bytes()).len()
+        } else {
+            shell_len(value)
+        }
     }
 
     /// The glob pattern of a `${name%pat}`-style operand. Literal text quoted
@@ -5015,7 +5242,7 @@ impl Shell {
                     if value.is_none() {
                         self.note_unbound(name);
                     }
-                    out.push_str(&shell_len(&value.unwrap_or_default()).to_string());
+                    out.push_str(&self.param_len(&value.unwrap_or_default()).to_string());
                 }
                 Part::Var(name, None, _) if name == "@" || name == "*" => {
                     let sep = if name == "*" {
@@ -5318,6 +5545,7 @@ impl Shell {
             return flow;
         }
         self.line = p.line;
+        self.compound_redir_failed = false;
         // A `!` pipeline is exempt from errexit, and so is everything in it.
         if p.negate {
             self.errexit_off += 1;
@@ -5410,7 +5638,7 @@ impl Shell {
                 // A program that feeds `head` is stopped once `head` has what
                 // it wants, as SIGPIPE stops it in bash (`yes | head -3`).
                 if k + 1 < n && matches!(cmd, Cmd::Simple { .. }) {
-                    STREAM_LIMIT.with(|l| l.set(head_limit(&p.cmds[k + 1])));
+                    STREAM_LIMIT.with(|l| l.set(stream_limit(&p.cmds[k + 1])));
                 }
                 EXTERNAL_PROGRAMS.with(|p| p.borrow_mut().clear());
                 let piped_file = if k + 1 < n {
@@ -5565,7 +5793,12 @@ impl Shell {
                 // did not (the last `&&` list or `!` pipeline of its body)
                 // is exempt, as in bash. As the last stage of a longer
                 // pipeline it is a subshell, and its status counts.
-                let compound_alone = p.cmds.len() == 1 && !matches!(p.cmds[0], Cmd::Simple { .. });
+                // A compound command whose own redirection failed (`while
+                // ...; done < missing`) did not run its body, and that failure
+                // is its own: errexit applies to it, as in bash.
+                let redir_failed = std::mem::take(&mut self.compound_redir_failed);
+                let compound_alone =
+                    p.cmds.len() == 1 && !matches!(p.cmds[0], Cmd::Simple { .. }) && !redir_failed;
                 if c != 0 && !p.negate && self.errexit && self.errexit_off == 0 && !compound_alone {
                     return Flow::Exit(c);
                 }
@@ -5582,7 +5815,13 @@ impl Shell {
         let saved = self.pending_opens.take();
         let opened = OPENED.with(|o| o.borrow().len());
         let mark = crate::journal::mark();
+        let entered_before = std::mem::replace(&mut self.body_entered, false);
         let flow = self.run_cmd_body(cmd, stdin, sink);
+        let entered = std::mem::replace(&mut self.body_entered, entered_before);
+        if !entered && !matches!(cmd, Cmd::Simple { .. }) && matches!(flow, Flow::Next(c) if c != 0)
+        {
+            self.compound_redir_failed = true;
+        }
         OPENED.with(|o| o.borrow_mut().truncate(opened));
         if crate::journal::mark() > mark {
             crate::journal::seal_steps(mark);
@@ -5671,6 +5910,7 @@ impl Shell {
             | Cmd::Group { redirs, .. } => redirs,
         };
         if redirs.is_empty() {
+            self.body_entered = true;
             return self.run_cmd_inner(cmd, stdin, sink);
         }
         for r in redirs {
@@ -5957,6 +6197,7 @@ impl Shell {
             _ => None,
         };
         STDOUT_FILE.with(|s| *s.borrow_mut() = own_file);
+        self.body_entered = true;
         let flow = match local_in.as_mut() {
             Some(i) => self.run_cmd_inner(cmd, i, &mut local),
             None => self.run_cmd_inner(cmd, stdin, &mut local),
@@ -6449,6 +6690,23 @@ impl Shell {
             sink.eline(&format!("{SHELL_NAME}: : command not found"));
             return Flow::Next(127);
         }
+        if name == "printf" {
+            // `%(fmt)T` writes times in the zone of an exported `TZ` (or a
+            // `TZ=` prefix), as bash's printf does.
+            let tz = env
+                .iter()
+                .rev()
+                .find(|(n, _)| n == "TZ")
+                .map(|(_, v)| v.clone())
+                .or_else(|| {
+                    if self.exported.iter().any(|n| n == "TZ") {
+                        self.var("TZ")
+                    } else {
+                        std::env::var("TZ").ok()
+                    }
+                });
+            PRINTF_TZ.with(|t| *t.borrow_mut() = tz);
+        }
         // Shell builtins: they act on the shell itself.
         match name {
             "true" | ":" => return Flow::Next(0),
@@ -6885,7 +7143,8 @@ impl Shell {
             "printf"
                 if args
                     .first()
-                    .is_some_and(|a| a.len() > 1 && a.starts_with('-')) =>
+                    .is_some_and(|a| a.len() > 1 && a.starts_with('-'))
+                    || (!env.is_empty() && printf_env_only_tz(env)) =>
             {
                 return Flow::Next(self.printf_options(args, env, stdin, sink));
             }
@@ -7252,9 +7511,10 @@ impl Shell {
             sink.eline(usage);
             return 2;
         }
+        let only_tz = printf_env_only_tz(env);
         let Some(name) = var else {
             let mut why = None;
-            if env.is_empty() {
+            if env.is_empty() || only_tz {
                 match utility("printf", rest, stdin, sink) {
                     Util::Done(c) => return c,
                     Util::Decline => {}
@@ -7631,6 +7891,14 @@ impl Shell {
             sink.refusal_line(&refusal);
             return POLICY_DENY_STATUS;
         }
+        // A program given a file that holds a private key (`xxd k.der`,
+        // `od -c id_ed25519`) is refused before the approval gate, as `cat`
+        // and the OS tools of `mcp_call` are: an approved dump of the key
+        // would reach the output, which redaction does not recognise.
+        if let Some(refusal) = exec_key_operand_refusal(&argv[0], &argv[1..]) {
+            sink.refusal_line(&refusal);
+            return POLICY_DENY_STATUS;
+        }
         if let Err(e) = crate::safety::guard_exec_env(
             "posix",
             argv.join(" "),
@@ -7826,6 +8094,21 @@ impl Shell {
             ErrMode::Null => std::process::Stdio::null(),
             _ => std::process::Stdio::piped(),
         });
+        // Both descriptors going to one place (`2>&1`, `&>`, `> f 2>&1`): the
+        // program gets one pipe for both, as bash's dup2 gives it one file, so
+        // what it writes to each keeps its order. What is read from the pipe
+        // goes into this sink's standard output, as a merged in-process
+        // command's errors do, and is redacted with it.
+        let mut merged: Option<std::io::PipeReader> = None;
+        if sink.err_mode == ErrMode::Merge {
+            if let Ok((r, w)) = std::io::pipe() {
+                if let Ok(w2) = w.try_clone() {
+                    cmd.stdout(w2);
+                    cmd.stderr(w);
+                    merged = Some(r);
+                }
+            }
+        }
         let feed = stdin.is_buffered();
         cmd.stdin(if feed {
             std::process::Stdio::piped()
@@ -7844,10 +8127,20 @@ impl Shell {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
+        let prog_args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 sink.eline(&format!("{SHELL_NAME}: {name}: command not found"));
+                // The hints below are for the reader of the terminal: sent
+                // into a merged or captured stream (`2>&1`, `2> f`) they would
+                // become data lines bash never writes.
+                if sink.err_mode != ErrMode::Real {
+                    return 127;
+                }
                 if matches!(name, "cp" | "mv" | "xargs" | "unzip") {
                     sink.eline(&format!(
                         "{SHELL_NAME}: {name} is not part of ish -b's in-process subset, so it runs only as a program of that name on PATH, and none was found"
@@ -7870,6 +8163,9 @@ impl Shell {
                 return 126;
             }
         };
+        // The command holds this shell's copies of the merged pipe's write
+        // end: they must close, or reading the pipe would never end.
+        drop(cmd);
         EXTERNAL_PROGRAMS.with(|p| p.borrow_mut().push(program_name.clone()));
         // When the input is a prefix of an endless stream, the program that
         // reads it is watched: if it exits while its input is still open (or
@@ -7877,10 +8173,6 @@ impl Shell {
         // 'NR==3{exit}'` does, and the prefix was enough (see `endless_plan`).
         let watch = ENDLESS_USED.with(|f| f.get());
         let reader_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let prog_args: Vec<String> = cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
         let (mut fed_len, mut fed_head) = (0, Vec::new());
         let writer = if feed {
             let data = stdin.read_all();
@@ -7921,41 +8213,26 @@ impl Shell {
         } else {
             None
         };
-        let out = if bounded {
-            let guard = crate::builtins::TreeGuard::new(&child);
-            match wait_output_bounded(child, &guard, local_deadline) {
-                Ok(Some(o)) => o,
-                // `timeout` ended it: its status, with nothing said.
-                Ok(None)
-                    if !crate::safety::deadline_passed()
-                        && local_deadline.is_some_and(|t| std::time::Instant::now() >= t) =>
-                {
-                    LOCAL_TIMED_OUT.with(|f| f.set(true));
-                    return 124;
-                }
-                Ok(None) => {
-                    let refusal = crate::safety::run_deadline_error("posix", name);
-                    sink.eline(&refusal.to_string());
-                    let code = refusal
-                        .downcast_ref::<crate::safety::SafetyError>()
-                        .map(|e| e.code.exit_code())
-                        .unwrap_or(1);
-                    // The deadline ends the whole run, not this one stage:
-                    // whichever stage it killed, the script stops with this
-                    // status (see `run_pipeline`).
-                    RUN_TIMEOUT_STATUS.store(code, std::sync::atomic::Ordering::SeqCst);
-                    return code;
-                }
-                Err(e) => {
-                    sink.eline(&format!("{SHELL_NAME}: {name}: {}", io_reason(&e)));
-                    return 1;
-                }
-            }
-        } else if let Some((lines, want)) = limit {
+        use std::io::Read;
+        let out_pipe: Option<Box<dyn Read + Send>> = match merged {
+            Some(r) => Some(Box::new(r)),
+            None => child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+        };
+        let err_pipe = child.stderr.take();
+        let guard = bounded.then(|| crate::builtins::TreeGuard::new(&child));
+        let expired = || {
+            crate::safety::deadline_passed()
+                || local_deadline.is_some_and(|t| std::time::Instant::now() >= t)
+        };
+        let out = if let Some((lines, want, filter)) = limit {
             // The reader of this output stops after `want` lines (or bytes):
             // read until then, and end the program, as a closed pipe would.
-            use std::io::Read;
-            let err_thread = child.stderr.take().map(|mut e| {
+            // A deadline (`--timeout`, the `timeout` utility) still applies:
+            // whichever comes first ends the program.
+            let err_thread = err_pipe.map(|mut e| {
                 std::thread::spawn(move || {
                     let mut buf = Vec::new();
                     let _ = e.read_to_end(&mut buf);
@@ -7964,7 +8241,15 @@ impl Shell {
             });
             let mut stdout = Vec::new();
             let mut killed = false;
-            if let Some(mut pipe) = child.stdout.take() {
+            let mut timed_out = false;
+            let end = |child: &mut std::process::Child| match &guard {
+                Some(g) => {
+                    g.kill(child);
+                    true
+                }
+                None => child.kill().is_ok(),
+            };
+            if let Some(mut pipe) = out_pipe {
                 let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
                 std::thread::spawn(move || {
                     let mut chunk = [0u8; 8192];
@@ -7975,17 +8260,43 @@ impl Shell {
                     }
                 });
                 let mut seen = 0usize;
+                let mut scanned = 0usize;
                 let mut cut_at = None;
-                while let Ok(chunk) = rx.recv() {
-                    stdout.extend_from_slice(&chunk);
-                    seen += if lines {
-                        chunk.iter().filter(|b| **b == b'\n').count()
-                    } else {
-                        chunk.len()
-                    };
-                    if seen >= want {
-                        cut_at = Some(stdout.len());
-                        break;
+                loop {
+                    match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                        Ok(chunk) => {
+                            stdout.extend_from_slice(&chunk);
+                            seen += match &filter {
+                                // The reader counts the lines its filter
+                                // keeps (`grep -m N`): whole lines only.
+                                Some(f) => {
+                                    match stdout[scanned..].iter().rposition(|&b| b == b'\n') {
+                                        Some(end) => {
+                                            let lines_in = &stdout[scanned..scanned + end + 1];
+                                            scanned += end + 1;
+                                            run_chain(std::slice::from_ref(f), lines_in)
+                                                .map_or(0, |kept| {
+                                                    kept.iter().filter(|b| **b == b'\n').count()
+                                                })
+                                        }
+                                        None => 0,
+                                    }
+                                }
+                                None if lines => chunk.iter().filter(|b| **b == b'\n').count(),
+                                None => chunk.len(),
+                            };
+                            if seen >= want {
+                                cut_at = Some(stdout.len());
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if bounded && expired() {
+                                timed_out = true;
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
                 // The reader has what it wants. In bash a program that has no
@@ -8002,14 +8313,14 @@ impl Shell {
                                 if stdout.len() - at > PIPE_CAPACITY + bash_time::BLOCK
                                     || left.is_zero()
                                 {
-                                    killed = child.kill().is_ok();
+                                    killed = end(&mut child);
                                     break;
                                 }
                             }
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                                 if matches!(child.try_wait(), Ok(None)) {
-                                    killed = child.kill().is_ok();
+                                    killed = end(&mut child);
                                 }
                                 break;
                             }
@@ -8017,7 +8328,24 @@ impl Shell {
                     }
                 }
             }
-            let status = match child.wait() {
+            // The output ended before the reader had its share: wait for the
+            // program, up to the deadline when there is one.
+            let status = loop {
+                if timed_out {
+                    end(&mut child);
+                    break child.wait();
+                }
+                if !bounded {
+                    break child.wait();
+                }
+                match child.try_wait() {
+                    Ok(Some(s)) => break Ok(s),
+                    Ok(None) if expired() => timed_out = true,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    Err(e) => break Err(e),
+                }
+            };
+            let status = match status {
                 Ok(s) => s,
                 Err(e) => {
                     sink.eline(&format!("{SHELL_NAME}: {name}: {}", io_reason(&e)));
@@ -8029,6 +8357,9 @@ impl Shell {
                 if let Ok(fed) = w.join() {
                     note_stopped_reader(stdin, fed);
                 }
+            }
+            if timed_out {
+                return deadline_status(name, local_deadline, &stdout, sink);
             }
             sink.out
                 .extend_from_slice(&native_text(&program_name, stdout));
@@ -8046,13 +8377,52 @@ impl Shell {
             } else {
                 exit_status_code(&status)
             };
-        } else {
-            match child.wait_with_output() {
-                Ok(o) => o,
+        } else if let Some(guard) = &guard {
+            match wait_output_bounded(child, out_pipe, err_pipe, guard, local_deadline) {
+                Ok((Some(status), stdout, stderr)) => std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                },
+                Ok((None, stdout, stderr)) => {
+                    let code = deadline_status(name, local_deadline, &stdout, sink);
+                    if code == 124 && !stderr.is_empty() {
+                        sink.ewrite(&stderr);
+                    }
+                    return code;
+                }
                 Err(e) => {
                     sink.eline(&format!("{SHELL_NAME}: {name}: {}", io_reason(&e)));
                     return 1;
                 }
+            }
+        } else {
+            fn drain<R: Read + Send + 'static>(
+                pipe: Option<R>,
+            ) -> Option<std::thread::JoinHandle<Vec<u8>>> {
+                pipe.map(|mut p| {
+                    std::thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        let _ = p.read_to_end(&mut buf);
+                        buf
+                    })
+                })
+            }
+            let (t_out, t_err) = (drain(out_pipe), drain(err_pipe));
+            let status = match child.wait() {
+                Ok(s) => s,
+                Err(e) => {
+                    sink.eline(&format!("{SHELL_NAME}: {name}: {}", io_reason(&e)));
+                    return 1;
+                }
+            };
+            let join = |t: Option<std::thread::JoinHandle<Vec<u8>>>| {
+                t.map(|t| t.join().unwrap_or_default()).unwrap_or_default()
+            };
+            std::process::Output {
+                status,
+                stdout: join(t_out),
+                stderr: join(t_err),
             }
         };
         reader_done.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -8188,7 +8558,7 @@ thread_local! {
     /// How much of its output the next pipeline stage reads (`(lines, n)`:
     /// `n` lines when `lines`, else `n` bytes), set for an external program
     /// that feeds `head`. See `head_limit`.
-    static STREAM_LIMIT: std::cell::Cell<Option<(bool, usize)>> = const { std::cell::Cell::new(None) };
+    static STREAM_LIMIT: std::cell::Cell<Option<(bool, usize, Option<Filter>)>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -9424,6 +9794,17 @@ fn grep_need(args: &[String]) -> Option<(Vec<String>, usize)> {
     Some((keep, count))
 }
 
+/// What the reader `cmd` takes of a program's output before it stops, for
+/// `STREAM_LIMIT`: `head`, `sed Nq`, `grep -m N` (whose lines are counted
+/// after its own filter), a group of `read`s or a `while read ...; break`.
+fn stream_limit(cmd: &Cmd) -> Option<(bool, usize, Option<Filter>)> {
+    match reader_kind(cmd)? {
+        (NeedKind::Lines(n), filter) => Some((true, n, filter)),
+        (NeedKind::Bytes(n), filter) => Some((false, n, filter)),
+        (NeedKind::Never, _) => None,
+    }
+}
+
 /// What `head` reads of its standard input, if `cmd` is a plain `head -n N`,
 /// `head -N`, `head -nN` or `head -c N` with no file operand and nothing
 /// that needs the expansion of a word: `Some((true, N))` for lines and
@@ -9476,32 +9857,54 @@ fn head_limit(cmd: &Cmd) -> Option<(bool, usize)> {
     Some(want.unwrap_or((true, 10))).map(|(l, n)| (l, n.max(1)))
 }
 
-/// Wait for `child` and collect its output like `wait_with_output`, but stop at
-/// the run's deadline: the child's tree is killed and `Ok(None)` returned. The
-/// pipes are read on their own threads, and after a kill they are given two
-/// seconds, not joined, so a descendant that kept one open cannot hold the call.
+/// Wait for `child` and collect its output (`out`, `err`) like
+/// `wait_with_output`, but stop at the run's deadline or `local`: the child's
+/// tree is killed and the status is `None`, with what it wrote until then.
+/// The pipes are read on their own threads, and once the child has exited (or
+/// was killed) they are given two seconds (half a second), not joined, so a
+/// descendant that kept one open cannot hold the call.
 fn wait_output_bounded(
     mut child: std::process::Child,
+    out: Option<Box<dyn std::io::Read + Send>>,
+    err: Option<std::process::ChildStderr>,
     guard: &crate::builtins::TreeGuard,
     local: Option<std::time::Instant>,
-) -> std::io::Result<Option<std::process::Output>> {
+) -> std::io::Result<(Option<std::process::ExitStatus>, Vec<u8>, Vec<u8>)> {
     use std::io::Read;
     fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::sync::mpsc::Receiver<Vec<u8>> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut p) = pipe {
-                let _ = p.read_to_end(&mut buf);
+            let Some(mut p) = pipe else {
+                let _ = tx.send(Vec::new());
+                return;
+            };
+            // Sent in pieces, so what was written before a kill is kept
+            // even when a descendant holds the pipe open.
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = p.read(&mut chunk) {
+                if n == 0 || tx.send(chunk[..n].to_vec()).is_err() {
+                    break;
+                }
             }
-            let _ = tx.send(buf);
         });
         rx
     }
-    let out_rx = drain(child.stdout.take());
-    let err_rx = drain(child.stderr.take());
+    fn gather(rx: &std::sync::mpsc::Receiver<Vec<u8>>, grace: std::time::Duration) -> Vec<u8> {
+        let until = std::time::Instant::now() + grace;
+        let mut buf = Vec::new();
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(c) => buf.extend_from_slice(&c),
+                Err(_) => return buf,
+            }
+        }
+    }
+    let out_rx = drain(out);
+    let err_rx = drain(err);
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => break Some(status),
             Ok(None) => {}
             Err(e) => {
                 guard.kill(&mut child);
@@ -9511,18 +9914,41 @@ fn wait_output_bounded(
         if crate::safety::deadline_passed() || local.is_some_and(|t| std::time::Instant::now() >= t)
         {
             guard.kill(&mut child);
-            return Ok(None);
+            break None;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
-    let grace = std::time::Duration::from_secs(2);
-    let stdout = out_rx.recv_timeout(grace).unwrap_or_default();
-    let stderr = err_rx.recv_timeout(grace).unwrap_or_default();
-    Ok(Some(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    }))
+    let grace = std::time::Duration::from_millis(if status.is_some() { 2000 } else { 500 });
+    let stdout = gather(&out_rx, grace);
+    let stderr = gather(&err_rx, grace);
+    Ok((status, stdout, stderr))
+}
+
+/// The status of a program a deadline ended: 124 with nothing said when it
+/// was the `timeout` utility's (what the program wrote before, `partial`, was
+/// written, as under GNU `timeout`), else the run's `--timeout` refusal, which
+/// ends the whole script (see `run_pipeline`).
+fn deadline_status(
+    name: &str,
+    local: Option<std::time::Instant>,
+    partial: &[u8],
+    sink: &mut Sink,
+) -> i32 {
+    if !crate::safety::deadline_passed() && local.is_some_and(|t| std::time::Instant::now() >= t) {
+        LOCAL_TIMED_OUT.with(|f| f.set(true));
+        sink.out.extend_from_slice(partial);
+        return 124;
+    }
+    let refusal = crate::safety::run_deadline_error("posix", name);
+    sink.eline(&refusal.to_string());
+    let code = refusal
+        .downcast_ref::<crate::safety::SafetyError>()
+        .map(|e| e.code.exit_code())
+        .unwrap_or(1);
+    // The deadline ends the whole run, not this one stage: whichever stage
+    // it killed, the script stops with this status (see `run_pipeline`).
+    RUN_TIMEOUT_STATUS.store(code, std::sync::atomic::Ordering::SeqCst);
+    code
 }
 
 /// The environment variable that counts how deeply scripts nest: a script's
@@ -11969,9 +12395,24 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                 ));
                 return Util::Done(1);
             };
+            // `%(layout)T`: the argument as a time, in a strftime layout.
+            let mut time_layout: Option<String> = None;
+            let conv = if conv == '(' {
+                match fmt[i + 1..].iter().position(|&c| c == ')') {
+                    Some(k) if fmt.get(i + 2 + k) == Some(&'T') => {
+                        time_layout = Some(fmt[i + 1..i + 1 + k].iter().collect());
+                        i += k + 2;
+                        'T'
+                    }
+                    _ => return Util::Decline,
+                }
+            } else {
+                conv
+            };
             i += 1;
             let arg = rest.next();
             consumed |= arg.is_some();
+            let arg_missing = arg.is_none();
             let arg = arg.cloned().unwrap_or_default();
             // A width is padding allocated up front: `%999999999999s` asked
             // for a terabyte, and a width too long to parse was read as 0.
@@ -12166,6 +12607,49 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                     Some(b) => byte_char(b).to_string(),
                 },
                 'q' => shell_quote_q(&arg),
+                'T' => {
+                    let Some(layout) = time_layout.take() else {
+                        return Util::Decline;
+                    };
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    // No argument is now; `-1` is now and `-2` the time the
+                    // shell started. A bad number is a warning only (the
+                    // status stays 0), and what was read of it is used.
+                    let secs = if arg_missing {
+                        now
+                    } else {
+                        let (n, complaint) = printf_int_arg(&arg);
+                        note_int_complaint(&mut complaints, &arg, complaint);
+                        if let Some(last) = complaints.last_mut().filter(|_| complaint.is_some()) {
+                            last.1 = false;
+                        }
+                        match n {
+                            -1 => now,
+                            -2 => {
+                                let up = SHELL_START.get().map_or(0, |t| t.elapsed().as_secs());
+                                now - up as i64
+                            }
+                            n => n,
+                        }
+                    };
+                    let layout = if layout.is_empty() {
+                        "%X".to_string()
+                    } else {
+                        layout
+                    };
+                    let text = PRINTF_TZ.with(|t| strftime_c(&layout, secs, t.borrow().as_deref()));
+                    match precision {
+                        Some(p) => {
+                            let b = shell_bytes(text.as_bytes());
+                            let cut = shell_text(b[..p.min(b.len())].to_vec());
+                            raw = Some(cut.clone().into_bytes());
+                            cut
+                        }
+                        None => text,
+                    }
+                }
                 _ => return Util::Decline,
             };
             // Padding counts the bytes written, a held byte as one.
@@ -12212,6 +12696,232 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
     } else {
         0
     })
+}
+
+/// Whether a `printf` command's prefix assignments are only `TZ`, which the
+/// in-process `printf` honours itself (one that agent mode would refuse goes
+/// on to the program, which refuses it).
+fn printf_env_only_tz(env: &[(String, String)]) -> bool {
+    env.iter()
+        .all(|(n, v)| n == "TZ" && crate::safety::env_set_refusal(n, Some(v)).is_none())
+}
+
+thread_local! {
+    /// The `TZ` that `printf '%(fmt)T'` writes times in: `Some` with the
+    /// value of an exported `TZ` (or a `TZ=` prefix), `None` for the zone
+    /// the process has. Set by `Shell::printf_options`.
+    static PRINTF_TZ: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The time zone a `TZ` value names, as glibc reads it: empty is UTC, a
+/// leading `:` is dropped, then an IANA name or a POSIX rule (`PST8PDT`);
+/// anything else is UTC under that name, as glibc takes it.
+fn printf_zone(tz: Option<&str>) -> (jiff::tz::TimeZone, Option<String>) {
+    let Some(tz) = tz else {
+        return (jiff::tz::TimeZone::system(), None);
+    };
+    let name = tz.strip_prefix(':').unwrap_or(tz);
+    if name.is_empty() {
+        return (jiff::tz::TimeZone::UTC, None);
+    }
+    if let Ok(z) = jiff::tz::TimeZone::get(name) {
+        return (z, None);
+    }
+    if let Ok(z) = jiff::tz::TimeZone::posix(name) {
+        return (z, None);
+    }
+    // glibc names the zone by the letters the value starts with.
+    let letters: String = name
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    (
+        jiff::tz::TimeZone::UTC,
+        Some(if letters.len() >= 3 {
+            letters
+        } else {
+            "UTC".into()
+        }),
+    )
+}
+
+/// `secs` after the epoch in glibc's `strftime` `layout` (the C locale), for
+/// `printf '%(layout)T'`: the conversions of POSIX and GNU with the flags `-`
+/// `_` `0` `^` `#`, a width and the `E` and `O` modifiers (which change
+/// nothing in the C locale). A conversion glibc does not know is written as it
+/// stands (`%q`, `%:z`, `%N`).
+fn strftime_c(layout: &str, secs: i64, tz: Option<&str>) -> String {
+    let (zone, fake_name) = printf_zone(tz);
+    let ts = jiff::Timestamp::from_second(secs).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    let info = zone.to_offset_info(ts);
+    let abbr = fake_name.unwrap_or_else(|| info.abbreviation().to_string());
+    let z = ts.to_zoned(zone.clone());
+    let offset = info.offset().seconds();
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let (year, month, day) = (i64::from(z.year()), z.month() as usize, i64::from(z.day()));
+    let (hour, minute, second) = (
+        i64::from(z.hour()),
+        i64::from(z.minute()),
+        i64::from(z.second()),
+    );
+    let wday = i64::from(z.weekday().to_sunday_zero_offset());
+    let yday = i64::from(z.day_of_year()) - 1;
+    let iso = z.date().iso_week_date();
+    let chars: Vec<char> = layout.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '%' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        let mut pad: Option<char> = None;
+        let (mut upper, mut swap) = (false, false);
+        while let Some(&f) = chars.get(i) {
+            match f {
+                '-' => pad = Some('\0'),
+                '_' => pad = Some(' '),
+                '0' => pad = Some('0'),
+                '^' => upper = true,
+                '#' => swap = true,
+                _ => break,
+            }
+            i += 1;
+        }
+        let mut width = 0usize;
+        while let Some(d) = chars.get(i).and_then(|c| c.to_digit(10)) {
+            width = (width * 10 + d as usize).min(4096);
+            i += 1;
+        }
+        if matches!(chars.get(i), Some('E' | 'O')) {
+            i += 1;
+        }
+        let Some(&conv) = chars.get(i) else {
+            out.extend(&chars[start..]);
+            break;
+        };
+        i += 1;
+        // A number with its default width and padding, or a text.
+        enum Item {
+            Num(i64, usize, char),
+            Text(String),
+        }
+        let two = |n: i64| Item::Num(n, 2, '0');
+        let h12 = if hour % 12 == 0 { 12 } else { hour % 12 };
+        let sub = |f: &str| Item::Text(strftime_c(f, secs, tz));
+        let item = match conv {
+            'a' => Item::Text(DAYS[wday as usize][..3].to_string()),
+            'A' => Item::Text(DAYS[wday as usize].to_string()),
+            'b' | 'h' => Item::Text(MONTHS[month - 1][..3].to_string()),
+            'B' => Item::Text(MONTHS[month - 1].to_string()),
+            'c' => sub("%a %b %e %H:%M:%S %Y"),
+            'C' => two(year.div_euclid(100)),
+            'd' => two(day),
+            'D' | 'x' => sub("%m/%d/%y"),
+            'e' => Item::Num(day, 2, ' '),
+            'F' => sub("%Y-%m-%d"),
+            'g' => two(i64::from(iso.year()).rem_euclid(100)),
+            'G' => Item::Num(i64::from(iso.year()), 1, '0'),
+            'H' => two(hour),
+            'I' => two(h12),
+            'j' => Item::Num(yday + 1, 3, '0'),
+            'k' => Item::Num(hour, 2, ' '),
+            'l' => Item::Num(h12, 2, ' '),
+            'm' => two(month as i64),
+            'M' => two(minute),
+            'n' => Item::Text("\n".into()),
+            'p' => Item::Text(if hour < 12 { "AM" } else { "PM" }.into()),
+            'P' => Item::Text(if hour < 12 { "am" } else { "pm" }.into()),
+            'r' => sub("%I:%M:%S %p"),
+            'R' => sub("%H:%M"),
+            's' => Item::Num(secs, 1, '0'),
+            'S' => two(second),
+            't' => Item::Text("\t".into()),
+            'T' | 'X' => sub("%H:%M:%S"),
+            'u' => Item::Num(if wday == 0 { 7 } else { wday }, 1, '0'),
+            'U' => two((yday + 7 - wday) / 7),
+            'V' => two(i64::from(iso.week())),
+            'w' => Item::Num(wday, 1, '0'),
+            'W' => two((yday + 7 - (wday + 6) % 7) / 7),
+            'y' => two(year.rem_euclid(100)),
+            'Y' => Item::Num(year, 1, '0'),
+            'z' => {
+                let (sign, a) = if offset < 0 {
+                    ('-', -offset)
+                } else {
+                    ('+', offset)
+                };
+                Item::Text(format!("{sign}{:02}{:02}", a / 3600, a % 3600 / 60))
+            }
+            'Z' => Item::Text(abbr.clone()),
+            '%' => Item::Text("%".into()),
+            _ => {
+                out.extend(&chars[start..i]);
+                continue;
+            }
+        };
+        let text = match item {
+            Item::Num(n, default_width, default_pad) => {
+                let digits = n.unsigned_abs().to_string();
+                let sign = if n < 0 { "-" } else { "" };
+                let (w, p) = match pad {
+                    Some('\0') => (0, ' '),
+                    Some(p) => (if width > 0 { width } else { default_width }, p),
+                    None => (if width > 0 { width } else { default_width }, default_pad),
+                };
+                let len = sign.len() + digits.len();
+                let fill = w.saturating_sub(len);
+                if p == '0' {
+                    format!("{sign}{}{digits}", "0".repeat(fill))
+                } else {
+                    format!("{}{sign}{digits}", " ".repeat(fill))
+                }
+            }
+            Item::Text(t) => {
+                let t = if upper || (swap && matches!(conv, 'a' | 'A' | 'b' | 'B' | 'h')) {
+                    t.to_uppercase()
+                } else if swap && matches!(conv, 'Z' | 'p') {
+                    t.to_lowercase()
+                } else {
+                    t
+                };
+                let fill = if pad == Some('\0') {
+                    0
+                } else {
+                    width.saturating_sub(t.chars().count())
+                };
+                let p = if pad == Some('0') { '0' } else { ' ' };
+                format!("{}{t}", p.to_string().repeat(fill))
+            }
+        };
+        out.push_str(&text);
+    }
+    out
 }
 
 /// Whether every directory a `..` of `path` steps out of exists. Windows takes
@@ -14711,6 +15421,11 @@ fn read_inputs_dirs(
 /// `head` and `tail`: `-n N`, `-nN`, `-N`, `-c N`, and `tail -n +N`.
 fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     let tool = if head { "head" } else { "tail" };
+    if !head {
+        if let Some(modern) = tail_obsolete(args) {
+            return head_tail(false, &modern, stdin, sink);
+        }
+    }
     let mut count: u64 = 10;
     let mut from_start = false;
     let mut from_end = false;
@@ -20013,12 +20728,16 @@ enum FindTest {
     Name(String, bool),
     Path(String),
     Type(char),
+    /// `-print`: an action, which prints the path where it stands and is
+    /// true. An expression with one prints nothing more at its end.
+    Print,
 }
 
 /// What `find`'s arguments ask for.
 struct FindSpec {
     starts: Vec<String>,
-    /// Each test, with whether it is negated.
+    /// Each test or action, in order, with whether it is negated: they are
+    /// ANDed, left to right, stopping at the first that is false.
     tests: Vec<(bool, FindTest)>,
     maxdepth: usize,
     mindepth: usize,
@@ -20051,7 +20770,7 @@ fn find_spec(args: &[String]) -> Result<FindSpec, String> {
                 i += 1;
                 continue;
             }
-            "-print" => {}
+            "-print" => tests.push((negate, Test::Print)),
             "-name" | "-iname" | "-path" | "-wholename" | "-type" | "-maxdepth" | "-mindepth" => {
                 let Some(v) = val else {
                     return Err(a.to_string());
@@ -20103,13 +20822,19 @@ fn find(args: &[String], sink: &mut Sink) -> Util {
         Ok(spec) => spec,
         Err(part) => return Util::DeclineFor(part),
     };
-    let matches = |path: &str, ft: &std::fs::FileType| {
-        tests.iter().all(|(neg, t)| {
-            let base = path
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .unwrap_or(path);
+    // GNU's evaluation of an AND chain: each test in turn, stopping at the
+    // first that is false; `-print` prints where it stands (and is true, so
+    // `! -print` prints and stops). With no `-print` at all, a path that
+    // passes every test is printed once. The result is how many times.
+    let has_action = tests.iter().any(|(_, t)| matches!(t, Test::Print));
+    let matches = |path: &str, ft: &std::fs::FileType| -> usize {
+        let base = path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(path);
+        let mut prints = 0;
+        for (neg, t) in &tests {
             let hit = match t {
                 Test::Name(p, false) => glob_match(p, base),
                 Test::Name(p, true) => glob_match(p, &base.to_lowercase()),
@@ -20117,9 +20842,20 @@ fn find(args: &[String], sink: &mut Sink) -> Util {
                 Test::Type('d') => ft.is_dir(),
                 Test::Type('l') => ft.is_symlink(),
                 Test::Type(_) => ft.is_file(),
+                Test::Print => {
+                    prints += 1;
+                    true
+                }
             };
-            hit != *neg
-        })
+            if hit == *neg {
+                return prints;
+            }
+        }
+        if has_action {
+            prints
+        } else {
+            1
+        }
     };
     let mut status = 0;
     // Matches printed so far. One past the cap marks the walk as stopped.
@@ -20129,7 +20865,7 @@ fn find(args: &[String], sink: &mut Sink) -> Util {
         depth: usize,
         maxdepth: usize,
         mindepth: usize,
-        matches: &dyn Fn(&str, &std::fs::FileType) -> bool,
+        matches: &dyn Fn(&str, &std::fs::FileType) -> usize,
         sink: &mut Sink,
         status: &mut i32,
         count: &mut usize,
@@ -20146,7 +20882,12 @@ fn find(args: &[String], sink: &mut Sink) -> Util {
             }
         };
         let ft = md.file_type();
-        if depth >= mindepth && matches(path, &ft) {
+        let times = if depth >= mindepth {
+            matches(path, &ft)
+        } else {
+            0
+        };
+        for _ in 0..times {
             if *count >= crate::builtins::WALK_MAX_ENTRIES {
                 *count += 1;
                 sink.eline(&format!(
@@ -20312,6 +21053,8 @@ fn run_named(src: &str, script_name: &str, args: &[String]) -> Option<i32> {
         errexit_off: 0,
         unbound: None,
         arith_failed: false,
+        body_entered: false,
+        compound_redir_failed: false,
         discarded: false,
         line: 1,
         subst_depth: 0,
@@ -20629,6 +21372,10 @@ pub struct ExplainCommand {
     /// Whether the command has prefix assignments (`X=1 ls`): a utility the
     /// subset runs itself then runs as the program of that name instead.
     pub env: bool,
+    /// The prefix assignments themselves, in order, as `(name, value)`: the
+    /// value is `None` when it is not literal text (`X=$y cmd`), so the
+    /// steering-variable rule can be applied to each as the run applies it.
+    pub(crate) assigns: Vec<(String, Option<String>)>,
 }
 
 /// Every command in `src` in source order, including those inside `if`, loops
@@ -20707,7 +21454,8 @@ pub fn read_operands(head: &str, args: &[String]) -> Option<Vec<String>> {
         }
         "sed" => sed_operands(args),
         "grep" => grep_operands(args),
-        "head" | "tail" => head_tail_operands(args),
+        "head" => head_tail_operands(args),
+        "tail" => head_tail_operands(&tail_obsolete(args).unwrap_or_else(|| args.to_vec())),
         "sort" => SortSpec::parse(args).map(|spec| spec.files),
         "uniq" => short_flags(args, "cdui").and_then(|(_, ops)| (ops.len() <= 1).then_some(ops)),
         "cut" => cut_operands(args),
@@ -20811,6 +21559,37 @@ fn grep_operands(args: &[String]) -> Option<Vec<String>> {
 
 /// The files `head` and `tail` read, as `head_tail()` splits its arguments.
 /// `None` where it declines.
+/// GNU `tail`'s obsolete `+N[bcl]` first argument, as the modern options it
+/// stands for: `tail +2 f` is `tail -n +2 f`, `+3c` is `-c +3`, `+2b` counts
+/// 512-byte blocks and a bare `+` is `+10`. GNU reads it so only when at most
+/// one file follows (and no option); otherwise `+2` is a file name. `None`
+/// when `args` is not that form (`f` to follow is left to the program).
+fn tail_obsolete(args: &[String]) -> Option<Vec<String>> {
+    let (opt, rest) = args.split_first()?;
+    let body = opt.strip_prefix('+')?;
+    let file = match rest {
+        [] => None,
+        [f] if !(f.starts_with('-') && f.len() > 1) => Some(f),
+        [dd, f] if dd == "--" && !(f.starts_with('-') && f.len() > 1) => Some(f),
+        _ => return None,
+    };
+    let digits: String = body.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let n: u64 = if digits.is_empty() {
+        10
+    } else {
+        digits.parse().ok()?
+    };
+    let (flag, n) = match &body[digits.len()..] {
+        "" | "l" => ("-n", n),
+        "c" => ("-c", n),
+        "b" => ("-c", n.checked_mul(512)?),
+        _ => return None,
+    };
+    let mut v = vec![flag.to_string(), format!("+{n}")];
+    v.extend(file.cloned());
+    Some(v)
+}
+
 fn head_tail_operands(args: &[String]) -> Option<Vec<String>> {
     let count_ok = |s: &str| s.strip_prefix('+').unwrap_or(s).parse::<i64>().is_ok();
     let mut files = Vec::new();
@@ -20977,6 +21756,7 @@ fn walk_substitutions(cmd: &Cmd, out: &mut Vec<ExplainCommand>) {
                 writes: Vec::new(),
                 reads: Vec::new(),
                 env: false,
+                assigns: Vec::new(),
             }),
         }
     }
@@ -21030,6 +21810,13 @@ fn walk_pipeline(p: &Pipeline, out: &mut Vec<ExplainCommand>) {
             | Cmd::While { redirs, .. }
             | Cmd::Group { redirs, .. } => (redirs.as_slice(), no_words, false),
         };
+        let prefix: Vec<(String, Option<String>)> = match cmd {
+            Cmd::Simple { assigns, .. } => assigns
+                .iter()
+                .map(|(name, value)| (name.clone(), lit_text(value)))
+                .collect(),
+            _ => Vec::new(),
+        };
         let head = words.first().map(literal_text);
         let writes: Vec<(String, String)> = redirs.iter().filter_map(write_of).collect();
         let reads: Vec<String> = redirs
@@ -21055,6 +21842,7 @@ fn walk_pipeline(p: &Pipeline, out: &mut Vec<ExplainCommand>) {
                 writes,
                 reads,
                 env,
+                assigns: prefix,
             });
         }
         match cmd {
@@ -21767,6 +22555,8 @@ mod tests {
             errexit_off: 0,
             unbound: None,
             arith_failed: false,
+            body_entered: false,
+            compound_redir_failed: false,
             discarded: false,
             line: 1,
             subst_depth: 0,

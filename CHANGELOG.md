@@ -80,6 +80,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pip's wheel tags, MSBuild and vcvarsall) are refused names.
 - **Tests:** `tests/round88a_security.rs`.
 
+### Shell language (round 88c)
+
+- **Fixed (`ish -b` security, S-M2/S-M4):**
+  - Resolved GNU `env` long options as getopt_long does before `env_words_refusal` judges them, so an unambiguous prefix (`--unse=IRONSHELL_MODE`, `--ignore-env`, `--s='-i ...'`, `--spl`, `--ch`, `--arg`) is judged as the option it names and `--ignore-environment=x` is no longer skipped; an ambiguous prefix that could clear the environment (`--i`) is refused (`rc=77`, `E_POLICY_DENY`).
+  - Refused an external program whose words name a protected file (a private key, PKCS#12 container or registry hive: the operand, `--opt=FILE`, `-fFILE`, `@FILE`) before the approval gate with `E_POLICY_DENY` (`xxd k.der`, `od -c id_ed25519`, also through `env`/`nice`), and made `--explain -b` predict `deny` for it.
+- **Fixed (GNU bash 5.2 / coreutils 9.7 compatibility in `ish -b`):**
+  - B-H1: an external producer that feeds `head` is ended when the reader has its share also under `--timeout` or the `timeout` utility (it ran to the deadline and printed nothing), and one that feeds `sed Nq`, `grep -m N`, `grep -q` or a group of `read`s is ended the same way (it ran until killed); a program `timeout` ends keeps the output it wrote before the deadline.
+  - B-H2: a program whose stdout and stderr go to one place (`2>&1`, `&>`, `> f 2>&1`) is given one pipe for both, so the order of its lines is kept (all stdout came first); the merged stream is redacted in agent mode as stdout is.
+  - B-H3: `$[expr]` is evaluated as `$((expr))` (it printed its own text).
+  - B-M1: under `set -e`, a loop, group or `if` whose own redirection fails ends the script with status 1.
+  - B-M2: `find`'s `-print` is an action evaluated where it stands (`-print -name x`, `-print -print`, `-name a -print -name x`).
+  - B-M3: `${x:o:l}` of an unset variable is empty with no error (outside `set -u`), its offset and length not evaluated (`${x:0:-1}`, `${1:0:-1}`).
+  - B-M4: `printf '%(layout)T'` with glibc's C-locale strftime conversions and flags, `-1` (now), `-2` (shell start), no argument (now), and an exported `TZ` or a `TZ=` prefix.
+  - B-L1: `tail +N`, `+Nc`, `+Nb` and `+` (the obsolete form) when at most one file follows.
+  - B-L2: `a | ! b` is a syntax error (status 2).
+  - B-L3: `for x in a b; { ...; }` takes a brace body.
+  - B-L5: a script that sets `LC_ALL`/`LC_CTYPE`/`LANG` to `C` or `POSIX` gets `${#x}` and `${x:o:l}` in bytes.
+  - B-L7: the hint lines after `command not found` go only to the terminal's stderr, not into a `2>&1` or `2> f` stream.
+
 ### Security (round 86a1)
 
 - **Fixed (value/stream/REPL/key redaction bypasses, H-1/H-2):** `redact_value`

@@ -1433,7 +1433,7 @@ fn env_change_refusal(what: &str, name: &str, value: Option<&str>) -> Option<Str
 /// are judged by the rule the run applies (`safety::env_set_refusal`), each
 /// name as written. `Err(())` when a name is computed at run time, so the
 /// command is not predicted. Prefix assignments (`X=1 cmd`) and the words of
-/// `env` are judged by the POSIX runner itself and are not seen here.
+/// `env` are judged where the command is walked, by the same rules.
 fn posix_env_refusal(head: &str, args: &[String]) -> Result<Option<String>, ()> {
     let mut names: Vec<(String, Option<String>)> = Vec::new();
     match head {
@@ -1908,6 +1908,52 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                         if rank("unknown") > rank(decision) {
                             decision = "unknown";
                         }
+                    }
+                }
+            }
+            // Prefix assignments (`X=v cmd`) and the words of `env` (also
+            // behind `nice`, `timeout`, `sudo` ...) are judged by the rule the
+            // run applies to them, as agent mode decides it.
+            for (name, value) in &cmd.assigns {
+                if let Some(reason) = env_change_refusal(name, name, value.as_deref()) {
+                    decision = "deny";
+                    r.insert("reason".to_string(), Value::Str(reason));
+                } else if value.is_none()
+                    && env_change_refusal(name, name, Some("/")).is_some()
+                    && rank("unknown") > rank(decision)
+                {
+                    // A computed value of TZ, TERM, LANG or LC_* may name a path.
+                    decision = "unknown";
+                }
+            }
+            if !head.is_empty() {
+                let mut argv = Vec::with_capacity(cmd.args.len() + 1);
+                argv.push(head.clone());
+                argv.extend(cmd.args.iter().cloned());
+                if let Some(reason) = crate::posix::env_program_refusal_as_agent(&argv) {
+                    decision = "deny";
+                    r.insert("reason".to_string(), Value::Str(reason));
+                }
+            }
+            // A program given a file that holds a private key is refused
+            // before the approval gate (round 88c), as the run refuses it.
+            if matches!(effect, Effect::Exec) {
+                for f in crate::posix::exec_operand_candidates(&cmd.args) {
+                    if let Some(reason) =
+                        crate::security::explain_key_refusal("cat", Effect::ReadLocal, &f)
+                    {
+                        let mut fr = BTreeMap::new();
+                        fr.insert("call".to_string(), Value::Str(format!("{head} {f}")));
+                        fr.insert(
+                            "effect".to_string(),
+                            Value::Str(Effect::ReadLocal.as_str().to_string()),
+                        );
+                        fr.insert("target".to_string(), Value::Str(f.clone()));
+                        fr.insert("decision".to_string(), Value::Str("deny".to_string()));
+                        fr.insert("reason".to_string(), Value::Str(reason));
+                        effects.insert(Effect::ReadLocal as u8, Effect::ReadLocal.as_str());
+                        decision = "deny";
+                        calls.push(Value::Record(fr));
                     }
                 }
             }

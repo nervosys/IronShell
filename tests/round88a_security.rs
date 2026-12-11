@@ -452,6 +452,24 @@ fn sh3_explain_denies_steering_variable_changes() {
         decision(&d.explain(&["-b", "-c", "export TZ=UTC"])),
         "allow"
     );
+    // Prefix assignments and the words of `env` (also behind a wrapper) are
+    // judged by the rule the run applies to them.
+    for script in [
+        "PATH=/x ls",
+        "NODE_OPTIONS=--require=x node a.js",
+        "env PATH=/x prog",
+        "nice env --unse=IRONSHELL_MODE prog",
+        "env -i prog",
+        "TZ=/etc/localtime date",
+    ] {
+        let v = d.explain(&["-b", "-c", script]);
+        assert_eq!(decision(&v), "deny", "-b {script}: {v}");
+        let out = d.agent_b(script);
+        let s = combined(&out);
+        assert!(s.contains("E_POLICY_DENY"), "run of -b {script}: {s}");
+    }
+    // An ordinary prefix assignment is judged as the program it runs.
+    assert_eq!(decision(&d.explain(&["-b", "-c", "X=1 ls"])), "approve");
 }
 
 // ── S-H4: a builtin passed as a value is judged on its elements ───────────
