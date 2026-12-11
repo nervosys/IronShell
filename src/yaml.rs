@@ -391,13 +391,28 @@ struct Line {
     number: usize,
 }
 
-/// Whether `line` is a document marker (`---` or `...`), alone or followed by a
-/// comment, at column 0.
-fn is_marker(line: &str, marker: &str) -> bool {
-    match line.trim_end().strip_prefix(marker) {
-        Some("") => true,
-        Some(rest) => rest.starts_with([' ', '\t']) && rest.trim_start().starts_with('#'),
-        None => false,
+/// If `line` starts with a YAML 1.2 document-start marker (`---` at column 0
+/// followed by end-of-line, space, or tab), return the remainder after the
+/// marker with leading spaces/tabs stripped (preserving any trailing whitespace
+/// for multi-line quoted scalars). `---foo` without whitespace is not a marker.
+fn doc_start_rest(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("---")?;
+    if rest.is_empty() || rest.starts_with([' ', '\t']) {
+        Some(rest.trim_start_matches([' ', '\t']))
+    } else {
+        None
+    }
+}
+
+/// If `line` starts with a YAML 1.2 document-end marker (`...` at column 0
+/// followed by end-of-line, space, or tab), return the trimmed remainder.
+/// Only empty text or a `#` comment may legally follow `...` on the same line.
+fn doc_end_rest(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("...")?;
+    if rest.is_empty() || rest.starts_with([' ', '\t']) {
+        Some(rest.trim())
+    } else {
+        None
     }
 }
 
@@ -423,6 +438,7 @@ fn parse_stream(src: &str) -> Result<Vec<Value>> {
     let mut body = String::new();
     let mut explicit = false; // the current document began with `---`
     let mut content = false; // the current document has a line that is not a comment
+    let mut ended = false; // a `...` ended the previous document; `---` is required next
     let flush = |docs: &mut Vec<Value>,
                  body: &mut String,
                  start: usize,
@@ -453,20 +469,51 @@ fn parse_stream(src: &str) -> Result<Vec<Value>> {
         Ok(())
     };
     for (i, raw) in src.lines().enumerate() {
-        if is_marker(raw, "---") {
+        if let Some(rest) = doc_start_rest(raw) {
             flush(&mut docs, &mut body, start, &mut explicit, &mut content)?;
+            ended = false;
             explicit = true;
-            start = i + 1;
-        } else if is_marker(raw, "...") {
+            let inline = rest.trim_end_matches([' ', '\t']);
+            if inline.is_empty() || inline.starts_with('#') {
+                start = i + 1;
+            } else {
+                // Keep the `--- <inline>` line so `parse_at` validates inline
+                // root-node rules and preserves exact stream line numbers.
+                content = true;
+                start = i;
+                body.push_str(raw);
+                body.push('\n');
+            }
+        } else if let Some(rest) = doc_end_rest(raw) {
+            let number = i + 1;
+            if !rest.is_empty() && !rest.starts_with('#') {
+                return Err(anyhow!(
+                    "line {number}: unexpected content after document-end marker (`...`)"
+                ));
+            }
+            if !explicit && !content && !ended {
+                return Err(anyhow!(
+                    "line {number}: unexpected document-end marker (`...`) before any document"
+                ));
+            }
             flush(&mut docs, &mut body, start, &mut explicit, &mut content)?;
+            ended = true;
             start = i + 1;
         } else {
             let t = raw.trim();
             if !t.is_empty() && !t.starts_with('#') {
+                if ended {
+                    let number = i + 1;
+                    return Err(anyhow!(
+                        "line {number}: expected a document-start marker (`---`) after `...` before starting another document"
+                    ));
+                }
                 content = true;
             }
-            body.push_str(raw);
-            body.push('\n');
+            if !ended {
+                body.push_str(raw);
+                body.push('\n');
+            }
         }
     }
     flush(&mut docs, &mut body, start, &mut explicit, &mut content)?;
@@ -577,29 +624,76 @@ fn parse_at(src: &str, offset: usize) -> Result<Value> {
     out
 }
 
+/// Pre-processed lines of a single YAML document.
+enum DocLines {
+    Empty,
+    /// A root value written inline on the `---` line (flow collection, quoted
+    /// scalar, plain scalar, or block scalar converted to a double-quoted
+    /// scalar), optionally preceded by an `&anchor`.
+    Inline {
+        content: String,
+        number: usize,
+    },
+    /// A block document (or standalone scalar/flow without inline `---`).
+    Block {
+        anchor: Option<String>,
+        lines: Vec<Line>,
+    },
+}
+
 fn parse_document(src: &str, offset: usize) -> Result<Value> {
-    let lines = significant_lines(src, offset)?;
-    if lines.is_empty() {
-        return Ok(Value::Null);
+    match significant_lines(src, offset)? {
+        DocLines::Empty => Ok(Value::Null),
+        DocLines::Inline { content, number } => parse_inline_root(&content, number),
+        DocLines::Block { anchor, lines } => {
+            if lines.is_empty() {
+                if let Some(a) = &anchor {
+                    define_anchor(a, &Value::Null);
+                }
+                return Ok(Value::Null);
+            }
+            let mut pos = 0usize;
+            let base = lines[0].indent;
+            let value = parse_block(&lines, &mut pos, base)?;
+            if pos < lines.len() {
+                return Err(anyhow!(
+                    "line {}: unexpected content at indentation {} (expected {})",
+                    lines[pos].number,
+                    lines[pos].indent,
+                    base
+                ));
+            }
+            if let Some(a) = &anchor {
+                define_anchor(a, &value);
+            }
+            Ok(value)
+        }
     }
-    let mut pos = 0usize;
-    let base = lines[0].indent;
-    let value = parse_block(&lines, &mut pos, base)?;
-    if pos < lines.len() {
-        return Err(anyhow!(
-            "line {}: unexpected content at indentation {} (expected {})",
-            lines[pos].number,
-            lines[pos].indent,
-            base
-        ));
+}
+
+/// Parse a root value written inline on a `---` document-start line.
+fn parse_inline_root(content: &str, number: usize) -> Result<Value> {
+    let (anchor, body) = split_anchor(content, number)?;
+    let value = if body.is_empty() || body.starts_with('#') {
+        Value::Null
+    } else if let Some(name) = alias_name(body) {
+        resolve_alias(name, number)?
+    } else {
+        parse_scalar(body, number)?
+    };
+    if let Some(a) = &anchor {
+        define_anchor(a, &value);
     }
     Ok(value)
 }
 
 /// Strip blanks, comments and document markers; reject unsupported constructs.
-fn significant_lines(src: &str, offset: usize) -> Result<Vec<Line>> {
+fn significant_lines(src: &str, offset: usize) -> Result<DocLines> {
     let mut out = Vec::new();
+    let mut inline_root: Option<(String, usize)> = None;
+    let mut root_anchor: Option<String> = None;
     let mut seen_doc_start = false;
+    let mut seen_doc_end = false;
     // A leading byte order mark is not part of the first key.
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
 
@@ -615,24 +709,97 @@ fn significant_lines(src: &str, offset: usize) -> Result<Vec<Line>> {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if raw[..indent].contains('\t') {
-            return Err(anyhow!(
-                "line {number}: a tab cannot indent YAML (the specification forbids it); \
-                 indent with spaces instead"
-            ));
-        }
-        if trimmed == "..." {
-            break; // explicit end of document
-        }
-        if trimmed == "---" {
-            if seen_doc_start || !out.is_empty() {
+        if let Some(rest) = doc_start_rest(raw) {
+            if seen_doc_start || !out.is_empty() || inline_root.is_some() || seen_doc_end {
                 return Err(anyhow!(
                     "line {number}: multiple YAML documents are not supported here; \
                      read them with from_yaml_all(text), or open(path) for a file"
                 ));
             }
             seen_doc_start = true;
+            let inline = rest.trim_end_matches([' ', '\t']);
+            if inline.is_empty() || inline.starts_with('#') {
+                continue;
+            }
+            let (anchor, after_anchor) = split_anchor(inline, number)?;
+            if after_anchor.is_empty() || after_anchor.starts_with('#') {
+                root_anchor = anchor;
+                continue;
+            }
+            if let Some(header) = block_header(inline, number)? {
+                let text = read_block_scalar(&header, -1, &mut rows);
+                let al = anchor_len(inline);
+                let content = format!("{}\"{}\"", &inline[..al], escape_double(&text));
+                inline_root = Some((content, number));
+                continue;
+            }
+            if after_anchor == "-"
+                || after_anchor.starts_with("- ")
+                || after_anchor.starts_with("-\t")
+            {
+                return Err(anyhow!(
+                    "line {number}: a block sequence cannot start on the same line as `---`; \
+                     put `-` on the next line"
+                ));
+            }
+            if after_anchor == "?"
+                || after_anchor.starts_with("? ")
+                || after_anchor.starts_with("?\t")
+            {
+                return Err(anyhow!(
+                    "line {number}: a block mapping key (`?`) cannot start on the same line as `---`; \
+                     put it on the next line"
+                ));
+            }
+            if after_anchor == ":"
+                || after_anchor.starts_with(": ")
+                || after_anchor.starts_with(":\t")
+            {
+                return Err(anyhow!(
+                    "line {number}: a mapping value (`:`) cannot start on the same line as `---`"
+                ));
+            }
+            let content = if after_anchor.starts_with(['{', '[']) {
+                join_flow_lines(inline, &mut rows, number)?
+            } else if after_anchor.starts_with(['"', '\'']) && quote_end(after_anchor).is_none() {
+                let al = anchor_len(inline);
+                join_quoted_lines(rest, al, &mut rows, number)?
+            } else {
+                inline.to_string()
+            };
+            inline_root = Some((content, number));
             continue;
+        }
+        if let Some(rest) = doc_end_rest(raw) {
+            if !rest.is_empty() && !rest.starts_with('#') {
+                return Err(anyhow!(
+                    "line {number}: unexpected content after document-end marker (`...`)"
+                ));
+            }
+            if !seen_doc_start && out.is_empty() && inline_root.is_none() && !seen_doc_end {
+                return Err(anyhow!(
+                    "line {number}: unexpected document-end marker (`...`) before any document"
+                ));
+            }
+            seen_doc_end = true;
+            continue;
+        }
+        if seen_doc_end {
+            return Err(anyhow!(
+                "line {number}: unexpected content after document-end marker (`...`); \
+                 start another document with `---` and read multi-document YAML with from_yaml_all(text)"
+            ));
+        }
+        if inline_root.is_some() {
+            return Err(anyhow!(
+                "line {number}: unexpected content after document value on `---` line"
+            ));
+        }
+        if raw[..indent].contains('\t') {
+            return Err(anyhow!(
+                "line {number}: a tab cannot indent YAML (the specification forbids it); \
+                 indent with spaces instead"
+            ));
         }
 
         reject_unsupported(trimmed, number)?;
@@ -682,7 +849,16 @@ fn significant_lines(src: &str, offset: usize) -> Result<Vec<Line>> {
             number,
         });
     }
-    Ok(out)
+    if let Some((content, number)) = inline_root {
+        Ok(DocLines::Inline { content, number })
+    } else if out.is_empty() && root_anchor.is_none() {
+        Ok(DocLines::Empty)
+    } else {
+        Ok(DocLines::Block {
+            anchor: root_anchor,
+            lines: out,
+        })
+    }
 }
 
 /// A line whose value is a block scalar header (`key: |`, `- >-`, `k: &a |`),
@@ -880,7 +1056,7 @@ fn join_quoted_lines(
             };
             // A document marker at column 0 ends the document, inside a
             // quoted scalar too, as PyYAML reads it.
-            if is_marker(next, "---") || is_marker(next, "...") {
+            if doc_start_rest(next).is_some() || doc_end_rest(next).is_some() {
                 return Err(unclosed());
             }
             if next.trim_matches([' ', '\t']).is_empty() {
@@ -977,6 +1153,11 @@ fn join_flow_lines(
                 "line {number}: the flow collection is not closed before the end of the text"
             ));
         };
+        if doc_start_rest(next).is_some() || doc_end_rest(next).is_some() {
+            return Err(anyhow!(
+                "line {number}: the flow collection is not closed before the end of the text"
+            ));
+        }
         let t = next.trim();
         if t.is_empty() || (scan.quote.is_none() && t.starts_with('#')) {
             continue;
@@ -2446,5 +2627,66 @@ mod tests {
     fn emits_empty_collections() {
         assert_eq!(emit(&Value::Record(BTreeMap::new())), "{}\n");
         assert_eq!(emit(&Value::Array(vec![])), "[]\n");
+    }
+
+    #[test]
+    fn inline_values_and_comments_on_document_markers() {
+        assert_eq!(parse("--- {a: 1}\n").unwrap(), rec(&[("a", Value::Int(1))]));
+        assert_eq!(parse("--- 42\n").unwrap(), Value::Int(42));
+        assert_eq!(parse("--- \"hello\"\n").unwrap(), text("hello"));
+        assert_eq!(parse("--- true\n").unwrap(), Value::Bool(true));
+        assert_eq!(parse("--- null\n").unwrap(), Value::Null);
+        assert_eq!(
+            parse("--- [1, 2]\n").unwrap(),
+            Value::Array(vec![Value::Int(1), Value::Int(2)])
+        );
+        assert_eq!(parse("--- |-\n  hello\n").unwrap(), text("hello"));
+        assert_eq!(
+            parse("--- >-\n  hello\n  world\n").unwrap(),
+            text("hello world")
+        );
+        assert_eq!(parse("---foo\n").unwrap(), text("---foo"));
+        assert_eq!(
+            parse("--- # doc 1\na: 1\n").unwrap(),
+            rec(&[("a", Value::Int(1))])
+        );
+        assert_eq!(
+            parse("a: 1\n...\n# trailing comment\n").unwrap(),
+            rec(&[("a", Value::Int(1))])
+        );
+        assert_eq!(
+            parse("a: 1\n... # comment\n").unwrap(),
+            rec(&[("a", Value::Int(1))])
+        );
+        assert_eq!(
+            parse_all("--- {a: 1}\n---\n--- 42\n").unwrap(),
+            vec![rec(&[("a", Value::Int(1))]), Value::Null, Value::Int(42)]
+        );
+        assert_eq!(
+            parse_all("--- {a: 1}\n--- {b: 2}\n").unwrap(),
+            vec![rec(&[("a", Value::Int(1))]), rec(&[("b", Value::Int(2))])]
+        );
+        // Invalid inline block structures and trailing content after `...`.
+        for bad in [
+            "--- a: 1\n",
+            "--- - 1\n",
+            "--- -\n",
+            "--- ? a\n: b\n",
+            "--- {a: 1}\nb: 2\n",
+            "a: 1\n...\n---\nb: 2\n",
+            "...\na: 1\n",
+            "...\n",
+            "a: 1\n...\nb: 2\n",
+            "a: 1\n... foo\n",
+        ] {
+            assert!(parse(bad).is_err(), "parse({bad:?}) should fail");
+        }
+        assert!(parse("a: 1\n...\n---\nb: 2\n")
+            .unwrap_err()
+            .to_string()
+            .contains("multiple YAML documents"));
+        assert!(parse_all("a: 1\n...\nb: 2\n").is_err());
+        assert!(parse_all("...\na: 1\n").is_err());
+        assert!(parse_all("...\n").is_err());
     }
 }
