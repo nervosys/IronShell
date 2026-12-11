@@ -68,12 +68,12 @@ Two things can stop a call, and both report rather than guess:
   `error[E_UNKNOWN]: Tool execution failed: Tool 'ls' is not supported on Windows`
   instead of falling back to something that merely looks similar.
 - **Safety.** Every tool carries a level — `Safe`, `Caution`, `Dangerous`, or
-  `Critical`. Of the 198 catalogued tools, 131 are `Safe`, 49 are `Caution`, 14
+  `Critical`. Of the 198 catalogued tools, 119 are `Safe`, 57 are `Caution`, 18
   are `Dangerous` and 4 are `Critical`:
 
   ```ironshell
   tool_list() | where(fn(t) => t.safety == "Dangerous") | len
-  # 14
+  # 18
   ```
 
   `Safe` and `Caution` run normally. `Dangerous` and `Critical` are refused

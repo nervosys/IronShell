@@ -15917,6 +15917,8 @@ mod tests {
             "IRONSHELL_MAX_FILES",
             "IRONSHELL_MAX_PROCS",
             "IRONSHELL_MAX_NET",
+            "IRONSHELL_NET_ALLOW",
+            "IRONSHELL_ALLOW_REMOTE_BIND",
             "IRONSHELL_TIMEOUT_MS",
         ] {
             std::env::remove_var(k);

@@ -7227,7 +7227,7 @@ pub mod server {
                                     Some(WsServerMessage::Error {
                                         id: None,
                                         message: format!(
-                                            "E_BUDGET_EXCEEDED: agent registry is at capacity ({MAX_ORCHESTRATOR_ENTRIES})"
+                                            "agent registry is at capacity ({MAX_ORCHESTRATOR_ENTRIES})"
                                         ),
                                     })
                                 } else {
@@ -7276,7 +7276,7 @@ pub mod server {
                                     Some(WsServerMessage::Error {
                                         id: None,
                                         message: format!(
-                                            "E_BUDGET_EXCEEDED: at most {MAX_WS_SUBSCRIPTIONS} subscriptions per WebSocket connection"
+                                            "at most {MAX_WS_SUBSCRIPTIONS} subscriptions per WebSocket connection"
                                         ),
                                     })
                                 } else {
@@ -7295,7 +7295,7 @@ pub mod server {
                                         None => Some(WsServerMessage::Error {
                                             id: None,
                                             message: format!(
-                                                "E_BUDGET_EXCEEDED: channel registry is at capacity ({MAX_ORCHESTRATOR_ENTRIES})"
+                                                "channel registry is at capacity ({MAX_ORCHESTRATOR_ENTRIES})"
                                             ),
                                         }),
                                     }

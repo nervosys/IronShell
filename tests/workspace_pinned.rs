@@ -87,10 +87,16 @@ fn an_absolute_write_after_cd_outside_is_refused() {
 #[test]
 fn a_relative_write_after_cd_outside_is_refused() {
     let d = Dirs::new("rel");
-    let script = format!("cd {}; echo x > f", p(&d.outside));
+    // In agent mode `cd` itself refuses leaving the pinned workspace, so
+    // `cd outside && echo x > f` fails before the write and creates neither file.
+    let script = format!("cd {} && echo x > f", p(&d.outside));
     let out = d.ish(&["-b", "-c", &script]);
     assert!(!out.status.success(), "{}", text(&out));
-    assert!(text(&out).contains("E_OUTSIDE_WORKSPACE"), "{}", text(&out));
+    assert!(
+        text(&out).contains("outside the workspace") || text(&out).contains("E_OUTSIDE_WORKSPACE"),
+        "{}",
+        text(&out)
+    );
     assert!(!d.outside.join("f").exists());
     assert!(!d.ws.join("f").exists());
 }

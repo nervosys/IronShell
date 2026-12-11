@@ -788,7 +788,8 @@ fn bash_m2_prefix_env_assignments_with_command_v_mktemp_and_test() {
     );
 
     let (out, err, rc) = ish_c(
-        r#"mkdir -p sub
+        r#"unset TMPDIR
+mkdir -p sub
 p=$(TMPDIR="$PWD/sub" mktemp)
 d=$(dirname "$p")
 [ -f "$p" ] && [ "$d" = "$PWD/sub" ] && echo "in_sub|TMPDIR=${TMPDIR-UNSET}"

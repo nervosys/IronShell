@@ -63029,10 +63029,10 @@ fn bi_file_move(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
         }
     }
 
-    let (source, dest) = guard_local_move("file_move", &written_source, &written_dest)?;
     // Moving a relative symlink into a different directory changes what its
     // target resolves to; re-validate the rebased target against the workspace
-    // jail, protected write paths, and private-key read rules (M-12).
+    // jail, protected write paths, and private-key read rules (M-12) BEFORE
+    // asking for approval so no token is handed out for a move that must fail.
     if crate::safety::jail_enforced(crate::safety::current_mode())
         && fs::symlink_metadata(&source).is_ok_and(|m| m.file_type().is_symlink())
     {
@@ -63061,6 +63061,8 @@ fn bi_file_move(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             }
         }
     }
+
+    let (source, dest) = guard_local_move("file_move", &written_source, &written_dest)?;
     let metadata =
         fs::metadata(&source).map_err(|e| crate::safety::fs_error("file_move", &source, &e))?;
     let bytes = metadata.len();
@@ -64145,6 +64147,9 @@ fn redact_git_diff_private_keys(repo_dir: &str, text: &str, blob_hint: Option<&s
         oids
     }
     fn blob_oid_holds_protected(repo_root: &std::path::Path, oid: &str) -> bool {
+        if crate::safety::reject_option_like("git_cat_file", &[oid.to_string()]).is_err() {
+            return false;
+        }
         let mut cmd = git_command();
         cmd.args(["cat-file", "-p", oid]);
         cmd.current_dir(repo_root);
@@ -64259,8 +64264,17 @@ fn bi_git_diff(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     };
     let path = git_dir_arg("git_diff", &path)?;
     let mut cmd = git_command();
-    cmd.args(GIT_DIFF_SAFE_CFG);
-    cmd.args(["diff", "--no-ext-diff", "--no-textconv"]);
+    cmd.args([
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+    ]);
     cmd.current_dir(&path);
     let output = bounded_cmd_output("git_diff", "git", cmd, TOOL_DEADLINE_SECS)?;
     git_succeeded("git_diff", &output, &path)?;
@@ -67639,8 +67653,17 @@ fn bi_session_export(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     // Same again: labelled `ReadLocal`, writes an arbitrary path.
     let file = guard_local_write("session_export", &file)?;
     let mut cmd = git_command();
-    cmd.args(GIT_DIFF_SAFE_CFG);
-    cmd.args(["diff", "--no-ext-diff", "--no-textconv"]);
+    cmd.args([
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.noprefix=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+    ]);
     let output = bounded_cmd_output("session_export", "git", cmd, TOOL_DEADLINE_SECS)?;
     git_succeeded("session_export", &output, ".")?;
     crate::tx::snapshot(&file); // record pre-export state if a transaction is active

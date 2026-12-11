@@ -415,7 +415,20 @@ fn the_refusal_for_npm_config_says_why_and_who_may_set_it() {
 fn whoami_ignores_an_agent_set_username() {
     let d = Dirs::new("whoami");
     let real = out(&d.run("whoami()"));
-    let o = d.run(r#"set_env("USERNAME", "root"); whoami()"#);
+    // Round 86a1 H-15 refuses agent mutations of USERNAME outright so audit
+    // principals cannot be spoofed.
+    let denied = d.run(r#"set_env("USERNAME", "root")"#);
+    assert_eq!(code_of(&denied), "E_POLICY_DENY", "{}", err(&denied));
+    // Even if USERNAME in the process environment is forged, whoami() reports the real OS user.
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_ish"))
+        .args(["-c", "whoami()"])
+        .current_dir(d.ws())
+        .env("NO_COLOR", "1")
+        .env("IRONSHELL_MODE", "agent")
+        .env("IRONSHELL_SESSION_DIR", d.root.join("session"))
+        .env("USERNAME", "root")
+        .output()
+        .expect("run ish");
     assert_eq!(out(&o).trim(), real.trim(), "{}", err(&o));
     assert!(!out(&o).contains("root") || real.contains("root"));
 }

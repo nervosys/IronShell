@@ -1765,38 +1765,56 @@ fn current_timestamp() -> u64 {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_distributed_swarm_creation() {
-        let addr = "127.0.0.1:0".parse().unwrap();
-        let swarm = DistributedSwarm::new(addr).await.unwrap();
+    #[test]
+    fn test_distributed_swarm_creation() {
+        let _env = crate::safety::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let addr = "127.0.0.1:0".parse().unwrap();
+            let swarm = DistributedSwarm::new(addr).await.unwrap();
 
-        assert!(!swarm.id.is_nil());
-        assert_eq!(swarm.network_agents.read().await.len(), 0);
+            assert!(!swarm.id.is_nil());
+            assert_eq!(swarm.network_agents.read().await.len(), 0);
+        });
     }
 
-    #[tokio::test]
-    async fn test_agent_registration() {
-        let addr = "127.0.0.1:0".parse().unwrap();
-        let swarm = DistributedSwarm::new(addr).await.unwrap();
+    #[test]
+    fn test_agent_registration() {
+        let _env = crate::safety::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let addr = "127.0.0.1:0".parse().unwrap();
+            let swarm = DistributedSwarm::new(addr).await.unwrap();
 
-        let agent = NetworkAgent {
-            id: Uuid::new_v4(),
-            name: "Test Agent".to_string(),
-            address: "127.0.0.1:8081".parse().unwrap(),
-            capabilities: vec!["text".to_string(), "image".to_string()],
-            load: 0.0,
-            status: NetworkAgentStatus::Available,
-            last_heartbeat: crate::clock::UtcTime::now(),
-            location: None,
-            cost_per_task: 0.01,
-            latency_ms: 0.0,
-        };
+            let agent = NetworkAgent {
+                id: Uuid::new_v4(),
+                name: "Test Agent".to_string(),
+                address: "127.0.0.1:8081".parse().unwrap(),
+                capabilities: vec!["text".to_string(), "image".to_string()],
+                load: 0.0,
+                status: NetworkAgentStatus::Available,
+                last_heartbeat: crate::clock::UtcTime::now(),
+                location: None,
+                cost_per_task: 0.01,
+                latency_ms: 0.0,
+            };
 
-        swarm.register_agent(agent.clone()).await.unwrap();
+            swarm.register_agent(agent.clone()).await.unwrap();
 
-        let agents = swarm.network_agents.read().await;
-        assert_eq!(agents.len(), 1);
-        assert!(agents.contains_key(&agent.id));
+            let agents = swarm.network_agents.read().await;
+            assert_eq!(agents.len(), 1);
+            assert!(agents.contains_key(&agent.id));
+        });
     }
 
     #[test]

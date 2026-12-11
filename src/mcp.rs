@@ -1833,7 +1833,7 @@ impl McpServer {
                 // Respect blocked_tools, safety_level, and allow_admin_tools so
                 // disallowed/admin tool metadata is not disclosed.
                 if !self.registered_tools.contains_key(tool_name) {
-                    return Err(anyhow!("Tool '{}' is not available", tool_name));
+                    return Err(crate::safety::not_found("mcp_prompt", "tool", tool_name));
                 }
                 let tool = self
                     .tools_db

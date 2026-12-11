@@ -1373,7 +1373,7 @@ fn h21_pkg_add_source_hardened() {
         ),
         (
             "ssrf_metadata",
-            r#"pkg_add_source("demo", "deb http://169.254.169.254/apt stable main", {update: false})"#,
+            r#"pkg_add_source("demo", "deb https://169.254.169.254/apt stable main", {update: false})"#,
         ),
     ] {
         let out = d
@@ -1652,6 +1652,8 @@ fn m11_services_and_acl_mount_hardened() {
     };
     let acl_entry = if cfg!(windows) {
         "Users:R"
+    } else if cfg!(target_os = "macos") {
+        "user:nobody allow read"
     } else {
         "u:nobody:r--"
     };
