@@ -25,8 +25,6 @@ fn refusal(src: &str) -> SafetyError {
 fn a1_float_aggregates_refuse_a_non_finite_result() {
     for src in [
         "sum([1e308, 1e308])",
-        "avg([1e308, 1e308])",
-        "mean([1e308, 1e308])",
         "math.sum([1e308, 1e308])",
         "product([1e308, 10.0])",
     ] {
@@ -40,6 +38,10 @@ fn a1_float_aggregates_refuse_a_non_finite_result() {
         );
     }
     assert_eq!(run("sum([1.5, 2.5])"), Value::Float(4.0));
+    // Round 88b: a mean that is finite is returned although the plain sum
+    // overflows, as Python's statistics.mean gives 1e308.
+    assert_eq!(run("avg([1e308, 1e308])"), Value::Float(1e308));
+    assert_eq!(run("mean([1e308, 1e308])"), Value::Float(1e308));
 }
 
 // A2

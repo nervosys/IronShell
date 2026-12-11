@@ -183,18 +183,6 @@ fn get_in<'a>(doc: &'a Value, keys: &[String]) -> Option<&'a Value> {
     Some(cur)
 }
 
-/// Walk `doc` through `Value::Record` nodes only (never descending into arrays).
-fn record_get_in<'a>(doc: &'a Value, keys: &[String]) -> Option<&'a Value> {
-    let mut cur = doc;
-    for k in keys {
-        cur = match cur {
-            Value::Record(r) => r.get(k)?,
-            _ => return None,
-        };
-    }
-    Some(cur)
-}
-
 /// Explain why a key that exists in the parsed TOML/YAML document cannot be
 /// edited in place when the line-based locator did not find a plain scalar line.
 fn uneditable_reason(format: Format, keys: &[String], val: &Value) -> String {
@@ -207,7 +195,9 @@ fn uneditable_reason(format: Format, keys: &[String], val: &Value) -> String {
             format!("`{what}` is an array, not a single scalar value")
         }
         (Format::Toml, _) => {
-            format!("`{what}` is inside an inline table, which config_edit cannot edit in place")
+            format!(
+                "`{what}` is inside an inline table or array, which config_edit cannot edit in place"
+            )
         }
         (Format::Yaml, Value::Record(_)) => {
             format!(
@@ -241,14 +231,12 @@ pub enum JsonIndexError {
     NotInteger,
 }
 
-/// Why a key path that `edit` called `NotFound` is not editable: it runs
-/// through a list (for TOML/YAML, where list items are not addressable), a
-/// JSON array index is out of bounds or invalid, it is probably a typo or
-/// missing key near existing key paths, or nothing more is known.
+/// Why a key path that `edit` called `NotFound` is not editable: the value is
+/// there but cannot be edited in place, a list index is out of bounds or
+/// invalid, it is probably a typo or missing key near existing key paths, or
+/// nothing more is known.
 #[derive(Debug, PartialEq)]
 pub enum Missing {
-    /// The path enters the list at this key path (TOML/YAML).
-    List(String),
     /// The key exists in the parsed document (for example inside a YAML flow
     /// collection, a TOML inline table, or a YAML merge/alias), so it is not
     /// missing — it simply cannot be edited in place.
@@ -538,44 +526,21 @@ fn explain_missing_json(doc: &Value, keys: &[String], allow_expand: bool) -> Mis
     Missing::Plain
 }
 
-/// Explain a `NotFound`: read the document and say whether the path goes
-/// through a list (TOML/YAML), misses a JSON array index, or which existing
-/// key paths it nearly spells.
+/// Explain a `NotFound`: read the document and say whether the path names a
+/// value that cannot be edited in place (TOML/YAML), misses a list index, or
+/// which existing key paths it nearly spells. A list item is named by its
+/// index, counted from 0 (`deps.0.v`), in every format.
 pub fn explain_missing(text: &str, format: Format, keys: &[String]) -> Missing {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let Ok(doc) = parse(text, format) else {
         return Missing::Plain;
     };
-    if format == Format::Json {
-        return explain_missing_json(&doc, keys, true);
-    }
-    let walk = expand_indices(keys);
-    let mut cur = &doc;
-    for (i, k) in walk.iter().enumerate() {
-        match cur {
-            Value::Record(r) => match r.get(k) {
-                Some(next) => cur = next,
-                None => break,
-            },
-            Value::Array(_) => return Missing::List(walk[..i].join(".")),
-            _ => break,
+    if format != Format::Json {
+        if let Some(val) = json_get_in(&doc, keys) {
+            return Missing::UneditableInPlace(uneditable_reason(format, keys, val));
         }
     }
-    if let Some(val) = record_get_in(&doc, keys) {
-        return Missing::UneditableInPlace(uneditable_reason(format, keys, val));
-    }
-    let requested = join_segments(keys);
-    let mut paths = Vec::new();
-    leaf_paths(&doc, "", false, &mut paths);
-    let near = crate::builtins::nearest_names(
-        &requested,
-        paths.iter().map(String::as_str).filter(|p| *p != requested),
-    );
-    if near.is_empty() {
-        Missing::Plain
-    } else {
-        Missing::Typo(near)
-    }
+    explain_missing_json(&doc, keys, true)
 }
 
 /// Parse a document of `format` as a Value.
@@ -821,8 +786,22 @@ fn toml_edit_value(
     value: &Value,
 ) -> Result<Edited, EditError> {
     let mut table: Vec<String> = Vec::new();
-    // Inside `[[a]]`: the keys of an array element, which a key path cannot name.
-    let mut in_aot = false;
+    // How many elements each array of tables (`[[a]]`) has had so far, by its
+    // path with the index of each enclosing element (`a.0.b`): a key path names
+    // an element by its index, counted from 0.
+    let mut aot: std::collections::HashMap<Vec<String>, usize> = std::collections::HashMap::new();
+    // A table header's keys as a path: after the name of an array of tables,
+    // the index of its latest element (`[a.b]` after `[[a]]` is `a.N.b`).
+    let resolve = |aot: &std::collections::HashMap<Vec<String>, usize>, keys: Vec<String>| {
+        let mut path = Vec::new();
+        for k in keys {
+            path.push(k);
+            if let Some(n) = aot.get(&path) {
+                path.push(n.saturating_sub(1).to_string());
+            }
+        }
+        path
+    };
     let mut depth = 0i32;
     let mut in_ml: Option<&'static str> = None;
     let mut found: Option<(usize, usize, String)> = None;
@@ -840,15 +819,19 @@ fn toml_edit_value(
             continue;
         }
         if let Some(h) = trimmed.strip_prefix("[[") {
-            in_aot = true;
-            if let Some((k, _)) = toml_keys(h) {
-                table = k;
+            if let Some((mut k, _)) = toml_keys(h) {
+                let last = k.pop().unwrap_or_default();
+                let mut path = resolve(&aot, k);
+                path.push(last);
+                let n = aot.entry(path.clone()).or_insert(0);
+                *n += 1;
+                path.push((*n - 1).to_string());
+                table = path;
             }
             continue;
         }
         if let Some(h) = trimmed.strip_prefix('[') {
-            in_aot = false;
-            table = toml_keys(h).map(|(k, _)| k).unwrap_or_default();
+            table = resolve(&aot, toml_keys(h).map(|(k, _)| k).unwrap_or_default());
             continue;
         }
         let Some((key, used)) = toml_keys(trimmed) else {
@@ -863,7 +846,7 @@ fn toml_edit_value(
         let value_at = line_start + (line.len() - value_text.len());
         let mut full = table.clone();
         full.extend(key);
-        if !in_aot && full == keys {
+        if full == keys {
             let vb = value_text.as_bytes();
             let len = match vb.first() {
                 _ if value_text.starts_with("\"\"\"") || value_text.starts_with("'''") => {
@@ -896,7 +879,7 @@ fn toml_edit_value(
         toml_continues(value_text, &mut depth, &mut in_ml);
     }
     let Some((start, end, token)) = found else {
-        if let Some(val) = record_get_in(&before, keys) {
+        if let Some(val) = json_get_in(&before, keys) {
             return Err(EditError::Unsafe(uneditable_reason(
                 Format::Toml,
                 keys,
@@ -992,7 +975,9 @@ fn yaml_edit_value(
     keys: &[String],
     value: &Value,
 ) -> Result<Edited, EditError> {
-    let mut stack: Vec<(usize, String)> = Vec::new();
+    // The open entries above the line: their column, their key (or the index
+    // of a sequence item), and whether they are an item.
+    let mut stack: Vec<(usize, String, bool)> = Vec::new();
     let mut found: Option<(usize, usize, String, usize)> = None;
     let mut offset = 0usize;
     let mut seen_content = false;
@@ -1026,23 +1011,60 @@ fn yaml_edit_value(
             continue;
         }
         seen_content = true;
-        while stack.last().is_some_and(|(i, _)| *i >= indent) {
-            stack.pop();
+        let dash = trimmed == "-" || trimmed.starts_with("- ");
+        // Close the entries this line ends: deeper ones, and one at its own
+        // indent, except the key that a sequence at that indent belongs to
+        // (`a:` then `- 1`). A dash line after an item at its indent is the
+        // next item of that sequence.
+        let mut index = 0usize;
+        while let Some((i, seg, item)) = stack.last() {
+            if *i > indent || (*i == indent && !dash) {
+                stack.pop();
+            } else if *i == indent && *item {
+                index = seg.parse::<usize>().map_or(0, |n| n + 1);
+                stack.pop();
+                break;
+            } else {
+                break;
+            }
         }
-        if trimmed.starts_with("- ") || trimmed == "-" {
-            // A sequence item: a key path does not reach inside it.
-            stack.push((indent, "\u{0}-".to_string()));
-            continue;
+        // The node text of this line and its column: after the dashes of a
+        // sequence item (`- - x` is an item of an item), each item counted
+        // from 0 in its sequence.
+        let mut col = indent;
+        let mut rest = trimmed;
+        let mut owner = indent;
+        if dash {
+            loop {
+                stack.push((col, index.to_string(), true));
+                owner = col;
+                let after = rest[1..].trim_start_matches(' ');
+                col += rest.len() - after.len();
+                rest = after;
+                if rest == "-" || rest.starts_with("- ") {
+                    index = 0;
+                    continue;
+                }
+                break;
+            }
+            if rest.is_empty() || rest.starts_with('#') {
+                continue;
+            }
         }
-        let Some((key, rest)) = yaml_key(trimmed) else {
-            continue;
+        let value_text = match yaml_key(rest) {
+            Some((key, after_key)) => {
+                stack.push((col, key, false));
+                owner = col;
+                after_key.trim_start_matches([' ', '\t'])
+            }
+            // A scalar item (`- x`); any other line holds nothing to edit.
+            None if dash => rest,
+            None => continue,
         };
-        stack.push((indent, key));
-        let value_text = rest.trim_start_matches([' ', '\t']);
         if value_text.starts_with('|') || value_text.starts_with('>') {
-            block_of = Some(indent);
+            block_of = Some(owner);
         }
-        let path: Vec<&String> = stack.iter().map(|(_, k)| k).collect();
+        let path: Vec<&String> = stack.iter().map(|(_, k, _)| k).collect();
         if path.len() != keys.len() || path.iter().zip(keys).any(|(a, b)| *a != b) {
             continue;
         }
@@ -1083,7 +1105,8 @@ fn yaml_edit_value(
                 .or_else(|| value_text.find("\t#"))
                 .unwrap_or(value_text.len()),
         };
-        // A plain scalar that goes on to more-indented lines is multi-line.
+        // A plain scalar that goes on to lines indented past its mapping or
+        // sequence is multi-line.
         if !matches!(first, Some(b'"') | Some(b'\'')) {
             let next = lines[n + 1..]
                 .iter()
@@ -1091,7 +1114,7 @@ fn yaml_edit_value(
                 .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
             if let Some(next) = next {
                 let ni = next.len() - next.trim_start_matches(' ').len();
-                if ni > indent && yaml_key(next.trim_start()).is_none() {
+                if ni > owner && yaml_key(next.trim_start()).is_none() {
                     return refuse("is a plain scalar written over several lines");
                 }
             }
@@ -1101,7 +1124,7 @@ fn yaml_edit_value(
         found = Some((at, at + token.len(), token.to_string(), indent));
     }
     let Some((start, end, token, _)) = found else {
-        if let Some(val) = record_get_in(&before, keys) {
+        if let Some(val) = json_get_in(&before, keys) {
             return Err(EditError::Unsafe(uneditable_reason(
                 Format::Yaml,
                 keys,
@@ -1125,7 +1148,7 @@ fn yaml_edit_value(
             }
         }
         Value::Int(n) => n.to_string(),
-        Value::Float(f) => format!("{f:?}"),
+        Value::Float(f) => crate::yaml::float_text(*f),
         Value::Bool(b) => b.to_string(),
         Value::Null => "null".to_string(),
         _ => unreachable!("checked in edit()"),
@@ -1475,17 +1498,62 @@ mod tests {
                 did_you_mean: vec![],
             }
         );
-        // YAML and TOML still report Missing::List.
+        // YAML and TOML name list items the same way (round 88b).
         let yaml = "a:\n  - v: 1\n";
         assert_eq!(
-            explain_missing(yaml, Format::Yaml, &keys("a.0.v")),
-            Missing::List("a".to_string())
+            explain_missing(yaml, Format::Yaml, &keys("a[0].v")),
+            Missing::Typo(vec!["a.0.v".to_string()])
         );
+        assert!(matches!(
+            explain_missing(yaml, Format::Yaml, &keys("a.3.v")),
+            Missing::JsonArrayIndex {
+                kind: JsonIndexError::OutOfBounds,
+                len: 1,
+                ..
+            }
+        ));
         let toml = "[project]\ndependencies = [\"a\"]\n";
         assert_eq!(
             explain_missing(toml, Format::Toml, &keys("project.dependencies[0]")),
-            Missing::List("project.dependencies".to_string())
+            Missing::Typo(vec!["project.dependencies.0".to_string()])
         );
+        assert!(matches!(
+            explain_missing(toml, Format::Toml, &keys("project.dependencies.0")),
+            Missing::UneditableInPlace(_)
+        ));
+    }
+
+    #[test]
+    fn list_items_are_edited_by_index_in_every_format() {
+        let y = "a:\n  - v: 1 # one\n    w: x\n  - v: 2\nb:\n- s\n- - t\n  - u\n";
+        let e = edit(y, Format::Yaml, &keys("a.1.v"), &Value::Int(9)).unwrap();
+        assert_eq!(e.text, y.replace("v: 2", "v: 9"));
+        let e = edit(y, Format::Yaml, &keys("a.0.v"), &Value::Int(7)).unwrap();
+        assert_eq!(e.text, y.replace("v: 1 #", "v: 7 #"));
+        let e = edit(y, Format::Yaml, &keys("b.0"), &Value::Str("S".into())).unwrap();
+        assert_eq!(e.text, y.replace("- s\n", "- S\n"));
+        let e = edit(y, Format::Yaml, &keys("b.1.1"), &Value::Str("U".into())).unwrap();
+        assert_eq!(e.text, y.replace("- u\n", "- U\n"));
+        assert!(matches!(
+            edit(y, Format::Yaml, &keys("a.2.v"), &Value::Int(1)),
+            Err(EditError::NotFound(_))
+        ));
+        let t = "[[bin]]\nname = \"a\"\n[bin.extra]\nk = 1\n\n[[bin]]\nname = \"b\"\n[bin.extra]\nk = 2\n";
+        let e = edit(
+            t,
+            Format::Toml,
+            &keys("bin.1.name"),
+            &Value::Str("c".into()),
+        )
+        .unwrap();
+        assert_eq!(e.text, t.replace("\"b\"", "\"c\""));
+        let e = edit(t, Format::Toml, &keys("bin.0.extra.k"), &Value::Int(5)).unwrap();
+        assert_eq!(e.text, t.replacen("k = 1", "k = 5", 1));
+        let e = edit(t, Format::Toml, &keys("bin.1.extra.k"), &Value::Int(6)).unwrap();
+        assert_eq!(e.text, t.replacen("k = 2", "k = 6", 1));
+        let j = "{\"deps\": [{\"v\": 1}, {\"v\": 2}]}\n";
+        let e = edit(j, Format::Json, &keys("deps.1.v"), &Value::Int(9)).unwrap();
+        assert_eq!(e.text, j.replace("2}", "9}"));
     }
 
     #[test]

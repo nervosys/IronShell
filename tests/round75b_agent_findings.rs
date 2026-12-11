@@ -144,24 +144,29 @@ fn m6_a_missing_join_key_names_join_rows_the_side_and_the_row() {
 
 #[test]
 fn m3_list_items_are_e_bad_state_and_a_typo_offers_the_key() {
+    // Round 88b: a block-sequence item is named by its index (`a.1.v`), the
+    // bracket form offers that spelling, and an inline array is E_BAD_STATE.
     let d = Dirs::new("m3");
     d.write("l.yaml", b"a:\n  - v: 1\n  - v: 2\nserver:\n  port: 80\n");
     d.write(
         "pyproject.toml",
         b"[project]\nname = \"x\"\ndependencies = [\"a\", \"b\"]\n",
     );
-    for (file, key) in [
-        ("l.yaml", "a.0.v"),
-        ("l.yaml", "a[1].v"),
-        ("pyproject.toml", "project.dependencies[0]"),
+    for (file, key, want) in [
+        ("l.yaml", "a[1].v", "E_NOT_FOUND"),
+        ("pyproject.toml", "project.dependencies[0]", "E_NOT_FOUND"),
+        ("pyproject.toml", "project.dependencies.0", "E_BAD_STATE"),
     ] {
         let code = d.eval(&format!(
             r#"(try {{ config_edit("{file}", "{key}", 9) }} catch e {{ e.error.code }})"#
         ));
-        assert_eq!(code, "E_BAD_STATE", "{file} {key}");
+        assert_eq!(code, want, "{file} {key}");
     }
     let before = std::fs::read(d.ws.join("l.yaml")).unwrap();
     assert_eq!(before, b"a:\n  - v: 1\n  - v: 2\nserver:\n  port: 80\n");
+    d.eval(r#"config_edit("l.yaml", "a.1.v", 9)"#);
+    let after = std::fs::read(d.ws.join("l.yaml")).unwrap();
+    assert_eq!(after, b"a:\n  - v: 1\n  - v: 9\nserver:\n  port: 80\n");
     let o = d.eval(
         r#"(try { config_edit("l.yaml", "server.prot", 81) } catch e { e.error.code + " " + (e.error.did_you_mean | join(",")) })"#,
     );

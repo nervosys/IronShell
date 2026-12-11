@@ -839,8 +839,9 @@ fn m4_config_edit_changes_one_value_and_keeps_the_rest() {
             "E_BAD_ARG",
         ),
         (
+            // Round 88b: one code for every value TOML cannot hold.
             r#"config_edit("Cargo.toml", "package.version", null)"#,
-            "E_BAD_STATE",
+            "E_BAD_ARG",
         ),
         (
             r#""x" | config_edit("Cargo.toml", "package.version", "1")"#,

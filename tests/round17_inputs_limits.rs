@@ -223,7 +223,7 @@ fn json_parse_of_nesting_past_the_limit_says_so_and_gives_a_hint() {
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(stderr.contains("E_BAD_VALUE"), "code: {stderr}");
     assert!(
-        stderr.contains("JSON nested deeper than 128 levels is not read"),
+        stderr.contains("JSON nested 128 or more levels deep is not read"),
         "message: {stderr}"
     );
     assert!(
@@ -246,7 +246,7 @@ fn open_of_a_json_file_nested_past_the_limit_says_so_and_gives_a_hint() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(
-        stderr.contains("JSON nested deeper than 128 levels is not read"),
+        stderr.contains("JSON nested 128 or more levels deep is not read"),
         "message: {stderr}"
     );
     assert!(
