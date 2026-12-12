@@ -28085,6 +28085,24 @@ fn aecon_flatten_into(
     }
 }
 
+thread_local! {
+    /// Set while `aecon_render_partial` renders some rows of a larger table.
+    static AECON_PARTIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `aecon_render` of rows that are part of a larger table (a handle's preview,
+/// a `budget` page that is not the whole table). The column directives that
+/// state something of a whole column (`@const`, `@dict`, `@prefix`,
+/// `@suffix`) are left out, so nothing printed reads as true of the rows that
+/// were not shown: each shown row is printed in full. `@same` and `@delta`,
+/// which relate a row to the one above it, are kept.
+fn aecon_render_partial(v: &Value) -> String {
+    let before = AECON_PARTIAL.with(|p| p.replace(true));
+    let out = aecon_render(v);
+    AECON_PARTIAL.with(|p| p.set(before));
+    out
+}
+
 /// Render a Value as AECON (IronShell Compact Object Notation). Tabular values
 /// (Table, or a homogeneous Array<Record>) become a `@aecon` header + TSV rows;
 /// single records become `{k=v ...}`; scalar arrays become `[a,b,c]`; scalars
@@ -28188,7 +28206,10 @@ fn aecon_render(v: &Value) -> String {
             // constant status/type/owner fields. (No constants → unchanged.)
             let (mut const_keys, mut var_keys): (Vec<String>, Vec<String>) =
                 (Vec::new(), Vec::new());
-            if rows.len() >= 2 {
+            // Some rows of a larger table: no directive that speaks for a
+            // whole column (see `aecon_render_partial`).
+            let partial = AECON_PARTIAL.with(std::cell::Cell::get);
+            if rows.len() >= 2 && !partial {
                 for k in &keys {
                     let first = rows[0].get(k);
                     if rows.iter().all(|r| r.get(k) == first) {
@@ -28236,7 +28257,7 @@ fn aecon_render(v: &Value) -> String {
                 std::collections::BTreeMap::new();
             let mut suffix_cols: std::collections::BTreeMap<String, String> =
                 std::collections::BTreeMap::new();
-            for k in &var_keys {
+            for k in var_keys.iter().filter(|_| !partial) {
                 let mut vals: Vec<&str> = Vec::with_capacity(rows.len());
                 let mut all_bare = true;
                 for r in &rows {
@@ -29421,7 +29442,12 @@ pub fn budget_value(value: &Value, max: usize, cursor: usize) -> Value {
         Value::Array(a) => a[start..end].to_vec(),
         _ => unreachable!("row value was checked"),
     });
-    let page_str = aecon_render(&page_slice);
+    // A page that is not the whole table states nothing of the other rows.
+    let page_str = if start > 0 || end < total {
+        aecon_render_partial(&page_slice)
+    } else {
+        aecon_render(&page_slice)
+    };
     let page_tokens = est_token_count(&page_str);
     let shown = end - start;
 
@@ -29429,6 +29455,9 @@ pub fn budget_value(value: &Value, max: usize, cursor: usize) -> Value {
     r.insert("page".to_string(), Value::Str(page_str));
     r.insert("shown".to_string(), Value::Int(shown as i64));
     r.insert("from".to_string(), Value::Int(start as i64));
+    // The budget the page was cut to, so the page renders with the hint for
+    // the next one whether it came from `--budget` or from `budget(N, K)`.
+    r.insert("max_tokens".to_string(), Value::Int(max as i64));
     r.insert("total".to_string(), Value::Int(total as i64));
     r.insert("elided".to_string(), Value::Int((total - end) as i64));
     r.insert("page_tokens".to_string(), Value::Int(page_tokens as i64));
@@ -29516,6 +29545,15 @@ pub fn render_agent(v: &Value, budget: Option<usize>) -> Option<String> {
                 });
             }
             Some(text)
+        }
+        // A page `budget(N, K)` returned prints as `--budget` prints its first
+        // page: the rows, the `@page` line and the hint for the next page.
+        Value::Record(m) if is_budget_page(m) => {
+            let max = match m.get("max_tokens") {
+                Some(Value::Int(n)) => usize::try_from(*n).unwrap_or(0),
+                _ => 0,
+            };
+            Some(render_budget_envelope(v.as_ref(), max))
         }
         _ => {
             let full = match budget {
@@ -30058,7 +30096,13 @@ fn render_handle(v: Value, full_bytes: usize) -> anyhow::Result<String> {
     if matches!(preview, Value::Record(_)) {
         out.push_str("@preview scalar fields show their values; an Array, a Record or a long String shows its type\n");
     }
-    out.push_str(&aecon_render(&preview));
+    // The preview's rows are some of the value's: rendered without the column
+    // directives that would speak for the rows it omits.
+    if omitted > 0 {
+        out.push_str(&aecon_render_partial(&preview));
+    } else {
+        out.push_str(&aecon_render(&preview));
+    }
     if omitted > 0 {
         // Stated explicitly: a preview that looks like a result is how silent
         // truncation misleads.
@@ -30614,6 +30658,25 @@ pub fn render_canonical(v: &Value) -> Option<String> {
     Some(canonical_render(v))
 }
 
+/// Whether `m` is a row page as `budget_value` makes it: exactly its fields,
+/// the page AECON text.
+fn is_budget_page(m: &BTreeMap<String, Value>) -> bool {
+    const FIELDS: [&str; 9] = [
+        "elided",
+        "from",
+        "max_tokens",
+        "next_cursor",
+        "page",
+        "page_tokens",
+        "shown",
+        "total",
+        "truncated",
+    ];
+    m.len() == FIELDS.len()
+        && FIELDS.iter().all(|f| m.contains_key(*f))
+        && matches!(m.get("page"), Some(Value::Str(_)))
+}
+
 /// Format a `budget_value`/`budget_string_record` envelope as AECON page text plus
 /// a single `@page k=v…` metadata line (the page field is already AECON text, so
 /// it is emitted raw rather than re-quoted).
@@ -30625,7 +30688,7 @@ fn render_budget_envelope(env: &Value, max: usize) -> String {
         };
         let meta: Vec<String> = m
             .iter()
-            .filter(|(k, _)| k.as_str() != "page")
+            .filter(|(k, _)| k.as_str() != "page" && k.as_str() != "max_tokens")
             .map(|(k, val)| format!("{}={}", k, aecon_atom(val)))
             .collect();
         if meta.is_empty() {
