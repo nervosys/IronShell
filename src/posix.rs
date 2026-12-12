@@ -2714,6 +2714,9 @@ struct Input {
     /// The input of a compound command (loop, group, `if`): what one of its
     /// commands leaves unread is the next one's (see `Shell::run_piped`).
     shared: bool,
+    /// This is the shell's own standard input (the top-level input of the
+    /// run), read on demand or held whole (see [`settle_own_stdin`]).
+    own: bool,
 }
 
 /// What the shell's own standard input is.
@@ -2762,6 +2765,240 @@ fn own_stdin_kind() -> OwnStdin {
             OwnStdin::Device
         }
     })
+}
+
+/// The shell's own standard input as a file, unbuffered: read and seek on
+/// it go straight to the OS, so nothing is held in a buffer the shell does
+/// not see (a program started after a `read` inherits the descriptor at the
+/// offset the shell left it).
+fn own_stdin_file() -> std::mem::ManuallyDrop<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        // SAFETY: the process's standard input handle, which stays open for
+        // the life of the process; ManuallyDrop never closes it.
+        std::mem::ManuallyDrop::new(unsafe {
+            std::fs::File::from_raw_handle(std::io::stdin().as_raw_handle())
+        })
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+        // SAFETY: descriptor 0, which stays open for the life of the process;
+        // ManuallyDrop never closes it.
+        std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(0) })
+    }
+}
+
+/// Wait until the shell's own standard input has something to read (or is at
+/// its end), checking the run's deadline as it waits: `Err(TimedOut)` once
+/// `--timeout` (or a budget refusal) has ended the run. A regular file never
+/// waits. Round 98c: a read of a pipe that stayed open (Node's `execFile`)
+/// blocked past `--timeout`.
+fn wait_own_stdin() -> std::io::Result<()> {
+    let timed_out = || std::io::Error::new(std::io::ErrorKind::TimedOut, "the run's deadline");
+    #[cfg(windows)]
+    {
+        use std::io::IsTerminal;
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn PeekNamedPipe(
+                pipe: *mut std::ffi::c_void,
+                buf: *mut std::ffi::c_void,
+                size: u32,
+                read: *mut u32,
+                avail: *mut u32,
+                left: *mut u32,
+            ) -> i32;
+            fn WaitForSingleObject(handle: *mut std::ffi::c_void, ms: u32) -> u32;
+        }
+        let handle = std::io::stdin().as_raw_handle();
+        let console = std::io::stdin().is_terminal();
+        let pipe = own_stdin_kind() == OwnStdin::Pipe;
+        if !pipe && !console {
+            return Ok(());
+        }
+        let mut nap = 1u64;
+        loop {
+            if stream_stop() {
+                return Err(timed_out());
+            }
+            if pipe {
+                let mut avail: u32 = 0;
+                // SAFETY: the process's standard input handle; only the count
+                // of bytes waiting is asked.
+                let ok = unsafe {
+                    PeekNamedPipe(
+                        handle,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &mut avail,
+                        std::ptr::null_mut(),
+                    )
+                };
+                // A failure is the writer's end closed: the read says so.
+                if ok == 0 || avail > 0 {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(nap));
+                nap = (nap * 2).min(20);
+            } else {
+                // SAFETY: the console input handle, waited on for input.
+                if unsafe { WaitForSingleObject(handle, 50) } == 0 {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if own_stdin_kind() == OwnStdin::File {
+            return Ok(());
+        }
+        loop {
+            if stream_stop() {
+                return Err(timed_out());
+            }
+            let mut fds = libc::pollfd {
+                fd: 0,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one pollfd for descriptor 0, waited on for 50 ms.
+            let n = unsafe { libc::poll(&mut fds, 1, 50) };
+            if n != 0 {
+                return Ok(());
+            }
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = timed_out;
+        Ok(())
+    }
+}
+
+/// Read what the shell's own standard input has now, up to `buf.len()`
+/// bytes, waiting for it no later than the run's deadline (see
+/// [`wait_own_stdin`]).
+fn read_own_stdin(buf: &mut [u8]) -> std::io::Result<usize> {
+    wait_own_stdin()?;
+    loop {
+        match own_stdin_file().read(buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            // A pipe whose writer has gone reads as its end.
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(0),
+            other => return other,
+        }
+    }
+}
+
+/// Read one record of the shell's own standard input when it is a pipe, up
+/// to and including `delim`, taking nothing after it, as bash's `read` takes
+/// a pipe byte by byte: a program started after a `read` gets the rest
+/// (`printf 'a\nb\n' | ish -b -c 'read x; env cat'` prints `b`). On Windows
+/// the pipe is looked into first and exactly the record is read. At most
+/// `max` bytes; the deadline stops the wait as [`read_own_stdin`] does.
+fn read_own_stdin_record(delim: u8, max: usize) -> std::io::Result<Vec<u8>> {
+    let mut got = Vec::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn PeekNamedPipe(
+                pipe: *mut std::ffi::c_void,
+                buf: *mut std::ffi::c_void,
+                size: u32,
+                read: *mut u32,
+                avail: *mut u32,
+                left: *mut u32,
+            ) -> i32;
+        }
+        let handle = std::io::stdin().as_raw_handle();
+        let mut look = vec![0u8; 64 * 1024];
+        loop {
+            wait_own_stdin()?;
+            let mut seen: u32 = 0;
+            // SAFETY: the standard input pipe; up to `look.len()` bytes are
+            // copied into `look` and left in the pipe.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    handle,
+                    look.as_mut_ptr().cast(),
+                    look.len() as u32,
+                    &mut seen,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || seen == 0 {
+                // The writer has gone: its end.
+                return Ok(got);
+            }
+            let seen = seen as usize;
+            let want = look[..seen]
+                .iter()
+                .position(|&b| b == delim)
+                .map_or(seen, |i| i + 1)
+                .min(max.saturating_sub(got.len()).max(1));
+            let mut take = vec![0u8; want];
+            let mut filled = 0;
+            while filled < want {
+                match own_stdin_file().read(&mut take[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            got.extend_from_slice(&take[..filled]);
+            if filled == 0 || got.last() == Some(&delim) || got.len() >= max {
+                return Ok(got);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut b = [0u8; 1];
+        loop {
+            if read_own_stdin(&mut b)? == 0 {
+                return Ok(got);
+            }
+            got.push(b[0]);
+            if b[0] == delim || got.len() >= max {
+                return Ok(got);
+            }
+        }
+    }
+}
+
+/// Put the bytes the shell read ahead from its own standard input back, when
+/// that is a regular file: the offset is set to just after what the commands
+/// used, as bash's `read` and GNU `head` seek back, so a program that
+/// inherits it, or the parent that shares the file, goes on from there.
+fn settle_own_stdin(stdin: &mut Input) {
+    if !stdin.own || own_stdin_kind() != OwnStdin::File {
+        return;
+    }
+    let ahead = stdin.data.len().saturating_sub(stdin.pos);
+    if ahead == 0 {
+        return;
+    }
+    use std::io::Seek;
+    if own_stdin_file()
+        .seek(std::io::SeekFrom::Current(-(ahead as i64)))
+        .is_ok()
+        && stdin.real
+    {
+        // Read again from the file when a command asks for more. A buffer
+        // made of the whole file (see `Input::buffer_real`) is settled only
+        // when the run ends, and keeps its bytes.
+        stdin.data.truncate(stdin.pos);
+        stdin.eof = false;
+    }
 }
 
 /// A pipe a streaming pipeline stage reads (see [`Input::live`]).
@@ -2832,6 +3069,7 @@ impl Input {
             left: 0,
             live: None,
             shared: false,
+            own: false,
         }
     }
     /// A pipe from the stage before (see [`Live`]).
@@ -2858,7 +3096,7 @@ impl Input {
                 Some(l) => l.pipe.read(&mut chunk),
                 // The shell's own standard input, read as it comes by a tool
                 // that may stop (`ish -b -c 'head -1'` fed by `yes`).
-                None if self.real => std::io::stdin().lock().read(&mut chunk),
+                None if self.real => read_own_stdin(&mut chunk),
                 None => Ok(0),
             };
             match got {
@@ -2907,6 +3145,14 @@ impl Input {
             left: 0,
             live: None,
             shared: false,
+            own: false,
+        }
+    }
+    /// The shell's own standard input, as the run starts with it.
+    fn own() -> Self {
+        Input {
+            own: true,
+            ..Input::real()
         }
     }
     /// Read the file again when nothing has been read from it yet: a command
@@ -2924,7 +3170,14 @@ impl Input {
     }
     fn fill_all(&mut self) {
         if self.real && !self.eof {
-            let _ = std::io::stdin().read_to_end(&mut self.data);
+            let mut chunk = vec![0u8; 64 * 1024];
+            // To its end, or until the run's deadline stops the wait.
+            while let Ok(n) = read_own_stdin(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                self.data.extend_from_slice(&chunk[..n]);
+            }
             self.eof = true;
         }
         // A pipe is read to its end, or until the run's deadline or budget
@@ -2982,7 +3235,6 @@ impl Input {
     /// Reads one more chunk of real standard input, up to the next `delim`, into
     /// the buffer. `Err` for a record longer than [`READ_LINE_MAX`].
     fn fill_chunk(&mut self, delim: u8) -> Result<(), String> {
-        use std::io::BufRead;
         if let Some(exact) = self.live.as_ref().map(|l| l.exact) {
             if stream_stop() {
                 self.eof = true;
@@ -3012,19 +3264,34 @@ impl Input {
                 }
             }
         }
-        let mut chunk = Vec::new();
-        let limit = (READ_LINE_MAX + 1) as u64;
-        match std::io::stdin()
-            .lock()
-            .take(limit)
-            .read_until(delim, &mut chunk)
-        {
-            Ok(0) | Err(_) => self.eof = true,
-            Ok(_) if chunk.len() > READ_LINE_MAX && chunk.last() != Some(&delim) => {
-                self.eof = true;
-                return Err(format!("a line longer than {READ_LINE_MAX} bytes"));
+        // A pipe: exactly one record, so a program after it gets the rest.
+        if own_stdin_kind() == OwnStdin::Pipe {
+            match read_own_stdin_record(delim, READ_LINE_MAX + 1) {
+                Ok(rec) if rec.is_empty() => self.eof = true,
+                Err(_) => self.eof = true,
+                Ok(rec) => {
+                    if rec.len() > READ_LINE_MAX && rec.last() != Some(&delim) {
+                        self.eof = true;
+                        return Err(format!("a line longer than {READ_LINE_MAX} bytes"));
+                    }
+                    self.data.extend_from_slice(&rec);
+                }
             }
-            Ok(_) => self.data.extend_from_slice(&chunk),
+            return Ok(());
+        }
+        // The shell's own standard input: a block as it comes, waiting no
+        // later than the run's deadline (which reads as its end).
+        let mut chunk = vec![0u8; 64 * 1024];
+        match read_own_stdin(&mut chunk) {
+            Ok(0) | Err(_) => self.eof = true,
+            Ok(n) => {
+                self.data.extend_from_slice(&chunk[..n]);
+                let pending = &self.data[self.pos.min(self.data.len())..];
+                if pending.len() > READ_LINE_MAX && !pending.contains(&delim) {
+                    self.eof = true;
+                    return Err(format!("a line longer than {READ_LINE_MAX} bytes"));
+                }
+            }
         }
         Ok(())
     }
@@ -3118,9 +3385,8 @@ impl Input {
         let cap = program_output_cap();
         if !self.eof {
             let mut chunk = vec![0u8; 64 * 1024];
-            let mut stdin = std::io::stdin().lock();
             loop {
-                match stdin.read(&mut chunk) {
+                match read_own_stdin(&mut chunk) {
                     Ok(0) => break,
                     Ok(n) => {
                         self.data.extend_from_slice(&chunk[..n]);
@@ -3337,6 +3603,31 @@ fn write_opened(path: &str, data: &[u8], append: bool) -> Result<(), String> {
     }
 }
 
+/// Whether two redirection targets name one file: the same text, or the
+/// same file once the names are resolved (`>f 2>./f`).
+fn same_file_name(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let canon = |p: &str| {
+        let p = Path::new(p);
+        let parent = p.parent().filter(|d| !d.as_os_str().is_empty());
+        let dir = std::fs::canonicalize(parent.unwrap_or(Path::new("."))).ok()?;
+        Some(dir.join(p.file_name()?))
+    };
+    match (canon(a), canon(b)) {
+        (Some(x), Some(y)) => {
+            if cfg!(windows) {
+                x.to_string_lossy()
+                    .eq_ignore_ascii_case(&y.to_string_lossy())
+            } else {
+                x == y
+            }
+        }
+        _ => false,
+    }
+}
+
 /// A word as it was written, for an error message that names it.
 fn word_source(w: &Word) -> String {
     w.iter()
@@ -3499,7 +3790,12 @@ pub(crate) fn env_program_refusal_as_agent(argv: &[String]) -> Option<String> {
         }
     }
     let _reset = Reset(JUDGE_AS_AGENT.with(|c| c.replace(true)));
-    wrapped_env_refusal(argv, 0).or_else(|| program_words_refusal(argv, 0))
+    wrapped_env_refusal(argv, 0)
+        .or_else(|| program_words_refusal(argv, 0))
+        .or_else(|| {
+            argv.split_first()
+                .and_then(|(p, a)| unc_operand_refusal(p, a))
+        })
 }
 
 /// The index in `argv` of the command a wrapper of [`COMMAND_WRAPPERS`] runs
@@ -3662,23 +3958,227 @@ fn program_words_refusal(argv: &[String], depth: usize) -> Option<String> {
     program_words_refusal(cmd, depth + 1)
 }
 
-/// Whether `argv` runs `xargs`, directly or through a wrapper
-/// (`nice xargs prog`).
-fn runs_xargs(argv: &[String]) -> bool {
+/// The words of the `xargs` that `argv` runs, itself or through wrappers
+/// (`nice xargs prog`), from `xargs` on.
+fn xargs_words(argv: &[String]) -> Option<&[String]> {
     let mut c = argv;
     for _ in 0..16 {
-        let Some(first) = c.first() else {
-            return false;
-        };
+        let first = c.first()?;
         if program_base(first) == "xargs" {
-            return true;
+            return Some(c);
         }
-        match wrapped_command_index(c) {
-            Some(k) => c = &c[k..],
-            None => return false,
+        c = &c[wrapped_command_index(c)?..];
+    }
+    None
+}
+
+/// How GNU `xargs` reads its input, from its options: the file of `-a`,
+/// and how items are split (round 98c).
+struct XargsInput {
+    file: Option<String>,
+    split: XargsSplit,
+    eof: Option<String>,
+}
+
+enum XargsSplit {
+    /// Blanks and newlines, with `'`, `"` and `\` quoting (the default).
+    Quoted,
+    /// One byte ends each item (`-0`, `-d`).
+    Delim(u8),
+    /// One line is one item, leading blanks dropped (`-I`, `-i`).
+    Lines,
+}
+
+/// The options of `xargs` (`words[0]` is `xargs`), up to its command.
+fn xargs_input(words: &[String]) -> XargsInput {
+    let mut x = XargsInput {
+        file: None,
+        split: XargsSplit::Quoted,
+        eof: None,
+    };
+    let mut lines = false;
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i].as_str();
+        let value = |i: &mut usize, inline: &str| -> Option<String> {
+            if !inline.is_empty() {
+                Some(inline.to_string())
+            } else {
+                *i += 1;
+                words.get(*i).cloned()
+            }
+        };
+        if w == "--" {
+            break;
+        }
+        if let Some(long) = w.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            let takes = |i: &mut usize| match inline {
+                Some(v) => Some(v.to_string()),
+                None => {
+                    *i += 1;
+                    words.get(*i).cloned()
+                }
+            };
+            match name {
+                "null" => x.split = XargsSplit::Delim(0),
+                "delimiter" => {
+                    if let Some(d) = takes(&mut i) {
+                        x.split = XargsSplit::Delim(xargs_delim(&d));
+                    }
+                }
+                "arg-file" => x.file = takes(&mut i),
+                "eof" => x.eof = inline.map(str::to_string),
+                "replace" => lines = true,
+                "max-args" | "max-lines" | "max-procs" | "max-chars" | "process-slot-var" => {
+                    if inline.is_none() && !matches!(name, "max-lines") {
+                        i += 1;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        let Some(flags) = w.strip_prefix('-').filter(|f| !f.is_empty()) else {
+            break;
+        };
+        for (at, c) in flags.char_indices() {
+            let inline = &flags[at + c.len_utf8()..];
+            match c {
+                '0' => x.split = XargsSplit::Delim(0),
+                'd' => {
+                    if let Some(d) = value(&mut i, inline) {
+                        x.split = XargsSplit::Delim(xargs_delim(&d));
+                    }
+                    break;
+                }
+                'a' => {
+                    x.file = value(&mut i, inline);
+                    break;
+                }
+                'E' => {
+                    x.eof = value(&mut i, inline);
+                    break;
+                }
+                'I' => {
+                    lines = true;
+                    let _ = value(&mut i, inline);
+                    break;
+                }
+                // Optional values, only when attached.
+                'i' => {
+                    lines = true;
+                    break;
+                }
+                'e' | 'l' => {
+                    if c == 'e' && !inline.is_empty() {
+                        x.eof = Some(inline.to_string());
+                    }
+                    break;
+                }
+                'n' | 'L' | 'P' | 's' => {
+                    let _ = value(&mut i, inline);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if lines && matches!(x.split, XargsSplit::Quoted) {
+        x.split = XargsSplit::Lines;
+    }
+    x
+}
+
+/// The byte a `-d` value names: a character, or an escape (`\n`, `\t`,
+/// `\0`, `\xHH`, `\NNN` octal) as GNU `xargs` reads it.
+fn xargs_delim(d: &str) -> u8 {
+    let b = d.as_bytes();
+    if b.len() >= 2 && b[0] == b'\\' {
+        let rest = &d[1..];
+        return match b[1] {
+            b'n' => b'\n',
+            b't' => b'\t',
+            b'r' => b'\r',
+            b'a' => 7,
+            b'b' => 8,
+            b'f' => 12,
+            b'v' => 11,
+            b'\\' => b'\\',
+            b'x' => u8::from_str_radix(&rest[1..], 16).unwrap_or(b'x'),
+            b'0'..=b'7' => u8::from_str_radix(rest, 8).unwrap_or(0),
+            other => other,
+        };
+    }
+    b.first().copied().unwrap_or(b'\n')
+}
+
+/// The items `xargs` reads from `data`, as it splits them (see
+/// [`XargsInput`]), at most 4096.
+fn xargs_items(x: &XargsInput, data: &[u8]) -> Vec<String> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    match x.split {
+        XargsSplit::Delim(d) => {
+            out.extend(data.split(|&b| b == d).map(<[u8]>::to_vec));
+        }
+        XargsSplit::Lines => {
+            for line in data.split(|&b| b == b'\n') {
+                let start = line
+                    .iter()
+                    .position(|&b| b != b' ' && b != b'\t')
+                    .unwrap_or(line.len());
+                out.push(line[start..].to_vec());
+            }
+        }
+        XargsSplit::Quoted => {
+            let mut cur: Option<Vec<u8>> = None;
+            let mut quote: Option<u8> = None;
+            let mut it = data.iter().copied();
+            while let Some(b) = it.next() {
+                match quote {
+                    Some(q) if b == q => quote = None,
+                    Some(_) => cur.get_or_insert_with(Vec::new).push(b),
+                    None => match b {
+                        b' ' | b'\t' | b'\n' | b'\r' => {
+                            if let Some(c) = cur.take() {
+                                out.push(c);
+                            }
+                        }
+                        b'\'' | b'"' => {
+                            quote = Some(b);
+                            cur.get_or_insert_with(Vec::new);
+                        }
+                        b'\\' => {
+                            if let Some(n) = it.next() {
+                                cur.get_or_insert_with(Vec::new).push(n);
+                            }
+                        }
+                        _ => cur.get_or_insert_with(Vec::new).push(b),
+                    },
+                }
+            }
+            out.extend(cur);
         }
     }
-    false
+    let mut items = Vec::new();
+    for item in out {
+        let s = String::from_utf8_lossy(&item).into_owned();
+        if x.eof.as_deref().is_some_and(|e| !e.is_empty() && e == s) {
+            break;
+        }
+        if !s.is_empty() {
+            items.push(s);
+        }
+        if items.len() >= 4096 {
+            break;
+        }
+    }
+    items
 }
 
 /// Whether `p` is a Windows device-namespace path (`\\?\`, `\\.\`,
@@ -4274,6 +4774,8 @@ pub(crate) fn native_operand(p: &str) -> String {
     if !cfg!(windows) {
         return p.to_string();
     }
+    let collapsed = collapse_leading_slashes(p);
+    let p = collapsed.as_str();
     for prefix in ["\\\\?\\", "\\\\.\\", "//?/", "//./"] {
         if let Some(rest) = p.strip_prefix(prefix) {
             let b = rest.as_bytes();
@@ -4293,6 +4795,65 @@ pub(crate) fn native_operand(p: &str) -> String {
         );
     }
     p.to_string()
+}
+
+/// A run of three or more slashes (or backslashes) that starts a word is one
+/// slash, as POSIX and the MSYS runtime read it (Cygwin's
+/// `normalize_posix_path`): `///tmp/x` is `/tmp/x`. Exactly two are a
+/// network share and stay as written (see [`unc_operand_refusal`]).
+fn collapse_leading_slashes(p: &str) -> String {
+    let run = p.bytes().take_while(|&b| b == b'/' || b == b'\\').count();
+    if run >= 3 {
+        format!("/{}", &p[run..])
+    } else {
+        p.to_string()
+    }
+}
+
+/// The refusal, in agent mode on Windows, of a program word that names a
+/// network share (`//host/share/x`, `\\host\share`): the MSYS runtime and
+/// Windows read two leading slashes as a UNC path, which reaches another
+/// machine and which the jail and the key check cannot judge (round 98c).
+/// A device path (`//?/C:/x`, `\\.\C:\x`) is judged as the drive path it
+/// names, not refused here.
+fn unc_operand_refusal(program: &str, args: &[String]) -> Option<String> {
+    let agent = crate::safety::current_mode() == crate::safety::Mode::Agent
+        || JUDGE_AS_AGENT.with(|c| c.get());
+    if !cfg!(windows) || !agent {
+        return None;
+    }
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    for w in args {
+        for piece in operand_pieces(w) {
+            let b = piece.as_bytes();
+            let sep = |c: u8| c == b'/' || c == b'\\';
+            if b.len() < 3 || !sep(b[0]) || !sep(b[1]) || sep(b[2]) {
+                continue;
+            }
+            let host: String = piece[2..]
+                .chars()
+                .take_while(|c| !matches!(c, '/' | '\\'))
+                .collect();
+            let hostlike = !host.is_empty()
+                && host != "?"
+                && host != "."
+                && host
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '$' | '@'));
+            if !hostlike {
+                continue;
+            }
+            let e = crate::safety::policy_deny(
+                name,
+                format!(
+                    "access denied: '{piece}' names a network share (two leading slashes are a UNC path to Windows and to the MSYS runtime), which agent mode does not reach"
+                ),
+                "this is a security policy, not a malformed call; name a file in the workspace (three or more leading slashes are one)",
+            );
+            return Some(e.to_string());
+        }
+    }
+    None
 }
 
 /// One MSYS (or Cygwin) installation found on PATH: its root, its mount
@@ -4396,6 +4957,8 @@ fn msys_spellings(p: &str) -> Vec<String> {
     }
     #[cfg(windows)]
     {
+        let collapsed = collapse_leading_slashes(p);
+        let p = collapsed.as_str();
         if !p.starts_with('/') || p.starts_with("//") || native_operand(p) != p {
             return Vec::new();
         }
@@ -4634,6 +5197,12 @@ fn resolved_operand_spellings(args: &[String]) -> Vec<String> {
     for w in args {
         for piece in operand_pieces(w) {
             let mut found = msys_spellings(piece);
+            // `///c/x` and `////tmp/x` are `/c/x` and `/tmp/x` (round 98c).
+            let collapsed = collapse_leading_slashes(piece);
+            if collapsed != piece {
+                found.push(native_operand(&collapsed));
+                found.extend(physical_spelling(&native_operand(&collapsed)));
+            }
             found.extend(physical_spelling(piece));
             for m in msys_spellings(piece) {
                 found.extend(physical_spelling(&m));
@@ -5218,6 +5787,44 @@ struct Sink {
     /// The next stage has closed its end: a write failed, as SIGPIPE stops a
     /// writer in bash, and the stage ends with status 141.
     broken: bool,
+    /// One file opened twice for writing (`>f 2>f`, `>f 2>>f`): see [`Dual`].
+    dual: Option<Dual>,
+    /// Where standard error was written, in time order, while `dual` is set:
+    /// `(standard output's length, standard error's length)` at each write.
+    marks: Vec<(usize, usize)>,
+}
+
+/// One file a redirected command opened twice for writing (`>f 2>f`,
+/// `>f 2>>f`, `>>f 2>f`): each descriptor has a handle of its own, with its
+/// own offset and append mode, as bash's two `open()`s do. What the command
+/// writes to each goes through its handle in the order it was written (see
+/// [`Sink::marks`]), and a program is given the two handles themselves, so
+/// its writes land where bash's land (round 98c).
+struct Dual {
+    out: (String, bool),
+    err: (String, bool),
+    files: Option<(std::fs::File, std::fs::File)>,
+}
+
+impl Dual {
+    /// The two handles, opened on first use: the files were created or
+    /// truncated when the redirections were performed.
+    fn files(&mut self) -> Option<&mut (std::fs::File, std::fs::File)> {
+        if self.files.is_none() && !probing() {
+            let open = |(path, append): &(String, bool)| {
+                note_endless_write(path, *append);
+                let mut o = std::fs::OpenOptions::new();
+                if *append {
+                    o.append(true);
+                } else {
+                    o.write(true);
+                }
+                o.open(path).ok()
+            };
+            self.files = open(&self.out).zip(open(&self.err));
+        }
+        self.files.as_mut()
+    }
 }
 
 /// Append `data` to the file of a redirected compound command at the place
@@ -5266,7 +5873,40 @@ impl Sink {
             parent_err: Vec::new(),
             pipe: None,
             broken: false,
+            dual: None,
+            marks: Vec::new(),
         }
+    }
+
+    /// Write what this sink holds through the two handles of [`Sink::dual`],
+    /// standard output and standard error in the order they were written.
+    fn flush_dual(&mut self) {
+        let Some(dual) = self.dual.as_mut() else {
+            return;
+        };
+        let (out, err) = (std::mem::take(&mut self.out), std::mem::take(&mut self.err));
+        let marks = std::mem::take(&mut self.marks);
+        if out.is_empty() && err.is_empty() {
+            return;
+        }
+        let Some((fo, fe)) = dual.files() else {
+            return;
+        };
+        // Error output written with no mark (a pipeline stage's, gathered
+        // whole) is taken to come after the rest.
+        let unmarked = marks.first().map_or(err.len(), |m| m.1.min(err.len()));
+        let mut at = 0;
+        for (k, &(o, e)) in marks.iter().enumerate() {
+            let o = o.clamp(at, out.len());
+            let _ = fo.write_all(&out[at..o]);
+            at = o;
+            let end = marks.get(k + 1).map_or(err.len(), |n| n.1).min(err.len());
+            if e < end {
+                let _ = fe.write_all(&err[e..end]);
+            }
+        }
+        let _ = fo.write_all(&out[at..]);
+        let _ = fe.write_all(&err[..unmarked]);
     }
 
     /// Send what this sink holds down its pipe, when it has one (see
@@ -5355,6 +5995,7 @@ impl Sink {
 
     /// Write what a redirected compound command has produced to its file.
     fn flush_stream(&mut self) {
+        self.flush_dual();
         if let Some(mut s) = self.stream.take() {
             if !self.out.is_empty() {
                 let data = std::mem::take(&mut self.out);
@@ -5388,7 +6029,12 @@ impl Sink {
             ErrMode::Real => write_real_stderr(b),
             ErrMode::Null => {}
             ErrMode::Merge => self.out.extend_from_slice(b),
-            ErrMode::Capture => self.err.extend_from_slice(b),
+            ErrMode::Capture => {
+                if self.dual.is_some() {
+                    self.marks.push((self.out.len(), self.err.len()));
+                }
+                self.err.extend_from_slice(b)
+            }
         }
     }
     fn eline(&mut self, s: &str) {
@@ -8254,6 +8900,19 @@ impl Shell {
         // has no words to expand first, so now; a simple command's words are
         // expanded first (`run_simple` opens them), so `echo * > o` does not
         // list a new `o`, but `ls > o` and `sort f > f` see it.
+        // A command of assignments only (`x=$(cat) < f`): bash expands the
+        // assignments with the shell's own input and performs the
+        // redirections after, in a subshell, so the `<` file (still opened,
+        // and an error when missing) and a here-string feed nothing (round
+        // 98c: `$(cat)` read the file).
+        if matches!(cmd, Cmd::Simple { words, .. } if words.is_empty()) {
+            local_in = None;
+            for p in opens.iter_mut() {
+                if let Pending::Read(_, used) = p {
+                    *used = false;
+                }
+            }
+        }
         self.pending_opens = Some(opens);
         if !matches!(cmd, Cmd::Simple { .. }) {
             let input = local_in.as_mut().unwrap_or(&mut *stdin);
@@ -8265,7 +8924,21 @@ impl Shell {
         // writes from offset 0, so what is written later lies over what was
         // written before, as in bash, where the error written after the
         // output (`{ echo out; echo err >&2; } >f 2>f`) is what `f` holds.
-        let split = d1 == d2 && matches!(d1, Dest::File(_, false)) && open1 != open2;
+        let dual = match (&d1, &d2) {
+            // Both appending (`>>f 2>>f`): every write goes to the end, so
+            // one pipe for both (merged) writes what bash's two do.
+            (Dest::File(a, aa), Dest::File(b, ba))
+                if open1 != open2 && !(*aa && *ba) && same_file_name(a, b) =>
+            {
+                Some(Dual {
+                    out: (a.clone(), *aa),
+                    err: (b.clone(), *ba),
+                    files: None,
+                })
+            }
+            _ => None,
+        };
+        let split = dual.is_some();
         // Both descriptors going to one place keep their order (merged); else
         // standard error is captured to be sent on its own.
         let err_mode = if d1 == d2 && !split {
@@ -8278,6 +8951,7 @@ impl Shell {
             ErrMode::Capture
         };
         let mut local = Sink::new(err_mode);
+        local.dual = dual;
         local.before_redirs = matches!(cmd, Cmd::Simple { .. });
         // Standard output kept in a streaming pipeline goes down its pipe.
         if d1 == Dest::Out {
@@ -8297,7 +8971,7 @@ impl Shell {
         // A compound command writes its file as each inner command ends, so a
         // later one that reads the file sees what the earlier ones wrote. The
         // same goes for a file that takes only its standard error.
-        if !matches!(cmd, Cmd::Simple { .. }) {
+        if !matches!(cmd, Cmd::Simple { .. }) && !split {
             if let Dest::File(p, append) = &d1 {
                 local.stream = Some(Stream {
                     path: p.clone(),
@@ -8360,12 +9034,7 @@ impl Shell {
             sink.ewrite(&early);
         }
         if split {
-            let out = std::mem::take(&mut local.out);
-            if let Err(msg) = d1.write(&out, sink) {
-                sink.eline(&msg);
-                self.last = 1;
-                return Flow::Next(1);
-            }
+            local.flush_dual();
         }
         if err_mode == ErrMode::Capture {
             let err = std::mem::take(&mut local.err);
@@ -8755,6 +9424,11 @@ impl Shell {
             argv.extend(self.expand(w, stdin));
         }
         let mut env_overrides = Vec::new();
+        // Prefix assignments are expanded left to right, each seeing the ones
+        // before it (`A=1 B=$A cmd` gives the command `B=1`), as in bash: the
+        // earlier values are this shell's variables while the later ones are
+        // expanded, and the old values are back before the command runs.
+        let mut scope: Vec<(String, Option<String>)> = Vec::new();
         for (name, w) in assigns {
             let (name, append) = match name.strip_suffix('+') {
                 Some(base) => (base.to_string(), true),
@@ -8764,10 +9438,12 @@ impl Shell {
             // A prefix assignment on a command reaches that command's
             // environment; a bare assignment stays in the shell.
             if !argv.is_empty() && refuse_steering(sink, name, None) {
+                self.restore_scope(scope);
                 return Flow::Next(POLICY_DENY_STATUS);
             }
             let mut v = self.expand_assign(w, stdin);
             if !argv.is_empty() && refuse_steering(sink, name, Some(&v)) {
+                self.restore_scope(scope);
                 return Flow::Next(POLICY_DENY_STATUS);
             }
             if append {
@@ -8793,14 +9469,20 @@ impl Shell {
                 if is_readonly_var(name) {
                     sink.expansion_eline(&self.expansion_message(name, "readonly variable"));
                     if self.errexit {
+                        self.restore_scope(scope);
                         self.last = 1;
                         return Flow::Exit(1);
                     }
                     continue;
                 }
+                if !scope.iter().any(|(n, _)| n == name) {
+                    scope.push((name.clone(), self.vars.get(name).cloned()));
+                }
+                self.vars.insert(name.clone(), v.clone());
                 env_overrides.push((name.clone(), v));
             }
         }
+        self.restore_scope(scope);
         if let Some(flow) = self.unbound_refusal(sink) {
             return flow;
         }
@@ -8833,6 +9515,21 @@ impl Shell {
             self.last = c;
         }
         flow
+    }
+
+    /// Put back the variables a command's prefix assignments stood in for
+    /// while the later ones were expanded (see [`Shell::run_simple`]).
+    fn restore_scope(&mut self, scope: Vec<(String, Option<String>)>) {
+        for (name, old) in scope.into_iter().rev() {
+            match old {
+                Some(v) => {
+                    self.vars.insert(name, v);
+                }
+                None => {
+                    self.vars.remove(&name);
+                }
+            }
+        }
     }
 
     fn dispatch(
@@ -9496,6 +10193,9 @@ impl Shell {
         // `-s KILL`: the command is ended by SIGKILL, and GNU timeout then
         // exits 128+9, not 124 (even with `--preserve-status`).
         let mut sigkill = false;
+        // `-v`: GNU names the signal it sends when the time is up.
+        let mut verbose = false;
+        let mut signal = "TERM".to_string();
         let is_kill = |s: &str| matches!(s, "KILL" | "SIGKILL" | "9" | "kill" | "sigkill");
         let usage = "Try 'timeout --help' for more information.";
         // GNU reads the options in order and ends on the first bad one: a
@@ -9528,6 +10228,7 @@ impl Shell {
                         return bad_signal(sink, v);
                     }
                     sigkill = is_kill(v);
+                    signal = signal_display_name(v);
                     i += 2;
                     continue;
                 }
@@ -9570,17 +10271,23 @@ impl Shell {
                     i += 1;
                     break;
                 }
-                "--foreground" | "-v" | "--verbose" => i += 1,
+                "--foreground" => i += 1,
+                "-v" | "--verbose" => {
+                    verbose = true;
+                    i += 1;
+                }
                 "--preserve-status" => {
                     preserve = true;
                     i += 1;
                 }
                 o if o.starts_with("--signal=") => {
                     sigkill = is_kill(&o["--signal=".len()..]);
+                    signal = signal_display_name(&o["--signal=".len()..]);
                     i += 1;
                 }
                 o if o.starts_with("-s") && o.len() > 2 => {
                     sigkill = is_kill(&o[2..]);
+                    signal = signal_display_name(&o[2..]);
                     i += 1;
                 }
                 o if o.starts_with("--kill-after=") => i += 1,
@@ -9621,6 +10328,12 @@ impl Shell {
         let flow = self.dispatch(command, env, stdin, sink);
         let fired = LOCAL_TIMED_OUT.with(|f| f.replace(timed_before));
         LOCAL_DEADLINE.with(|d| d.set(outer));
+        if fired && verbose {
+            sink.eline(&format!(
+                "timeout: sending signal {signal} to command '{}'",
+                command[0]
+            ));
+        }
         Some(match flow {
             Flow::Next(_) if fired && sigkill => Flow::Next(137),
             Flow::Next(_) if fired && preserve => Flow::Next(143),
@@ -10069,6 +10782,12 @@ impl Shell {
         let child_env: Vec<(String, String)> = deduped.into_iter().collect();
         let removed = self.removed_env(&child_env);
         let mut redirs = EXEC_REDIRS.with(|r| r.borrow().clone());
+        // A network share among the words is refused before any of them is
+        // looked at on disk (a lookup of `//host/x` reaches the network).
+        if let Some(refusal) = unc_operand_refusal(&argv[0], &argv[1..]) {
+            sink.refusal_line(&refusal);
+            return POLICY_DENY_STATUS;
+        }
         // In a pipeline whose stages run at the same time (round 94c) the
         // bytes a program reads from the stage before are not known when it
         // starts. In agent mode they are read here first, all of them (held
@@ -10093,30 +10812,43 @@ impl Shell {
                 }
             }
         }
-        // The shell's own standard input, when it is a pipe or a file (the
-        // input of `ish -b` itself, or of a script run as `sh FILE` or
-        // `./FILE` by a parent that pipes into it): the program would read
-        // it directly, so its approval would bind nothing of what it sends
-        // (`echo ok | sh send.sh` approved, then `cat s.env | sh send.sh`).
-        // In agent mode it is read here first and bound as a pipeline's
-        // bytes are; what the program does not read is the next command's
-        // (round 96c). A terminal or the null device is inherited as before.
+        // The shell's own standard input. At the top level it comes from
+        // whoever started the shell, not from the agent inside it, so it is
+        // neither read nor bound: a program inherits it (round 98c; round
+        // 96c read a pipe whole first, which blocked forever on a pipe its
+        // starter kept open, as Node's `execFile` does). A script this shell
+        // runs as a command (`sh FILE`, `./FILE`) is given what its parent
+        // pipes into it as a regular file, marked so (see
+        // `Shell::run_script_child`): in agent mode that file is read here
+        // and bound by its bytes, so `echo ok | sh send.sh` approved does
+        // not approve `cat s.env | sh send.sh`; what the program does not
+        // read is the next command's. A stream that only a literal `yes`
+        // makes is bound by the words the parent passed on.
         if stdin.real
             && !stdin.shared
             && crate::safety::current_mode() == crate::safety::Mode::Agent
-            && own_stdin_kind() != OwnStdin::Device
         {
-            if let Err(code) = stdin.buffer_real(sink) {
-                return code;
-            }
-            // A file given as the shell's input is bound by its bytes too:
-            // no `<` names it (below, a `<` file is bound by its path).
-            if stdin.file {
-                stdin.file = false;
-                if let Some(digest) = piped_stdin_digest(stdin) {
-                    redirs.push(format!("|stdin sha256:{digest}"));
+            match parent_stdin() {
+                Some(ParentStdin::File) if own_stdin_kind() == OwnStdin::File => {
+                    if let Err(code) = stdin.buffer_real(sink) {
+                        return code;
+                    }
+                    if let Some(flow) = self.deadline_stop(sink) {
+                        return match flow {
+                            Flow::Next(c) | Flow::Exit(c) => c,
+                            _ => 1,
+                        };
+                    }
+                    // Bound by its bytes: no `<` names it (below, a `<` file
+                    // is bound by its path).
+                    stdin.file = false;
+                    if let Some(digest) = piped_stdin_digest(stdin) {
+                        redirs.push(format!("|stdin sha256:{digest}"));
+                    }
+                    stdin.file = true;
                 }
-                stdin.file = true;
+                Some(ParentStdin::Stream(binding)) => redirs.push(binding),
+                _ => {}
             }
         }
         // What a pipeline gives the program on its standard input is part of
@@ -10131,25 +10863,43 @@ impl Shell {
         // file is bound by its content, as a file named in the words is
         // (round 96c: `echo p.py | xargs python` approved did not approve
         // `p.py` rewritten).
-        if crate::safety::current_mode() == crate::safety::Mode::Agent && runs_xargs(argv) {
-            let mut rest: Vec<u8> = if stdin.is_buffered() {
-                stdin.data.get(stdin.pos..).unwrap_or_default().to_vec()
-            } else {
-                Vec::new()
-            };
-            // A `<` file it reads (`xargs prog < list`).
-            for r in redirs.iter().filter_map(|r| r.strip_prefix('<')) {
-                use std::io::Read;
-                if let Ok(f) = std::fs::File::open(r) {
-                    let _ = f.take(1 << 20).read_to_end(&mut rest);
-                    rest.push(b'\n');
+        if let Some(xw) = xargs_words(argv)
+            .filter(|_| crate::safety::current_mode() == crate::safety::Mode::Agent)
+        {
+            // Split as `xargs` splits it (round 98c: `-0`, `-d`, quotes and
+            // backslashes, `-a FILE`, `-I`), so `printf 'p.py\0' | xargs -0
+            // python` and `echo 'p\.py' | xargs python` bind `p.py`.
+            use std::io::Read;
+            let how = xargs_input(xw);
+            let mut rest: Vec<u8> = Vec::new();
+            match how.file.as_deref() {
+                // `-a FILE` reads the file, not standard input.
+                Some(f) => {
+                    if let Ok(file) = std::fs::File::open(f) {
+                        let _ = file.take(1 << 20).read_to_end(&mut rest);
+                    }
+                }
+                None => {
+                    if stdin.is_buffered() {
+                        rest = stdin.data.get(stdin.pos..).unwrap_or_default().to_vec();
+                    }
+                    // A `<` file it reads (`xargs prog < list`).
+                    for r in redirs.iter().filter_map(|r| r.strip_prefix('<')) {
+                        if let Ok(f) = std::fs::File::open(r) {
+                            let mut more = Vec::new();
+                            let _ = f.take(1 << 20).read_to_end(&mut more);
+                            rest.extend_from_slice(&more);
+                        }
+                    }
                 }
             }
-            let text = String::from_utf8_lossy(&rest).into_owned();
-            for w in text.split_whitespace().take(256) {
-                let w = w.trim_matches(['\'', '"']);
-                if !w.is_empty() && has_file(w) {
-                    redirs.push(format!("<{w}"));
+            let mut names = xargs_items(&how, &rest);
+            let resolved = resolved_operand_spellings(&names);
+            names.extend(resolved);
+            for w in names {
+                if has_file(&w) {
+                    let n = native_operand(&w);
+                    redirs.push(format!("<{n}"));
                 }
             }
         }
@@ -10356,8 +11106,86 @@ impl Shell {
         self.apply_child_env(&mut cmd, &self.child_env_pairs(env));
         // Set last, so no inherited or exported value can stand in for it.
         cmd.env(SCRIPT_DEPTH_ENV, (depth + 1).to_string());
+        // In agent mode what this shell pipes into the script is given to it
+        // as a regular file (see `child_stdin_file`): the child binds a
+        // program's approval to those bytes, and reading a file never waits.
+        let mut given: Option<(TempFile, std::fs::File)> = None;
+        if crate::safety::current_mode() == crate::safety::Mode::Agent {
+            match self.child_stdin_file(stdin, sink) {
+                Err(code) => return code,
+                Ok(ChildStdin::File(tmp, file, track)) => {
+                    cmd.env(PARENT_STDIN_ENV, "file");
+                    CHILD_STDIN.with(|c| *c.borrow_mut() = Some(file));
+                    given = Some((tmp, track));
+                }
+                Ok(ChildStdin::Stream(binding)) => {
+                    cmd.env(PARENT_STDIN_ENV, format!("stream:{binding}"));
+                }
+                Ok(ChildStdin::Inherit) => {}
+            }
+        }
         crate::safety::strip_ironshell_env(&mut cmd);
-        self.run_piped(cmd, script, stdin, sink)
+        let status = self.run_piped(cmd, script, stdin, sink);
+        CHILD_STDIN.with(|c| c.borrow_mut().take());
+        // What the script did not read is the next command's: the file's
+        // offset, which the child shares, says how much it used.
+        if let Some((_tmp, mut track)) = given {
+            use std::io::Seek;
+            if let Ok(off) = track.stream_position() {
+                stdin.pos = (stdin.pos + off as usize).min(stdin.data.len());
+            }
+        }
+        status
+    }
+
+    /// What a script run as a command (see [`Shell::run_script_child`]) is
+    /// given as its standard input in agent mode: what this shell holds for
+    /// it, as a temporary regular file whose offset the child shares
+    /// (a pipe from the stage before is read to its end first, within the
+    /// memory budget and the run's deadline); a stream that only a literal
+    /// `yes` makes, with the words that bind it; or the shell's own input,
+    /// inherited, when that came from whoever started this shell.
+    fn child_stdin_file(&mut self, stdin: &mut Input, sink: &mut Sink) -> Result<ChildStdin, i32> {
+        let deadline = |sh: &Shell, sink: &mut Sink| match sh.deadline_stop(sink) {
+            Some(Flow::Next(c) | Flow::Exit(c)) => Err(c),
+            Some(_) => Err(1),
+            None => Ok(()),
+        };
+        if stdin.live.is_some() {
+            if let Some(up) =
+                STREAM_CTX.with(|c| c.borrow().as_ref().and_then(|c| c.upstream.clone()))
+            {
+                return Ok(ChildStdin::Stream(up));
+            }
+            stdin.drain_live();
+            deadline(self, sink)?;
+        }
+        if stdin.real {
+            match parent_stdin() {
+                // This shell's own input is a file its parent made: held
+                // whole (a file never waits) and passed on as one.
+                Some(ParentStdin::File) if own_stdin_kind() == OwnStdin::File => {
+                    stdin.buffer_real(sink)?;
+                    deadline(self, sink)?;
+                }
+                Some(ParentStdin::Stream(binding)) => return Ok(ChildStdin::Stream(binding)),
+                _ => return Ok(ChildStdin::Inherit),
+            }
+        }
+        if !stdin.is_buffered() {
+            return Ok(ChildStdin::Inherit);
+        }
+        let rest = stdin.data.get(stdin.pos..).unwrap_or_default().to_vec();
+        let Some((tmp, file)) = TempFile::with(&rest) else {
+            sink.eline(&format!(
+                "{SHELL_NAME}: cannot make a temporary file for a script's standard input"
+            ));
+            return Err(1);
+        };
+        let Ok(track) = file.try_clone() else {
+            return Err(1);
+        };
+        Ok(ChildStdin::File(tmp, file, track))
     }
 
     /// Run `cmd` with this shell's standard input, and gather its output into
@@ -10369,13 +11197,78 @@ impl Shell {
         stdin: &mut Input,
         sink: &mut Sink,
     ) -> i32 {
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(match sink.err_mode {
-            ErrMode::Real if crate::safety::redaction_enabled() => std::process::Stdio::piped(),
-            ErrMode::Real => std::process::Stdio::inherit(),
-            ErrMode::Null => std::process::Stdio::null(),
-            _ => std::process::Stdio::piped(),
-        });
+        // One file opened twice (`>f 2>f`, see `Dual`) where the program
+        // cannot be given the two handles (Windows: a program of the MSYS
+        // runtime cannot write to a handle opened for appending, which
+        // `>>` needs, and a native program's CRLF line ends are read as LF
+        // here): its two streams come through two pipes, each read as it
+        // comes, and are written in the order they came.
+        let program = cmd.get_program().to_string_lossy().into_owned();
+        let ordered = cfg!(windows)
+            && sink
+                .dual
+                .as_ref()
+                .is_some_and(|d| d.out.1 || d.err.1 || is_native_pe(&program));
+        if !ordered {
+            return self.run_piped_inner(cmd, name, stdin, sink);
+        }
+        sink.flush_dual();
+        let (Ok((ro, wo)), Ok((re, we))) = (std::io::pipe(), std::io::pipe()) else {
+            return self.run_piped_inner(cmd, name, stdin, sink);
+        };
+        cmd.stdout(wo);
+        cmd.stderr(we);
+        let log: std::sync::Arc<std::sync::Mutex<Vec<(bool, Vec<u8>)>>> = Default::default();
+        let reader = |mut r: std::io::PipeReader, is_err: bool| {
+            let log = std::sync::Arc::clone(&log);
+            std::thread::spawn(move || {
+                let mut chunk = vec![0u8; 8192];
+                while let Ok(n) = r.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut l) = log.lock() {
+                        l.push((is_err, chunk[..n].to_vec()));
+                    }
+                }
+            })
+        };
+        let (to, te) = (reader(ro, false), reader(re, true));
+        KEEP_STDIO.with(|k| k.set(true));
+        let dual = sink.dual.take();
+        let status = self.run_piped_inner(cmd, name, stdin, sink);
+        sink.dual = dual;
+        KEEP_STDIO.with(|k| k.set(false));
+        let _ = (to.join(), te.join());
+        let chunks = std::mem::take(&mut *log.lock().unwrap_or_else(|e| e.into_inner()));
+        for (is_err, chunk) in chunks {
+            if is_err {
+                sink.ewrite(&chunk);
+            } else {
+                sink.out.extend_from_slice(&native_text(&program, chunk));
+            }
+        }
+        status
+    }
+
+    /// [`Shell::run_piped`] with the program's standard output and error
+    /// chosen here, unless the caller chose them (`KEEP_STDIO`).
+    fn run_piped_inner(
+        &mut self,
+        mut cmd: std::process::Command,
+        name: &str,
+        stdin: &mut Input,
+        sink: &mut Sink,
+    ) -> i32 {
+        if !KEEP_STDIO.with(|k| k.replace(false)) {
+            cmd.stdout(std::process::Stdio::piped());
+            cmd.stderr(match sink.err_mode {
+                ErrMode::Real if crate::safety::redaction_enabled() => std::process::Stdio::piped(),
+                ErrMode::Real => std::process::Stdio::inherit(),
+                ErrMode::Null => std::process::Stdio::null(),
+                _ => std::process::Stdio::piped(),
+            });
+        }
         // Both descriptors going to one place (`2>&1`, `&>`, `> f 2>&1`): the
         // program gets one pipe for both, as bash's dup2 gives it one file, so
         // what it writes to each keeps its order. What is read from the pipe
@@ -10397,6 +11290,21 @@ impl Shell {
         // reader that has gone stops it as SIGPIPE does. A native Windows
         // program's output passes through this shell, which reads its CRLF
         // line ends as LF, as it does for any later stage (see `pipe_text`).
+        // One file opened twice (`>f 2>f`): the program writes through the
+        // two handles itself, as a forked program writes through bash's two
+        // descriptors, so its writes land in the order and at the offsets
+        // bash's do. What the command wrote before goes first. (A native
+        // Windows program's output passes through this shell, which reads
+        // its CRLF line ends as LF, and keeps the order of whole streams.)
+        if sink.dual.is_some() {
+            sink.flush_dual();
+            if let Some((o, e)) = sink.dual.as_mut().and_then(|d| d.files()) {
+                if let (Ok(o), Ok(e)) = (o.try_clone(), e.try_clone()) {
+                    cmd.stdout(o);
+                    cmd.stderr(e);
+                }
+            }
+        }
         let direct = sink.share_pipe();
         let direct_mode = direct.is_some();
         let mut relay_to: Option<std::io::PipeWriter> = None;
@@ -10417,7 +11325,19 @@ impl Shell {
                 cmd.stdout(w);
             }
         }
-        let mut feed = stdin.is_buffered();
+        // A script's input made into a file by its parent (see
+        // `Shell::child_stdin_file`): given as it is.
+        let preset = CHILD_STDIN.with(|c| c.borrow_mut().take());
+        let preset_given = preset.is_some();
+        if let Some(file) = preset {
+            cmd.stdin(file);
+        }
+        let mut feed = stdin.is_buffered() && !preset_given;
+        // A program that inherits the shell's own standard input starts
+        // just after what the shell's commands used of a file.
+        if !feed && !preset_given && stdin.real && stdin.live.is_none() {
+            settle_own_stdin(stdin);
+        }
         // Windows: a program of the MSYS runtime (Git's `sh`, `cat`, `sed`)
         // cannot open `/dev/stdin` or `/dev/fd/0` when its standard input is
         // a pipe that is not one of its own runtime's, which is what any other
@@ -10469,7 +11389,8 @@ impl Shell {
                 }
             }
         }
-        if _stdin_file.is_none() && shared_file.is_none() && shared_pipe.is_none() {
+        if !preset_given && _stdin_file.is_none() && shared_file.is_none() && shared_pipe.is_none()
+        {
             cmd.stdin(if feed {
                 std::process::Stdio::piped()
             } else {
@@ -10480,7 +11401,7 @@ impl Shell {
         // what it does not read stays in the pipe for the next command. What
         // this shell has already taken from it is given first.
         let mut live_rest: Option<(Vec<u8>, std::io::PipeReader)> = None;
-        if let Some(l) = stdin.live.as_ref() {
+        if let Some(l) = stdin.live.as_ref().filter(|_| !preset_given) {
             if let Ok(r) = l.pipe.try_clone() {
                 let start = stdin.pos.min(stdin.data.len());
                 let rest = stdin.data.split_off(start);
@@ -12611,6 +13532,23 @@ fn stream_plan(p: &Pipeline) -> bool {
     // `head -c N /dev/zero`) streams too (round 96c): `seq` writes as it
     // goes, and a device read by an in-process tool is given to it as a
     // pipe that is written until the tool stops (see `device_stage`).
+    // A `seq` of no more numbers than it prints whole runs first, as before
+    // round 96c, and the program after it is given its output: its status
+    // under `pipefail` is then bash's on every OS (round 98c: streamed, it
+    // depended on how much of it the OS's pipe took before an early reader
+    // such as `awk 'NR==2{exit}'` was gone).
+    if let Some(Some(w)) = p.cmds.first().map(simple_words) {
+        if w.first().and_then(|n| n.as_deref()) == Some("seq") {
+            let args: Option<Vec<String>> = w[1..].iter().cloned().collect();
+            if args
+                .as_deref()
+                .and_then(seq_count)
+                .is_some_and(|c| c <= SEQ_MAX as i128)
+            {
+                return false;
+            }
+        }
+    }
     // Windows: a program of the MSYS runtime cannot open `/dev/stdin` on a
     // pipe of another runtime; such a stage is given its input as a file
     // (see `names_own_stdin`), which needs all of it first.
@@ -13855,6 +14793,58 @@ fn deadline_status(
 /// agent cannot set or reset it (see `safety::env_name_steers_children`).
 const SCRIPT_DEPTH_ENV: &str = "IRONSHELL_SCRIPT_DEPTH";
 
+/// The environment variable by which a parent shell in agent mode tells a
+/// script it runs as a command (see `Shell::run_script_child`) what its
+/// standard input is: `file` (a regular file the parent made of what it
+/// piped in, bound by its bytes) or `stream:BINDING` (a stream only a literal
+/// `yes` makes, bound by those words). An `IRONSHELL_` name, so an agent
+/// cannot set it, and it is set on the child alone, never inherited further.
+const PARENT_STDIN_ENV: &str = "IRONSHELL_PARENT_STDIN";
+
+/// What a parent shell said this shell's standard input is (see
+/// [`PARENT_STDIN_ENV`]).
+#[derive(Clone)]
+enum ParentStdin {
+    File,
+    Stream(String),
+}
+
+/// [`PARENT_STDIN_ENV`] as this process was started with it, asked once.
+fn parent_stdin() -> Option<ParentStdin> {
+    static GIVEN: std::sync::OnceLock<Option<ParentStdin>> = std::sync::OnceLock::new();
+    GIVEN
+        .get_or_init(|| {
+            let v = std::env::var(PARENT_STDIN_ENV).ok()?;
+            if v == "file" {
+                Some(ParentStdin::File)
+            } else {
+                v.strip_prefix("stream:")
+                    .filter(|b| !b.is_empty())
+                    .map(|b| ParentStdin::Stream(b.to_string()))
+            }
+        })
+        .clone()
+}
+
+/// What [`Shell::child_stdin_file`] gives a script run as a command.
+enum ChildStdin {
+    /// A temporary file of the bytes, the handle given to the child, and a
+    /// handle sharing its offset, which says how much the child read.
+    File(TempFile, std::fs::File, std::fs::File),
+    Stream(String),
+    Inherit,
+}
+
+thread_local! {
+    /// [`Shell::run_piped`] chose the program's standard output and error
+    /// itself (see `Shell::run_piped_inner`).
+    static KEEP_STDIO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The standard input [`Shell::run_piped`] gives the next command it
+    /// starts, set by [`Shell::run_script_child`].
+    static CHILD_STDIN: std::cell::RefCell<Option<std::fs::File>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The deepest a script may nest: a script at this depth starts no child.
 const MAX_SCRIPT_DEPTH: u32 = 32;
 
@@ -14835,9 +15825,31 @@ fn expand_pattern(
 ) -> (Vec<String>, bool) {
     let absolute = pattern.starts_with('/');
     let comps: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
+    // The slashes written before each component: bash keeps them in what a
+    // glob gives (`g//*.h` is `g//B.h`, round 98c). The typed builtins'
+    // paths use one.
+    let seps: Vec<usize> = {
+        let mut v = Vec::new();
+        let mut run = 0usize;
+        for c in pattern.split('/') {
+            if c.is_empty() {
+                run += 1;
+            } else {
+                v.push(run);
+                run = 1;
+            }
+        }
+        v
+    };
+    // A leading run stays one slash: two are a network share on Windows.
     let mut bases: Vec<String> = vec![if absolute { "/".into() } else { String::new() }];
     for (i, comp) in comps.iter().enumerate() {
         let last = i + 1 == comps.len();
+        let sep = if globstar || i == 0 {
+            "/".to_string()
+        } else {
+            "/".repeat(seps.get(i).copied().unwrap_or(1).max(1))
+        };
         let mut next = Gather::new(max, globstar);
         if globstar && *comp == "**" {
             // Zero or more directories: each base, and everything below it.
@@ -14909,7 +15921,7 @@ fn expand_pattern(
                 } else if base.ends_with('/') {
                     format!("{base}{name}")
                 } else {
-                    format!("{base}/{name}")
+                    format!("{base}{sep}{name}")
                 }
             };
             if !has_meta {
@@ -16276,21 +17288,13 @@ fn utility(name: &str, args: &[String], stdin: &mut Input, sink: &mut Sink) -> U
             Util::Done(0)
         }
         "seq" => {
-            let nums: Option<Vec<i64>> = args.iter().map(|a| a.parse().ok()).collect();
-            let (first, step, last) = match nums.as_deref() {
-                Some([l]) => (1, 1, *l),
-                Some([f, l]) => (*f, 1, *l),
-                Some([f, s, l]) if *s != 0 => (*f, *s, *l),
-                _ => return Util::Decline,
+            let Some((first, step, _)) = seq_args(args) else {
+                return Util::Decline;
             };
             // The whole output is gathered before it is written, so `seq 1
             // 9999999999` grew without limit; and `i += step` overflowed
             // near i64::MAX.
-            let count = if (step > 0 && first > last) || (step < 0 && first < last) {
-                0
-            } else {
-                (last as i128 - first as i128) / step as i128 + 1
-            };
+            let count = seq_count(args).unwrap_or(0);
             // In a streaming pipeline (see `stream_plan`) `seq` writes as it
             // goes, however many numbers it has, until its reader has gone,
             // as bash's does (round 96c).
@@ -16592,6 +17596,51 @@ fn echo(args: &[String], sink: &mut Sink) -> Util {
 /// The most numbers `seq` prints: its output is gathered whole before it is
 /// written.
 const SEQ_MAX: usize = 10_000_000;
+
+/// A signal as GNU `timeout -v` names it: without `SIG`, in capitals, a
+/// number by its name where it has a common one.
+fn signal_display_name(s: &str) -> String {
+    let up = s.to_ascii_uppercase();
+    let name = up.strip_prefix("SIG").unwrap_or(&up);
+    let by_number = match name {
+        "1" => "HUP",
+        "2" => "INT",
+        "3" => "QUIT",
+        "6" => "ABRT",
+        "9" => "KILL",
+        "10" => "USR1",
+        "12" => "USR2",
+        "13" => "PIPE",
+        "14" => "ALRM",
+        "15" => "TERM",
+        other => other,
+    };
+    by_number.to_string()
+}
+
+/// The first number, step and last number of the in-process `seq`'s
+/// integer operands; `None` for any other form (it runs as a program).
+fn seq_args(args: &[String]) -> Option<(i64, i64, i64)> {
+    let nums: Option<Vec<i64>> = args.iter().map(|a| a.parse().ok()).collect();
+    match nums.as_deref()? {
+        [l] => Some((1, 1, *l)),
+        [f, l] => Some((*f, 1, *l)),
+        [f, s, l] if *s != 0 => Some((*f, *s, *l)),
+        _ => None,
+    }
+}
+
+/// How many numbers the in-process `seq` prints for `args`.
+fn seq_count(args: &[String]) -> Option<i128> {
+    let (first, step, last) = seq_args(args)?;
+    Some(
+        if (step > 0 && first > last) || (step < 0 && first < last) {
+            0
+        } else {
+            (last as i128 - first as i128) / step as i128 + 1
+        },
+    )
+}
 /// The widest `printf` field, as awk's printf allows.
 const PRINTF_WIDTH_MAX: usize = 4096;
 
@@ -25714,7 +26763,7 @@ fn run_named(src: &str, script_name: &str, args: &[String]) -> Option<i32> {
         cmd_sub_status: None,
         ran_any: false,
     };
-    let mut stdin = Input::real();
+    let mut stdin = Input::own();
     let mut sink = Sink::new(ErrMode::Real);
     let mut status = 0;
     // The line whose rest bash discarded after an arithmetic error.
@@ -25771,6 +26820,7 @@ fn run_named(src: &str, script_name: &str, args: &[String]) -> Option<i32> {
         match flow {
             Flow::Next(c) => status = c,
             Flow::Exit(c) => {
+                settle_own_stdin(&mut stdin);
                 let final_failed = flush_stdout(&mut sink.out, true);
                 flush_real_stderr();
                 return Some(if (write_failed || final_failed) && c == 0 {
@@ -25784,6 +26834,16 @@ fn run_named(src: &str, script_name: &str, args: &[String]) -> Option<i32> {
         }
         if write_failed && status == 0 {
             status = 1;
+        }
+    }
+    settle_own_stdin(&mut stdin);
+    // The deadline (or a budget) ended the last command: the run ends with
+    // its status and message, not the status the cut command was left with
+    // (round 98c: `yes | tr y n | env wc -l` under `--timeout` exited 0 when
+    // the source stopped at the deadline and `wc` then saw its end).
+    if !sink.broken {
+        if let Some(Flow::Exit(c)) = sh.deadline_stop(&mut sink) {
+            status = c;
         }
     }
     let final_failed = flush_stdout(&mut sink.out, true);
@@ -26463,11 +27523,37 @@ fn walk_pipeline(p: &Pipeline, out: &mut Vec<ExplainCommand>) {
             | Cmd::While { redirs, .. }
             | Cmd::Group { redirs, .. } => (redirs.as_slice(), no_words, false),
         };
+        // Each value as the run expands it, left to right: a `$NAME` of an
+        // earlier prefix assignment with a literal value is that value
+        // (`A=/x PATH=$A/bin cmd` is judged as `PATH=/x/bin`, round 98c).
         let prefix: Vec<(String, Option<String>)> = match cmd {
-            Cmd::Simple { assigns, .. } => assigns
-                .iter()
-                .map(|(name, value)| (name.clone(), lit_text(value)))
-                .collect(),
+            Cmd::Simple { assigns, .. } => {
+                // What each name holds once its assignment is applied, when
+                // that is known (an append `A+=x` adds to a value that is not).
+                let mut known: Vec<(String, Option<String>)> = Vec::new();
+                let mut out = Vec::new();
+                for (name, value) in assigns {
+                    let mut text = Some(String::new());
+                    for part in value {
+                        let piece = match part {
+                            Part::Lit(t, _) => Some(t.clone()),
+                            Part::Var(n, None, _) => known
+                                .iter()
+                                .rev()
+                                .find(|(k, _)| k == n)
+                                .and_then(|(_, v)| v.clone()),
+                            _ => None,
+                        };
+                        text = text.zip(piece).map(|(a, b)| a + &b);
+                    }
+                    match name.strip_suffix('+') {
+                        Some(base) => known.push((base.to_string(), None)),
+                        None => known.push((name.clone(), text.clone())),
+                    }
+                    out.push((name.clone(), text));
+                }
+                out
+            }
             _ => Vec::new(),
         };
         let head = words.first().map(literal_text);

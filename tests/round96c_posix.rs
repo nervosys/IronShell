@@ -703,27 +703,32 @@ fn approve_all_in(
     (approved, last.0, last.1, last.2)
 }
 
+// Round 98c: the shell's own standard input at the top level comes from
+// whoever started the shell, not from the agent inside it, so it is not read
+// or bound (reading a pipe its starter kept open blocked forever); a script
+// run as a command is given what its parent pipes into it as a file, bound
+// by its bytes (see tests/round98c_posix.rs).
 #[test]
-fn sh1_a_program_reading_the_shells_own_input_binds_its_bytes() {
+fn sh1_a_program_reading_the_shells_own_input_inherits_it() {
     let dir = scratch("sh1own");
     let (approved, out, err, rc) = approve_all_in("env cat", &dir, Some(b"ok\n"));
     assert_eq!((out.as_slice(), rc), (&b"ok\n"[..], 0), "{err}");
     assert!(!approved.is_empty());
-    let (out, err, rc) = ish_agent_in("env cat", &dir, &approved.join(","), Some(b"SECRET\n"));
-    assert_eq!(rc, 75, "out {:?} err {err}", String::from_utf8_lossy(&out));
-    assert!(err.contains("|stdin sha256:"), "the bytes are bound: {err}");
-    assert!(!String::from_utf8_lossy(&out).contains("SECRET"));
+    let (out, err, rc) = ish_agent_in("env cat", &dir, &approved.join(","), Some(b"other\n"));
+    assert_eq!((out.as_slice(), rc), (&b"other\n"[..], 0), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn sh1_a_script_reading_the_shells_own_input_needs_a_new_approval() {
+fn sh1_a_script_reading_what_its_parent_pipes_needs_a_new_approval() {
     // `echo ok | sh send.sh` approved does not approve `cat s.env | sh send.sh`.
     let dir = scratch("sh1send");
     let work = dir.join("w");
     std::fs::write(work.join("send.sh"), "#!/bin/sh\nenv cat\n").unwrap();
-    let (approved, _, _, _) = approve_all_in("sh send.sh", &dir, Some(b"ok\n"));
-    let (out, err, _) = ish_agent_in("sh send.sh", &dir, &approved.join(","), Some(b"SECRET\n"));
+    std::fs::write(work.join("s.env"), "SECRET\n").unwrap();
+    std::fs::write(work.join("in.txt"), "").unwrap();
+    let (approved, _, _, _) = approve_all_in("echo ok | sh send.sh", &dir, None);
+    let (out, err, _) = ish_agent_in("cat s.env | sh send.sh", &dir, &approved.join(","), None);
     assert!(err.contains("E_NEEDS_APPROVAL"), "{err}");
     assert!(
         !String::from_utf8_lossy(&out).contains("SECRET"),
@@ -733,7 +738,7 @@ fn sh1_a_script_reading_the_shells_own_input_needs_a_new_approval() {
 }
 
 #[test]
-fn sh1_the_shells_own_input_file_is_bound_and_shared_with_the_next_command() {
+fn sh1_the_shells_own_input_file_is_shared_with_the_next_command() {
     let dir = scratch("sh1file");
     let work = dir.join("w");
     std::fs::write(work.join("in.txt"), "one\ntwo\n").unwrap();
@@ -741,7 +746,7 @@ fn sh1_the_shells_own_input_file_is_bound_and_shared_with_the_next_command() {
     let (approved, out, err, rc) = approve_all_in(script, &dir, None);
     assert_eq!((out.as_slice(), rc), (&b"one\n[two]\n"[..], 0), "{err}");
     std::fs::write(work.join("in.txt"), "uno\ndos\n").unwrap();
-    let (_, err, rc) = ish_agent_in(script, &dir, &approved.join(","), None);
-    assert!(err.contains("E_NEEDS_APPROVAL"), "rc {rc}: {err}");
+    let (out, err, rc) = ish_agent_in(script, &dir, &approved.join(","), None);
+    assert_eq!((out.as_slice(), rc), (&b"uno\n[dos]\n"[..], 0), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
