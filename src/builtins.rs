@@ -6404,7 +6404,14 @@ fn bi_median(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let m = if n % 2 == 1 {
         v[n / 2]
     } else {
-        v[n / 2 - 1] + (v[n / 2] - v[n / 2 - 1]) / 2.0
+        let (a, b) = (v[n / 2 - 1], v[n / 2]);
+        // The gap of two values of opposite sign can pass f64::MAX when their
+        // mean does not ([-1.7e308, 1.7e308] is 0.0): halve them first then.
+        if (b - a).is_finite() {
+            a + (b - a) / 2.0
+        } else {
+            a / 2.0 + b / 2.0
+        }
     };
     stats_result("median", m)
 }
@@ -6507,7 +6514,14 @@ fn bi_percentile(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let rank = p / 100.0 * (v.len() - 1) as f64;
     let lo = rank.floor() as usize;
     let hi = rank.ceil() as usize;
-    let result = v[lo] + (v[hi] - v[lo]) * (rank - lo as f64);
+    let (a, b, t) = (v[lo], v[hi], rank - lo as f64);
+    // As in median: a gap past f64::MAX between finite values whose blend is
+    // finite is weighted value by value.
+    let result = if (b - a).is_finite() {
+        a + (b - a) * t
+    } else {
+        a * (1.0 - t) + b * t
+    };
     stats_result("percentile", result)
 }
 
@@ -13874,6 +13888,17 @@ fn semver_of(builtin: &str, v: &Value) -> Result<crate::semver_ops::Semver> {
             v.type_name(),
         ));
     };
+    // White space around the version is refused, as semver_valid refuses it,
+    // so a list filtered with where(semver_valid) and one these builtins take
+    // are the same list.
+    if s.trim() != s {
+        return Err(crate::safety::bad_arg_with_hint(
+            builtin,
+            "a semantic version (major.minor.patch with optional -prerelease and +build; a leading v is allowed)",
+            &format!("{s:?}: it has white space around it"),
+            "trim it first: v | trim",
+        ));
+    }
     crate::semver_ops::parse(s).map_err(|why| {
         crate::safety::bad_arg_with_hint(
             builtin,
@@ -13920,7 +13945,7 @@ fn bi_semver_parse(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 
 /// semver_valid(version) - Whether a String is a semantic version: a leading
 /// `v` is allowed, white space around it is not (the other semver builtins
-/// read past it).
+/// refuse it too, so this is the filter for them).
 fn bi_semver_valid(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "semver_valid";
     if args.len() > usize::from(input.is_none()) {
