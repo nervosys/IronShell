@@ -563,7 +563,7 @@ fn sh2_a_container_past_the_scan_bounds_fails_closed() {
     {
         let out = d.agent(code);
         let s = combined(&out);
-        assert!(s.contains("E_POLICY_DENY"), "{code}: {s}");
+        assert!(s.contains("E_BUDGET_EXCEEDED"), "{code}: {s}");
         assert!(s.contains("64 MiB"), "{code}: {s}");
         if sampled(i, 2) {
             assert_eq!(d.explain(code), "deny", "explain {code}");
@@ -576,7 +576,7 @@ fn sh2_a_container_past_the_scan_bounds_fails_closed() {
     ] {
         let out = d.agent_b(script);
         assert!(
-            combined(&out).contains("E_POLICY_DENY"),
+            combined(&out).contains("E_BUDGET_EXCEEDED"),
             "{script}: {}",
             combined(&out)
         );

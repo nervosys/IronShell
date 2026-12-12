@@ -5056,6 +5056,25 @@ pub enum ProtectedContent {
 }
 
 impl ProtectedContent {
+    /// The code a refusal for this content carries: `E_BUDGET_EXCEEDED` for a
+    /// container the scan could not finish (it was not found to hold a key;
+    /// its bounds were reached), as the upload scan reports the same bounds,
+    /// and `E_POLICY_DENY` for content judged protected.
+    pub fn error_code(self) -> crate::safety::ErrorCode {
+        match self {
+            ProtectedContent::UnjudgedContainer => crate::safety::ErrorCode::BudgetExceeded,
+            _ => crate::safety::ErrorCode::PolicyDeny,
+        }
+    }
+
+    /// [`Self::error_code`] as its name, for `--explain`.
+    pub fn code_name(self) -> &'static str {
+        match self {
+            ProtectedContent::UnjudgedContainer => "E_BUDGET_EXCEEDED",
+            _ => "E_POLICY_DENY",
+        }
+    }
+
     /// How a refusal says what the file is.
     pub fn phrase(self) -> &'static str {
         match self {
@@ -6498,11 +6517,21 @@ pub fn refuse_private_key_read(builtin: &str, path: &str) -> Result<()> {
         ));
     }
     if let Some(kind) = found {
-        return Err(crate::safety::policy_deny(
-            builtin,
-            format!("access denied: {} {}", shown_for_refusal(path), kind.phrase()),
-            "this is a security policy, not a malformed call; no other spelling of the same path will pass",
-        ));
+        let mut e = crate::safety::SafetyError {
+            code: kind.error_code(),
+            message: format!("access denied: {} {}", shown_for_refusal(path), kind.phrase()),
+            builtin: builtin.to_string(),
+            hint: "this is a security policy, not a malformed call; no other spelling of the same path will pass".to_string(),
+            approval: None,
+            did_you_mean: Vec::new(),
+            expected: String::new(),
+            got: String::new(),
+            extra: serde_json::Map::new(),
+        };
+        if kind == ProtectedContent::UnjudgedContainer {
+            e.hint = "list, hash or extract it (tar_extract, zip_extract) and read what it holds; the bounds are not lifted by another spelling".to_string();
+        }
+        return Err(anyhow::Error::new(e));
     }
     if let Some(format) = opaque_compressed_format(path) {
         return Err(opaque_compressed_refusal(builtin, path, format));
@@ -7620,7 +7649,7 @@ pub fn refuse_key_edit(builtin: &str, path: &str) -> Result<()> {
 fn key_edit_refusal(builtin: &str, path: &str) -> Option<crate::safety::SafetyError> {
     let kind = protected_content_for(builtin, path)?;
     Some(crate::safety::SafetyError {
-        code: crate::safety::ErrorCode::PolicyDeny,
+        code: kind.error_code(),
         message: format!(
             "access denied: {} {}; it is not edited, appended to, copied or transformed",
             shown_for_refusal(path),
@@ -7875,9 +7904,10 @@ pub fn explain_key_refusal_excluding(
                         Ok(meta) if meta.is_file() => {
                             if let Some(kind) = protected_content_for(builtin, &s) {
                                 return Some(format!(
-                                    "{} {}, so the run refuses it with E_POLICY_DENY",
+                                    "{} {}, so the run refuses it with {}",
                                     shown_for_refusal(&s),
-                                    kind.phrase()
+                                    kind.phrase(),
+                                    kind.code_name()
                                 ));
                             }
                             if uploads {
@@ -7891,11 +7921,12 @@ pub fn explain_key_refusal_excluding(
                     }
                 } else if ft.is_file() {
                     let s = ep.to_string_lossy();
-                    if let Some(kind) = protected_content(&s) {
+                    if let Some(kind) = protected_content_for(builtin, &s) {
                         return Some(format!(
-                            "{} {}, so the run refuses it with E_POLICY_DENY",
+                            "{} {}, so the run refuses it with {}",
                             shown_for_refusal(&s),
-                            kind.phrase()
+                            kind.phrase(),
+                            kind.code_name()
                         ));
                     }
                     if uploads {
@@ -7913,9 +7944,10 @@ pub fn explain_key_refusal_excluding(
     }
     if let Some(kind) = protected_content_for(builtin, &resolved) {
         return Some(format!(
-            "{} {}, so the run refuses it with E_POLICY_DENY",
+            "{} {}, so the run refuses it with {}",
             shown_for_refusal(&resolved),
-            kind.phrase()
+            kind.phrase(),
+            kind.code_name()
         ));
     }
     if reads {

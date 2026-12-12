@@ -30,7 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deeper than 4 levels, past the deadline, or a member in a compression
   method the shell cannot read) fails closed in agent mode: reading,
   copying, compressing, encrypting or archiving it, or naming it to a
-  program, is E_POLICY_DENY naming the bounds; listing, `fs_stat`, hashing
+  program, is E_BUDGET_EXCEEDED naming the bounds (as the upload scan
+  reports them); listing, `fs_stat`, hashing
   and `tar_extract`/`zip_extract` stay allowed, and `--explain` agrees. Data compressed with xz, zstd, bzip2,
   7z, lz4, RAR, lzip, lzop or `compress`, which the shell cannot decompress to
   judge, is not printed in agent mode (E_POLICY_DENY, with a hint to
