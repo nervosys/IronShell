@@ -7,6 +7,70 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (round 96a)
+
+- **Fixed (`--explain` judged a path word as written, S-H2):** `--explain -b`
+  now expands each path word as the run does before it judges it: a bracket
+  or `*`/`?` glob is replaced by its matches (`cat [k].der`, `cat k.de[r]`,
+  `od [k].der`), and `~`, `~+`, `~-` and `~name` by the directories they name,
+  also after `=` and `:` in an assignment, in a redirection (`echo x >> ~/z`)
+  and in a `tee` or `rm` operand. Each match is judged by the read or write
+  jail and the private-key rule, so these are `deny` where they said `allow`.
+  A tilde whose value the script may change first (a `cd` before `~+` or
+  `~-`, an assignment to `HOME`) is `unknown`, never `allow`. In IronShell
+  code a glob in the path of `cat`, `grep` or `ls` (`cat("k*.der")`,
+  `cat("[k].der")`, `cat("*.{der,pem}")`) is judged by its matches, as the run
+  reads them. A test runs each case both ways and checks the prediction is
+  never weaker than the run.
+- **Fixed (`tool_exec("curl")` misread a one-slash URL, S-M1):** curl reads
+  `http:/127.0.0.1/` (and `http:127.0.0.1/`, `Http:///h`) as a URL of that
+  host, where the check took it for a path and let it reach the approval gate.
+  Every URL-like word of curl (operands, `--url`, `-e` and the other options
+  whose value is a URL) is read as curl reads it: a word with a scheme
+  followed by a slash or backslash, or one named http or https, must be
+  exactly `http://` or `https://` and a host, and anything else is
+  E_POLICY_DENY before approval; a word with no scheme is judged as
+  `http://` plus the word, as curl guesses. `web_*`, `http_*`, `curl()` and
+  `web_download` already refused these spellings.
+- **Fixed (a signature was read as a DER private key, D-M1):** the DER key
+  test is now exact: a file, a base64 run or a database blob is a key only
+  when its structure is one, element by element: PKCS#1 RSA (version and
+  eight INTEGERs, or a multi-prime key), DSA, SEC1 EC, PKCS#8 and
+  OneAsymmetricKey (an algorithm, then an OCTET STRING that holds one key
+  structure), EncryptedPrivateKeyInfo with a PBES1, PBES2 or PKCS#12 PBE
+  algorithm, and PKCS#12 (version 3 and a ContentInfo of data or signedData).
+  A CMS SignedData or SignerInfo, a DigestInfo, an RFC 3161 TimeStampReq, a
+  KeyTransRecipientInfo, a certificate and a CSR no longer match, so S/MIME
+  mail, a JSON signature and a timestamp request read again. Every key form
+  openssl writes is still refused (RSA, EC, Ed25519, X448, DSA, ML-DSA,
+  ML-KEM, encrypted PKCS#8 and PKCS#12, as `.der`, base64 and `KEY=` text).
+- **Fixed (the escape view rewrote the whole output, D-M2):** when a secret is
+  found only in the view with quote escapes, HTML entities or invisible
+  characters decoded, the view is mapped back to the original text and only
+  the secret's own span is replaced; every other escape stays byte for byte.
+  A placeholder after decoding (`&lt;your password&gt;`) is no secret.
+- **Fixed (LOWs):** S-L1: `CL`, `_CL_`, `LINK`, `_LINK_` (MSVC), `SQLCMD*`,
+  `FC`, `COMPOSER`, `TOOLCHAINS`, the `*ENV_ROOT` homes (`PYENV_ROOT`,
+  `RBENV_ROOT`, `NODENV_ROOT`), `NVM_DIR`, `NVM_BIN`, `FNM_DIR`, `SDKMAN_DIR`,
+  `HEX_HOME`, `PDM_*`, `HATCH_*`, `ZIG_*`, `DART_SDK`, `FLUTTER_ROOT`,
+  `PUB_CACHE`, `NDK_HOME`, `MATLABPATH`, `OCTAVE_HOME`, `CHROMIUM_PATH`, the
+  Visual Studio `*INSTALLDIR` names, `MSYS_NO_PATHCONV`, `WSL_INTEROP`,
+  `NVIM_APPNAME`, `AGE_IDENTITY` and `SWIFTPM_CUSTOM_BIN_DIR` are steering
+  names. S-L2: base64 of a DER key is found at any offset into a run, so one
+  behind words and three or more prefix bytes is refused. S-L3: .NET's
+  `[Environment]::SetEnvironmentVariable("NAME", "v")`, `setx -m NAME v`
+  (and `/m`), an Office 365 / Teams incoming webhook URL, the plist pair
+  `<string>password</string><string>v</string>` and a name with `@` for `a`
+  (`p@ssword=v`) are redacted. D-L1: a percent-encoded `@` or `:` in a URL's
+  user information (`http://user%40corp.com:pw@host/`), which RFC 3986 asks
+  for, is no longer refused as ambiguous; in the host it still is.
+- **Fixed (round 94 CI):** a control character in a URL (`web_get("https://h/\nX: 1")`)
+  is E_BAD_ARG again, still before any request or approval; the ambiguous
+  authorities stay E_POLICY_DENY. `ls()` returns its rows sorted by name on
+  every OS (byte order, as GNU `ls` in the C locale), where it followed the
+  file system's order (hashed on ext4), so a list built from it, and an
+  archive built from that list, differed between Linux and Windows.
+
 ### Security (round 94a)
 
 - **Fixed (a URL whose host two parsers read differently, S-M1):**

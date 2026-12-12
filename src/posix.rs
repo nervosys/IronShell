@@ -247,14 +247,14 @@ fn valid_name(s: &str) -> bool {
 
 /// Whether `s` begins like an assignment, `name=` or `name+=`: such a word
 /// gets tilde expansion after its first `=` and after each `:`.
-fn is_assign_word(s: &str) -> bool {
+pub(crate) fn is_assign_word(s: &str) -> bool {
     s.split_once('=')
         .is_some_and(|(n, _)| valid_name(n.strip_suffix('+').unwrap_or(n)))
 }
 
 /// The home directory of the user `name` from `/etc/passwd`, on Unix. Windows
 /// has no such file, so another user's tilde stays literal there.
-fn passwd_home(name: &str) -> Option<String> {
+pub(crate) fn passwd_home(name: &str) -> Option<String> {
     if cfg!(windows) || name.is_empty() || name.contains(['/', '\0', '\n']) {
         return None;
     }
@@ -13607,7 +13607,7 @@ fn io_reason(e: &std::io::Error) -> String {
 
 /// A path as `pwd -W` of Git bash writes it on Windows: with `/`, not `\`, so
 /// `${d##*/}` and `basename` find the last component. Unchanged elsewhere.
-fn posix_path(p: &str) -> String {
+pub(crate) fn posix_path(p: &str) -> String {
     if cfg!(windows) {
         p.replace('\\', "/")
     } else {
@@ -13659,7 +13659,7 @@ fn parent_pid() -> Option<String> {
     sys.process(me)?.parent().map(|p| p.as_u32().to_string())
 }
 
-fn logical_pwd() -> String {
+pub(crate) fn logical_pwd() -> String {
     let phys = std::env::current_dir().ok();
     if let (Ok(pwd), Some(phys)) = (std::env::var("PWD"), phys.as_ref()) {
         if std::fs::canonicalize(&pwd).ok().as_deref()
@@ -13839,7 +13839,7 @@ fn trim_affix(value: &str, pat: &str, op: &str) -> String {
 /// `**` is an ordinary `*` here, as in bash without `globstar`.
 /// `None` when some stage gathers more than `WALK_MAX_ENTRIES` names: the
 /// caller refuses the expansion rather than run with part of it.
-fn glob_expand(pattern: &str) -> Option<Vec<String>> {
+pub(crate) fn glob_expand(pattern: &str) -> Option<Vec<String>> {
     let (v, over) = expand_pattern(pattern, false, |a, b| collate(a, b), WALK_MAX);
     (!over).then_some(v)
 }

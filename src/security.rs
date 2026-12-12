@@ -2609,6 +2609,13 @@ fn base64_der_key_spans(buf: &[u8]) -> Vec<(usize, usize)> {
     // bytes of anything). A prefix of 3q + r bytes puts the SEQUENCE r bytes
     // after the 4q-th character of the run, so each 4-character boundary of
     // every run is tried with a skip of 0, 1 and 2 bytes.
+    //
+    // Round 96a S-L2: a run is joined across separators, so a word before it
+    // (`prefix text AQEB...`) moves the key's characters off the run's
+    // 4-character boundaries. Every character of the run is tried as the
+    // start of the base64 (with a skip of 0, 1 and 2 bytes after it), so the
+    // key is found whatever the words before it, and the exact structure
+    // test of [`binary_protected_kind`] keeps anything else out.
     let mut i = 0usize;
     while i < buf.len() {
         if b64_value(buf[i]).is_none() || (i > 0 && b64_value(buf[i - 1]).is_some()) {
@@ -2626,7 +2633,7 @@ fn base64_der_key_spans(buf: &[u8]) -> Vec<(usize, usize)> {
             let at = pos[q];
             let base = q;
             let c = |k: usize| chars.get(base + k).copied();
-            q += 4;
+            q += 1;
             if spans.iter().any(|&(s, e)| at >= s && at < e) {
                 continue;
             }
@@ -2640,9 +2647,9 @@ fn base64_der_key_spans(buf: &[u8]) -> Vec<(usize, usize)> {
                 }
                 if let Some(end) = base64_der_key_at(buf, at, skip) {
                     spans.push((at, end));
-                    // Go on after the key, at the next boundary of the run.
+                    // Go on after the key.
                     while q < pos.len() && pos[q] < end {
-                        q += 4;
+                        q += 1;
                     }
                     break;
                 }
@@ -4638,15 +4645,14 @@ fn is_der_padding_byte(b: u8) -> bool {
 }
 
 /// What a binary file is by its first bytes (`head`, at least the first 1 KiB
-/// when the file has that many) and its length: a registry hive (`regf` with
-/// major version 1), a JKS or JCEKS container, a PKCS#12 PFX
-/// (`SEQUENCE { INTEGER 3, SEQUENCE ... }`), or
-/// a DER private key whose outer SEQUENCE spans the whole file:
-/// `{ INTEGER 0, INTEGER ... }` (PKCS#1 RSA, DSA), `{ INTEGER 0|1, SEQUENCE,
-/// OCTET STRING ... }` (PKCS#8), `{ INTEGER 1, OCTET STRING ... }` (SEC1 EC) or
-/// `{ SEQUENCE { OID ... }, OCTET STRING }` (encrypted PKCS#8). A certificate
-/// (`{ SEQUENCE { [0] ... } ... }`), a public key (`{ SEQUENCE { OID }, BIT
-/// STRING }`) and a CSR do not match.
+/// when the file has that many, and the whole of a DER SEQUENCE up to 64 KiB)
+/// and its length: a registry hive (`regf` with major version 1), a JKS or
+/// JCEKS container, a PKCS#12 PFX (`SEQUENCE { INTEGER 3, ContentInfo {
+/// pkcs7-data ... } }`), or a DER private key whose outer SEQUENCE spans the
+/// whole file, judged element by element by [`der_private_key_content`]
+/// (PKCS#1 RSA, DSA, SEC1 EC, PKCS#8 and encrypted PKCS#8). A certificate, a
+/// public key, a CSR, a CMS signature, a DigestInfo and a TimeStampReq do not
+/// match.
 fn binary_protected_kind(
     head: &[u8],
     file_len: u64,
@@ -4680,11 +4686,17 @@ fn binary_protected_kind(
         return None;
     }
     let body = head.get(hdr..)?;
-    let (t1, h1, l1) = der_header(body)?;
-    // PKCS#12: version 3, then the authSafe ContentInfo. BER (indefinite
-    // lengths) is common in PFX files, so the outer length is not required.
-    if t1 == 0x02 && body.get(..3) == Some(&[0x02, 0x01, 0x03]) && body.get(3) == Some(&0x30) {
-        return Some(ProtectedContent::Pkcs12);
+    // PKCS#12: version 3, then the authSafe ContentInfo, whose content type
+    // is pkcs7-data (or signedData, in the public-key integrity mode). BER
+    // (indefinite lengths) is common in PFX files, so no length is required.
+    if body.get(..4) == Some(&[0x02, 0x01, 0x03, 0x30]) {
+        let info = body.get(3..)?;
+        let (_, ih, _) = der_header(info)?;
+        let oid = info.get(ih..)?;
+        if oid.starts_with(&PKCS7_DATA_OID) || oid.starts_with(&PKCS7_SIGNED_DATA_OID) {
+            return Some(ProtectedContent::Pkcs12);
+        }
+        return None;
     }
     // A DER private key is one SEQUENCE spanning the file, optionally followed
     // by trailing ASCII whitespace or NUL padding (up to 64 KiB). Arbitrary
@@ -4698,36 +4710,143 @@ fn binary_protected_kind(
     if trailing > 0 && (trailing > MAX_DER_TRAILING_PADDING || !trailing_is_padding(whole)) {
         return None;
     }
-    let after = |h: usize, l: Option<usize>| -> Option<u8> { body.get(h + l?).copied() };
-    match (t1, body.get(..3)) {
-        (0x02, Some([0x02, 0x01, 0x00])) => {
-            // RSA/DSA (PKCS#1): more INTEGERs; PKCS#8: the algorithm SEQUENCE.
-            match body.get(3) {
-                Some(0x02) | Some(0x30) => Some(ProtectedContent::PrivateKey),
-                _ => None,
-            }
+    // The whole structure is judged, element by element (round 96a D-M1): a
+    // CMS SignerInfo (`{ INTEGER 1, SEQUENCE { Name, serial } ... }`), a
+    // KeyTransRecipientInfo, an RFC 3161 TimeStampReq and a DigestInfo open
+    // like a key, and only their inner elements tell them apart.
+    let content = head.get(hdr..hdr + len?)?;
+    der_private_key_content(content).then_some(ProtectedContent::PrivateKey)
+}
+
+/// The most bytes of a file that opens with a DER SEQUENCE read to judge it
+/// as a key whole.
+const DER_KEY_READ_MAX: u64 = 64 * 1024;
+
+/// The DER of the OID pkcs7-data (1.2.840.113549.1.7.1), with its header.
+const PKCS7_DATA_OID: [u8; 11] = [
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01,
+];
+
+/// The DER of the OID pkcs7-signedData (1.2.840.113549.1.7.2), with its header.
+const PKCS7_SIGNED_DATA_OID: [u8; 11] = [
+    0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
+];
+
+/// The elements of a DER constructed value's content, as `(tag, content)`:
+/// `None` unless they are definite-length and fill `content` exactly.
+fn der_elements(mut content: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    let mut out = Vec::new();
+    while !content.is_empty() {
+        let (tag, h, l) = der_header(content)?;
+        let l = l?;
+        let body = content.get(h..h + l)?;
+        out.push((tag, body));
+        content = &content[h + l..];
+        if out.len() > 64 {
+            return None;
         }
-        (0x02, Some([0x02, 0x01, 0x01])) => {
-            // SEC1 EC: the private key OCTET STRING; PKCS#8 v2: the algorithm.
-            match body.get(3) {
-                Some(0x04) | Some(0x30) => Some(ProtectedContent::PrivateKey),
-                _ => None,
-            }
-        }
-        (0x30, _) => {
-            // EncryptedPrivateKeyInfo: { SEQUENCE { OID, params }, OCTET STRING }
-            // and nothing after it.
-            let inner = body.get(h1..)?;
-            if inner.first() != Some(&0x06) || after(h1, l1) != Some(0x04) {
-                return None;
-            }
-            let rest = body.get(h1 + l1?..)?;
-            let (_, h2, l2) = der_header(rest)?;
-            let end = hdr + h1 + l1? + h2 + l2?;
-            (end as u64 == whole).then_some(ProtectedContent::PrivateKey)
-        }
-        _ => None,
     }
+    Some(out)
+}
+
+/// Whether `content`, the content of an outer SEQUENCE, is the content of a
+/// DER private key, exactly (round 96a D-M1):
+/// - PKCS#1 RSAPrivateKey: version 0 and eight INTEGERs (version 1 and the
+///   multi-prime SEQUENCE after them), or OpenSSL's DSA key: version 0 and
+///   five INTEGERs;
+/// - SEC1 ECPrivateKey: version 1, the key OCTET STRING, then an optional
+///   `[0]` parameters and `[1]` public key;
+/// - PKCS#8 PrivateKeyInfo / OneAsymmetricKey: version 0 or 1, an
+///   AlgorithmIdentifier SEQUENCE that opens with an OID, and an OCTET STRING
+///   that holds one key structure exactly (a SEQUENCE, an OCTET STRING, an
+///   INTEGER or a `[0]` seed), then the optional `[0]` attributes and `[1]`
+///   public key;
+/// - EncryptedPrivateKeyInfo: an AlgorithmIdentifier whose OID is a PKCS#5 or
+///   PKCS#12 password-based encryption scheme, and the OCTET STRING.
+///
+/// A certificate, a CSR, a public key, a signature, a CMS SignerInfo or
+/// RecipientInfo, a DigestInfo and a TimeStampReq match none of these.
+fn der_private_key_content(content: &[u8]) -> bool {
+    let Some(el) = der_elements(content) else {
+        return false;
+    };
+    let int = |i: usize| el.get(i).is_some_and(|(t, b)| *t == 0x02 && !b.is_empty());
+    let version = |v: u8| el.first().is_some_and(|(t, b)| *t == 0x02 && *b == [v]);
+    let all_ints = |from: usize, to: usize| (from..to).all(int);
+    // PKCS#1 RSA (two-prime) and OpenSSL DSA.
+    if version(0) && el.len() == 9 && all_ints(1, 9) {
+        return true;
+    }
+    if version(1) && el.len() == 10 && all_ints(1, 9) && el[9].0 == 0x30 {
+        return true;
+    }
+    if version(0) && el.len() == 6 && all_ints(1, 6) {
+        return true;
+    }
+    // SEC1 EC.
+    if version(1)
+        && el.get(1).is_some_and(|(t, b)| *t == 0x04 && !b.is_empty())
+        && (2..el.len()).all(|i| matches!(el[i].0, 0xa0 | 0xa1))
+        && el.len() <= 4
+        && el[2..].windows(2).all(|w| w[0].0 < w[1].0)
+    {
+        return true;
+    }
+    // PKCS#8 PrivateKeyInfo (v0) and OneAsymmetricKey (v1).
+    if (version(0) || version(1))
+        && el.len() >= 3
+        && el[1].0 == 0x30
+        && el[1].1.first() == Some(&0x06)
+        && el[2].0 == 0x04
+        && one_key_structure(el[2].1)
+        && (3..el.len()).all(|i| matches!(el[i].0, 0xa0 | 0x81 | 0xa1))
+        && el.len() <= 5
+    {
+        return true;
+    }
+    // EncryptedPrivateKeyInfo.
+    if el.len() == 2
+        && el[0].0 == 0x30
+        && el[1].0 == 0x04
+        && !el[1].1.is_empty()
+        && password_encryption_alg(el[0].1)
+    {
+        return true;
+    }
+    false
+}
+
+/// Whether the content of a PKCS#8 privateKey OCTET STRING is one key
+/// structure that fills it: an RSA, DSA or EC key SEQUENCE, a CurvePrivateKey
+/// OCTET STRING (Ed25519, X25519, Ed448, X448), an INTEGER (DSA, DH), or the
+/// `[0]` seed of an ML-KEM or ML-DSA key.
+fn one_key_structure(b: &[u8]) -> bool {
+    let Some((tag, h, Some(l))) = der_header(b) else {
+        return false;
+    };
+    if h + l != b.len() || l == 0 {
+        return false;
+    }
+    match tag {
+        0x30 => der_elements(&b[h..]).is_some_and(|el| !el.is_empty()),
+        0x04 | 0x02 | 0x80 => true,
+        _ => false,
+    }
+}
+
+/// Whether the content of an AlgorithmIdentifier names a password-based
+/// encryption scheme: PKCS#5 (`1.2.840.113549.1.5.*`, PBES1 and PBES2) or
+/// PKCS#12 (`1.2.840.113549.1.12.1.*`). A digest algorithm (a DigestInfo, a
+/// MessageImprint) is none of them.
+fn password_encryption_alg(alg: &[u8]) -> bool {
+    const PKCS5: [u8; 9] = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01];
+    const PKCS12_PBE: [u8; 12] = [
+        0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x01, 0x00,
+    ];
+    if alg.starts_with(&PKCS5) && alg.get(9) == Some(&0x05) {
+        return true;
+    }
+    alg.len() >= 12 && alg[..11] == PKCS12_PBE[..11]
 }
 
 /// What the file at `path` holds that is protected: a private key by its text
@@ -4794,6 +4913,15 @@ fn protected_content_single(path: &str, meta: &fs::Metadata) -> Option<Protected
     let mut file = fs::File::open(path).ok()?;
     let mut head = Vec::with_capacity(1024);
     (&file).take(1024).read_to_end(&mut head).ok()?;
+    // A DER key is judged whole (round 96a D-M1), so a file that opens with a
+    // SEQUENCE is read up to the largest key there is (an RSA key of 16384
+    // bits is under 10 KiB).
+    if head.first() == Some(&0x30) && head.len() == 1024 {
+        (&file)
+            .take(DER_KEY_READ_MAX - 1024)
+            .read_to_end(&mut head)
+            .ok()?;
+    }
     let file_len = meta.len();
     let tail_is_padding = |offset: u64| -> bool {
         if (file_len as usize) <= head.len() {
@@ -8161,13 +8289,16 @@ pub fn rfc3986_url_host(url: &str) -> Option<String> {
 /// `example.com` to WHATWG and to curl 8.23, and 127.0.0.1 to older curl. A
 /// check that reads one host while the client dials another is no check, so
 /// each such spelling is refused, whatever host either reading finds:
-/// - a control character anywhere (a tab or line break, which WHATWG drops);
+/// - a control character anywhere (a tab or line break, which WHATWG drops;
+///   refused as a malformed argument, E_BAD_ARG, round 96a);
 /// - anything but exactly two slashes after the scheme (`http:/h`,
 ///   `http:///h`, `http:\\h`);
 /// - a backslash or white space in the authority;
 /// - more than one `@` in the authority;
-/// - a percent-encoded `@`, `/`, `\`, `:`, `?` or `#` in the authority, or a
-///   `%` in a host that is not a bracketed IPv6 address.
+/// - a percent-encoded `/`, `\`, `?` or `#` in the authority, a
+///   percent-encoded `@` or `:` in the host (not in the user information
+///   before it, where RFC 3986 asks for them to be encoded), or a `%` in a
+///   host that is not a bracketed IPv6 address.
 ///
 /// Every check that judges a URL's host calls it first, through
 /// [`refuse_literal_internal_url`], and the egress allowlist does too.
@@ -8196,16 +8327,24 @@ pub fn url_authority_ambiguity(url: &str) -> Option<String> {
     if authority.matches('@').count() > 1 {
         return Some("more than one '@' in the host part".to_string());
     }
+    // The host is what follows the last `@` (WHATWG, RFC 3986 and curl
+    // agree). A percent-encoded `@` or `:` in the user name or password before
+    // it is how RFC 3986 says to write one (`user%40corp.com:pw@h`), so those
+    // two are judged in the host part only (round 96a D-L1); an encoded `/`,
+    // `\`, `?` or `#` is refused anywhere in the authority, since a parser
+    // that decodes first would end the authority there.
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let lower = authority.to_ascii_lowercase();
-    if ["%40", "%2f", "%5c", "%3a", "%3f", "%23"]
+    let host_lower = host_port.to_ascii_lowercase();
+    if ["%2f", "%5c", "%3f", "%23"]
         .iter()
         .any(|e| lower.contains(e))
+        || ["%40", "%3a"].iter().any(|e| host_lower.contains(e))
     {
         return Some(
             "a percent-encoded '@', '/', '\\', ':', '?' or '#' in the host part".to_string(),
         );
     }
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     if !host_port.starts_with('[') && host_port.contains('%') {
         return Some("a percent-encoded host".to_string());
     }
@@ -8260,6 +8399,17 @@ pub fn whatwg_host_agrees_with_rfc3986(url: &str, parsed: &url::Url) -> bool {
 
 /// The refusal of a URL whose host two parsers read differently.
 fn refuse_ambiguous_url(builtin: &str, url: &str, reason: &str) -> anyhow::Error {
+    // A control character (a line break that would start a header, a bell) is
+    // a malformed argument, not an ambiguous host: E_BAD_ARG, still before any
+    // request or approval (round 96a, the web contract of round 94).
+    if url.chars().any(char::is_control) {
+        return crate::safety::bad_arg_with_hint(
+            builtin,
+            "a URL with no control characters",
+            "a URL that holds a control character (a tab, a line break or another)",
+            "remove the control character, or percent-encode it where it belongs to the path or the query",
+        );
+    }
     crate::safety::policy_deny(
         builtin,
         format!(
@@ -9255,7 +9405,6 @@ mod round94a_url_authority_tests {
         "https://u@a@127.0.0.1/",
         "http://example.com%40127.0.0.1/",
         "http://example.com%2f@127.0.0.1/",
-        "http://user%3Apw%40x@example.com/",
         "http://127.0.0.%31/",
         "http:/127.0.0.1/",
         "http:///127.0.0.1/",
@@ -9280,6 +9429,10 @@ mod round94a_url_authority_tests {
         ("https://medium.com/@user/post", "medium.com"),
         ("https://example.com/a%5cb", "example.com"),
         ("http://example.com./", "example.com."),
+        // Round 96a D-L1: RFC 3986 asks for an `@` or `:` in the user
+        // information to be encoded; every parser takes the last bare `@`.
+        ("http://user%3Apw%40x@example.com/", "example.com"),
+        ("http://user%40corp.com:pw@example.com/", "example.com"),
     ];
 
     #[test]
@@ -9291,8 +9444,14 @@ mod round94a_url_authority_tests {
             );
             assert_eq!(reach_of_url(url), Reach::Reserved, "{url:?}");
             let e = refuse_literal_internal_url("t", url).expect_err(url);
+            // A control character is a malformed argument (round 96a).
+            let bad_arg = url.chars().any(char::is_control);
             assert!(
-                e.to_string().contains("refused") || e.to_string().contains("blocked"),
+                if bad_arg {
+                    e.to_string().contains("control character")
+                } else {
+                    e.to_string().contains("refused") || e.to_string().contains("blocked")
+                },
                 "{url:?}: {e}"
             );
         }

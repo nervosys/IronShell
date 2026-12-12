@@ -607,10 +607,24 @@ fn synthetic_rsa_pkcs8() -> Vec<u8> {
             0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
         ],
     );
-    let filler: Vec<u8> = (0..1190u32).map(|i| (i * 37 % 251) as u8).collect();
     let mut body = vec![0x02, 0x01, 0x00];
     body.extend(alg);
-    body.extend(der(0x04, &filler));
+    body.extend(der(0x04, &filler_rsa_private_key()));
+    der(0x30, &body)
+}
+
+/// An RSAPrivateKey (PKCS#1) shaped as a 2048-bit key: version 0 and eight
+/// INTEGERs whose bytes are filler. Since round 96a a PKCS#8 key is judged
+/// by the structure inside its OCTET STRING, so filler alone is no key.
+fn filler_rsa_private_key() -> Vec<u8> {
+    let mut body = vec![0x02, 0x01, 0x00];
+    for (n, len) in [257u32, 3, 256, 129, 129, 128, 128, 128].iter().enumerate() {
+        let mut v: Vec<u8> = (0..*len)
+            .map(|i| ((i * 37 + n as u32) % 251) as u8)
+            .collect();
+        v[0] = 0x40 | (v[0] & 0x3f);
+        body.extend(der(0x02, &v));
+    }
     der(0x30, &body)
 }
 

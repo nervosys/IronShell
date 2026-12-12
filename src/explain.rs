@@ -1096,6 +1096,27 @@ fn jail_refusal(
         })
 }
 
+/// The builtins whose path argument is a glob the run expands before it reads
+/// (`cat("src/*.rs")`, `grep(p, "src/*.rs")`, `ls("*.txt")`).
+const GLOBBING_READERS: &[&str] = &["cat", "grep", "ls"];
+
+/// `literals` with, for a builtin that globs its path argument, each match of
+/// a literal glob added in the glob's own slot (round 96a S-H2), so the jail
+/// and the key-content rule judge the files the run reads, not the pattern:
+/// `cat("k*.der")` reads `k.der`.
+fn glob_literals(builtin: &str, literals: &[(LiteralSlot, String)]) -> Vec<(LiteralSlot, String)> {
+    let mut out = literals.to_vec();
+    if !GLOBBING_READERS.contains(&builtin) {
+        return out;
+    }
+    for (slot, s) in literals {
+        for m in crate::builtins::explain_glob_matches(s).unwrap_or_default() {
+            out.push((slot.clone(), m));
+        }
+    }
+    out
+}
+
 /// The refusal of a call that writes or deletes a protected workspace path
 /// (`.git` control paths, `.ironshell/audit.log` or its directory, or a
 /// governance file such as `rbac.toml`), judged as agent mode judges it so
@@ -1624,14 +1645,15 @@ pub fn explain(code: &str) -> Result<Value> {
                     None => (false, &[][..]),
                 };
                 let plain: Vec<String> = literals.iter().map(|(_, s)| s.clone()).collect();
+                let globbed = glob_literals(b, literals);
                 let refused = refused_outright(b)
                     .or_else(|| name_refusal(b, effect, w.positional.get(&i)))
-                    .or_else(|| jail_refusal(b, effect, literals, piped))
+                    .or_else(|| jail_refusal(b, effect, &globbed, piped))
                     .or_else(|| protected_write_refusal(b, effect, literals, piped))
                     .or_else(|| glob_refusal(b, w.positional.get(&i)))
                     .or_else(|| rm_separator_refusal(b, w.positional.get(&i)))
                     .or_else(|| extraction_refusal(b, &plain))
-                    .or_else(|| key_refusal(b, effect, literals, piped, w.positional.get(&i)))
+                    .or_else(|| key_refusal(b, effect, &globbed, piped, w.positional.get(&i)))
                     .or_else(|| ssrf_refusal(b, literals))
                     .or_else(|| env_refusal(b, w.positional.get(&i)))
                     .or_else(|| git_dir_refusal(b))
@@ -1754,6 +1776,264 @@ pub fn explain(code: &str) -> Result<Value> {
     Ok(Value::Record(out))
 }
 
+/// What a literal word of an `ish -b` command expands to when the run expands
+/// it (round 96a S-H2): the tilde forms and the pathname expansion the run
+/// applies to a word before the command sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PosixWord {
+    /// The word cannot be expanded here (a tilde whose value the script may
+    /// change, a glob over the run's cap): judged as computed, `unknown`.
+    Unknown,
+    /// One word: the word itself, its tilde expanded, or a glob's one match.
+    One(String),
+    /// A glob that matches several paths: the run passes each as a word.
+    Many(Vec<String>),
+}
+
+/// The values the tilde forms take in the run, read once per explanation.
+/// `--explain` does not run the script, so a tilde whose variable the script
+/// may change (it names `HOME`, `PWD` or `OLDPWD` other than as `$NAME`, or a
+/// `cd` came before) is not predicted.
+struct PosixTildes {
+    home: Option<String>,
+    home_changed: bool,
+    pwd_changed: bool,
+    oldpwd_changed: bool,
+}
+
+/// Whether `src` names the variable `name` other than to read it (`$NAME`,
+/// `${NAME...}`): an assignment, `export`, `unset`, `read`, `for NAME in`, a
+/// prefix assignment and so on. Over-cautious: any bare mention counts.
+fn script_names_variable(src: &str, name: &str) -> bool {
+    let b = src.as_bytes();
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut from = 0;
+    while let Some(off) = src[from..].find(name) {
+        let at = from + off;
+        from = at + name.len();
+        let before = at.checked_sub(1).map(|i| b[i]);
+        let after = b.get(at + name.len()).copied();
+        if before.is_some_and(is_word) || after.is_some_and(is_word) {
+            continue;
+        }
+        let read = match before {
+            Some(b'$') => true,
+            Some(b'{') => at >= 2 && b[at - 2] == b'$',
+            _ => false,
+        };
+        if !read {
+            return true;
+        }
+    }
+    false
+}
+
+impl PosixTildes {
+    fn new(src: &str) -> Self {
+        // The run's `$HOME`: the environment's, written with `/` on Windows,
+        // else the platform's home directory, else `%USERPROFILE%`.
+        let home = std::env::var("HOME")
+            .ok()
+            .map(|h| crate::posix::posix_path(&h))
+            .or_else(|| dirs::home_dir().map(|p| crate::posix::posix_path(&p.to_string_lossy())))
+            .or_else(|| {
+                if cfg!(windows) {
+                    std::env::var("USERPROFILE")
+                        .ok()
+                        .map(|v| crate::posix::posix_path(&v))
+                } else {
+                    None
+                }
+            });
+        PosixTildes {
+            home,
+            home_changed: script_names_variable(src, "HOME"),
+            pwd_changed: script_names_variable(src, "PWD"),
+            oldpwd_changed: script_names_variable(src, "OLDPWD"),
+        }
+    }
+
+    /// What the tilde prefix `~name` stands for in the run: `Ok(None)` when it
+    /// stays as written, `Err(())` when its value is not known here.
+    fn value(&self, name: &str, after_cd: bool) -> std::result::Result<Option<String>, ()> {
+        match name {
+            "" => {
+                if self.home_changed {
+                    return Err(());
+                }
+                Ok(Some(self.home.clone().unwrap_or_default()))
+            }
+            "+" => {
+                if self.pwd_changed || after_cd {
+                    return Err(());
+                }
+                Ok(Some(crate::posix::logical_pwd()))
+            }
+            "-" => {
+                if self.oldpwd_changed || after_cd {
+                    return Err(());
+                }
+                Ok(std::env::var("OLDPWD").ok())
+            }
+            _ => {
+                let me = std::env::var("USER")
+                    .ok()
+                    .or_else(|| std::env::var("USERNAME").ok());
+                if me.as_deref() == Some(name) {
+                    self.value("", after_cd)
+                } else {
+                    Ok(crate::posix::passwd_home(name))
+                }
+            }
+        }
+    }
+
+    /// `s` with its tilde prefixes expanded as the run expands an unquoted
+    /// literal word: at its start, and in a word that reads as an assignment
+    /// (`a=~/x`, `PATH=~/bin:~/b`) also after the first `=` and each `:`.
+    /// `None` when a prefix's value is not known here.
+    fn expand(&self, s: &str, after_cd: bool, assignment: bool) -> Option<String> {
+        if !s.contains('~') {
+            return Some(s.to_string());
+        }
+        let colons = assignment || crate::posix::is_assign_word(s);
+        let chars: Vec<char> = s.chars().collect();
+        let first_eq = if assignment {
+            None
+        } else {
+            chars.iter().position(|&c| c == '=')
+        };
+        let mut out = String::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let starts = c == '~'
+                && (i == 0
+                    || (colons
+                        && (chars[i - 1] == ':' || (!assignment && first_eq == Some(i - 1)))));
+            if starts {
+                let mut j = i + 1;
+                while j < chars.len() && chars[j] != '/' && chars[j] != ':' {
+                    j += 1;
+                }
+                let name: String = chars[i + 1..j].iter().collect();
+                if let Some(v) = self.value(&name, after_cd).ok()? {
+                    out.push_str(&v);
+                    i = j;
+                    continue;
+                }
+            }
+            out.push(c);
+            i += 1;
+        }
+        Some(out)
+    }
+
+    /// The word `s` (literal text, empty when computed) as the run expands it:
+    /// tilde forms, then pathname expansion against the current directory with
+    /// the run's own expander. A word with quotes is not told apart here, so a
+    /// quoted glob is expanded too, which judges more paths, never fewer.
+    fn word(&self, s: &str, after_cd: bool) -> PosixWord {
+        if s.is_empty() {
+            return PosixWord::One(String::new());
+        }
+        let Some(t) = self.expand(s, after_cd, false) else {
+            return PosixWord::Unknown;
+        };
+        if !crate::posix::has_glob_meta(&t) {
+            return PosixWord::One(t);
+        }
+        match crate::posix::glob_expand(&t) {
+            None => PosixWord::Unknown,
+            Some(v) if v.is_empty() => PosixWord::One(t),
+            Some(mut v) if v.len() == 1 => PosixWord::One(v.remove(0)),
+            Some(v) => PosixWord::Many(v),
+        }
+    }
+}
+
+/// A command of `ish -b` with its literal words expanded as the run expands
+/// them (round 96a S-H2): `cat [k].der`, `cat ~+/k.der` and `echo x >> ~/z`
+/// name the paths the run opens. A glob with several matches keeps its
+/// pattern in `args`, so the operand grammar reads the words as written, and
+/// its matches are judged wherever the pattern is (and, for a utility that
+/// reads or a program, as possible operands wherever it stands).
+struct ExpandedWords {
+    cmd: crate::posix::ExplainCommand,
+    /// Each multi-match pattern left in `args`, with its matches.
+    fans: HashMap<String, Vec<String>>,
+}
+
+impl ExpandedWords {
+    fn new(mut cmd: crate::posix::ExplainCommand, t: &PosixTildes, after_cd: bool) -> Self {
+        let mut fans = HashMap::new();
+        let mut args = Vec::with_capacity(cmd.args.len());
+        for a in &cmd.args {
+            match t.word(a, after_cd) {
+                PosixWord::Unknown => args.push(String::new()),
+                PosixWord::One(w) => args.push(w),
+                PosixWord::Many(v) => {
+                    args.push(a.clone());
+                    fans.insert(a.clone(), v);
+                }
+            }
+        }
+        cmd.args = args;
+        let fan_out = |w: &str| -> Vec<String> {
+            match t.word(w, after_cd) {
+                PosixWord::Unknown => vec![String::new()],
+                PosixWord::One(w) => vec![w],
+                PosixWord::Many(v) => v,
+            }
+        };
+        cmd.reads = cmd.reads.iter().flat_map(|r| fan_out(r)).collect();
+        cmd.writes = cmd
+            .writes
+            .iter()
+            .flat_map(|(op, target)| {
+                fan_out(target)
+                    .into_iter()
+                    .map(move |w| (op.clone(), w))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|(_, w)| w != "/dev/null")
+            .collect();
+        cmd.assigns = cmd
+            .assigns
+            .iter()
+            .map(|(n, v)| {
+                (
+                    n.clone(),
+                    v.as_deref().and_then(|v| t.expand(v, after_cd, true)),
+                )
+            })
+            .collect();
+        ExpandedWords { cmd, fans }
+    }
+
+    /// `f`, or the matches of the pattern it is.
+    fn paths(&self, f: &str) -> Vec<String> {
+        match self.fans.get(f) {
+            Some(v) => v.clone(),
+            None => vec![f.to_string()],
+        }
+    }
+
+    /// The words as the run passes them to a program: each multi-match
+    /// pattern replaced by its matches.
+    fn run_args(&self) -> Vec<String> {
+        self.cmd.args.iter().flat_map(|a| self.paths(a)).collect()
+    }
+
+    /// Every match of every multi-match pattern among the words.
+    fn all_matches(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.fans.values().flatten().cloned().collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+}
+
 /// `--explain` for the POSIX subset (`ish -b`). Each command word the source
 /// names is listed with the class the run gives it, and the decision is the
 /// strictest of them. A word the subset runs itself is judged by its effect: a
@@ -1771,7 +2051,14 @@ pub fn explain_posix(src: &str) -> Result<Value> {
     let mut unresolved = Vec::new();
     let mut verdict = if in_subset { "allow" } else { "unknown" };
     let mut notes: Vec<String> = Vec::new();
+    let tildes = PosixTildes::new(src);
+    // Once a `cd` has run, `~+` and `~-` name places this does not follow.
+    let mut after_cd = false;
     for cmd in crate::posix::explain_commands(src) {
+        let was_cd = matches!(cmd.head.as_deref(), Some("cd" | "pushd" | "popd"));
+        let x = ExpandedWords::new(cmd, &tildes, after_cd);
+        after_cd |= was_cd;
+        let cmd = &x.cmd;
         // An output file is a write_local call of its own, as file.write is,
         // and so is each file `tee` writes when it runs in the subset. The
         // workspace jail is applied when the run opens the file, as it is for
@@ -1808,7 +2095,9 @@ pub fn explain_posix(src: &str) -> Result<Value> {
             .collect();
         if head == "cd" {
             if let Some(dir) = cmd.args.iter().find(|a| !a.starts_with('-')) {
-                judged_reads.push((format!("cd {dir}"), dir.clone()));
+                for d in x.paths(dir) {
+                    judged_reads.push((format!("cd {d}"), d));
+                }
             }
         }
         for (shown, f) in judged_reads {
@@ -1866,7 +2155,11 @@ pub fn explain_posix(src: &str) -> Result<Value> {
         // Each file `tee`, `mkdir`, `touch` or `sed -i` writes is listed as its
         // own call below, so the command's bare entry would list it again.
         let mut write_operands_listed = false;
-        for f in tee_files.unwrap_or_default() {
+        for f in tee_files
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|f| x.paths(f))
+        {
             if f != "/dev/null" {
                 writes.push((head.clone(), f, Effect::WriteLocal));
                 write_operands_listed = true;
@@ -1876,7 +2169,7 @@ pub fn explain_posix(src: &str) -> Result<Value> {
         // Each operand is listed as its own destructive call below, so the
         // command's bare entry would list the same removal a second time.
         let rm_operands_listed = !rm_files.is_empty();
-        for f in rm_files {
+        for f in rm_files.iter().flat_map(|f| x.paths(f)) {
             writes.push((head.clone(), f, Effect::Destructive));
         }
         for (op, target, effect) in writes {
@@ -1922,7 +2215,9 @@ pub fn explain_posix(src: &str) -> Result<Value> {
             }
             calls.push(Value::Record(r));
         }
-        let Some(head) = cmd.head else { continue };
+        let Some(head) = cmd.head.clone() else {
+            continue;
+        };
         if (rm_in_subset && rm_operands_listed) || (tee_in_subset && write_operands_listed) {
             continue;
         }
@@ -1958,6 +2253,14 @@ pub fn explain_posix(src: &str) -> Result<Value> {
             if matches!(effect, Effect::ReadLocal) {
                 match crate::posix::read_operands(&head, &cmd.args) {
                     Some(files) => {
+                        // A glob's matches are its words in the run; one with
+                        // several may shift which word is an operand, so each
+                        // match of each such glob is judged as one.
+                        let mut files: Vec<String> =
+                            files.iter().flat_map(|f| x.paths(f)).collect();
+                        files.extend(x.all_matches());
+                        let mut seen = HashSet::new();
+                        files.retain(|f| seen.insert(f.clone()));
                         for f in files.iter().filter(|f| f.as_str() != "-") {
                             if f.is_empty() {
                                 // A file named at run time (`cat "$f"`): not known here.
@@ -2039,7 +2342,8 @@ pub fn explain_posix(src: &str) -> Result<Value> {
             // A program given a file that holds a private key is refused
             // before the approval gate (round 88c), as the run refuses it.
             if matches!(effect, Effect::Exec) {
-                for f in crate::posix::exec_operand_candidates(&cmd.args) {
+                let run_args = x.run_args();
+                for f in crate::posix::exec_operand_candidates(&run_args) {
                     if let Some(reason) =
                         crate::security::explain_key_refusal("cat", Effect::ReadLocal, &f)
                     {
@@ -2063,7 +2367,7 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                 let refuse =
                     |f: &str| crate::security::explain_key_refusal("cat", Effect::ReadLocal, f);
                 if let Some(reason) =
-                    crate::posix::key_dir_operand_refusal(&head, &cmd.args, &refuse)
+                    crate::posix::key_dir_operand_refusal(&head, &run_args, &refuse)
                 {
                     let mut fr = BTreeMap::new();
                     fr.insert("call".to_string(), Value::Str(head.clone()));
