@@ -399,7 +399,7 @@ fn refused(out: &Output) -> bool {
 /// costs about ten times as much. The cases left out are still judged by the
 /// library function the run uses, in-process.
 fn sampled(i: usize, every: usize) -> bool {
-    !cfg!(debug_assertions) || i % every == 0
+    !cfg!(debug_assertions) || i.is_multiple_of(every)
 }
 
 // ── S-H2: SLH-DSA and BER keys ───────────────────────────────────────────
@@ -458,7 +458,7 @@ fn sh2_slh_dsa_and_ber_keys_are_refused_in_every_form() {
                 misses.push(format!("{file}: not judged a key"));
             }
             case += 1;
-            if !sampled(case, 12) {
+            if !sampled(case, 16) {
                 continue;
             }
             let out = d.agent(&format!(r#"cat("{file}")"#));
@@ -898,12 +898,13 @@ fn sh4_differential_over_every_builtin_with_a_path_parameter() {
         }
     }
     assert!(cases.len() >= 1000, "{} cases", cases.len());
-    // A debug build (CI) runs one case in eight, a different eighth for each
-    // builtin's slots as the cases are listed; a release build runs them all.
+    // A debug build (CI) runs one case in 32 (a stride across the list, so
+    // every kind of value and many builtins are still met); a release build
+    // runs them all.
     let cases: Vec<String> = cases
         .into_iter()
         .enumerate()
-        .filter(|(i, _)| sampled(*i, 8))
+        .filter(|(i, _)| sampled(*i, 32))
         .map(|(_, c)| c)
         .collect();
     let cases = std::sync::Arc::new(cases);

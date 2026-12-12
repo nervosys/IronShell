@@ -175,7 +175,7 @@ fn combined(out: &Output) -> String {
 /// build, one in `every` in a debug build (CI), where each process costs
 /// about ten times as much.
 fn sampled(i: usize, every: usize) -> bool {
-    !cfg!(debug_assertions) || i % every == 0
+    !cfg!(debug_assertions) || i.is_multiple_of(every)
 }
 
 fn lit(s: &str) -> String {

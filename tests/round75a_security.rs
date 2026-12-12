@@ -261,7 +261,7 @@ fn edit_scripts() -> Vec<&'static str> {
 /// Whether case `i` runs: every case in a release build, one in `every` in a
 /// debug build (CI), where each `ish` process costs about ten times as much.
 fn sampled(i: usize, every: usize) -> bool {
-    !cfg!(debug_assertions) || i % every == 0
+    !cfg!(debug_assertions) || i.is_multiple_of(every)
 }
 
 #[test]

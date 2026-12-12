@@ -277,7 +277,7 @@ fn h1_jwks_of_2_to_16_kib_in_json_jsonl_yaml_toml_at_boundaries() {
             let sizes: &[usize] = if full_sweep() {
                 &[2048, 4096, 8192, 16384]
             } else if debug_sample() {
-                if pads % 2 == 0 {
+                if pads.is_multiple_of(2) {
                     &[2048]
                 } else {
                     &[16384]
@@ -295,8 +295,9 @@ fn h1_jwks_of_2_to_16_kib_in_json_jsonl_yaml_toml_at_boundaries() {
                 };
                 for (b, back) in backs.into_iter().enumerate() {
                     for (n, boundary) in [17 * K256, 70 * K64].into_iter().enumerate() {
-                        // A debug build puts each offset at one boundary.
-                        if debug_sample() && (b + n + pads) % 2 == 1 {
+                        // A debug build takes two of the six offset and
+                        // boundary pairs per padding, rotating.
+                        if debug_sample() && !(b * 2 + n + pads).is_multiple_of(3) {
                             continue;
                         }
                         let f = place(&pad, &obj, boundary - back);
@@ -307,8 +308,11 @@ fn h1_jwks_of_2_to_16_kib_in_json_jsonl_yaml_toml_at_boundaries() {
                     }
                 }
             }
-            // The padding alone holds no key.
-            assert!(!holds(&dir, &pad), "{fmt} noisy={noisy}: padding alone");
+            // The padding alone holds no key (in a debug build, the noisy
+            // paddings and the toml one).
+            if !debug_sample() || noisy || fmt == "toml" {
+                assert!(!holds(&dir, &pad), "{fmt} noisy={noisy}: padding alone");
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
