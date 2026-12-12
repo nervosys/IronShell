@@ -454,6 +454,11 @@ fn bl3_a_reader_of_a_pipe_takes_whole_blocks_as_gnus_does() {
             // A short input is all in the first block.
             ("seq 1 10 | { head -n1; wc -l; }", "1\n0\n"),
             ("printf 'a\\nb\\n' | { head -n1; cat; }", "a\n"),
+            // `head -n 0`, `head -c 0` and `grep -m 0` read nothing.
+            ("printf 'a\\nb\\n' | { head -n 0; cat; }", "a\nb\n"),
+            ("printf 'a\\nb\\n' | { head -c 0; cat; }", "a\nb\n"),
+            ("printf 'a\\nb\\n' | { grep -m 0 a; cat; }", "a\nb\n"),
+            ("yes | head -n 0; echo rc=$?", "rc=0\n"),
             // `head -c` takes exactly its bytes.
             ("printf 'abcdef' | { head -c 2; echo; cat; }", "ab\ncdef"),
             // A file is exact.
@@ -645,4 +650,19 @@ fn low_messages_quote_as_gnu_does() {
         ));
     }
     check("quote", &list);
+}
+
+#[test]
+fn head_zero_does_not_wait_for_an_endless_program() {
+    if !have("env") || !have("yes") {
+        return;
+    }
+    check(
+        "headzero",
+        &[
+            ("env yes | head -n 0; echo rc=$?", "rc=0\n"),
+            ("env yes | head -c 0; echo rc=$?", "rc=0\n"),
+            ("env yes | head -n 1", "y\n"),
+        ],
+    );
 }

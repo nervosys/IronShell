@@ -21538,7 +21538,17 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
                 continue;
             }
         }
-        let inputs = read_inputs(tool, one, stdin, sink, &mut status);
+        // GNU `head -n 0` and `head -c 0` do not read standard input at
+        // all: what it holds is left for the next reader, and a producer
+        // that never ends is not waited for (round 100c).
+        let zero = head && !from_end && count == 0 && one.iter().all(|f| f == "-");
+        let inputs = if zero && one.is_empty() {
+            vec![("(standard input)".to_string(), Vec::new())]
+        } else if zero {
+            vec![("(standard input)".to_string(), Vec::new()); one.len()]
+        } else {
+            read_inputs(tool, one, stdin, sink, &mut status)
+        };
         for (name, data) in inputs.iter() {
             if many {
                 if headed {
@@ -21579,7 +21589,7 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
                     &data[n.saturating_sub(count_usize)..]
                 };
                 sink.out.extend_from_slice(slice);
-                if head && stdin_only {
+                if head && stdin_only && !zero {
                     // GNU `head -c N` reads exactly N bytes, from a pipe too, and
                     // leaves the rest for the next reader.
                     if !from_end {
@@ -21614,7 +21624,7 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
                 let b = if to < nlines { starts[to] } else { data.len() };
                 sink.out.extend_from_slice(&data[a..b]);
             }
-            if head && stdin_only {
+            if head && stdin_only && !zero {
                 let used = match to {
                     0 => 0,
                     t if t < nlines => starts[t],
