@@ -12092,8 +12092,12 @@ lazy_static! {
         // Round 65: `=>` and `:=` also separate; a YAML tag (`!!str`) and a
         // string prefix (`f"..."`, `b'...'`) may stand before the value.
         // Round 69: so may a YAML anchor (`&p`), alone or with a tag.
-        // Round 96a S-L3: a name may hold `@` for an `a` (`p@ssword=x`).
-        r#"(?i)(([\p{L}\p{N}_.\-@]+)["']?\s*(?:=>|:=|[:=])\s*(?:[!&][A-Za-z0-9!:/._-]*[ \t]+){0,2}(?:[rbfu]{1,2}["']|["']?))((?:[^\s"',}\\]|\\[^nrtbfu"\\/\s]){4,})"#
+        // Round 96a S-L3: a name may hold `@` for an `a` (`p@ssword=x`), and
+        // since round 98a S-L2 `$` for an `s` (`pa$$word=x`).
+        // Round 98a D-M1: the gap after the separator stays on its line, so an
+        // empty value (`SMTP_PASSWORD=`) does not take the next line as its
+        // value; a YAML value on the next line is judged by the YAML rules.
+        r#"(?i)(([\p{L}\p{N}_.\-@$]+)["']?\s*(?:=>|:=|[:=])[ \t]*(?:[!&][A-Za-z0-9!:/._-]*[ \t]+){0,2}(?:[rbfu]{1,2}["']|["']?))((?:[^\s"',}\\]|\\[^nrtbfu"\\/\s]){4,})"#
     ).unwrap();
 
     /// A JSON object whose `name` (or `key`, `variable`, `var`, `env`) member
@@ -12184,10 +12188,35 @@ lazy_static! {
         r#"(?i)((?:\[(?:System\.)?Environment\]::|\bEnvironment\.)SetEnvironmentVariable[ \t]*\([ \t]*["']([A-Za-z_][\w.-]*)["'][ \t]*,[ \t]*@?["'])([^"'\r\n]*)"#
     ).unwrap();
 
-    /// PowerShell `Set-Item env:NAME value`. Group 1 is kept through the
+    /// A string-keyed index assigned a quoted literal (round 98a S-L2):
+    /// `os.environ["API_TOKEN"] = "V"`, `ENV['K'] = 'V'`, `$_ENV['K'] = 'V'`,
+    /// `process.env["K"] = "V"`. Group 1 is kept through the value's opening
+    /// quote, group 2 is the key, group 3 the value.
+    static ref INDEX_ASSIGN_RE: regex::Regex = regex::Regex::new(
+        r#"(?i)(\[[ \t]*["']([A-Za-z_][\w.-]{0,63})["'][ \t]*\][ \t]*(?:=|:=|\|\|=|\?\?=)[ \t]*(?:[rbfu]{1,2})?["'])([^"'\r\n]+)"#
+    ).unwrap();
+
+    /// A setter called with a secret name and a quoted literal (round 98a
+    /// S-L2): `System.setProperty("db.password", "V")`, `os.setenv("K", "V")`,
+    /// `os.environ.setdefault("K", "V")`, `putenv`, `map.put("password", "V")`.
+    /// Group 1 is kept through the value's opening quote, group 2 is the
+    /// name, group 3 the value.
+    static ref SETTER_CALL_RE: regex::Regex = regex::Regex::new(
+        r#"(?i)(\b(?:setProperty|setenv|putenv|Setenv|setdefault|put|set|setItem|setHeader|add|append|insert)[ \t]*\([ \t]*["']([A-Za-z_][\w.-]{0,63})["'][ \t]*,[ \t]*@?["'])([^"'\r\n]+)"#
+    ).unwrap();
+
+    /// The signature of an Azure shared access signature (round 98a S-L2):
+    /// `SharedAccessSignature=sv=2020-08-04&...&sig=V`, or a SAS query string
+    /// (`?sv=...&sig=V`). Group 1 is kept, group 2 is the signature.
+    static ref SAS_SIG_RE: regex::Regex = regex::Regex::new(
+        r#"(?i)((?:\bSharedAccessSignature=|[?&;"'\s]|^)sv=[^\s&;"'<>]*(?:&[^\s&;"'<>=]+=[^\s&;"'<>]*)*?&sig=)([^\s&;"'<>]+)"#
+    ).unwrap();
+
+    /// PowerShell `Set-Item env:NAME value`, also `New-Item -Path Env:\NAME
+    /// -Value value` and `Set-Content` (round 98a S-L2). Group 1 is kept through the
     /// opening quote, group 2 is the name, group 3 the value.
     static ref SET_ITEM_ENV_RE: regex::Regex = regex::Regex::new(
-        r#"(?i)(\b(?:Set-Item|si)[ \t]+(?:-Path[ \t]+)?env:([A-Za-z_][A-Za-z0-9_]*)[ \t]+(?:-Value[ \t]+)?["']?)([^\s"']+)"#
+        r#"(?i)(\b(?:Set-Item|si|New-Item|ni|Set-Content|sc)[ \t]+(?:-Path[ \t]+)?["']?env:[\\/]?([A-Za-z_][A-Za-z0-9_]*)["']?[ \t]+(?:-Value[ \t]+)?["']?)([^\s"']+)"#
     ).unwrap();
 
     /// `Digest username="u", realm="r", response="..."` with no header name in
@@ -12324,11 +12353,15 @@ fn fold_confusables(name: &str) -> String {
 /// The spellings of a name that are matched against the secret-name rules: the
 /// name itself, with look-alike letters folded, and with the digits and `@`
 /// that stand for letters read as those letters (`passw0rd`, `s3ssion`,
-/// `p@ss`: 0 is o, 3 is e, 4 is a, 5 is s, 7 is t, @ is a, and 1 is l or i).
+/// `p@ss`, `pa$$word`: 0 is o, 3 is e, 4 is a, 5 is s, 7 is t, @ is a, $ is
+/// s, and 1 is l or i).
 /// The digit reading is only a way to match: no name is changed.
 fn name_variants(name: &str) -> Vec<String> {
     let mut out = vec![name.to_string()];
-    let plain = name.is_ascii() && !name.bytes().any(|b| b.is_ascii_digit() || b == b'@');
+    let plain = name.is_ascii()
+        && !name
+            .bytes()
+            .any(|b| b.is_ascii_digit() || b == b'@' || b == b'$');
     if plain {
         return out;
     }
@@ -12336,7 +12369,10 @@ fn name_variants(name: &str) -> Vec<String> {
     if folded != name {
         out.push(folded.clone());
     }
-    if folded.bytes().any(|b| b.is_ascii_digit() || b == b'@') {
+    if folded
+        .bytes()
+        .any(|b| b.is_ascii_digit() || b == b'@' || b == b'$')
+    {
         for one in ['l', 'i'] {
             let leet: String = folded
                 .chars()
@@ -12348,6 +12384,7 @@ fn name_variants(name: &str) -> Vec<String> {
                     '5' => 's',
                     '7' => 't',
                     '@' => 'a',
+                    '$' => 's',
                     other => other,
                 })
                 .collect();
@@ -13205,6 +13242,48 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "WSL_INTEROP",
         "NVIM_APPNAME",
         "AGE_IDENTITY",
+        // Round 98a S-L1: the shell Bazel runs genrules with and the Bazel
+        // binary bazelisk fetches, build tools a build runs (`M4`, `YACC`,
+        // `LEX`) and their data paths, the script runners pnpm and yarn use,
+        // compiler options, browser drivers, toolchain homes whose binaries
+        // run, and the program pinentry and gpg are pointed at.
+        "BAZEL_SH",
+        "USE_BAZEL_VERSION",
+        "BAZELISK_HOME",
+        "BAZELISK_BASE_URL",
+        "SCONSFLAGS",
+        "M4",
+        "YACC",
+        "LEX",
+        "BISON",
+        "FLEX",
+        "ACLOCAL_PATH",
+        "BISON_PKGDATADIR",
+        "DISTCC_HOSTS",
+        "NPM_EXECPATH",
+        "NPM_NODE_EXECPATH",
+        "TS_NODE_COMPILER_OPTIONS",
+        "TS_NODE_PROJECT",
+        "BABEL_ENV",
+        "WEBDRIVER_CHROME_DRIVER",
+        "WEBDRIVER_GECKO_DRIVER",
+        "WEBDRIVER_EDGE_DRIVER",
+        "SELENIUM_SERVER_JAR",
+        "OPAMROOT",
+        "KOTLIN_HOME",
+        "SCALA_HOME",
+        "CLOJURE_HOME",
+        "LEIN_HOME",
+        "EMSDK",
+        "EM_CONFIG",
+        "WASMTIME_HOME",
+        "WASMER_DIR",
+        "SPARK_HOME",
+        "HADOOP_HOME",
+        "HADOOP_CONF_DIR",
+        "MOZ_CRASHREPORTER",
+        "PINENTRY_USER_DATA",
+        "GPG_TTY",
     ];
     const PREFIXES: &[&str] = &[
         "IRONSHELL_",
@@ -13920,8 +13999,28 @@ fn redact_yaml_secret_nodes(text: &str) -> (String, usize) {
                     i = k + 1;
                     continue;
                 }
-                _ => {}
+                // A quoted scalar closed on its line has no more lines (round
+                // 98a D-M1: `client_secret: ''` took the deeper line after a
+                // blank one as its value).
+                Some(_) => {
+                    out.push_str(line);
+                    i += 1;
+                    continue;
+                }
+                None => {}
             }
+        }
+        // A plain scalar does not go on over a `key: value` line (PyYAML
+        // refuses one there): such a line starts a mapping of its own, and the
+        // value is the one on the key's line (round 98a D-M1: `"secret":
+        // null,` then `  timeout: 30`).
+        if !value.is_empty()
+            && !value.starts_with(['"', '\''])
+            && (i + 1..node_end).any(|k| yaml_key_line(&lines[k][..body_of(lines[k])]).is_some())
+        {
+            out.push_str(line);
+            i += 1;
+            continue;
         }
         if node_end == i + 1 {
             // A one-line value: the other rules judge it.
@@ -14681,6 +14780,13 @@ fn redact_str_counted(s: &str) -> (String, usize) {
     if let Some(q) = &quoted {
         consider(2, &q.text);
     }
+    // The text with HTML character references and percent escapes decoded
+    // (round 98a S-L2): an entity inside a name (`p&#97;ssword=x`), as the
+    // separator (`password&#61;x`, `password%3Dx`) or encoded twice
+    // (`&amp;quot;`).
+    if let Some(v) = encoded_markup_view_deep(s, false) {
+        consider(3, &v.text);
+    }
     let Some((kind, redacted, m)) = best else {
         return (plain, n);
     };
@@ -14689,6 +14795,7 @@ fn redact_str_counted(s: &str) -> (String, usize) {
         0 => quote_escape_view(s, true)
             .and_then(|q| invisible_folded_view(&q.text, true).map(|v| v.through(&q))),
         1 => invisible_folded_view(s, true),
+        3 => encoded_markup_view_deep(s, true),
         _ => quote_escape_view(s, true),
     };
     let Some(spliced) = mapped.and_then(|v| splice_view_redactions(s, &v, &redacted)) else {
@@ -14701,6 +14808,111 @@ fn redact_str_counted(s: &str) -> (String, usize) {
         .count()
         .saturating_sub(MARKER_RE.find_iter(s).count());
     (out, added.max(1))
+}
+
+/// The character an HTML character reference or a percent escape at `b[i..]`
+/// stands for, as `(length, char)`: `&#N;` and `&#xH;` of a printable ASCII
+/// character, `&amp;`, `&quot;`, `&apos;`, `&colon;`, `&equals;`, `&lowbar;`,
+/// `&period;`, `&hyphen;`, `&dash;`, `&lt;`, `&gt;`, and `%HH` of a letter, a
+/// digit or one of `= : " ' _ - .`.
+fn encoded_markup_at(b: &[u8], i: usize) -> Option<(usize, char)> {
+    let rest = &b[i..];
+    match rest.first()? {
+        b'&' => {
+            const NAMED: [(&[u8], char); 11] = [
+                (b"&amp;", '&'),
+                (b"&quot;", '"'),
+                (b"&apos;", '\''),
+                (b"&colon;", ':'),
+                (b"&equals;", '='),
+                (b"&lowbar;", '_'),
+                (b"&period;", '.'),
+                (b"&hyphen;", '-'),
+                (b"&dash;", '-'),
+                (b"&lt;", '<'),
+                (b"&gt;", '>'),
+            ];
+            if let Some(hit) = NAMED.iter().find_map(|(e, c)| {
+                rest.get(..e.len())
+                    .filter(|s| s.eq_ignore_ascii_case(e))
+                    .map(|_| (e.len(), *c))
+            }) {
+                return Some(hit);
+            }
+            if rest.get(1) != Some(&b'#') {
+                return None;
+            }
+            let (hex, start) = match rest.get(2) {
+                Some(b'x' | b'X') => (true, 3),
+                _ => (false, 2),
+            };
+            let digits = rest[start..]
+                .iter()
+                .take(8)
+                .take_while(|c| {
+                    if hex {
+                        c.is_ascii_hexdigit()
+                    } else {
+                        c.is_ascii_digit()
+                    }
+                })
+                .count();
+            if digits == 0 || rest.get(start + digits) != Some(&b';') {
+                return None;
+            }
+            let text = std::str::from_utf8(&rest[start..start + digits]).ok()?;
+            let cp = u32::from_str_radix(text, if hex { 16 } else { 10 }).ok()?;
+            let c = char::from_u32(cp).filter(|c| c.is_ascii_graphic() || *c == ' ')?;
+            Some((start + digits + 1, c))
+        }
+        b'%' => {
+            let h = std::str::from_utf8(rest.get(1..3)?).ok()?;
+            let v = u8::from_str_radix(h, 16).ok()?;
+            let c = v as char;
+            (c.is_ascii_alphanumeric() || matches!(c, '=' | ':' | '"' | '\'' | '_' | '-' | '.'))
+                .then_some((3, c))
+        }
+        _ => None,
+    }
+}
+
+/// `s` with each reference [`encoded_markup_at`] reads decoded, or `None`
+/// when it holds none that names a character of a name or a separator.
+fn encoded_markup_view(s: &str, track: bool) -> Option<MappedView> {
+    let b = s.as_bytes();
+    if !b.iter().any(|&c| c == b'&' || c == b'%') {
+        return None;
+    }
+    let mut out = MappedView::new(s.len(), track);
+    let mut changed = false;
+    let mut next = 0usize;
+    for (i, c) in s.char_indices() {
+        if i < next {
+            continue;
+        }
+        match encoded_markup_at(b, i) {
+            Some((len, d)) => {
+                out.push(d, i, i + len);
+                next = i + len;
+                changed = true;
+            }
+            None => out.push(c, i, i + c.len_utf8()),
+        }
+    }
+    changed.then_some(out)
+}
+
+/// [`encoded_markup_view`] applied up to three times, for text encoded more
+/// than once (`&amp;quot;`, `&amp;#61;`).
+fn encoded_markup_view_deep(s: &str, track: bool) -> Option<MappedView> {
+    let mut view = encoded_markup_view(s, track)?;
+    for _ in 0..2 {
+        match encoded_markup_view(&view.text, track) {
+            Some(next) => view = next.through(&view),
+            None => break,
+        }
+    }
+    Some(view)
 }
 
 /// The escape of a quote or a backslash at `b[i..]`, as `(length, char)`:
@@ -14814,46 +15026,67 @@ thread_local! {
 /// The most levels of JSON string inside JSON string that are decoded.
 const ESCAPED_JSON_MAX_DEPTH: u8 = 4;
 
-/// Decode the body of a JSON string (the text between its quotes) as JSON
-/// does; an escape JSON does not have (`\x41`) is kept as written.
-fn decode_json_string_body(body: &str) -> String {
-    if let Ok(s) = serde_json::from_str::<String>(&format!("\"{body}\"")) {
-        return s;
-    }
-    let mut out = String::with_capacity(body.len());
-    let mut chars = body.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
+/// The body of a JSON string (the text between its quotes) decoded as JSON
+/// decodes it, with, for each byte of the decoded text, the range of `body`
+/// it came from. A surrogate pair (`\ud83d\ude00`) is one
+/// character; an escape JSON does not have, or a lone surrogate, is kept as
+/// written.
+fn decode_json_string_body_mapped(body: &str) -> MappedView {
+    let b = body.as_bytes();
+    let mut out = MappedView::new(body.len(), true);
+    let hex4 = |at: usize| -> Option<u32> {
+        let h = body.get(at..at + 4)?;
+        if !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(h, 16).ok()
+    };
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = body[i..].chars().next().unwrap_or('\u{fffd}');
+        if c != '\\' || i + 1 >= b.len() {
+            out.push(c, i, i + c.len_utf8());
+            i += c.len_utf8();
             continue;
         }
-        match chars.next() {
-            Some('"') => out.push('"'),
-            Some('\\') => out.push('\\'),
-            Some('/') => out.push('/'),
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('r') => out.push('\r'),
-            Some('b') => out.push('\u{8}'),
-            Some('f') => out.push('\u{c}'),
-            Some('u') => {
-                let hex: String = chars.clone().take(4).collect();
-                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
-                    Some(ch) if hex.len() == 4 => {
-                        out.push(ch);
-                        for _ in 0..4 {
-                            chars.next();
+        let simple = match b[i + 1] {
+            b'"' => Some('"'),
+            b'\\' => Some('\\'),
+            b'/' => Some('/'),
+            b'n' => Some('\n'),
+            b't' => Some('\t'),
+            b'r' => Some('\r'),
+            b'b' => Some('\u{8}'),
+            b'f' => Some('\u{c}'),
+            _ => None,
+        };
+        if let Some(d) = simple {
+            out.push(d, i, i + 2);
+            i += 2;
+            continue;
+        }
+        if b[i + 1] == b'u' {
+            if let Some(hi) = hex4(i + 2) {
+                if (0xD800..0xDC00).contains(&hi) && body.get(i + 6..i + 8) == Some("\\u") {
+                    if let Some(lo) = hex4(i + 8).filter(|lo| (0xDC00..0xE000).contains(lo)) {
+                        let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                        if let Some(ch) = char::from_u32(cp) {
+                            out.push(ch, i, i + 12);
+                            i += 12;
+                            continue;
                         }
                     }
-                    _ => out.push_str("\\u"),
+                }
+                if let Some(ch) = char::from_u32(hi) {
+                    out.push(ch, i, i + 6);
+                    i += 6;
+                    continue;
                 }
             }
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            None => out.push('\\'),
         }
+        // Kept as written: the backslash, then the next character on its own.
+        out.push('\\', i, i + 1);
+        i += 1;
     }
     out
 }
@@ -14919,18 +15152,27 @@ fn redact_escaped_json_strings(text: &str) -> (String, usize) {
         };
         if escaped_quote {
             let body = &text[start..end];
-            let decoded = decode_json_string_body(body);
+            // The body decoded with where each byte came from, so that only
+            // the secret's span of the string as written is replaced (round
+            // 98a D-L3: the whole string was written again with `\"`).
+            let mapped = decode_json_string_body_mapped(body);
+            let decoded = mapped.text.clone();
             ESCAPED_JSON_DEPTH.with(|d| d.set(depth + 1));
             let (redacted, n) = redact_str_counted(&decoded);
             ESCAPED_JSON_DEPTH.with(|d| d.set(depth));
             if n > 0 {
-                let encoded = serde_json::to_string(&redacted).unwrap_or_default();
-                let inner = encoded
-                    .strip_prefix('"')
-                    .and_then(|e| e.strip_suffix('"'))
-                    .unwrap_or(&encoded);
                 out.push_str(&text[last..start]);
-                out.push_str(inner);
+                match splice_view_redactions(body, &mapped, &redacted) {
+                    Some(spliced) => out.push_str(&spliced),
+                    None => {
+                        let encoded = serde_json::to_string(&redacted).unwrap_or_default();
+                        let inner = encoded
+                            .strip_prefix('"')
+                            .and_then(|e| e.strip_suffix('"'))
+                            .unwrap_or(&encoded);
+                        out.push_str(inner);
+                    }
+                }
                 last = end;
                 count += n;
             }
@@ -15204,6 +15446,14 @@ fn redact_str_counted_plain(s: &str) -> (String, usize) {
         || cur.contains("curl")
         || cur.contains("login")
         || cur.contains("mysql")
+        || cur.contains("Env")
+        || cur.contains("-Item")
+        || cur.contains("-Content")
+        || (cur.contains('[') && cur.contains(']'))
+        || (cur.contains('(') && cur.contains(','))
+        || cur.contains("sig=")
+        || cur.contains("Sig=")
+        || cur.contains("SIG=")
     {
         let (text, replaced) = redact_env_and_flags(&cur);
         cur = text;
@@ -15654,6 +15904,7 @@ fn literal_looks_secret(lit: &str) -> bool {
         || lit == REDACTION_MARKER
         || looks_like_a_path(lit)
         || is_capability_token(lit)
+        || angle_placeholder(lit)
     {
         return false;
     }
@@ -15953,6 +16204,33 @@ fn is_filename_prose_prefix(
         })
 }
 
+/// The part of an assignment's value that HTML markup around it does not
+/// hold (round 98a D-L2), or `None` when the value has no such markup.
+/// `Some(None)` is a placeholder in escaped angle brackets
+/// (`&lt;your password&gt;`, the rest of the line closing it), which holds no
+/// secret. `Some(Some((a, b)))` is the value's span between an opening quote
+/// entity (`&quot;`, `&#34;`, `&#x22;`, `&apos;`, `&#39;`, `&#x27;`) and the same
+/// entity closing it, or before a closing tag (`</`).
+fn html_value_span(text: &str, at: usize, value: &str) -> Option<Option<(usize, usize)>> {
+    const QUOTES: [&str; 6] = ["&quot;", "&#34;", "&#x22;", "&apos;", "&#39;", "&#x27;"];
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("&lt;") {
+        let line_end = text[at..].find(['\n', '\r']).map_or(text.len(), |i| at + i);
+        let rest = text[at + 4..line_end].to_ascii_lowercase();
+        return rest.contains("&gt;").then_some(None);
+    }
+    if let Some(q) = QUOTES.iter().find(|q| lower.starts_with(**q)) {
+        let a = q.len();
+        let b = lower[a..]
+            .find(q)
+            .map(|i| a + i)
+            .or_else(|| lower[a..].find("</").map(|i| a + i))?;
+        return Some(Some((a, b)));
+    }
+    let b = lower.find("</")?;
+    Some(Some((0, b)))
+}
+
 fn redact_assignments(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
@@ -15967,6 +16245,26 @@ fn redact_assignments(text: &str) -> (String, usize) {
             break;
         };
         let value = val.as_str();
+        // A value written in HTML (round 98a D-L2): `api_key=&quot;V&quot;</pre>`
+        // ends at its closing `&quot;`, and `password=&lt;your password&gt;` is
+        // a placeholder. Only the value is judged and replaced; the markup
+        // around it is kept.
+        if let Some(html) = html_value_span(text, val.start(), value) {
+            match html {
+                None => pos = val.end(),
+                Some((a, b)) => {
+                    let core = &value[a..b];
+                    if assignment_value_hides(&caps[2], core) {
+                        out.push_str(&text[last..val.start() + a]);
+                        out.push_str(REDACTION_MARKER);
+                        last = val.start() + b;
+                        replaced += 1;
+                    }
+                    pos = val.end();
+                }
+            }
+            continue;
+        }
         // A connection string (`AccountName=a;AccountKey=K==;EndpointSuffix=x`)
         // ends each value at the `;` before the next `Name=` (round 92a S-L1:
         // the value ran on to the end of the string and was not judged a secret).
@@ -16326,6 +16624,14 @@ fn redact_env_and_flags(text: &str) -> (String, usize) {
         || cur.contains("mysql")
         || cur.contains("-Item")
         || cur.contains("si ")
+        || cur.contains("ni ")
+        || cur.contains("-Content")
+        || cur.contains("sc ")
+        || (cur.contains('[') && cur.contains(']'))
+        || (cur.contains('(') && cur.contains(','))
+        || cur.contains("sig=")
+        || cur.contains("Sig=")
+        || cur.contains("SIG=")
         || SET_ENV_VAR_CALL_RE.is_match(&cur)
     {
         let (text, n) = redact_cli_passwords(&cur);
@@ -16397,6 +16703,31 @@ fn redact_cli_passwords(text: &str) -> (String, usize) {
             })
             .into_owned();
     }
+    for re in [&*INDEX_ASSIGN_RE, &*SETTER_CALL_RE] {
+        if !re.is_match(&cur) {
+            continue;
+        }
+        cur = re
+            .replace_all(&cur, |caps: &regex::Captures| {
+                if !assignment_value_hides(&caps[2], &caps[3]) {
+                    return caps[0].to_string();
+                }
+                count += 1;
+                format!("{}{}", &caps[1], REDACTION_MARKER)
+            })
+            .into_owned();
+    }
+    if cur.to_ascii_lowercase().contains("sig=") && SAS_SIG_RE.is_match(&cur) {
+        cur = SAS_SIG_RE
+            .replace_all(&cur, |caps: &regex::Captures| {
+                if &caps[2] == REDACTION_MARKER {
+                    return caps[0].to_string();
+                }
+                count += 1;
+                format!("{}{}", &caps[1], REDACTION_MARKER)
+            })
+            .into_owned();
+    }
     if SET_ITEM_ENV_RE.is_match(&cur) {
         cur = SET_ITEM_ENV_RE
             .replace_all(&cur, |caps: &regex::Captures| {
@@ -16461,6 +16792,23 @@ fn redact_json_pairs(text: &str) -> (String, usize) {
 /// number under a name that only the whole-word rule flagged and that is
 /// count-like stays; and `auth` and `session` are ordinary words in prose, so
 /// under them a short value with no digit (`session: active`) stays.
+/// Whether `word` is a placeholder in angle brackets (`<your-password>`),
+/// also with the brackets escaped as JSON, C or HTML write them
+/// (`\u003c...\u003e`, `\x3c...\x3e`, `&lt;...&gt;`, `%3C...%3E`; round 98a
+/// D-L1).
+fn angle_placeholder(word: &str) -> bool {
+    const OPEN: [&str; 5] = ["<", "\\u003c", "\\x3c", "&lt;", "%3c"];
+    const CLOSE: [&str; 5] = [">", "\\u003e", "\\x3e", "&gt;", "%3e"];
+    let lower = word.to_ascii_lowercase();
+    OPEN.iter().any(|o| {
+        lower.strip_prefix(o).is_some_and(|rest| {
+            CLOSE
+                .iter()
+                .any(|c| rest.strip_suffix(c).is_some_and(|inner| !inner.is_empty()))
+        })
+    })
+}
+
 fn text_assignment_hides(name: &str, word: &str) -> bool {
     if !is_secret_name(name) {
         return false;
@@ -16492,7 +16840,7 @@ fn text_assignment_hides(name: &str, word: &str) -> bool {
     // describe a setting; they hold no secret. `changeme` is a real password
     // and is not on the list.
     if PLACEHOLDER_WORDS.contains(&word.to_ascii_lowercase().as_str())
-        || (word.starts_with('<') && word.ends_with('>'))
+        || angle_placeholder(word)
         || word
             .chars()
             .all(|c| matches!(c, '*' | '\u{2022}' | '.' | '#'))
@@ -16683,7 +17031,18 @@ fn redact_delimited(text: &str) -> Option<(String, usize)> {
             .filter(|(_, n)| is_secret_name(n))
             .map(|(i, _)| i)
             .collect();
-        if secret_cols.is_empty() {
+        // A name column and a value column (round 98a S-L2): an environment
+        // list written as a table (`name,value` then `DB_PASSWORD,V`), as
+        // `to_csv` writes `[{name, value}]`. The value of a row whose name is a
+        // secret name is judged as that name's value.
+        let col_of = |words: &[&str]| {
+            names
+                .iter()
+                .position(|n| words.contains(&n.trim().to_ascii_lowercase().as_str()))
+        };
+        let pair = col_of(&["name", "key", "variable", "var", "env"])
+            .zip(col_of(&["value", "val", "secret", "data"]));
+        if secret_cols.is_empty() && pair.is_none() {
             continue;
         }
         let body: Vec<&Vec<DelimCell>> = rows.collect();
@@ -16694,7 +17053,17 @@ fn redact_delimited(text: &str) -> Option<(String, usize)> {
         let mut at = 0usize;
         let mut count = 0usize;
         for row in body {
-            for &col in &secret_cols {
+            let mut cols = secret_cols.clone();
+            if let Some((nc, vc)) = pair {
+                let name = delim_cell_text(text, &row[nc]);
+                let value = delim_cell_text(text, &row[vc]);
+                if !cols.contains(&vc) && value != REDACTION_MARKER && pair_value_hides(name, value)
+                {
+                    cols.push(vc);
+                    cols.sort_unstable();
+                }
+            }
+            for &col in &cols {
                 let cell = &row[col];
                 let value = delim_cell_text(text, cell);
                 if value.is_empty()
