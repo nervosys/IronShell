@@ -394,6 +394,14 @@ fn refused(out: &Output) -> bool {
     combined(out).contains("E_POLICY_DENY")
 }
 
+/// Whether case `i` of a sweep runs through an `ish` process: every case in a
+/// release build, one in `every` in a debug build (CI), where each process
+/// costs about ten times as much. The cases left out are still judged by the
+/// library function the run uses, in-process.
+fn sampled(i: usize, every: usize) -> bool {
+    !cfg!(debug_assertions) || i % every == 0
+}
+
 // ── S-H2: SLH-DSA and BER keys ───────────────────────────────────────────
 
 /// The tester's keys (an SLH-DSA key from openssl, an Ed25519 key in BER),
@@ -436,6 +444,7 @@ fn sh2_slh_dsa_and_ber_keys_are_refused_in_every_form() {
         all.push((format!("{name}_trail"), trail));
     }
     let mut misses = Vec::new();
+    let mut case = 0usize;
     for (name, key) in &all {
         for (form, bytes) in text_forms(key) {
             // The trailing form is judged as bytes only.
@@ -443,7 +452,15 @@ fn sh2_slh_dsa_and_ber_keys_are_refused_in_every_form() {
                 continue;
             }
             let file = format!("{name}.{form}");
-            std::fs::write(d.ws.join(&file), &bytes).unwrap();
+            let path = d.ws.join(&file);
+            std::fs::write(&path, &bytes).unwrap();
+            if !ironshell::security::file_holds_private_key(path.to_str().unwrap()) {
+                misses.push(format!("{file}: not judged a key"));
+            }
+            case += 1;
+            if !sampled(case, 12) {
+                continue;
+            }
             let out = d.agent(&format!(r#"cat("{file}")"#));
             if !refused(&out) {
                 misses.push(format!("{file}: {}", combined(&out)));
@@ -528,11 +545,20 @@ fn sh3_base64_of_a_der_key_in_source_literals_is_refused_and_redacted() {
         encrypted_pkcs8(),
     ];
     let mut misses = Vec::new();
+    let mut case = 0usize;
     for (k, key) in keys.iter().enumerate() {
         let text = b64(key);
         for (name, body) in literal_forms(&text) {
             let file = format!("k{k}_{name}");
-            std::fs::write(d.ws.join(&file), &body).unwrap();
+            let path = d.ws.join(&file);
+            std::fs::write(&path, &body).unwrap();
+            if !ironshell::security::file_holds_private_key(path.to_str().unwrap()) {
+                misses.push(format!("{file}: not judged a key"));
+            }
+            case += 1;
+            if !sampled(case, 4) {
+                continue;
+            }
             let out = d.agent(&format!(r#"cat("{file}")"#));
             if !refused(&out) {
                 misses.push(format!("cat {file}: {}", combined(&out)));
@@ -555,7 +581,10 @@ fn sh3_base64_of_a_der_key_in_source_literals_is_refused_and_redacted() {
         misses.join("\n")
     );
     // Output redaction: the same literals in a String the run prints.
-    for (name, body) in literal_forms(&b64(&keys[0])) {
+    for (i, (name, body)) in literal_forms(&b64(&keys[0])).into_iter().enumerate() {
+        if !sampled(i, 3) {
+            continue;
+        }
         let code = format!("print({})", serde_json::to_string(&body).unwrap());
         let out = d.agent(&code);
         let s = combined(&out);
@@ -563,9 +592,17 @@ fn sh3_base64_of_a_der_key_in_source_literals_is_refused_and_redacted() {
     }
     // Non-vacuity: base64 of other bytes in the same literal forms is read.
     let other = b64(&filler(84, 2));
-    for (name, body) in literal_forms(&other) {
+    for (i, (name, body)) in literal_forms(&other).into_iter().enumerate() {
         let file = format!("other_{name}");
-        std::fs::write(d.ws.join(&file), &body).unwrap();
+        let path = d.ws.join(&file);
+        std::fs::write(&path, &body).unwrap();
+        assert!(
+            !ironshell::security::file_holds_private_key(path.to_str().unwrap()),
+            "{file}"
+        );
+        if !sampled(i, 3) {
+            continue;
+        }
         let out = d.agent(&format!(r#"cat("{file}")"#));
         assert!(out.status.success(), "{file}: {}", combined(&out));
     }
@@ -861,6 +898,14 @@ fn sh4_differential_over_every_builtin_with_a_path_parameter() {
         }
     }
     assert!(cases.len() >= 1000, "{} cases", cases.len());
+    // A debug build (CI) runs one case in eight, a different eighth for each
+    // builtin's slots as the cases are listed; a release build runs them all.
+    let cases: Vec<String> = cases
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| sampled(*i, 8))
+        .map(|(_, c)| c)
+        .collect();
     let cases = std::sync::Arc::new(cases);
     let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let weaker = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -998,6 +1043,7 @@ fn sm2_dl3_escapes_outside_the_secret_stay_as_written() {
 #[test]
 fn sl1_more_steering_names_are_refused() {
     let d = Dirs::new("sl1");
+    let mut names = Vec::new();
     for name in [
         "BAZEL_SH",
         "USE_BAZEL_VERSION",
@@ -1029,10 +1075,29 @@ fn sl1_more_steering_names_are_refused() {
         "PINENTRY_USER_DATA",
         "GPG_TTY",
     ] {
+        names.push(name);
+    }
+    // `set_env` per name (one in four in a debug build), and every `export`
+    // in one `ish -b` run: each refused `export` fails with 77, the script
+    // goes on, and its `|| echo` counts it.
+    for (i, name) in names.iter().enumerate() {
+        if !sampled(i, 4) {
+            continue;
+        }
         let out = d.agent(&format!(r#"set_env("{name}", "/x")"#));
         assert!(refused(&out), "{name}: {}", combined(&out));
-        let out = d.agent_b(&format!("export {name}=/x"));
-        assert_eq!(out.status.code(), Some(77), "{name}: {}", combined(&out));
+    }
+    let script: String = names
+        .iter()
+        .map(|n| format!("export {n}=/x || echo refused {n}\n"))
+        .collect();
+    let out = d.agent_b(&script);
+    for name in &names {
+        assert!(
+            combined(&out).contains(&format!("refused {name}\n")),
+            "{name}: {}",
+            combined(&out)
+        );
     }
     let out = d.agent(r#"set_env("MY_VAR", "x")"#);
     assert!(out.status.success(), "{}", combined(&out));

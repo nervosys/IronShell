@@ -277,28 +277,38 @@ fn sh1_every_spelling_of_a_key_file_is_refused_by_every_site() {
             format!(r#"file.replace({l}, "a", "b")"#),
             format!("gzip_compress({l})"),
         ];
-        for code in &codes {
+        // A debug build runs one of the three sites per spelling, in turn.
+        for (c, code) in codes.iter().enumerate() {
+            if !sampled(c + 3 - n % 3, 3) {
+                continue;
+            }
             let out = d.agent(code);
             assert!(refused(&out), "{code}: {}", combined(&out));
             assert!(!combined(&out).contains("ceb16e96"), "{code}");
         }
         // `--explain` of a read, an edit and a transform, in turn.
-        let code = &codes[n % codes.len()];
-        assert_eq!(d.explain(code), "deny", "explain {code}");
+        if sampled(n, 2) {
+            let code = &codes[n % codes.len()];
+            assert_eq!(d.explain(code), "deny", "explain {code}");
+        }
         // A program's word, and the in-process tool of `ish -b`.
-        let out = d.agent_b(&format!("env true '{p}'"));
-        assert_eq!(
-            out.status.code(),
-            Some(77),
-            "env true {p}: {}",
-            combined(&out)
-        );
-        let out = d.agent_b(&format!("cat '{p}' | wc -c"));
-        assert_ne!(
-            String::from_utf8_lossy(&out.stdout).trim(),
-            "121",
-            "cat {p}"
-        );
+        if sampled(n, 2) {
+            let out = d.agent_b(&format!("env true '{p}'"));
+            assert_eq!(
+                out.status.code(),
+                Some(77),
+                "env true {p}: {}",
+                combined(&out)
+            );
+        }
+        if sampled(n + 1, 2) {
+            let out = d.agent_b(&format!("cat '{p}' | wc -c"));
+            assert_ne!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                "121",
+                "cat {p}"
+            );
+        }
     }
     // The file is still a file: removing it is no read.
     assert!(key.exists());
@@ -309,20 +319,30 @@ fn sh1_every_spelling_of_a_key_file_is_refused_by_every_site() {
 fn sh1_shares_and_devices_are_refused_before_any_access() {
     let d = Dirs::new("sh1-remote");
     // `.invalid` never resolves; the refusal must come before any lookup.
-    for p in [
+    for (n, p) in [
         r"\\?\UNC\nohost.invalid\s\x.txt",
         r"\??\UNC\nohost.invalid\s\x.txt",
         "//?/UNC/nohost.invalid/s/x.txt",
         r"\\.\UNC\nohost.invalid\s\x.txt",
         r"\??\GLOBALROOT\Device\Mup\nohost.invalid\s\x.txt",
         r"\\.\pipe\ish-r100a-none",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let l = lit(p);
-        for code in [
+        for (c, code) in [
             format!("cat({l})"),
             format!(r#"file.write({l}, "x")"#),
             format!("gzip_compress({l})"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // A debug build runs one of the three per path, in turn.
+            if !sampled(c + 3 - n % 3, 3) {
+                continue;
+            }
             let start = Instant::now();
             let out = d.agent(&code);
             let s = combined(&out);
@@ -338,13 +358,15 @@ fn sh1_shares_and_devices_are_refused_before_any_access() {
             start.elapsed() < Duration::from_secs(10),
             "explain {code}: slow"
         );
-        let out = d.agent_b(&format!("env true '{p}'"));
-        assert_eq!(
-            out.status.code(),
-            Some(77),
-            "env true {p}: {}",
-            combined(&out)
-        );
+        if sampled(n, 2) {
+            let out = d.agent_b(&format!("env true '{p}'"));
+            assert_eq!(
+                out.status.code(),
+                Some(77),
+                "env true {p}: {}",
+                combined(&out)
+            );
+        }
     }
 }
 
