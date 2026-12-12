@@ -12014,6 +12014,9 @@ lazy_static! {
         // S-L3): Slack's and Discord's.
         r"|hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9_/-]{20,}",
         r"|discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]{30,}",
+        // Round 96a S-L3: an Office 365 / Teams incoming webhook
+        // (`outlook.office.com/webhook/...`, `x.webhook.office.com/webhookb2/...`).
+        r"|(?:outlook\.office(?:365)?\.com|webhook\.office\.com)/webhook(?:b2)?/[A-Za-z0-9@._-]{0,160}/IncomingWebhook/[A-Za-z0-9]{16,}(?:/[A-Za-z0-9-]{16,})*",
     ),crate::security::AGE_IDENTITY_PATTERN].join("|")).unwrap();
 
     /// Secret-named URL query parameters: `?key=…`, `&token=…`. Only a `?` or `&`
@@ -12089,7 +12092,8 @@ lazy_static! {
         // Round 65: `=>` and `:=` also separate; a YAML tag (`!!str`) and a
         // string prefix (`f"..."`, `b'...'`) may stand before the value.
         // Round 69: so may a YAML anchor (`&p`), alone or with a tag.
-        r#"(?i)(([\p{L}\p{N}_.\-]+)["']?\s*(?:=>|:=|[:=])\s*(?:[!&][A-Za-z0-9!:/._-]*[ \t]+){0,2}(?:[rbfu]{1,2}["']|["']?))((?:[^\s"',}\\]|\\[^nrtbfu"\\/\s]){4,})"#
+        // Round 96a S-L3: a name may hold `@` for an `a` (`p@ssword=x`).
+        r#"(?i)(([\p{L}\p{N}_.\-@]+)["']?\s*(?:=>|:=|[:=])\s*(?:[!&][A-Za-z0-9!:/._-]*[ \t]+){0,2}(?:[rbfu]{1,2}["']|["']?))((?:[^\s"',}\\]|\\[^nrtbfu"\\/\s]){4,})"#
     ).unwrap();
 
     /// A JSON object whose `name` (or `key`, `variable`, `var`, `env`) member
@@ -12171,6 +12175,13 @@ lazy_static! {
     /// `mysql -pSECRET`, with no space, as mysql reads it. Group 1 is kept.
     static ref MYSQL_P_RE: regex::Regex = regex::Regex::new(
         r#"(?m)(\bmysql(?:dump|admin|import|check|show)?\b[^\r\n]*?[ \t]-p)([^\s"'-][^\s"']*)"#
+    ).unwrap();
+
+    /// .NET's `[Environment]::SetEnvironmentVariable("NAME", "value", ...)`
+    /// (round 96a S-L3), from PowerShell or C#. Group 1 is kept through the
+    /// value's opening quote, group 2 is the name, group 3 the value.
+    static ref SET_ENV_VAR_CALL_RE: regex::Regex = regex::Regex::new(
+        r#"(?i)((?:\[(?:System\.)?Environment\]::|\bEnvironment\.)SetEnvironmentVariable[ \t]*\([ \t]*["']([A-Za-z_][\w.-]*)["'][ \t]*,[ \t]*@?["'])([^"'\r\n]*)"#
     ).unwrap();
 
     /// PowerShell `Set-Item env:NAME value`. Group 1 is kept through the
@@ -13159,6 +13170,41 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "CABAL_CONFIG",
         "LDAPCONF",
         "LDAPNOINIT",
+        // Round 96a S-L1: options MSVC's `cl.exe` and `link.exe` read from the
+        // environment (`CL=/B1 x.dll` loads another front end), sqlcmd's
+        // start-up script, version-manager and SDK homes whose shims or
+        // libraries run, toolchain and compiler selection, and runtime
+        // switches of MSYS, WSL, Neovim and age.
+        "CL",
+        "_CL_",
+        "LINK",
+        "_LINK_",
+        "FC",
+        "COMPOSER",
+        "TOOLCHAINS",
+        "SWIFTPM_CUSTOM_BIN_DIR",
+        "NVM_DIR",
+        "NVM_BIN",
+        "FNM_DIR",
+        "SDKMAN_DIR",
+        "HEX_HOME",
+        "PDM_HOME",
+        "HATCH_ENV",
+        "DART_SDK",
+        "FLUTTER_ROOT",
+        "PUB_CACHE",
+        "NDK_HOME",
+        "MATLABPATH",
+        "OCTAVE_HOME",
+        "CHROMIUM_PATH",
+        "VCINSTALLDIR",
+        "VSINSTALLDIR",
+        "VCTOOLSINSTALLDIR",
+        "WINDOWSSDKDIR",
+        "MSYS_NO_PATHCONV",
+        "WSL_INTEROP",
+        "NVIM_APPNAME",
+        "AGE_IDENTITY",
     ];
     const PREFIXES: &[&str] = &[
         "IRONSHELL_",
@@ -13313,9 +13359,18 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "GUIX_",
         "CONAN_",
         "VCPKG_",
+        // Round 96a S-L1: sqlcmd (`SQLCMDINI` runs a script at start), Zig's
+        // library and cache directories, and the Hatch and PDM homes.
+        "SQLCMD",
+        "ZIG_",
+        "HATCH_",
+        "PDM_",
     ];
     const SUFFIXES: &[&str] = &[
         "_PROXY",
+        // Round 96a S-L1: a version manager's home (`PYENV_ROOT`,
+        // `RBENV_ROOT`, `NODENV_ROOT`, `JENV_ROOT`), whose shims run.
+        "ENV_ROOT",
         // Round 90a: the editor a tool launches (`SUDO_EDITOR`,
         // `SYSTEMD_EDITOR`) and a module search path (`JQ_LIBRARY_PATH`).
         "_EDITOR",
@@ -14417,69 +14472,235 @@ pub(crate) fn is_invisible_name_char(c: char) -> bool {
         .contains(c)
 }
 
+/// A text made from another by decoding escapes and dropping characters
+/// (round 96a D-M2), with, when `track` is set, the range of the source each
+/// of its bytes came from, so that a secret found in it can be replaced in the
+/// source and nothing else changed.
+struct MappedView {
+    text: String,
+    from: Vec<(u32, u32)>,
+    track: bool,
+}
+
+impl MappedView {
+    fn new(cap: usize, track: bool) -> Self {
+        MappedView {
+            text: String::with_capacity(cap),
+            from: if track {
+                Vec::with_capacity(cap)
+            } else {
+                Vec::new()
+            },
+            track,
+        }
+    }
+
+    /// Append `c`, which stands for the source bytes `start..end`.
+    fn push(&mut self, c: char, start: usize, end: usize) {
+        self.text.push(c);
+        if self.track {
+            for _ in 0..c.len_utf8() {
+                self.from.push((start as u32, end as u32));
+            }
+        }
+    }
+
+    /// This view read through `inner`, the view its source is: each byte's
+    /// range in the source of `inner`.
+    fn through(mut self, inner: &MappedView) -> MappedView {
+        if self.track && inner.track {
+            for r in &mut self.from {
+                let (a, b) = (r.0 as usize, r.1 as usize);
+                *r = (inner.from[a].0, inner.from[b.max(a + 1) - 1].1);
+            }
+        }
+        self
+    }
+}
+
 /// `s` with each invisible character (see [`is_invisible_name_char`]) that
 /// stands next to a letter, a digit, `_` or `-` removed (`pa\u{200B}ssword`
 /// is `password`), or `None` when there is none. One between two emoji (a
 /// zero-width joiner of an emoji sequence) stays.
-fn invisible_folded_view(s: &str) -> Option<String> {
+fn invisible_folded_view(s: &str, track: bool) -> Option<MappedView> {
     if !s.chars().any(is_invisible_name_char) {
         return None;
     }
-    let chars: Vec<char> = s.chars().collect();
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
     let wordish = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
-    let mut out = String::with_capacity(s.len());
+    let mut out = MappedView::new(s.len(), track);
     let mut changed = false;
-    for (i, &c) in chars.iter().enumerate() {
+    for (i, &(at, c)) in chars.iter().enumerate() {
         if is_invisible_name_char(c) {
             let prev = chars[..i]
                 .iter()
                 .rev()
-                .find(|&&p| !is_invisible_name_char(p));
-            let next = chars[i + 1..].iter().find(|&&n| !is_invisible_name_char(n));
-            if prev.is_some_and(|&p| wordish(p)) || next.is_some_and(|&n| wordish(n)) {
+                .map(|&(_, p)| p)
+                .find(|&p| !is_invisible_name_char(p));
+            let next = chars[i + 1..]
+                .iter()
+                .map(|&(_, n)| n)
+                .find(|&n| !is_invisible_name_char(n));
+            if prev.is_some_and(wordish) || next.is_some_and(wordish) {
                 changed = true;
                 continue;
             }
         }
-        out.push(c);
+        out.push(c, at, at + c.len_utf8());
     }
     changed.then_some(out)
 }
 
+/// A redaction marker in redacted text: `[REDACTED]` and its labelled forms
+/// (`[REDACTED: private key file]`, `[REDACTED:NAME]`).
+static MARKER_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"\[REDACTED[^\]\n]{0,80}\]").unwrap());
+
+/// `s` with the secrets that redacting a view of it found replaced, and
+/// nothing else changed (round 96a D-M2). `redacted` is `view` redacted: the
+/// view's text with some spans replaced by markers. The text between the
+/// markers is found in the view in order, and each span between two such
+/// pieces is replaced in `s`, through the view's map, by the marker. Where a
+/// piece could sit at more than one place, the span replaced runs from the
+/// earliest end of the piece before it to the latest start of the piece after
+/// it, so a secret is never shown in part; spans that then meet are one
+/// marker. Every byte of the view outside the pieces is replaced, so what is
+/// shown of `s` is text the redacted view shows too, in its original
+/// spelling. `None` when the pieces are not found, which leaves the caller
+/// with the redacted view.
+fn splice_view_redactions(s: &str, view: &MappedView, redacted: &str) -> Option<String> {
+    let v = view.text.as_str();
+    if !view.track || view.from.len() != v.len() {
+        return None;
+    }
+    let mut pieces: Vec<&str> = Vec::new();
+    let mut markers: Vec<&str> = Vec::new();
+    let mut last = 0usize;
+    for m in MARKER_RE.find_iter(redacted) {
+        pieces.push(&redacted[last..m.start()]);
+        markers.push(m.as_str());
+        last = m.end();
+    }
+    pieces.push(&redacted[last..]);
+    let k = markers.len();
+    if k == 0 {
+        return None;
+    }
+    let first = pieces[0];
+    let tail = pieces[k];
+    if !v.starts_with(first) || !v.ends_with(tail) || first.len() + tail.len() > v.len() {
+        return None;
+    }
+    // The earliest place of each piece, from the left.
+    let mut early = vec![0usize; k + 1];
+    let mut pos = first.len();
+    for i in 1..k {
+        let at = pos + v[pos..].find(pieces[i])?;
+        early[i] = at;
+        pos = at + pieces[i].len();
+    }
+    early[k] = v.len() - tail.len();
+    if early[k] < pos {
+        return None;
+    }
+    // The latest place of each piece, from the right.
+    let mut late = vec![0usize; k + 1];
+    late[k] = early[k];
+    let mut end = late[k];
+    for i in (1..k).rev() {
+        let at = v[..end].rfind(pieces[i])?;
+        late[i] = at;
+        end = at;
+    }
+    if end < first.len() {
+        return None;
+    }
+    // The view spans to replace, merged where they meet.
+    let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+    for i in 1..=k {
+        let a = early[i - 1] + pieces[i - 1].len();
+        let b = late[i].max(a);
+        match spans.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => spans.push((a, b, markers[i - 1])),
+        }
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut done = 0usize;
+    for (a, b, marker) in spans {
+        let (sa, sb) = if a < b {
+            (view.from[a].0 as usize, view.from[b - 1].1 as usize)
+        } else {
+            let at = view.from.get(a).map_or(s.len(), |r| r.0 as usize);
+            (at, at)
+        };
+        if sa < done || sb < sa || !s.is_char_boundary(sa) || !s.is_char_boundary(sb) {
+            return None;
+        }
+        out.push_str(&s[done..sa]);
+        out.push_str(marker);
+        done = sb;
+    }
+    out.push_str(&s[done..]);
+    Some(out)
+}
+
 /// [`redact_str`] that reports how many secrets it replaced, not whether any.
 ///
-/// The text is also judged with the invisible characters inside its words
-/// removed (round 92a S-M5: `pa\u{200B}ssword=x` in `key=value` or JSON text was
-/// shown, because the name was cut at the zero-width space before it was
-/// folded). When that reading finds more secrets, it is the one returned: the
-/// output then lacks those invisible characters, and hides the values.
+/// The text is also judged with its escaped quotes decoded and with the
+/// invisible characters inside its words removed (round 92a S-M5:
+/// `pa\u{200B}ssword=x` was shown, because the name was cut at the zero-width
+/// space before it was folded; round 94a S-M4: `{&quot;password&quot;: ...}`).
+/// When such a reading finds more secrets, the secrets it found are replaced
+/// in the text as written (round 96a D-M2): the rest of it, its escaped quotes
+/// and invisible characters included, is left byte for byte.
 fn redact_str_counted(s: &str) -> (String, usize) {
-    let (mut best, mut n) = redact_str_counted_plain(s);
+    let (plain, n) = redact_str_counted_plain(s);
     // The text with its escaped quotes written as quotes (round 94a S-M4):
     // `{"password":"x"}` as System.Text.Json writes it,
     // `{&quot;password&quot;: ...}` in an HTML attribute, `{\'password\': ...}`
     // and `{\\"password\\": ...}`.
-    let quoted = quote_escape_view(s);
-    let mut views: Vec<String> = Vec::new();
+    let quoted = quote_escape_view(s, false);
+    let mut best: Option<(u8, String, usize)> = None;
+    let mut best_m = n;
+    let mut consider = |kind: u8, view: &str| {
+        let (text, m) = redact_str_counted_plain(view);
+        if m > best_m {
+            best_m = m;
+            best = Some((kind, text, m));
+        }
+    };
     if let Some(q) = &quoted {
-        if let Some(v) = invisible_folded_view(q) {
-            views.push(v);
+        if let Some(v) = invisible_folded_view(&q.text, false) {
+            consider(0, &v.text);
         }
     }
-    if let Some(v) = invisible_folded_view(s) {
-        views.push(v);
+    if let Some(v) = invisible_folded_view(s, false) {
+        consider(1, &v.text);
     }
-    if let Some(q) = quoted {
-        views.push(q);
+    if let Some(q) = &quoted {
+        consider(2, &q.text);
     }
-    for view in views {
-        let (text, m) = redact_str_counted_plain(&view);
-        if m > n {
-            best = text;
-            n = m;
-        }
-    }
-    (best, n)
+    let Some((kind, redacted, m)) = best else {
+        return (plain, n);
+    };
+    // The winning view again, with where each of its bytes came from.
+    let mapped = match kind {
+        0 => quote_escape_view(s, true)
+            .and_then(|q| invisible_folded_view(&q.text, true).map(|v| v.through(&q))),
+        1 => invisible_folded_view(s, true),
+        _ => quote_escape_view(s, true),
+    };
+    let Some(spliced) = mapped.and_then(|v| splice_view_redactions(s, &v, &redacted)) else {
+        return (redacted, m);
+    };
+    // A secret the plain reading found that the view did not is replaced too.
+    let (out, _) = redact_str_counted_plain(&spliced);
+    let added = MARKER_RE
+        .find_iter(&out)
+        .count()
+        .saturating_sub(MARKER_RE.find_iter(s).count());
+    (out, added.max(1))
 }
 
 /// The escape of a quote or a backslash at `b[i..]`, as `(length, char)`:
@@ -14511,12 +14732,29 @@ fn quote_escape_at(b: &[u8], i: usize) -> Option<(usize, char)> {
     })
 }
 
+/// The HTML entities for `<`, `>` and `&` at `b[i..]`, decoded in the quote
+/// view (round 96a D-M2) so that `&lt;your password&gt;` reads as the
+/// placeholder it is. They do not make a view on their own.
+fn markup_entity_at(b: &[u8], i: usize) -> Option<(usize, char)> {
+    const ENTITIES: [(&[u8], char); 3] = [(b"&lt;", '<'), (b"&gt;", '>'), (b"&amp;", '&')];
+    let rest = &b[i..];
+    if rest.first() != Some(&b'&') {
+        return None;
+    }
+    ENTITIES.iter().find_map(|(e, c)| {
+        rest.get(..e.len())
+            .filter(|s| s.eq_ignore_ascii_case(e))
+            .map(|_| (e.len(), *c))
+    })
+}
+
 /// `s` with each escaped quote written as the quote (see [`quote_escape_at`]),
-/// and each run of backslashes before a quote removed, when `s` holds such an
-/// escape, a backslash before a single quote, or two or more backslashes
-/// before a double quote; `None` otherwise (a plain `\"` is decoded by
-/// [`redact_escaped_json_strings`] and [`redact_bare_escaped_pairs`]).
-fn quote_escape_view(s: &str) -> Option<String> {
+/// `&lt;`, `&gt;` and `&amp;` decoded, and each run of backslashes before a
+/// quote removed, when `s` holds a quote escape, a backslash before a single
+/// quote, or two or more backslashes before a double quote; `None` otherwise
+/// (a plain `\"` is decoded by [`redact_escaped_json_strings`] and
+/// [`redact_bare_escaped_pairs`]).
+fn quote_escape_view(s: &str, track: bool) -> Option<MappedView> {
     let b = s.as_bytes();
     let trigger = (0..b.len()).any(|i| {
         quote_escape_at(b, i).is_some()
@@ -14527,41 +14765,44 @@ fn quote_escape_view(s: &str) -> Option<String> {
         return None;
     }
     // First the escapes, then the backslashes before a quote.
-    let mut decoded = String::with_capacity(s.len());
-    let mut i = 0usize;
-    let mut lit = 0usize;
-    while i < b.len() {
-        if let Some((len, c)) = quote_escape_at(b, i) {
-            decoded.push_str(&s[lit..i]);
-            decoded.push(c);
-            i += len;
-            lit = i;
-        } else {
-            i += 1;
+    let mut decoded = MappedView::new(s.len(), track);
+    let mut next = 0usize;
+    for (i, c) in s.char_indices() {
+        if i < next {
+            continue;
+        }
+        match quote_escape_at(b, i).or_else(|| markup_entity_at(b, i)) {
+            Some((len, d)) => {
+                decoded.push(d, i, i + len);
+                next = i + len;
+            }
+            None => decoded.push(c, i, i + c.len_utf8()),
         }
     }
-    decoded.push_str(&s[lit..]);
-    let mut out = String::with_capacity(decoded.len());
-    let db = decoded.as_bytes();
-    let mut lit = 0usize;
-    let mut i = 0usize;
-    while i < db.len() {
-        if db[i] == b'\\' {
+    let d = decoded.text.as_str();
+    let db = d.as_bytes();
+    let mut out = MappedView::new(d.len(), track);
+    let mut skip_to = 0usize;
+    for (i, c) in d.char_indices() {
+        if i < skip_to {
+            continue;
+        }
+        if c == '\\' {
             let mut j = i;
             while j < db.len() && db[j] == b'\\' {
                 j += 1;
             }
             if j < db.len() && matches!(db[j], b'"' | b'\'') {
-                out.push_str(&decoded[lit..i]);
-                lit = j;
+                skip_to = j;
+                continue;
             }
-            i = j;
-        } else {
-            i += 1;
         }
+        out.push(c, i, i + c.len_utf8());
     }
-    out.push_str(&decoded[lit..]);
-    (out != s).then_some(out)
+    if out.text == s {
+        return None;
+    }
+    Some(out.through(&decoded))
 }
 
 thread_local! {
@@ -14959,6 +15200,7 @@ fn redact_str_counted_plain(s: &str) -> (String, usize) {
         || cur.contains("$env:")
         || cur.contains("ENV")
         || cur.contains("env")
+        || cur.contains("Environment")
         || cur.contains("curl")
         || cur.contains("login")
         || cur.contains("mysql")
@@ -15097,10 +15339,12 @@ lazy_static::lazy_static! {
         r#"<((?:[A-Za-z_][\w.-]*:)?[A-Za-z_][\w.-]*)(\s[^<>]*?)?>\s*<!\[CDATA\[((?s:.*?))\]\]>\s*</((?:[A-Za-z_][\w.-]*:)?[A-Za-z_][\w.-]*)\s*>"#
     ).unwrap();
     /// A `<key>NAME</key>` (or `<name>`) element followed by `<value>X</value>`
-    /// (or `<val>`, the text plain or one CDATA section): group 1 is the name,
-    /// group 2 the value.
+    /// (or `<val>`, the text plain or one CDATA section), and a property list's
+    /// `<key>NAME</key><string>X</string>` and `<string>NAME</string>
+    /// <string>X</string>` (round 96a S-L3): group 1 is the name's element,
+    /// group 2 the name, group 3 the value's element, group 4 the value.
     static ref XML_KEY_VALUE_RE: regex::Regex = regex::Regex::new(
-        r#"(?i)<(?:key|name)>\s*([^<>]{1,128}?)\s*</(?:key|name)>\s*<(?:value|val)>(?:<!\[CDATA\[)?([^<>\]]*)(?:\]\]>)?</(?:value|val)>"#
+        r#"(?i)<(key|name|string)>\s*([^<>]{1,128}?)\s*</(?:key|name|string)>\s*<(value|val|string|data)>(?:<!\[CDATA\[)?([^<>\]]*)(?:\]\]>)?</(?:value|val|string|data)>"#
     ).unwrap();
     /// An XML start or empty-element tag.
     static ref XML_TAG_RE: regex::Regex = regex::Regex::new(r#"<[A-Za-z_][^<>]*>"#).unwrap();
@@ -15165,11 +15409,16 @@ fn redact_xml_secrets(s: &str) -> (String, usize) {
         )
     });
     let pairs = XML_KEY_VALUE_RE.replace_all(&cdata, |c: &regex::Captures| {
-        let (Some(whole), Some(text)) = (c.get(0), c.get(2)) else {
+        let (Some(whole), Some(text)) = (c.get(0), c.get(4)) else {
             return c[0].to_string();
         };
         let value = text.as_str().trim();
-        if value.is_empty() || !assignment_value_hides(c[1].trim(), value) {
+        if value.is_empty() || !assignment_value_hides(c[2].trim(), value) {
+            return c[0].to_string();
+        }
+        // Two `<string>` elements in a row are a list as often as a name and
+        // its value, so the second is hidden only when it looks like a secret.
+        if c[1].eq_ignore_ascii_case("string") && !literal_looks_secret(value) {
             return c[0].to_string();
         }
         count += 1;
@@ -15807,11 +16056,12 @@ fn redact_assignments(text: &str) -> (String, usize) {
 lazy_static::lazy_static! {
     /// Windows `setx NAME value` (also `setx.exe`, the value quoted or bare),
     /// with any of setx's options before the name (`setx /M NAME value`,
-    /// `setx /S host /U user NAME value`; round 94a S-L3).
+    /// `setx /S host /U user NAME value`; round 94a S-L3), written with `/` or
+    /// with `-` (`setx -m NAME value`; round 96a S-L3).
     /// Group 1 is kept, group 2 is the name, group 3 a quoted value, group 4 a
     /// bare one.
     static ref SETX_RE: regex::Regex = regex::Regex::new(
-        r#"(?im)(\bsetx(?:\.exe)?[ \t]+(?:(?:/[SUPsup][ \t]+[^\s/]\S*|/[A-Za-z])[ \t]+)*"?([A-Za-z_][\w.-]*)"?[ \t]+)(?:"([^"\r\n]*)"|([^\s"]+))"#
+        r#"(?im)(\bsetx(?:\.exe)?[ \t]+(?:(?:[/-][SUPsup][ \t]+[^\s/-]\S*|[/-][A-Za-z])[ \t]+)*"?([A-Za-z_][\w.-]*)"?[ \t]+)(?:"([^"\r\n]*)"|([^\s"]+))"#
     ).unwrap();
     /// A Java properties line whose separator is white space
     /// (`key.store.password value`): a dotted name at the start of the line,
@@ -16076,6 +16326,7 @@ fn redact_env_and_flags(text: &str) -> (String, usize) {
         || cur.contains("mysql")
         || cur.contains("-Item")
         || cur.contains("si ")
+        || SET_ENV_VAR_CALL_RE.is_match(&cur)
     {
         let (text, n) = redact_cli_passwords(&cur);
         cur = text;
@@ -16112,8 +16363,8 @@ fn redact_env_and_flags(text: &str) -> (String, usize) {
 }
 
 /// Redact the password of the command lines whose option is not `--password`:
-/// `curl -u user:pass`, `docker login -p x`, `mysql -pX` and PowerShell
-/// `Set-Item env:NAME x`.
+/// `curl -u user:pass`, `docker login -p x`, `mysql -pX`, PowerShell
+/// `Set-Item env:NAME x` and .NET's `SetEnvironmentVariable("NAME", "x")`.
 fn redact_cli_passwords(text: &str) -> (String, usize) {
     let mut count = 0usize;
     let mut cur = text.to_string();
@@ -16124,6 +16375,21 @@ fn redact_cli_passwords(text: &str) -> (String, usize) {
         cur = re
             .replace_all(&cur, |caps: &regex::Captures| {
                 if setting_value_is_no_secret(&caps[2]) {
+                    return caps[0].to_string();
+                }
+                count += 1;
+                format!("{}{}", &caps[1], REDACTION_MARKER)
+            })
+            .into_owned();
+    }
+    if SET_ENV_VAR_CALL_RE.is_match(&cur) {
+        cur = SET_ENV_VAR_CALL_RE
+            .replace_all(&cur, |caps: &regex::Captures| {
+                let value = &caps[3];
+                if value.is_empty()
+                    || !is_secret_name(&caps[2])
+                    || setting_value_is_no_secret(value)
+                {
                     return caps[0].to_string();
                 }
                 count += 1;
