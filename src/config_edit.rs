@@ -1281,6 +1281,18 @@ impl JsonScan<'_> {
     }
 }
 
+/// The byte span of the JSON value at `keys` in `text` (object keys and array
+/// indexes), or `None` when the text is not JSON or the path is not there.
+pub fn json_span(text: &str, keys: &[String]) -> Option<(usize, usize)> {
+    let mut scan = JsonScan {
+        b: text.as_bytes(),
+        keys,
+        found: None,
+    };
+    scan.value(0, 0, true)?;
+    scan.found.map(|(s, e, _)| (s, e))
+}
+
 fn json_edit_value(
     text: &str,
     before: Value,

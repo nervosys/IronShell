@@ -21913,13 +21913,20 @@ fn bi_json_set(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             crate::safety::fs_error("json_set", &path, &e)
         }
     })?;
+    // A UTF-8 byte-order mark is not part of the JSON: edit the rest and write
+    // the mark back, as config_edit and open do.
+    let (bom, text) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest.to_string()),
+        None => ("", text),
+    };
     // serde_json's Map keeps insertion order here, so a set key stays where it was.
-    let mut json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+    let original: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
         crate::safety::bad_value(
             format!("json_set: {path} is not valid JSON: {e}"),
             "json_set edits well-formed JSON only; fix the file's syntax first",
         )
     })?;
+    let mut json = original.clone();
     if let Err(reason) = set_json_path(&mut json, &segments, value_to_json(value.clone())) {
         return Err(crate::safety::bad_arg_in(
             "json_set",
@@ -21938,9 +21945,14 @@ fn bi_json_set(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         _ => false,
     }
     .then(|| crate::config_edit::edit(&text, crate::config_edit::Format::Json, &keys, value).ok())
-    .flatten();
-    let bytes = if let Some(edited) = spliced {
-        edited.text.into_bytes()
+    .flatten()
+    .map(|edited| edited.text)
+    // A key that is not there yet is added as the last member of the
+    // deepest object of the path that exists, so the rest of the file keeps
+    // its bytes too.
+    .or_else(|| json_add_member(&text, &original, &json, &segments));
+    let mut bytes = if let Some(edited) = spliced {
+        edited.into_bytes()
     } else {
         // Written as the file was indented, with its line endings and its final newline.
         let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -21958,6 +21970,9 @@ fn bi_json_set(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         }
         bytes
     };
+    if !bom.is_empty() {
+        bytes.splice(0..0, bom.bytes());
+    }
 
     crate::tx::snapshot(&path); // record pre-write state if a transaction is active
     write_file_atomically("json_set", &path, &bytes)?;
@@ -21967,6 +21982,110 @@ fn bi_json_set(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     result.insert("key".to_string(), Value::Str(key_path.clone()));
     result.insert("success".to_string(), Value::Bool(true));
     Ok(Value::Record(result))
+}
+
+/// `text` with the member that `json_set` adds spliced in as the last member
+/// of the deepest object on `segments` that `original` already holds, in the
+/// layout of that object's first member (its line break and indent, the space
+/// after its colon). `None` when the path is all there (a replacement), the
+/// object cannot be located, or the result would not read back as `updated`.
+fn json_add_member(
+    text: &str,
+    original: &serde_json::Value,
+    updated: &serde_json::Value,
+    segments: &[&str],
+) -> Option<String> {
+    // The first segment the original lacks; everything before it exists.
+    let mut node = original;
+    let mut k = 0;
+    while k < segments.len() {
+        let next = match node {
+            serde_json::Value::Object(map) => map.get(segments[k]),
+            serde_json::Value::Array(items) => {
+                segments[k].parse::<usize>().ok().and_then(|i| items.get(i))
+            }
+            _ => return None,
+        };
+        match next {
+            Some(n) => {
+                node = n;
+                k += 1;
+            }
+            None => break,
+        }
+    }
+    if k == segments.len() || !node.is_object() {
+        return None;
+    }
+    let parent: Vec<String> = segments[..k].iter().map(|s| s.to_string()).collect();
+    let mut added = updated;
+    for s in &segments[..=k] {
+        added = match added {
+            serde_json::Value::Object(map) => map.get(*s)?,
+            serde_json::Value::Array(items) => items.get(s.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    let (start, end) = crate::config_edit::json_span(text, &parent)?;
+    let b = text.as_bytes();
+    let ws = |i: usize| {
+        let mut i = i;
+        while i < end && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        i
+    };
+    let first_key = ws(start + 1);
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let key = serde_json::to_string(segments[k]).ok()?;
+    let new_text = if b.get(first_key) == Some(&b'}') {
+        // An empty object: `{"key": value}`, on one line.
+        let value = serde_json::to_string(added).ok()?;
+        format!("{}{{{key}: {value}}}{}", &text[..start], &text[end..])
+    } else {
+        // The break and indent before the first member, and its colon.
+        let lead = &text[start + 1..first_key];
+        let mut i = first_key + 1;
+        while i < end && b[i] != b'"' {
+            i += if b[i] == b'\\' { 2 } else { 1 };
+        }
+        let mut colon = i + 1;
+        while colon < end && b[colon] != b':' {
+            colon += 1;
+        }
+        let colon_text = &text[i + 1..ws(colon + 1).min(end)];
+        // A composite value is written in the file's own indentation, nested
+        // under the member's indent; a scalar or a one-line file stays compact.
+        let indent = lead.rsplit('\n').next().unwrap_or("");
+        let value = match (lead.contains('\n'), json_indent_unit(text)) {
+            (true, Some(unit)) if added.is_object() || added.is_array() => {
+                let pretty = String::from_utf8(serialize_with_unit(added, &unit).ok()?).ok()?;
+                pretty.replace('\n', &format!("{newline}{indent}"))
+            }
+            _ => serde_json::to_string(added).ok()?,
+        };
+        // After the last member: the closing brace less its white space.
+        let mut last = end - 1;
+        while last > start && matches!(b[last - 1], b' ' | b'\t' | b'\n' | b'\r') {
+            last -= 1;
+        }
+        // A one-line object puts a space after its commas when it puts one
+        // after its colons (`{"b": 2, "c": 3}`), and none when compact.
+        let lead = if lead.contains('\n') {
+            lead.replace("\r\n", "\n").replace('\n', newline)
+        } else if colon_text.ends_with([' ', '\t']) {
+            " ".to_string()
+        } else {
+            String::new()
+        };
+        format!(
+            "{},{lead}{key}{colon_text}{value}{}",
+            &text[..last],
+            &text[last..]
+        )
+    };
+    let back: serde_json::Value = serde_json::from_str(&new_text).ok()?;
+    (back == *updated).then_some(new_text)
 }
 
 /// Set the value at `segments` inside `node`. An object gets a missing key; an
