@@ -7529,6 +7529,50 @@ pub fn guard_exec(builtin: &str, command: impl Into<String>) -> Result<(), Safet
     })
 }
 
+/// [`guard_exec`] for a command whose words make the program read `reads`, the
+/// files a preflight found in them (`tool_exec("curl", ["-sd@f", url])`, round
+/// 92a S-M3). Each is bound by what it holds when the approval is asked for: a
+/// content hash for a regular file in the workspace, and `absent`, `not-a-file`
+/// or `outside-workspace` otherwise, so creating or rewriting one of them after
+/// the approval needs a new one. The binding does not depend on how the word
+/// spells the file (`-sd@f`, `-sTf`, `n@f`, `a=<f`): the preflight that judged
+/// it named it. With no files the token is [`guard_exec`]'s.
+pub fn guard_exec_reading(
+    builtin: &str,
+    command: impl Into<String>,
+    reads: &[String],
+) -> Result<(), SafetyError> {
+    let command = command.into();
+    if reads.is_empty() {
+        return guard_exec(builtin, command);
+    }
+    let mut bound: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for name in reads {
+        let resolved = resolve_path_str(name);
+        let p = std::path::Path::new(&resolved);
+        let binding = if !p.exists() {
+            "absent".to_string()
+        } else if !p.is_file() {
+            "not-a-file".to_string()
+        } else if !within_workspace(&resolved) {
+            "outside-workspace".to_string()
+        } else {
+            file_hash16(&resolved).unwrap_or_else(|| "unreadable".to_string())
+        };
+        bound.insert(name.clone(), binding);
+    }
+    let reads_json: Vec<Json> = bound.iter().map(|(k, v)| json!([k, v])).collect();
+    guard(GuardCtx {
+        builtin,
+        effect: Effect::Exec,
+        what: "exec",
+        targets: vec![command.clone()],
+        blast_radius: serde_json::json!({ "command": command, "reads": reads_json }),
+        reversible: false,
+        fs_paths: false,
+    })
+}
+
 /// [`guard_exec`] for a command that also gets environment beyond this
 /// process's own: `env` (name, value) pairs from prefix assignments and
 /// exports. They are bound into the approval, sorted by name, so a change of
@@ -12117,7 +12161,7 @@ fn confusable_ascii(c: char) -> Option<char> {
 /// characters removed.
 fn fold_confusables(name: &str) -> String {
     name.chars()
-        .filter(|c| !matches!(*c as u32, 0x00AD | 0x200B..=0x200F | 0x2060 | 0xFEFF))
+        .filter(|c| !is_invisible_name_char(*c))
         .map(|c| confusable_ascii(c).unwrap_or(c))
         .collect()
 }
@@ -12233,6 +12277,10 @@ fn segment_secret_name_exact(name: &str) -> bool {
         ("session", "key"),
         ("auth", "key"),
         ("signing", "key"),
+        // Round 92a S-L1: an Azure connection string's `AccountKey=` and
+        // `SharedKey`, written in camel case with no `_`.
+        ("account", "key"),
+        ("shared", "key"),
     ];
     // A segment after the secret word that makes the field a description of
     // the secret, a switch or a count.
@@ -12950,6 +12998,10 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "OBJDUMP",
         "READELF",
         "LESSSECURE",
+        // Round 92a S-L4: libmagic's database path, which `file(1)` and every
+        // libmagic consumer read; a crafted database has been a parser
+        // memory-corruption vector.
+        "MAGIC",
     ];
     const PREFIXES: &[&str] = &[
         "IRONSHELL_",
@@ -14149,10 +14201,256 @@ fn redact_escaped_age_keys(text: &str) -> (String, usize) {
     (out, replaced)
 }
 
+/// Whether `c` is a character that draws nothing and joins or splits no word
+/// for a reader: zero-width spaces and joiners, direction marks, the word
+/// joiner, invisible operators, the byte-order mark, the soft hyphen and the
+/// Mongolian vowel separator. A name is matched with them removed.
+fn is_invisible_name_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD | 0x180E | 0x200B..=0x200F | 0x2060..=0x2064 | 0xFEFF
+    )
+}
+
+/// `s` with each invisible character (see [`is_invisible_name_char`]) that
+/// stands next to a letter, a digit, `_` or `-` removed (`pa\u{200B}ssword`
+/// is `password`), or `None` when there is none. One between two emoji (a
+/// zero-width joiner of an emoji sequence) stays.
+fn invisible_folded_view(s: &str) -> Option<String> {
+    if !s.chars().any(is_invisible_name_char) {
+        return None;
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let wordish = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    let mut out = String::with_capacity(s.len());
+    let mut changed = false;
+    for (i, &c) in chars.iter().enumerate() {
+        if is_invisible_name_char(c) {
+            let prev = chars[..i]
+                .iter()
+                .rev()
+                .find(|&&p| !is_invisible_name_char(p));
+            let next = chars[i + 1..].iter().find(|&&n| !is_invisible_name_char(n));
+            if prev.is_some_and(|&p| wordish(p)) || next.is_some_and(|&n| wordish(n)) {
+                changed = true;
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    changed.then_some(out)
+}
+
 /// [`redact_str`] that reports how many secrets it replaced, not whether any.
+///
+/// The text is also judged with the invisible characters inside its words
+/// removed (round 92a S-M5: `pa\u{200B}ssword=x` in `key=value` or JSON text was
+/// shown, because the name was cut at the zero-width space before it was
+/// folded). When that reading finds more secrets, it is the one returned: the
+/// output then lacks those invisible characters, and hides the values.
 fn redact_str_counted(s: &str) -> (String, usize) {
+    let (plain, n) = redact_str_counted_plain(s);
+    if let Some(view) = invisible_folded_view(s) {
+        let (folded, m) = redact_str_counted_plain(&view);
+        if m > n {
+            return (folded, m);
+        }
+    }
+    (plain, n)
+}
+
+thread_local! {
+    /// How deep [`redact_escaped_json_strings`] has recursed into JSON strings
+    /// held in JSON strings.
+    static ESCAPED_JSON_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// The most levels of JSON string inside JSON string that are decoded.
+const ESCAPED_JSON_MAX_DEPTH: u8 = 4;
+
+/// Decode the body of a JSON string (the text between its quotes) as JSON
+/// does; an escape JSON does not have (`\x41`) is kept as written.
+fn decode_json_string_body(body: &str) -> String {
+    if let Ok(s) = serde_json::from_str::<String>(&format!("\"{body}\"")) {
+        return s;
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('/') => out.push('/'),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('u') => {
+                let hex: String = chars.clone().take(4).collect();
+                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                    Some(ch) if hex.len() == 4 => {
+                        out.push(ch);
+                        for _ in 0..4 {
+                            chars.next();
+                        }
+                    }
+                    _ => out.push_str("\\u"),
+                }
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Secrets inside JSON written into a JSON string (round 92a S-M5): `to_json`
+/// of a record that holds a JSON string, a log line `{"msg":"{\"password\":
+/// \"x\"}"}` or a logfmt `body="{\"api_key\": \"x\"}"`. Each double-quoted
+/// string of one line whose body holds an escaped quote (`\"`) is decoded as
+/// JSON decodes it and the decoded text is judged by every redaction rule (so a
+/// string in a string in a string is decoded too, up to
+/// [`ESCAPED_JSON_MAX_DEPTH`] levels); when anything was replaced, the string
+/// is written back with JSON's escapes. A string with nothing to hide is left
+/// exactly as it was written.
+fn redact_escaped_json_strings(text: &str) -> (String, usize) {
+    if !text.contains("\\\"") {
+        return (text.to_string(), 0);
+    }
+    let depth = ESCAPED_JSON_DEPTH.with(|d| d.get());
+    if depth >= ESCAPED_JSON_MAX_DEPTH {
+        return (text.to_string(), 0);
+    }
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        // A quote that a backslash escapes outside a string opens none.
+        if b[i] != b'"' || (i > 0 && b[i - 1] == b'\\') {
+            i += 1;
+            continue;
+        }
+        // Find the closing quote on this line.
+        let start = i + 1;
+        let mut j = start;
+        let mut escaped_quote = false;
+        let mut close = None;
+        while j < b.len() {
+            match b[j] {
+                b'\\' if j + 1 < b.len() => {
+                    if b[j + 1] == b'"' {
+                        escaped_quote = true;
+                    }
+                    if b[j + 1] == b'\n' {
+                        break;
+                    }
+                    j += 2;
+                }
+                b'"' => {
+                    close = Some(j);
+                    break;
+                }
+                b'\n' => break,
+                _ => j += 1,
+            }
+        }
+        let Some(end) = close else {
+            // No closing quote on the line: go on after this quote.
+            i = start;
+            continue;
+        };
+        if escaped_quote {
+            let body = &text[start..end];
+            let decoded = decode_json_string_body(body);
+            ESCAPED_JSON_DEPTH.with(|d| d.set(depth + 1));
+            let (redacted, n) = redact_str_counted(&decoded);
+            ESCAPED_JSON_DEPTH.with(|d| d.set(depth));
+            if n > 0 {
+                let encoded = serde_json::to_string(&redacted).unwrap_or_default();
+                let inner = encoded
+                    .strip_prefix('"')
+                    .and_then(|e| e.strip_suffix('"'))
+                    .unwrap_or(&encoded);
+                out.push_str(&text[last..start]);
+                out.push_str(inner);
+                last = end;
+                count += n;
+            }
+        }
+        i = end + 1;
+    }
+    out.push_str(&text[last..]);
+    (out, count)
+}
+
+/// Escaped name/value pairs that stand outside any whole string on their line
+/// (`msg={\"password\":\"x\"}`, or a string whose opening quote is missing): the
+/// name and value written between `\"` (or `\\\"`, one level deeper).
+fn redact_bare_escaped_pairs(text: &str) -> (String, usize) {
+    if !text.contains("\\\"") {
+        return (text.to_string(), 0);
+    }
+    let mut cur = text.to_string();
+    let mut count = 0usize;
+    for re in [&*ESCAPED_PAIR_L1_RE, &*ESCAPED_PAIR_L2_RE] {
+        if !re.is_match(&cur) {
+            continue;
+        }
+        let mut hits = 0usize;
+        cur = re
+            .replace_all(&cur, |c: &regex::Captures| {
+                let name = fold_confusables(&c[2]);
+                let value = &c[4];
+                if value.is_empty() || !assignment_value_hides(&name, value) {
+                    return c[0].to_string();
+                }
+                hits += 1;
+                format!("{}{REDACTION_MARKER}{}", &c[1], &c[5])
+            })
+            .into_owned();
+        count += hits;
+    }
+    (cur, count)
+}
+
+lazy_static::lazy_static! {
+    /// `\"name\": \"value\"`: a name and a value in escaped quotes, one level.
+    static ref ESCAPED_PAIR_L1_RE: regex::Regex = regex::Regex::new(
+        r#"((?:^|[^\\])\\"([^"\\\n]{1,128})\\"\s*[:=]\s*(\\"))([^"\\\n]*)(\\")"#
+    ).unwrap();
+    /// `\\\"name\\\": \\\"value\\\"`: the same, one level deeper.
+    static ref ESCAPED_PAIR_L2_RE: regex::Regex = regex::Regex::new(
+        r#"(\\\\\\"([^"\\\n]{1,128})\\\\\\"\s*[:=]\s*(\\\\\\"))([^"\\\n]*)(\\\\\\")"#
+    ).unwrap();
+}
+
+/// [`redact_str_counted`] without the reading that removes invisible
+/// characters.
+fn redact_str_counted_plain(s: &str) -> (String, usize) {
     let mut cur = s.to_string();
     let mut count = 0usize;
+    {
+        let (text, n) = redact_escaped_json_strings(&cur);
+        if n > 0 {
+            cur = text;
+            count += n;
+        }
+        let (text, n) = redact_bare_escaped_pairs(&cur);
+        if n > 0 {
+            cur = text;
+            count += n;
+        }
+    }
     // Escaped native `age` identities (`AGE\u002dSECRET-KEY-1...`, `%2d`, etc.).
     {
         let (text, n) = redact_escaped_age_keys(&cur);
@@ -14323,6 +14621,11 @@ fn redact_str_counted(s: &str) -> (String, usize) {
         cur = text;
         count += replaced;
     }
+    {
+        let (text, replaced) = redact_setx_properties_tables(&cur);
+        cur = text;
+        count += replaced;
+    }
     if JSON_PAIR_RE.is_match(&cur) || JSON_PAIR_REV_RE.is_match(&cur) {
         let (text, replaced) = redact_json_pairs(&cur);
         cur = text;
@@ -14469,6 +14772,17 @@ lazy_static::lazy_static! {
     static ref XML_ELEMENT_RE: regex::Regex = regex::Regex::new(
         r#"<((?:[A-Za-z_][\w.-]*:)?[A-Za-z_][\w.-]*)(\s[^<>]*?)?>([^<>]*)</((?:[A-Za-z_][\w.-]*:)?[A-Za-z_][\w.-]*)\s*>"#
     ).unwrap();
+    /// [`XML_ELEMENT_RE`] whose text is one CDATA section: group 3 is the
+    /// section's content.
+    static ref XML_CDATA_ELEMENT_RE: regex::Regex = regex::Regex::new(
+        r#"<((?:[A-Za-z_][\w.-]*:)?[A-Za-z_][\w.-]*)(\s[^<>]*?)?>\s*<!\[CDATA\[((?s:.*?))\]\]>\s*</((?:[A-Za-z_][\w.-]*:)?[A-Za-z_][\w.-]*)\s*>"#
+    ).unwrap();
+    /// A `<key>NAME</key>` (or `<name>`) element followed by `<value>X</value>`
+    /// (or `<val>`, the text plain or one CDATA section): group 1 is the name,
+    /// group 2 the value.
+    static ref XML_KEY_VALUE_RE: regex::Regex = regex::Regex::new(
+        r#"(?i)<(?:key|name)>\s*([^<>]{1,128}?)\s*</(?:key|name)>\s*<(?:value|val)>(?:<!\[CDATA\[)?([^<>\]]*)(?:\]\]>)?</(?:value|val)>"#
+    ).unwrap();
     /// An XML start or empty-element tag.
     static ref XML_TAG_RE: regex::Regex = regex::Regex::new(r#"<[A-Za-z_][^<>]*>"#).unwrap();
     /// One attribute of a tag: its name, and its value in double or single quotes.
@@ -14507,6 +14821,46 @@ fn xml_setting_name(attrs: &str) -> Option<String> {
 /// already hides.
 fn redact_xml_secrets(s: &str) -> (String, usize) {
     let mut count = 0usize;
+    // Round 92a S-L1: the text of a secret-named element written as CDATA
+    // (`<password><![CDATA[x]]></password>`), and a `<key>password</key>`
+    // element followed by its `<value>x</value>`.
+    let cdata = XML_CDATA_ELEMENT_RE.replace_all(s, |c: &regex::Captures| {
+        let (Some(whole), Some(text)) = (c.get(0), c.get(3)) else {
+            return c[0].to_string();
+        };
+        let value = text.as_str().trim();
+        if c[1] != c[4] || value.is_empty() || value.contains(REDACTION_MARKER) {
+            return c[0].to_string();
+        }
+        let attrs = c.get(2).map_or("", |m| m.as_str());
+        let hides = assignment_value_hides(xml_local_name(&c[1]), value)
+            || xml_setting_name(attrs).is_some_and(|n| assignment_value_hides(&n, value));
+        if !hides {
+            return c[0].to_string();
+        }
+        count += 1;
+        format!(
+            "{}{REDACTION_MARKER}{}",
+            &whole.as_str()[..text.start() - whole.start()],
+            &whole.as_str()[text.end() - whole.start()..]
+        )
+    });
+    let pairs = XML_KEY_VALUE_RE.replace_all(&cdata, |c: &regex::Captures| {
+        let (Some(whole), Some(text)) = (c.get(0), c.get(2)) else {
+            return c[0].to_string();
+        };
+        let value = text.as_str().trim();
+        if value.is_empty() || !assignment_value_hides(c[1].trim(), value) {
+            return c[0].to_string();
+        }
+        count += 1;
+        format!(
+            "{}{REDACTION_MARKER}{}",
+            &whole.as_str()[..text.start() - whole.start()],
+            &whole.as_str()[text.end() - whole.start()..]
+        )
+    });
+    let s: &str = &pairs;
     let out = XML_ELEMENT_RE
         .replace_all(s, |c: &regex::Captures| {
             let (Some(whole), Some(text)) = (c.get(0), c.get(3)) else {
@@ -15045,6 +15399,19 @@ fn redact_assignments(text: &str) -> (String, usize) {
             break;
         };
         let value = val.as_str();
+        // A connection string (`AccountName=a;AccountKey=K==;EndpointSuffix=x`)
+        // ends each value at the `;` before the next `Name=` (round 92a S-L1:
+        // the value ran on to the end of the string and was not judged a secret).
+        if let Some(cut) = connection_string_value_end(value) {
+            if assignment_value_hides(&caps[2], &value[..cut]) {
+                out.push_str(&text[last..val.start()]);
+                out.push_str(REDACTION_MARKER);
+                last = val.start() + cut;
+                pos = last;
+                replaced += 1;
+                continue;
+            }
+        }
         // A value written in quotes is a literal. Unquoted, one that is code
         // (`os.environ['K']`, `input(...)`, `$VAR`, `process.env.K`) holds no
         // secret.
@@ -15116,6 +15483,163 @@ fn redact_assignments(text: &str) -> (String, usize) {
     }
     out.push_str(&text[last..]);
     (out, replaced)
+}
+
+lazy_static::lazy_static! {
+    /// Windows `setx NAME value` (also `setx.exe`, the value quoted or bare).
+    /// Group 1 is kept, group 2 is the name, group 3 a quoted value, group 4 a
+    /// bare one.
+    static ref SETX_RE: regex::Regex = regex::Regex::new(
+        r#"(?im)(\bsetx(?:\.exe)?[ \t]+"?([A-Za-z_][\w.-]*)"?[ \t]+)(?:"([^"\r\n]*)"|([^\s"]+))"#
+    ).unwrap();
+    /// A Java properties line whose separator is white space
+    /// (`key.store.password value`): a dotted name at the start of the line,
+    /// then one word to the end of it. Group 1 is kept, group 2 is the name,
+    /// group 3 the value.
+    static ref PROPERTY_SPACE_RE: regex::Regex = regex::Regex::new(
+        r#"(?m)^([ \t]*([A-Za-z_][\w-]*(?:\.[\w-]+)+)[ \t]+)([^\s=:]\S*)[ \t]*\r?$"#
+    ).unwrap();
+}
+
+/// Round 92a S-L1: `setx NAME value`, a properties line with a space for its
+/// separator, and the cells of a Markdown table under a secret-named column
+/// (`| user | password |`, then `|---|---|`, then rows).
+fn redact_setx_properties_tables(text: &str) -> (String, usize) {
+    let mut cur = text.to_string();
+    let mut count = 0usize;
+    if cur.to_ascii_lowercase().contains("setx") {
+        let mut hits = 0usize;
+        cur = SETX_RE
+            .replace_all(&cur, |c: &regex::Captures| {
+                let (value, quote) = match (c.get(3), c.get(4)) {
+                    (Some(q), _) => (q.as_str(), "\""),
+                    (None, Some(b)) => (b.as_str(), ""),
+                    _ => return c[0].to_string(),
+                };
+                if value.is_empty() || !assignment_value_hides(&c[2], value) {
+                    return c[0].to_string();
+                }
+                hits += 1;
+                format!("{}{quote}{REDACTION_MARKER}{quote}", &c[1])
+            })
+            .into_owned();
+        count += hits;
+    }
+    if cur.contains('.') && PROPERTY_SPACE_RE.is_match(&cur) {
+        let mut hits = 0usize;
+        cur = PROPERTY_SPACE_RE
+            .replace_all(&cur, |c: &regex::Captures| {
+                let (Some(whole), Some(v)) = (c.get(0), c.get(3)) else {
+                    return c[0].to_string();
+                };
+                if !assignment_value_hides(&c[2], v.as_str()) {
+                    return c[0].to_string();
+                }
+                hits += 1;
+                format!(
+                    "{}{REDACTION_MARKER}{}",
+                    &c[1],
+                    &whole.as_str()[v.end() - whole.start()..]
+                )
+            })
+            .into_owned();
+        count += hits;
+    }
+    if cur.contains('|') && cur.contains("--") {
+        let (text, n) = redact_markdown_tables(&cur);
+        cur = text;
+        count += n;
+    }
+    (cur, count)
+}
+
+/// The byte offsets of the unescaped `|` of a Markdown table row.
+fn markdown_pipes(line: &str) -> Vec<usize> {
+    let b = line.as_bytes();
+    (0..b.len())
+        .filter(|&i| b[i] == b'|' && (i == 0 || b[i - 1] != b'\\'))
+        .collect()
+}
+
+/// Whether `line` is a Markdown table's separator row (`|---|:--:|`).
+fn markdown_separator(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('|')
+        && t.contains("---")
+        && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+/// The cells of a Markdown table whose header names a secret.
+fn redact_markdown_tables(text: &str) -> (String, usize) {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(text.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < lines.len() {
+        let header = lines[i];
+        out.push_str(header);
+        i += 1;
+        if !header.trim_start().starts_with('|')
+            || i >= lines.len()
+            || !markdown_separator(lines[i])
+        {
+            continue;
+        }
+        let hp = markdown_pipes(header);
+        let names: Vec<String> = hp
+            .windows(2)
+            .map(|w| header[w[0] + 1..w[1]].trim().to_string())
+            .collect();
+        if !names.iter().any(|n| is_secret_name(n)) {
+            continue;
+        }
+        out.push_str(lines[i]);
+        i += 1;
+        while i < lines.len() && lines[i].trim_start().starts_with('|') {
+            let row = lines[i];
+            let rp = markdown_pipes(row);
+            let mut new_row = String::with_capacity(row.len());
+            let mut at = 0usize;
+            for (col, w) in rp.windows(2).enumerate() {
+                let Some(name) = names.get(col) else {
+                    break;
+                };
+                let cell = &row[w[0] + 1..w[1]];
+                let value = cell.trim();
+                if value.is_empty() || !assignment_value_hides(name, value) {
+                    continue;
+                }
+                let lead = cell.len() - cell.trim_start().len();
+                let start = w[0] + 1 + lead;
+                new_row.push_str(&row[at..start]);
+                new_row.push_str(REDACTION_MARKER);
+                at = start + value.len();
+                count += 1;
+            }
+            new_row.push_str(&row[at..]);
+            out.push_str(&new_row);
+            i += 1;
+        }
+    }
+    (out, count)
+}
+
+/// Where the value of a `Name=value` member of a connection string ends: at the
+/// first `;` that the next member's `Name=` follows (`K==;EndpointSuffix=x`
+/// ends after `K==`). `None` when the value holds no such `;`.
+fn connection_string_value_end(value: &str) -> Option<usize> {
+    value.match_indices(';').map(|(i, _)| i).find(|&i| {
+        if i == 0 {
+            return false;
+        }
+        let rest = &value[i + 1..];
+        let name_len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+            .unwrap_or(rest.len());
+        name_len > 0
+            && rest.as_bytes()[0].is_ascii_alphabetic()
+            && rest[name_len..].starts_with('=')
+    })
 }
 
 /// Whether the value of a name/value pair (`{name: DB_PASSWORD, value: x}`) is a
