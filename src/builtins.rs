@@ -66547,10 +66547,15 @@ fn bi_project_root(_args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
 }
 
 /// Read a manifest that may be absent. `None` means the file does not exist.
-/// Other read errors are coded errors, not an empty answer.
+/// Other read errors are coded errors, not an empty answer. A leading UTF-8
+/// byte order mark (PowerShell 5 and Visual Studio write one) is dropped, as
+/// `open` drops it, so every manifest reader sees the same text.
 fn project_manifest_optional(builtin: &str, path: &str) -> Result<Option<String>> {
     match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
+        Ok(text) => Ok(Some(match text.strip_prefix('\u{feff}') {
+            Some(rest) => rest.to_string(),
+            None => text,
+        })),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(crate::safety::fs_error(builtin, path, &e)),
     }
