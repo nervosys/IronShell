@@ -24,6 +24,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Round 96 CI (`round71c_posix` on macOS and Windows): `seq 1 20000 | awk 'NR==2{exit}'` under `pipefail` was 0 there and 141 on Linux, as the streamed `seq` raced the pipe's buffer; a `seq` of at most 10M numbers feeding a program runs first again and the program is given its output, so the status is bash's on every OS. A larger `seq` still streams.
   - Not changed: S-L5 (a pipeline whose program stage needs approval still runs its other stages, so `tee` truncates its file; the truncation is journaled and `undo` restores it), B-L5 (`tee -a` before an early reader, timing).
 
+### Security (round 98a)
+
+- **Fixed (SLH-DSA and BER keys were read, S-H2):** the exact DER key test of
+  round 96a required the OCTET STRING of a PKCS#8 key to hold another key
+  structure, so an SLH-DSA key (openssl's default output, which holds raw
+  bytes) was read, and it parsed DER only, so a key written in BER was read.
+  A PrivateKeyInfo or OneAsymmetricKey is now a key whatever its algorithm and
+  whatever its OCTET STRING holds, and every key structure (PKCS#1, SEC1, DSA,
+  PKCS#8, EncryptedPrivateKeyInfo, PKCS#12) is read in BER as well as DER:
+  indefinite lengths, long-form lengths and constructed OCTET STRINGs, in a
+  file, in its base64 and in a SQLite blob. Bytes after a key of 40 bytes or
+  more no longer make it something else, as openssl reads such a file.
+  Certificates, CSRs, public keys, CMS signatures, DigestInfo and TimeStampReq
+  are still read (the data tester's 56 real artifacts in 11 text forms).
+- **Fixed (base64 of a DER key in source-code literals was printed, S-H3):**
+  the base64 of a key written as string literals (Java `"..." +`, Python
+  implicit concatenation or a list, adjacent C or shell literals, a JavaScript
+  array, one literal per line) or with each character escaped (`\x`, `\u`,
+  octal, HTML entities, percent escapes) is found with the literals joined and
+  the escapes decoded, for the file refusal (`cat`, `grep -r`, `rg_search`,
+  `gzip_compress`, the Agent API) and for output redaction.
+- **Fixed (`--explain` said `allow` where the run refused a path builtin,
+  S-H4):** an Array of members given to `tar_create`, `zip_create` or
+  `zip_add` is walked as a folder is, with the `{exclude}` patterns applied as
+  the run applies them (computed patterns are `unknown`); a glob given to a
+  builtin that does not expand one is `deny`; the files `age_decrypt` and
+  `gpg_decrypt` read with no argument naming them, aliases such as `rga` and
+  `rsync`, and a hard-linked file written in place are judged as the run
+  judges them. A test calls every builtin with a path parameter (from
+  `ish agent schema`) with a key file, an outside path, a glob, an Array, a
+  folder and an Array holding it, and checks the prediction is never weaker.
+- **Fixed (a glob was called "outside the workspace", S-L6):** a builtin that
+  does not expand globs refuses a glob that names no file with E_BAD_ARG,
+  saying so and naming `glob(...)`.
+- **Fixed (an empty secret value took the next line, D-M1):** the gap after
+  `=` or `:` no longer crosses a line break, so `SMTP_PASSWORD=` then
+  `LOG_LEVEL=info` (or `export`, an INI `[section]`, a blank line) prints as
+  written; a YAML value closed on its line (`client_secret: ''`) or followed by
+  a `key: value` line does not take the deeper lines as its value.
+- **Fixed (escaped text was rewritten, D-L3, D-L1, D-L2):** a JSON string
+  written with `\u0022` inside JSON keeps its escapes outside the secret's
+  span; `\u003c...\u003e` and `\x3c...\x3e` placeholders stay; an HTML
+  value ends at its closing `&quot;` or a closing tag, and
+  `password=&lt;your password&gt;` is a placeholder. (S-M2, the `\u` escapes of
+  a whole file decoded, did not reproduce: the tester's `printf '%s'` had
+  decoded the escapes into the file; a file that holds them keeps them.)
+- **Fixed (redaction gaps, S-L2):** `pa$$word=x`, `New-Item -Path Env:\NAME
+  -Value x`, `os.environ["API_TOKEN"] = "x"`, `System.setProperty("db.password",
+  "x")`, the `sig` of an Azure SAS, names and separators written as HTML
+  character references or percent escapes (also encoded twice), and a CSV
+  table with `name` and `value` columns are redacted.
+- **Fixed (steering names, S-L1):** `BAZEL_SH`, `USE_BAZEL_VERSION`,
+  `BAZELISK_HOME`, `SCONSFLAGS`, `M4`, `YACC`, `LEX`, `ACLOCAL_PATH`,
+  `BISON_PKGDATADIR`, `DISTCC_HOSTS`, `npm_execpath`, `npm_node_execpath`,
+  `TS_NODE_COMPILER_OPTIONS`, `BABEL_ENV`, `WEBDRIVER_CHROME_DRIVER`,
+  `SELENIUM_SERVER_JAR`, `OPAMROOT`, the `KOTLIN`, `SCALA`, `CLOJURE`, `LEIN`,
+  `WASMTIME`, `SPARK` and `HADOOP` homes, `EMSDK`, `WASMER_DIR`,
+  `MOZ_CRASHREPORTER`, `PINENTRY_USER_DATA`, `GPG_TTY` and a few kin are
+  refused.
+- **Changed (URL refusal wording, D-L4):** a percent-encoded `/`, `\`, `?` or
+  `#` in the user info is named as such, and a backslash, white space or a
+  second `@` as "in the authority (user info or host)".
+
 ### Security (round 96a)
 
 - **Fixed (`--explain` judged a path word as written, S-H2):** `--explain -b`

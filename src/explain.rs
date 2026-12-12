@@ -101,6 +101,11 @@ struct Walk<'a> {
     /// For `tool_exec(tool, [args...])` with every word known: the tool and its
     /// words, by index into `calls`, so the run's preflight can judge them.
     tool_argv: HashMap<usize, (String, Vec<String>)>,
+    /// For an archive builtin given `{exclude: [...]}` of known Strings: the
+    /// patterns, by index into `calls`, so its folder walk leaves out what the
+    /// run leaves out (round 98a S-H4). An exclude computed at run time makes
+    /// the call unresolved instead.
+    archive_exclude: HashMap<usize, Option<Vec<String>>>,
 }
 
 /// The names a program may rebind: every `mut` binding, every name bound by
@@ -211,6 +216,31 @@ fn const_array(consts: &HashMap<String, String>, e: &Expr) -> Option<Vec<String>
         }
         _ => None,
     }
+}
+
+/// The `{exclude: [...]}` patterns of an archive call (`tar_create`,
+/// `zip_create`, `zip_add`), when its last argument is a Record: `Some` of the
+/// patterns when each is a known String (none for no Record), `None` when any
+/// is computed at run time.
+fn archive_exclude_literal(consts: &HashMap<String, String>, args: &[Expr]) -> Option<Vec<String>> {
+    let Some(Expr::Record(fields)) = args.last() else {
+        return Some(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (k, v) in fields {
+        if k != "exclude" {
+            continue;
+        }
+        match v {
+            Expr::Array(items) => {
+                for it in items {
+                    out.push(const_str(consts, it)?);
+                }
+            }
+            other => out.push(const_str(consts, other)?),
+        }
+    }
+    Some(out)
 }
 
 /// The plain String literal at each position of `args`, `None` for any other
@@ -416,8 +446,18 @@ impl Walk<'_> {
             return;
         }
         let has_source = args.len() > 1;
+        // The `{exclude: [...]}` Record that ends an archive call is options,
+        // not a member: its patterns are judged in `key_refusal`.
+        let options = matches!(builtin, "tar_create" | "zip_create" | "zip_add")
+            && matches!(args.last(), Some(Expr::Record(_)));
         let positional = args.iter().enumerate().any(|(i, a)| {
-            crate::security::is_path_slot(builtin, &LiteralSlot::Position(i), piped, has_source)
+            !(options && i + 1 == args.len())
+                && crate::security::is_path_slot(
+                    builtin,
+                    &LiteralSlot::Position(i),
+                    piped,
+                    has_source,
+                )
                 && is_computed(&self.consts, a)
         });
         let by_name = named.iter().any(|(n, a)| {
@@ -887,6 +927,20 @@ impl Walk<'_> {
                     piped,
                     literal_args_for(target.as_deref(), &self.consts, args, named),
                 ));
+                if matches!(
+                    target.as_deref(),
+                    Some("tar_create" | "zip_create" | "zip_add")
+                ) {
+                    let at = self.literals.len() - 1;
+                    let patterns = archive_exclude_literal(&self.consts, args);
+                    if patterns.is_none() {
+                        let shown = self.calls[at].0.clone();
+                        self.unknown(format!(
+                            "{shown}: the exclude patterns are computed at run time"
+                        ));
+                    }
+                    self.archive_exclude.insert(at, patterns);
+                }
                 if !matches!(callee.as_ref(), Expr::Ident(_) | Expr::MemberAccess { .. }) {
                     self.expr(callee);
                 }
@@ -1096,17 +1150,14 @@ fn jail_refusal(
         })
 }
 
-/// The builtins whose path argument is a glob the run expands before it reads
-/// (`cat("src/*.rs")`, `grep(p, "src/*.rs")`, `ls("*.txt")`).
-const GLOBBING_READERS: &[&str] = &["cat", "grep", "ls"];
-
-/// `literals` with, for a builtin that globs its path argument, each match of
-/// a literal glob added in the glob's own slot (round 96a S-H2), so the jail
-/// and the key-content rule judge the files the run reads, not the pattern:
-/// `cat("k*.der")` reads `k.der`.
+/// `literals` with, for a builtin that globs its path argument
+/// ([`crate::security::GLOB_EXPANDING`]), each match of a literal glob added in
+/// the glob's own slot (round 96a S-H2), so the jail and the key-content rule
+/// judge the files the run reads, not the pattern: `cat("k*.der")` reads
+/// `k.der`.
 fn glob_literals(builtin: &str, literals: &[(LiteralSlot, String)]) -> Vec<(LiteralSlot, String)> {
     let mut out = literals.to_vec();
-    if !GLOBBING_READERS.contains(&builtin) {
+    if !crate::security::GLOB_EXPANDING.contains(&builtin) {
         return out;
     }
     for (slot, s) in literals {
@@ -1115,6 +1166,93 @@ fn glob_literals(builtin: &str, literals: &[(LiteralSlot, String)]) -> Vec<(Lite
         }
     }
     out
+}
+
+/// The refusal of a glob in a path argument (round 98a S-H4), judged by the
+/// run's own function ([`crate::security::unexpanded_glob_refusal`]): a builtin
+/// that does not expand one refuses it with E_BAD_ARG (`head("k*.der")`,
+/// `file.copy("a?", d)`, `tar_create(o, ["k*"])`), and one that expands it
+/// refuses an expansion past its cap. A write target is a name, not a glob.
+fn unexpanded_glob(
+    builtin: &str,
+    effect: Effect,
+    literals: &[(LiteralSlot, String)],
+    piped: bool,
+) -> Option<String> {
+    if !matches!(
+        effect,
+        Effect::ReadLocal
+            | Effect::WriteLocal
+            | Effect::Destructive
+            | Effect::Exec
+            | Effect::Network
+    ) {
+        return None;
+    }
+    let writes = crate::security::write_path_literals(builtin, literals, piped);
+    for s in crate::security::judged_path_literals(builtin, literals, piped) {
+        if crate::security::GLOB_EXPANDING.contains(&builtin) {
+            if crate::builtins::explain_glob_matches(&s).is_none() {
+                return Some(format!(
+                    "'{s}' matches more paths than the run expands, so the run refuses it"
+                ));
+            }
+            continue;
+        }
+        if writes.contains(&s) {
+            continue;
+        }
+        if let Some(e) = crate::security::unexpanded_glob_refusal(builtin, &s) {
+            let hint = e
+                .downcast_ref::<crate::safety::SafetyError>()
+                .map(|se| se.hint.clone())
+                .unwrap_or_default();
+            return Some(format!("{hint} (the run refuses it with E_BAD_ARG)"));
+        }
+    }
+    None
+}
+
+/// The refusal of a file the run reads that no argument names (round 98a
+/// S-H4): `age_decrypt` with no identity file reads `~/.age/key.txt`, and
+/// `gpg_decrypt` in agent mode refuses a keyring (`GNUPGHOME`, else
+/// `~/.gnupg`) outside the workspace. Each is judged as the run judges it.
+fn implied_path_refusal(builtin: &str, positional: Option<&Vec<Option<String>>>) -> Option<String> {
+    let name = crate::signature::signature_of(builtin).map_or(builtin, |s| s.name);
+    let home = || {
+        std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_default()
+    };
+    match name {
+        "age_decrypt" if positional.is_some_and(|p| p.len() < 3) => {
+            let identity = format!("{}/.age/key.txt", home());
+            crate::security::outside_read_jail_as_agent(&crate::safety::resolve_path_str(&identity))
+                .then(|| {
+                    "age_decrypt with no identity file reads ~/.age/key.txt, which is outside the \
+                     workspace, so the run refuses it with E_OUTSIDE_WORKSPACE; name an identity \
+                     file inside the workspace"
+                        .to_string()
+                })
+        }
+        "gpg_decrypt" => {
+            let gnupg_home = std::env::var("GNUPGHOME")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| {
+                    std::path::Path::new(&home())
+                        .join(".gnupg")
+                        .to_string_lossy()
+                        .into_owned()
+                });
+            (gnupg_home.is_empty() || !crate::safety::within_workspace(&gnupg_home)).then(|| {
+                "gpg_decrypt: the GPG keyring (GNUPGHOME, else ~/.gnupg) is outside the \
+                 workspace, so the run refuses it with E_POLICY_DENY"
+                    .to_string()
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The refusal of a call that writes or deletes a protected workspace path
@@ -1145,9 +1283,37 @@ fn protected_write_refusal(
         return None;
     }
     let _link_scope = (builtin == "rm").then(crate::safety::link_leaf_scope);
+    // A removal or a move does not write through the file, so its other hard
+    // links are not judged for it.
+    let in_place = !matches!(
+        builtin,
+        "rm" | "rmdir"
+            | "mv"
+            | "file_delete"
+            | "file_move"
+            | "file_rename"
+            | "fs_remove"
+            | "fs_move"
+            | "fs_rename"
+            | "trash"
+    );
     for path in crate::security::write_path_literals(builtin, literals, piped) {
         if let Some(reason) = crate::safety::write_jail_refusal_as_agent(&path) {
             return Some(reason);
+        }
+        // Round 98a S-H4: a file with more than one hard link is refused for
+        // an in-place write, as the run refuses it.
+        if in_place {
+            let resolved = crate::safety::resolve_path_str(&path);
+            for candidate in [path.as_str(), resolved.as_str()] {
+                if let Some(links) = crate::safety::hard_link_count(std::path::Path::new(candidate))
+                    .filter(|n| *n > 1)
+                {
+                    return Some(format!(
+                        "'{path}' has {links} hard links, so writing it in place could change a file outside the workspace"
+                    ));
+                }
+            }
         }
     }
     None
@@ -1268,23 +1434,36 @@ fn extraction_refusal(builtin: &str, literals: &[String]) -> Option<String> {
 /// read or edit because of what it holds: a private key, a PKCS#12 container or
 /// a registry hive, judged by the same function the run uses (round 77: the
 /// explanation said `allow` for a call the run refused with E_POLICY_DENY). A
-/// folder given to an archive or copy builtin is walked for such a file; only
-/// archive creators (`tar_create`, `zip_create`, `zip_add`) skip directory walks
-/// when a non-literal `{exclude: [...]}` Record argument is present.
+/// folder given to an archive or copy builtin is walked for such a file, also
+/// inside an Array of members. The `{exclude: [...]}` patterns of an archive
+/// creator (`tar_create`, `zip_create`, `zip_add`) are applied to the walk as
+/// the run applies them (round 98a S-H4); patterns computed at run time make
+/// the call `unknown`.
 fn key_refusal(
     builtin: &str,
     effect: Effect,
     literals: &[(LiteralSlot, String)],
     piped: bool,
     positional: Option<&Vec<Option<String>>>,
+    exclude: Option<&Option<Vec<String>>>,
 ) -> Option<String> {
-    let opaque = matches!(builtin, "tar_create" | "zip_create" | "zip_add")
-        && positional.is_some_and(|p| p.iter().any(Option::is_none));
+    // A folder member of an archive is walked whether it is written as a
+    // String or inside an Array (round 98a S-H4: an Array member was taken for
+    // a computed one, and its folder was not walked), leaving out what a known
+    // `{exclude: [...]}` leaves out. Only an exclude computed at run time keeps
+    // the walk from being judged here; the call is then unresolved.
+    let opaque = matches!(exclude, Some(None));
+    let patterns: &[String] = match exclude {
+        Some(Some(p)) => p,
+        _ => &[],
+    };
     for path in crate::security::judged_path_literals(builtin, literals, piped) {
         if opaque && std::path::Path::new(&crate::safety::resolve_path_str(&path)).is_dir() {
             continue;
         }
-        if let Some(why) = crate::security::explain_key_refusal(builtin, effect, &path) {
+        if let Some(why) =
+            crate::security::explain_key_refusal_excluding(builtin, effect, &path, patterns)
+        {
             return Some(why);
         }
     }
@@ -1624,6 +1803,7 @@ pub fn explain(code: &str) -> Result<Value> {
         elems: None,
         visited: HashSet::new(),
         tool_argv: HashMap::new(),
+        archive_exclude: HashMap::new(),
     };
     for s in &stmts {
         w.stmt(s);
@@ -1649,11 +1829,26 @@ pub fn explain(code: &str) -> Result<Value> {
                 let refused = refused_outright(b)
                     .or_else(|| name_refusal(b, effect, w.positional.get(&i)))
                     .or_else(|| jail_refusal(b, effect, &globbed, piped))
+                    .or_else(|| unexpanded_glob(b, effect, literals, piped))
                     .or_else(|| protected_write_refusal(b, effect, literals, piped))
                     .or_else(|| glob_refusal(b, w.positional.get(&i)))
                     .or_else(|| rm_separator_refusal(b, w.positional.get(&i)))
                     .or_else(|| extraction_refusal(b, &plain))
-                    .or_else(|| key_refusal(b, effect, &globbed, piped, w.positional.get(&i)))
+                    .or_else(|| implied_path_refusal(b, w.positional.get(&i)))
+                    .or_else(|| {
+                        // An alias (`rga`, `rsync`) is judged as the builtin
+                        // it names, as the run judges it.
+                        let canonical =
+                            crate::signature::signature_of(b).map_or(b.as_str(), |s| s.name);
+                        key_refusal(
+                            canonical,
+                            effect,
+                            &globbed,
+                            piped,
+                            w.positional.get(&i),
+                            w.archive_exclude.get(&i),
+                        )
+                    })
                     .or_else(|| ssrf_refusal(b, literals))
                     .or_else(|| env_refusal(b, w.positional.get(&i)))
                     .or_else(|| git_dir_refusal(b))
