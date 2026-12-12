@@ -1706,7 +1706,7 @@ fn split_key(line: &str) -> Option<(String, String)> {
                 }
             }
             None => {
-                if c == '"' || c == '\'' {
+                if (c == '"' || c == '\'') && quote_opens_here(&bytes[..i]) {
                     quote = Some(c);
                 } else if c == ':' {
                     // A `:` only separates when followed by space or EOL —
@@ -1723,6 +1723,20 @@ fn split_key(line: &str) -> Option<(String, String)> {
         i += 1;
     }
     None
+}
+
+/// Whether a quote after `before` (the text of the line before it) opens a
+/// quoted scalar: only at the start of the key, after a flow indicator (`[`,
+/// `{`, `,`), or after the key's properties (a tag `!!str` or an anchor `&a`).
+/// Inside a plain scalar a quote is an ordinary character, so `it's: x` and
+/// `O'Reilly: y` are keys, as YAML (and PyYAML) read them.
+fn quote_opens_here(before: &[char]) -> bool {
+    let text: String = before.iter().collect();
+    let t = text.trim_end();
+    t.is_empty()
+        || t.ends_with(['[', '{', ','])
+        || t.split_whitespace()
+            .all(|w| w.starts_with('!') || w.starts_with('&'))
 }
 
 /// Byte offset of the `n`th character.
