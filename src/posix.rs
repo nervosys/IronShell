@@ -12166,12 +12166,13 @@ fn hand_back(input: &mut Input, slot: &Orphan) {
         return;
     };
     let mut pipe = live.pipe;
-    discard_available(&mut pipe);
     // Only a program the writer is running now is watched: an in-process
     // writer (`yes`) learns of the end from its own failed write, so the
     // pipe is closed for it.
     if let Ok(mut s) = slot.lock() {
         if s.writers > 0 {
+            // What is in it now was written before the reader ended.
+            discard_available(&mut pipe);
             s.pipe = Some(pipe);
         }
     }
