@@ -9802,7 +9802,9 @@ fn read_named_file_list(builtin: &str, path_str: &str) -> Result<Vec<(String, St
 fn glob_no_match(builtin: &str, pattern: &str) -> anyhow::Error {
     let skipped = crate::posix::take_glob_jail_skipped();
     let mut notes = String::new();
-    if skipped > 0 {
+    // In agent mode the count would tell what exists past a link out of the
+    // workspace, which the agent may not list (round 92a S-L5): it is left out.
+    if skipped > 0 && crate::safety::current_mode() != crate::safety::Mode::Agent {
         notes.push_str(&format!(
             "; {skipped} match{} {} links leading outside the workspace and {} skipped",
             if skipped == 1 { "" } else { "es" },
@@ -26281,14 +26283,381 @@ enum CurlOpt {
     Forbidden,
 }
 
+/// Every long option curl lists in `curl --help all` (curl 8.23), with whether
+/// it takes a value, and the hidden alias `include` (`--show-headers`), which
+/// `tool_exec` allows. How many words an option takes is read from this table
+/// alone, never from the policy kind of [`curl_long_opt`], so a policy entry
+/// in the wrong arm cannot make the preflight skip the word after a flag
+/// (round 92a S-M1: `--form-escape`, `--tls-earlydata` and `--mptcp` were
+/// taken as taking a value, and the URL after them was never judged). A name
+/// that is not here is refused. `cfg(test)` checks it against the `curl` on
+/// PATH when there is one.
+const CURL_LONG_OPTIONS: &[(&str, bool)] = &[
+    ("abstract-unix-socket", true),
+    ("alt-svc", true),
+    ("anyauth", false),
+    ("append", false),
+    ("aws-sigv4", true),
+    ("basic", false),
+    ("ca-native", false),
+    ("cacert", true),
+    ("capath", true),
+    ("cert", true),
+    ("cert-status", false),
+    ("cert-type", true),
+    ("ciphers", true),
+    ("compressed", false),
+    ("compressed-ssh", false),
+    ("config", true),
+    ("connect-timeout", true),
+    ("connect-to", true),
+    ("continue-at", true),
+    ("cookie", true),
+    ("cookie-jar", true),
+    ("create-dirs", false),
+    ("create-file-mode", true),
+    ("crlf", false),
+    ("crlfile", true),
+    ("curves", true),
+    ("data", true),
+    ("data-ascii", true),
+    ("data-binary", true),
+    ("data-raw", true),
+    ("data-urlencode", true),
+    ("delegation", true),
+    ("digest", false),
+    ("disable", false),
+    ("disable-eprt", false),
+    ("disable-epsv", false),
+    ("disallow-username-in-url", false),
+    ("dns-interface", true),
+    ("dns-ipv4-addr", true),
+    ("dns-ipv6-addr", true),
+    ("dns-servers", true),
+    ("doh-cert-status", false),
+    ("doh-insecure", false),
+    ("doh-url", true),
+    ("dump-ca-embed", false),
+    ("dump-header", true),
+    ("ech", true),
+    ("egd-file", true),
+    ("engine", true),
+    ("etag-compare", true),
+    ("etag-save", true),
+    ("expect100-timeout", true),
+    ("fail", false),
+    ("fail-early", false),
+    ("fail-with-body", false),
+    ("false-start", false),
+    ("follow", false),
+    ("form", true),
+    ("form-escape", false),
+    ("form-string", true),
+    ("ftp-account", true),
+    ("ftp-alternative-to-user", true),
+    ("ftp-create-dirs", false),
+    ("ftp-method", true),
+    ("ftp-pasv", false),
+    ("ftp-port", true),
+    ("ftp-pret", false),
+    ("ftp-skip-pasv-ip", false),
+    ("ftp-ssl-ccc", false),
+    ("ftp-ssl-ccc-mode", true),
+    ("ftp-ssl-control", false),
+    ("get", false),
+    ("globoff", false),
+    ("happy-eyeballs-timeout-ms", true),
+    ("haproxy-clientip", true),
+    ("haproxy-protocol", false),
+    ("head", false),
+    ("header", true),
+    ("help", true),
+    ("hostpubmd5", true),
+    ("hostpubsha256", true),
+    ("hsts", true),
+    ("http0.9", false),
+    ("http1.0", false),
+    ("http1.1", false),
+    ("http2", false),
+    ("http2-prior-knowledge", false),
+    ("http3", false),
+    ("http3-only", false),
+    ("ignore-content-length", false),
+    ("include", false),
+    ("insecure", false),
+    ("interface", true),
+    ("ip-tos", true),
+    ("ipfs-gateway", true),
+    ("ipv4", false),
+    ("ipv6", false),
+    ("json", true),
+    ("junk-session-cookies", false),
+    ("keepalive-cnt", true),
+    ("keepalive-time", true),
+    ("key", true),
+    ("key-type", true),
+    ("knownhosts", true),
+    ("krb", true),
+    ("libcurl", true),
+    ("limit-rate", true),
+    ("list-only", false),
+    ("local-port", true),
+    ("location", false),
+    ("location-trusted", false),
+    ("login-options", true),
+    ("mail-auth", true),
+    ("mail-from", true),
+    ("mail-rcpt", true),
+    ("mail-rcpt-allowfails", false),
+    ("manual", false),
+    ("max-filesize", true),
+    ("max-redirs", true),
+    ("max-time", true),
+    ("metalink", false),
+    ("mptcp", false),
+    ("negotiate", false),
+    ("netrc", false),
+    ("netrc-file", true),
+    ("netrc-optional", false),
+    ("next", false),
+    ("no-alpn", false),
+    ("no-buffer", false),
+    ("no-clobber", false),
+    ("no-keepalive", false),
+    ("no-npn", false),
+    ("no-progress-meter", false),
+    ("no-sessionid", false),
+    ("noproxy", true),
+    ("ntlm", false),
+    ("ntlm-wb", false),
+    ("oauth2-bearer", true),
+    ("out-null", false),
+    ("output", true),
+    ("output-dir", true),
+    ("parallel", false),
+    ("parallel-immediate", false),
+    ("parallel-max", true),
+    ("parallel-max-host", true),
+    ("pass", true),
+    ("path-as-is", false),
+    ("pinnedpubkey", true),
+    ("post301", false),
+    ("post302", false),
+    ("post303", false),
+    ("preproxy", true),
+    ("progress-bar", false),
+    ("proto", true),
+    ("proto-default", true),
+    ("proto-redir", true),
+    ("proxy", true),
+    ("proxy-anyauth", false),
+    ("proxy-basic", false),
+    ("proxy-ca-native", false),
+    ("proxy-cacert", true),
+    ("proxy-capath", true),
+    ("proxy-cert", true),
+    ("proxy-cert-type", true),
+    ("proxy-ciphers", true),
+    ("proxy-crlfile", true),
+    ("proxy-digest", false),
+    ("proxy-header", true),
+    ("proxy-http2", false),
+    ("proxy-http3", false),
+    ("proxy-insecure", false),
+    ("proxy-key", true),
+    ("proxy-key-type", true),
+    ("proxy-negotiate", false),
+    ("proxy-ntlm", false),
+    ("proxy-pass", true),
+    ("proxy-pinnedpubkey", true),
+    ("proxy-service-name", true),
+    ("proxy-ssl-allow-beast", false),
+    ("proxy-ssl-auto-client-cert", false),
+    ("proxy-tls13-ciphers", true),
+    ("proxy-tlsauthtype", true),
+    ("proxy-tlspassword", true),
+    ("proxy-tlsuser", true),
+    ("proxy-tlsv1", false),
+    ("proxy-user", true),
+    ("proxy1.0", true),
+    ("proxytunnel", false),
+    ("pubkey", true),
+    ("quote", true),
+    ("random-file", true),
+    ("range", true),
+    ("rate", true),
+    ("raw", false),
+    ("referer", true),
+    ("remote-header-name", false),
+    ("remote-name", false),
+    ("remote-name-all", false),
+    ("remote-time", false),
+    ("remove-on-error", false),
+    ("request", true),
+    ("request-target", true),
+    ("resolve", true),
+    ("retry", true),
+    ("retry-all-errors", false),
+    ("retry-connrefused", false),
+    ("retry-delay", true),
+    ("retry-max-time", true),
+    ("sasl-authzid", true),
+    ("sasl-ir", false),
+    ("service-name", true),
+    ("show-error", false),
+    ("show-headers", false),
+    ("sigalgs", true),
+    ("silent", false),
+    ("skip-existing", false),
+    ("socks4", true),
+    ("socks4a", true),
+    ("socks5", true),
+    ("socks5-basic", false),
+    ("socks5-gssapi", false),
+    ("socks5-gssapi-nec", false),
+    ("socks5-gssapi-service", true),
+    ("socks5-hostname", true),
+    ("speed-limit", true),
+    ("speed-time", true),
+    ("ssl", false),
+    ("ssl-allow-beast", false),
+    ("ssl-auto-client-cert", false),
+    ("ssl-no-revoke", false),
+    ("ssl-reqd", false),
+    ("ssl-revoke-best-effort", false),
+    ("ssl-sessions", true),
+    ("sslv2", false),
+    ("sslv3", false),
+    ("stderr", true),
+    ("styled-output", false),
+    ("suppress-connect-headers", false),
+    ("tcp-fastopen", false),
+    ("tcp-nodelay", false),
+    ("telnet-option", true),
+    ("tftp-blksize", true),
+    ("tftp-no-options", false),
+    ("time-cond", true),
+    ("tls-earlydata", false),
+    ("tls-max", true),
+    ("tls13-ciphers", true),
+    ("tlsauthtype", true),
+    ("tlspassword", true),
+    ("tlsuser", true),
+    ("tlsv1", false),
+    ("tlsv1.0", false),
+    ("tlsv1.1", false),
+    ("tlsv1.2", false),
+    ("tlsv1.3", false),
+    ("tr-encoding", false),
+    ("trace", true),
+    ("trace-ascii", true),
+    ("trace-config", true),
+    ("trace-ids", false),
+    ("trace-time", false),
+    ("unix-socket", true),
+    ("upload-file", true),
+    ("upload-flags", true),
+    ("url", true),
+    ("url-query", true),
+    ("use-ascii", false),
+    ("user", true),
+    ("user-agent", true),
+    ("variable", true),
+    ("verbose", false),
+    ("version", false),
+    ("vlan-priority", true),
+    ("write-out", true),
+    ("xattr", false),
+];
+
+/// curl's short options that take a value (`curl --help all`, curl 8.23).
+const CURL_SHORT_WITH_VALUE: &str = "AbCcDdEeFHhKmoPQrTtUuwXxYyz";
+/// curl's short options that take none.
+const CURL_SHORT_FLAGS: &str = "012346:#aBfGgIiJjkLlMNnOpqRSsVvZ";
+
+/// Whether the curl long option `name` (without `--`) takes a value, or `None`
+/// when curl has no such option (see [`CURL_LONG_OPTIONS`]).
+fn curl_long_takes_value(name: &str) -> Option<bool> {
+    CURL_LONG_OPTIONS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, v)| *v)
+}
+
+/// Whether the curl short option `c` takes a value, or `None` when curl has no
+/// such option.
+fn curl_short_takes_value(c: char) -> Option<bool> {
+    if CURL_SHORT_WITH_VALUE.contains(c) {
+        Some(true)
+    } else if CURL_SHORT_FLAGS.contains(c) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Whether a value curl takes for an option reads as a URL: it starts with a
+/// scheme (`http://x`), or it is a host that is an address or a dotted name
+/// followed by a port or a path (`127.0.0.1:80/x`, `example.com/x`), or a bare
+/// IP address. Such a value is judged as a URL whatever option it follows, so
+/// an option the table calls value-taking by mistake still cannot carry a URL
+/// past the preflight (round 92a S-M1). `5` and `1.2` are not URLs.
+fn curl_value_reads_as_url(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() || v.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(i) = v.find("://") {
+        let scheme = &v[..i];
+        return !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    }
+    let host_end = v.find(['/', '?', '#']).unwrap_or(v.len());
+    let authority = &v[..host_end];
+    let has_path = host_end < v.len();
+    // `[::1]:80`, `host:80`: split off a numeric port.
+    let (host, has_port) = if let Some(rest) = authority.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((h, after)) => (h, after.strip_prefix(':').is_some_and(|p| !p.is_empty())),
+            None => return false,
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => (h, true),
+            _ => (authority, false),
+        }
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if !(has_port || has_path) {
+        return false;
+    }
+    if crate::safety::host_literal_ip(host).is_some() {
+        return true;
+    }
+    host.eq_ignore_ascii_case("localhost")
+        || (host.contains('.')
+            && host.chars().any(|c| c.is_ascii_alphabetic())
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+}
+
 /// The curl short option `c`, or `None` when `tool_exec` does not run it.
 fn curl_short_opt(c: char) -> Option<CurlOpt> {
     use CurlOpt::*;
     Some(match c {
-        '0' | '1' | '2' | '3' | '4' | '6' | 'a' | 'B' | 'f' | 'g' | 'G' | 'h' | 'I' | 'i' | 'j'
-        | 'k' | 'l' | 'M' | 'N' | 'p' | 'q' | 'R' | 's' | 'S' | 'v' | 'V' | 'Z' | '#' | ':' => Flag,
+        '0' | '1' | '2' | '3' | '4' | '6' | 'a' | 'B' | 'f' | 'g' | 'G' | 'I' | 'i' | 'j' | 'k'
+        | 'l' | 'M' | 'N' | 'p' | 'q' | 'R' | 's' | 'S' | 'v' | 'V' | 'Z' | '#' | ':' => Flag,
         'L' => Redirect,
-        'A' | 'C' | 'e' | 'm' | 'r' | 'u' | 'U' | 'X' | 'y' | 'Y' | 'z' => Value,
+        'A' | 'C' | 'e' | 'h' | 'm' | 'r' | 'u' | 'U' | 'X' | 'y' | 'Y' | 'z' => Value,
         'b' => Cookie,
         'c' | 'D' | 'o' => OutFile,
         'd' => Data,
@@ -26327,7 +26696,7 @@ fn curl_long_opt(name: &str) -> Option<CurlOpt> {
         "config" | "resolve" | "connect-to" | "oauth2-bearer" | "interface" | "variable"
         | "engine" | "quote" | "telnet-option" | "krb" | "sasl-ir" | "sasl-authzid" => Forbidden,
         "remote-name" | "remote-name-all" | "remote-header-name" => RemoteName,
-        "location" | "location-trusted" => Redirect,
+        "location" | "location-trusted" | "follow" => Redirect,
         "silent"
         | "show-error"
         | "verbose"
@@ -26398,7 +26767,6 @@ fn curl_long_opt(name: &str) -> Option<CurlOpt> {
         | "parallel-immediate"
         | "tr-encoding"
         | "xattr"
-        | "help"
         | "version"
         | "manual"
         | "next"
@@ -26412,7 +26780,11 @@ fn curl_long_opt(name: &str) -> Option<CurlOpt> {
         | "trace-time"
         | "trace-ids"
         | "show-headers"
-        | "skip-existing" => Flag,
+        | "skip-existing"
+        | "out-null"
+        | "form-escape"
+        | "mptcp"
+        | "tls-earlydata" => Flag,
         "user-agent"
         | "referer"
         | "request"
@@ -26451,12 +26823,10 @@ fn curl_long_opt(name: &str) -> Option<CurlOpt> {
         | "pass"
         | "data-raw"
         | "form-string"
-        | "form-escape"
         | "trace-config"
         | "ip-tos"
         | "vlan-priority"
-        | "mptcp"
-        | "tls-earlydata" => Value,
+        | "help" => Value,
         "url" => Url,
         "output" | "dump-header" | "cookie-jar" | "trace" | "trace-ascii" | "stderr"
         | "etag-save" | "libcurl" | "output-dir" => OutFile,
@@ -26473,13 +26843,17 @@ fn curl_long_opt(name: &str) -> Option<CurlOpt> {
     })
 }
 
-/// Judge one value of a curl option of kind `kind`, as the run would use it.
+/// Judge one value of a curl option of kind `kind`, as the run would use it,
+/// and push to `reads` each file the value makes curl read (a body, an upload,
+/// a form part, a header or cookie file, a certificate), so the approval binds
+/// its content (round 92a S-M3).
 fn curl_option_value(
     kind: CurlOpt,
     shown: &str,
     value: &str,
     jailed: bool,
     resolve_dns: bool,
+    reads: &mut Vec<String>,
 ) -> Result<()> {
     const B: &str = "tool_exec";
     // `--explain` judges the words from a session that is not in agent mode,
@@ -26494,8 +26868,12 @@ fn curl_option_value(
         }
         Ok(())
     };
-    let read = |f: &str| -> Result<()> {
-        if !jailed || f.is_empty() || f == "-" {
+    let mut read = |f: &str| -> Result<()> {
+        if f.is_empty() || f == "-" {
+            return Ok(());
+        }
+        reads.push(f.to_string());
+        if !jailed {
             return Ok(());
         }
         let resolved = crate::safety::resolve_path_str(f);
@@ -26514,7 +26892,11 @@ fn curl_option_value(
         Ok(())
     };
     match kind {
-        CurlOpt::Flag | CurlOpt::Value => Ok(()),
+        CurlOpt::Flag => Ok(()),
+        // A value that reads as a URL is judged as one: if the option takes
+        // no value after all, curl dials it (round 92a S-M1).
+        CurlOpt::Value if curl_value_reads_as_url(value) => curl_url(value, resolve_dns),
+        CurlOpt::Value => Ok(()),
         // `--url @file` reads the URLs from a file the preflight never sees
         // (curl 8.x); `curl_url` refuses a leading `@`.
         CurlOpt::Url => curl_url(value, resolve_dns),
@@ -26672,13 +27054,29 @@ fn curl_url(arg: &str, resolve_dns: bool) -> Result<()> {
 /// The words are read as curl reads them: a cluster of short options (`-sK`,
 /// `-so FILE`, `-sd@FILE`) is split, the option that takes a value takes the
 /// rest of the cluster or the next word, and a long option takes the next word
-/// (or what follows `=`). Each option must be on an allowlist ([`curl_short_opt`],
-/// [`curl_long_opt`]); one that is not is refused, so an option curl reads a
-/// file or a host from cannot pass unjudged. Every file an option reads or
-/// writes is judged by the jail (and a read by the private-key rule), and every
-/// URL by the scheme, internal-host and egress rules.
-fn preflight_curl(tool_args: &[String], jailed: bool, resolve_dns: bool) -> Result<()> {
+/// (or what follows `=`). Whether an option takes a value is read from curl's
+/// own option list ([`CURL_LONG_OPTIONS`], [`curl_short_takes_value`]); an
+/// option curl does not have is refused. Each option must also be on an
+/// allowlist ([`curl_short_opt`], [`curl_long_opt`]); one that is not is
+/// refused, so an option curl reads a file or a host from cannot pass
+/// unjudged. Every word that is not an option or an option's value is judged
+/// as a URL, and so is an option's value that reads as one. Every file an
+/// option reads or writes is judged by the jail (and a read by the private-key
+/// rule), and every URL by the scheme, internal-host and egress rules.
+///
+/// Returns the files the words make curl read, as written, so the approval
+/// binds their content: the same walk finds them for the check and for the
+/// token (round 92a S-M3).
+fn preflight_curl(tool_args: &[String], jailed: bool, resolve_dns: bool) -> Result<Vec<String>> {
     const B: &str = "tool_exec";
+    let not_run = |shown: &str| {
+        crate::safety::policy_deny(
+            B,
+            format!("{B}(curl): option '{shown}' is not one tool_exec runs"),
+            "use the options tool_exec lists (-s, -S, -X, -H, -d, -o FILE, ...) or web_get / web_post",
+        )
+    };
+    let mut reads: Vec<String> = Vec::new();
     let mut i = 0usize;
     let mut opts_ended = false;
     while i < tool_args.len() {
@@ -26697,27 +27095,39 @@ fn preflight_curl(tool_args: &[String], jailed: bool, resolve_dns: bool) -> Resu
                 Some((n, v)) => (n, Some(v)),
                 None => (long, None),
             };
-            let kind = curl_long_opt(name).or_else(|| {
-                // `--no-silent` and the like: the negation of a flag.
-                name.strip_prefix("no-")
-                    .and_then(curl_long_opt)
-                    .filter(|k| *k == CurlOpt::Flag)
-            });
+            // How many words the option takes comes from curl's list; the
+            // policy kind only says what is judged in them. `--no-silent` and
+            // the like negate an option that takes no value.
+            let (takes_value, kind) = match curl_long_takes_value(name) {
+                Some(takes) => (takes, curl_long_opt(name)),
+                None => match name.strip_prefix("no-") {
+                    Some(base) if curl_long_takes_value(base) == Some(false) => {
+                        (false, curl_long_opt(base))
+                    }
+                    _ => (false, None),
+                },
+            };
             let Some(kind) = kind else {
-                return Err(crate::safety::policy_deny(
-                    B,
-                    format!("{B}(curl): option '--{name}' is not one tool_exec runs"),
-                    "use the options tool_exec lists (-s, -S, -X, -H, -d, -o FILE, ...) or web_get / web_post",
-                ));
+                return Err(not_run(&format!("--{name}")));
             };
             if kind == CurlOpt::Forbidden {
                 return Err(curl_flag_refusal(arg));
             }
-            if matches!(
-                kind,
-                CurlOpt::Flag | CurlOpt::RemoteName | CurlOpt::Redirect
-            ) {
-                curl_option_value(kind, arg, "", jailed, resolve_dns)?;
+            if !takes_value {
+                if inline.is_some() {
+                    return Err(crate::safety::policy_deny(
+                        B,
+                        format!(
+                            "{B}(curl): option '--{name}' takes no value, but '{arg}' gives one"
+                        ),
+                        format!("pass --{name} on its own"),
+                    ));
+                }
+                let kind = match kind {
+                    CurlOpt::RemoteName | CurlOpt::Redirect => kind,
+                    _ => CurlOpt::Flag,
+                };
+                curl_option_value(kind, arg, "", jailed, resolve_dns, &mut reads)?;
                 continue;
             }
             let value = match inline {
@@ -26728,7 +27138,19 @@ fn preflight_curl(tool_args: &[String], jailed: bool, resolve_dns: bool) -> Resu
                     v
                 }
             };
-            curl_option_value(kind, &format!("--{name}"), &value, jailed, resolve_dns)?;
+            let kind = if kind == CurlOpt::Flag {
+                CurlOpt::Value
+            } else {
+                kind
+            };
+            curl_option_value(
+                kind,
+                &format!("--{name}"),
+                &value,
+                jailed,
+                resolve_dns,
+                &mut reads,
+            )?;
             continue;
         }
         // A cluster of short options: `-sSL`, `-sK cfg`, `-so FILE`, `-sd@key`.
@@ -26737,35 +27159,40 @@ fn preflight_curl(tool_args: &[String], jailed: bool, resolve_dns: bool) -> Resu
         while k < cluster.len() {
             let c = cluster[k];
             k += 1;
-            let Some(kind) = curl_short_opt(c) else {
-                return Err(crate::safety::policy_deny(
-                    B,
-                    format!("{B}(curl): option '-{c}' (in '{arg}') is not one tool_exec runs"),
-                    "use the options tool_exec lists (-s, -S, -X, -H, -d, -o FILE, ...) or web_get / web_post",
-                ));
-            };
             let shown = format!("-{c}");
-            match kind {
-                CurlOpt::Forbidden => return Err(curl_flag_refusal(&shown)),
-                CurlOpt::Flag | CurlOpt::RemoteName | CurlOpt::Redirect => {
-                    curl_option_value(kind, &shown, "", jailed, resolve_dns)?;
-                }
-                _ => {
-                    let value = if k < cluster.len() {
-                        let v: String = cluster[k..].iter().collect();
-                        k = cluster.len();
-                        v
-                    } else {
-                        let v = tool_args.get(i).cloned().unwrap_or_default();
-                        i += 1;
-                        v
-                    };
-                    curl_option_value(kind, &shown, &value, jailed, resolve_dns)?;
-                }
+            let (Some(takes_value), Some(kind)) = (curl_short_takes_value(c), curl_short_opt(c))
+            else {
+                return Err(not_run(&format!("{shown}' (in '{arg}")));
+            };
+            if kind == CurlOpt::Forbidden {
+                return Err(curl_flag_refusal(&shown));
             }
+            if !takes_value {
+                let kind = match kind {
+                    CurlOpt::RemoteName | CurlOpt::Redirect => kind,
+                    _ => CurlOpt::Flag,
+                };
+                curl_option_value(kind, &shown, "", jailed, resolve_dns, &mut reads)?;
+                continue;
+            }
+            let value = if k < cluster.len() {
+                let v: String = cluster[k..].iter().collect();
+                k = cluster.len();
+                v
+            } else {
+                let v = tool_args.get(i).cloned().unwrap_or_default();
+                i += 1;
+                v
+            };
+            let kind = if kind == CurlOpt::Flag {
+                CurlOpt::Value
+            } else {
+                kind
+            };
+            curl_option_value(kind, &shown, &value, jailed, resolve_dns, &mut reads)?;
         }
     }
-    Ok(())
+    Ok(reads)
 }
 
 /// The refusal the run gives `tool_exec("curl", args)` before the approval
@@ -26776,16 +27203,187 @@ pub(crate) fn explain_tool_exec_refusal(tool: &str, args: &[String]) -> Option<S
     if !tool.eq_ignore_ascii_case("curl") {
         return None;
     }
-    crate::security::with_judge_as_agent(|| preflight_curl(args, true, false))
+    crate::security::with_judge_as_agent(|| preflight_curl(args, true, false).map(|_| ()))
         .err()
         .map(|e| format!("{e}; the run refuses it before any approval"))
+}
+
+#[cfg(test)]
+mod curl_option_table_tests {
+    use super::*;
+
+    fn kind_is_wordless(k: CurlOpt) -> bool {
+        matches!(k, CurlOpt::Flag | CurlOpt::RemoteName | CurlOpt::Redirect)
+    }
+
+    #[test]
+    fn table_is_sorted_and_unique() {
+        for w in CURL_LONG_OPTIONS.windows(2) {
+            assert!(w[0].0 < w[1].0, "{} / {}", w[0].0, w[1].0);
+        }
+        for c in CURL_SHORT_WITH_VALUE.chars() {
+            assert!(!CURL_SHORT_FLAGS.contains(c), "-{c} is in both lists");
+        }
+    }
+
+    /// The policy kind of every option `tool_exec` runs agrees with curl on
+    /// whether it takes a value (round 92a S-M1).
+    #[test]
+    fn policy_kinds_agree_with_curl_arity() {
+        for (name, takes) in CURL_LONG_OPTIONS {
+            match curl_long_opt(name) {
+                None | Some(CurlOpt::Forbidden) => {}
+                Some(k) => assert_eq!(!kind_is_wordless(k), *takes, "--{name}: {k:?}"),
+            }
+        }
+        for c in CURL_SHORT_WITH_VALUE
+            .chars()
+            .chain(CURL_SHORT_FLAGS.chars())
+        {
+            let takes = curl_short_takes_value(c).unwrap();
+            match curl_short_opt(c) {
+                None | Some(CurlOpt::Forbidden) => {}
+                Some(k) => assert_eq!(!kind_is_wordless(k), takes, "-{c}: {k:?}"),
+            }
+        }
+        // Every option the policy runs is one curl has.
+        for c in (0u8..128).map(char::from) {
+            if curl_short_opt(c).is_some() {
+                assert!(curl_short_takes_value(c).is_some(), "-{c}");
+            }
+        }
+    }
+
+    /// The table agrees with the `curl` on PATH, when there is one: each option
+    /// it lists that the table has takes a value in both or in neither.
+    #[test]
+    fn table_agrees_with_installed_curl() {
+        let Ok(out) = std::process::Command::new("curl")
+            .args(["--help", "all"])
+            .stdin(std::process::Stdio::null())
+            .output()
+        else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut checked = 0usize;
+        for line in text.lines() {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let (short, rest) = match words.first() {
+                Some(w) if w.len() == 3 && w.starts_with('-') && w.ends_with(',') => {
+                    (w.chars().nth(1), &words[1..])
+                }
+                _ => (None, &words[..]),
+            };
+            let Some(long) = rest.first().and_then(|w| w.strip_prefix("--")) else {
+                continue;
+            };
+            let takes = rest.get(1).is_some_and(|w| w.starts_with('<'));
+            if let Some(t) = curl_long_takes_value(long) {
+                assert_eq!(t, takes, "--{long}: {line}");
+                checked += 1;
+            }
+            if let Some(c) = short {
+                if let Some(t) = curl_short_takes_value(c) {
+                    assert_eq!(t, takes, "-{c}: {line}");
+                }
+            }
+        }
+        if out.status.success() && !text.trim().is_empty() {
+            assert!(checked > 100, "parsed only {checked} options:\n{text}");
+        }
+    }
+
+    #[test]
+    fn values_that_read_as_urls() {
+        for v in [
+            "http://127.0.0.1:38802/x",
+            "HTTPS://example.com",
+            "127.0.0.1:38802/x",
+            "169.254.169.254",
+            "[::1]:80/x",
+            "localhost/x",
+            "metadata.google.internal/computeMetadata",
+            "0xa9fea9fe/latest",
+            "example.com:8080",
+        ] {
+            assert!(curl_value_reads_as_url(v), "{v}");
+        }
+        for v in [
+            "5",
+            "1.2",
+            "POST",
+            "user:pass",
+            "bob:1234",
+            "Mozilla/5.0",
+            "0-100",
+            "aws:amz:us-east-1:s3",
+            "Bot/1.0 (+http://x)",
+            "",
+            "%{http_code}",
+        ] {
+            assert!(!curl_value_reads_as_url(v), "{v}");
+        }
+    }
+
+    #[test]
+    fn reads_are_found_in_every_spelling() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for (words, file) in [
+            (&["-sd@up.txt", "https://example.com"][..], "up.txt"),
+            (&["-sTup.txt", "https://example.com"][..], "up.txt"),
+            (
+                &["-s", "--data-urlencode", "n@up.txt", "https://example.com"][..],
+                "up.txt",
+            ),
+            (
+                &["-s", "--url-query", "n@up.txt", "https://example.com"][..],
+                "up.txt",
+            ),
+            (
+                &["-s", "--url-query=+n@up.txt", "https://example.com"][..],
+                "up.txt",
+            ),
+            (
+                &["-s", "-F", "a=<up.txt", "https://example.com"][..],
+                "up.txt",
+            ),
+            (
+                &["-sFa=@up.txt;type=text/plain", "https://example.com"][..],
+                "up.txt",
+            ),
+            (
+                &["--data-binary=@up.txt", "https://example.com"][..],
+                "up.txt",
+            ),
+            (&["-H@up.txt", "https://example.com"][..], "up.txt"),
+            (&["-b", "up.txt", "https://example.com"][..], "up.txt"),
+            (&["--json", "@up.txt", "https://example.com"][..], "up.txt"),
+        ] {
+            let reads = preflight_curl(&args(words), false, false).unwrap();
+            assert!(reads.iter().any(|r| r == file), "{words:?}: {reads:?}");
+        }
+        assert!(preflight_curl(
+            &args(&["-s", "-d", "a=1", "https://example.com"]),
+            false,
+            false
+        )
+        .unwrap()
+        .is_empty());
+    }
 }
 
 /// Pre-approval (and pre-spawn when `resolve_dns` is true) validation for
 /// `tool_exec` (H-8): enforces workspace jail, protected write paths, private-key
 /// refusal, SSRF / metadata protection, `IRONSHELL_NET_ALLOW`, and full curl
-/// flag/file/URL hardening.
-fn preflight_tool_exec(tool_name: &str, tool_args: &[String], resolve_dns: bool) -> Result<()> {
+/// flag/file/URL hardening. Returns the files curl is made to read (see
+/// [`preflight_curl`]); none for another tool, whose approval binds the files
+/// its words name.
+fn preflight_tool_exec(
+    tool_name: &str,
+    tool_args: &[String],
+    resolve_dns: bool,
+) -> Result<Vec<String>> {
     const B: &str = "tool_exec";
     let mode = crate::safety::current_mode();
     let jailed = crate::safety::jail_enforced(mode);
@@ -26855,27 +27453,60 @@ fn preflight_tool_exec(tool_name: &str, tool_args: &[String], resolve_dns: bool)
     }
 
     if !jailed && mode != crate::safety::Mode::Agent {
-        return Ok(());
+        return Ok(Vec::new());
     }
+
+    let judge_url = |arg: &str| -> Result<()> {
+        let as_http = if let Some(rest) = arg.strip_prefix("wss://") {
+            format!("https://{rest}")
+        } else if let Some(rest) = arg.strip_prefix("ws://") {
+            format!("http://{rest}")
+        } else {
+            arg.to_string()
+        };
+        if is_net_tool {
+            crate::security::refuse_literal_internal_url(B, &as_http)?;
+            crate::safety::check_egress(B, &[arg.to_string()])?;
+        } else {
+            for host in crate::safety::extract_metadata_hosts(arg) {
+                crate::safety::refuse_metadata_host(B, &host)?;
+            }
+        }
+        Ok(())
+    };
+    let judge_path = |arg: &str| -> Result<()> {
+        let resolved = crate::safety::resolve_path_str(arg);
+        crate::security::check_read_jail(B, &resolved)?;
+        crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
+        if is_write_tool {
+            crate::safety::check_write_jail_target(B, crate::safety::Effect::Exec, &resolved)?;
+        }
+        Ok(())
+    };
+    let looks_path = |arg: &str| {
+        arg.contains(['/', '\\'])
+            || arg.starts_with('.')
+            || arg.starts_with('~')
+            || (!crate::safety::names_a_remote_share(arg) && std::path::Path::new(arg).exists())
+    };
 
     let mut expect_file_arg = false;
     for arg in tool_args {
-        if arg.contains("://") {
-            let as_http = if let Some(rest) = arg.strip_prefix("wss://") {
-                format!("https://{rest}")
-            } else if let Some(rest) = arg.strip_prefix("ws://") {
-                format!("http://{rest}")
-            } else {
-                arg.clone()
-            };
-            if is_net_tool {
-                crate::security::refuse_literal_internal_url(B, &as_http)?;
-                crate::safety::check_egress(B, &[arg.clone()])?;
-            } else {
-                for host in crate::safety::extract_metadata_hosts(arg) {
-                    crate::safety::refuse_metadata_host(B, &host)?;
+        // A value attached to an option (`-cf../x.tar`, `-o../f`,
+        // `--target-directory=../d`, `--url=http://...`) is judged as a URL or
+        // a path, as a word of its own is (round 92a S-L6): the text after the
+        // first `=`, and after the first one and two letters of a `-x` word.
+        if arg.starts_with('-') && arg.len() > 2 {
+            for value in tool_exec_attached_values(arg) {
+                if value.contains("://") {
+                    judge_url(value)?;
+                } else if jailed && looks_path(value) {
+                    judge_path(value)?;
                 }
             }
+        }
+        if arg.contains("://") {
+            judge_url(arg)?;
             continue;
         }
         if is_net_tool && (arg.contains('@') || crate::safety::host_literal_ip(arg).is_some()) {
@@ -26890,16 +27521,7 @@ fn preflight_tool_exec(tool_name: &str, tool_args: &[String], resolve_dns: bool)
         if expect_file_arg {
             expect_file_arg = false;
             if jailed {
-                let resolved = crate::safety::resolve_path_str(arg);
-                crate::security::check_read_jail(B, &resolved)?;
-                crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
-                if is_write_tool {
-                    crate::safety::check_write_jail_target(
-                        B,
-                        crate::safety::Effect::Exec,
-                        &resolved,
-                    )?;
-                }
+                judge_path(arg)?;
             }
             continue;
         }
@@ -26925,36 +27547,42 @@ fn preflight_tool_exec(tool_name: &str, tool_args: &[String], resolve_dns: bool)
             .or_else(|| arg.strip_prefix('@'));
         if let Some(f) = inline_file {
             if jailed {
-                let resolved = crate::safety::resolve_path_str(f);
-                crate::security::check_read_jail(B, &resolved)?;
-                crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
-                if is_write_tool {
-                    crate::safety::check_write_jail_target(
-                        B,
-                        crate::safety::Effect::Exec,
-                        &resolved,
-                    )?;
-                }
+                judge_path(f)?;
             }
             continue;
         }
         if arg.starts_with('-') {
             continue;
         }
-        let looks_path = arg.contains(['/', '\\'])
-            || arg.starts_with('.')
-            || arg.starts_with('~')
-            || (!crate::safety::names_a_remote_share(arg) && std::path::Path::new(arg).exists());
-        if jailed && looks_path {
-            let resolved = crate::safety::resolve_path_str(arg);
-            crate::security::check_read_jail(B, &resolved)?;
-            crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
-            if is_write_tool {
-                crate::safety::check_write_jail_target(B, crate::safety::Effect::Exec, &resolved)?;
+        if jailed && looks_path(arg) {
+            judge_path(arg)?;
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// The values an option word of `tool_exec` may carry attached: the text after
+/// its first `=` (`--target-directory=../d`), and for a word with one leading
+/// `-`, the text after its first letter and after its first two
+/// (`-o../f`, `-cf../x.tar`). Empty pieces are left out.
+fn tool_exec_attached_values(arg: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    if let Some((_, v)) = arg.split_once('=') {
+        out.push(v);
+    }
+    if !arg.starts_with("--") {
+        let mut chars = arg.char_indices().skip(1);
+        for _ in 0..2 {
+            if let Some((i, c)) = chars.next() {
+                let rest = &arg[i + c.len_utf8()..];
+                if !rest.is_empty() {
+                    out.push(rest);
+                }
             }
         }
     }
-    Ok(())
+    out.retain(|v| !v.is_empty());
+    out
 }
 
 /// Execute a tool with given arguments
@@ -27044,11 +27672,14 @@ fn bi_tool_exec(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
 
     // Pre-approval enforcement: jail, private keys, SSRF, IRONSHELL_NET_ALLOW,
     // and full curl flag/file/URL hardening (H-8).
-    preflight_tool_exec(&tool_name, &tool_args, false)?;
+    // The approval binds the content of each file the preflight found that the
+    // words make the tool read (round 92a S-M3).
+    let reads = preflight_tool_exec(&tool_name, &tool_args, false)?;
 
-    crate::safety::guard_exec(
+    crate::safety::guard_exec_reading(
         "tool_exec",
         format!("{} {}", tool_name, tool_args.join(" ")),
+        &reads,
     )?;
 
     // Pre-spawn DNS/SSRF re-check after approval (TOCTOU / DNS rebinding defense).

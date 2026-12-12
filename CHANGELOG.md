@@ -7,6 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (round 92a)
+
+- **Fixed (a curl flag hid the URL after it, S-M1):** `tool_exec("curl")`
+  read `--form-escape`, `--tls-earlydata` and `--mptcp` as taking a value, so
+  the URL after them (loopback, metadata) was never judged and reached the
+  approval gate. How many words an option takes now comes from curl's own
+  option list (`CURL_LONG_OPTIONS`, every long option of curl 8.23 with its
+  argument kind, and the short options), never from the allowlist; a unit
+  test checks the allowlist against it and the list against the `curl` on
+  PATH. An option curl does not have and a flag given `=value` are refused,
+  `--follow` is refused as `-L` is, and an option value that reads as a URL
+  (`-A 127.0.0.1:80/x`, `--referer http://169.254.169.254/`) is judged as one,
+  so a wrong entry cannot hide a URL again.
+- **Fixed (the curl token did not bind some files it sends, S-M3):**
+  `preflight_curl` returns every file the words make curl read (bodies,
+  uploads, form parts, header and cookie files, certificates), however it is
+  spelled (`-sd@f`, `-sTf`, `--data-urlencode n@f`, `--url-query n@f`,
+  `-F a=<f`), and `guard_exec_reading` binds each by its content hash, or as
+  `absent` when it does not exist yet. The check and the token use one walk.
+- **Fixed (escaped JSON and invisible characters hid secret names, S-M5):**
+  a double-quoted string holding `\"` is decoded as JSON and its text judged by
+  every redaction rule, up to four levels deep (`to_json` of a record holding a
+  `to_json` string, `{"msg":"{\"password\":\"x\"}"}`, logfmt
+  `body="{\"api_key\": \"x\"}"`), and written back with JSON's escapes; escaped
+  pairs outside a whole string are judged too. Text is also read with the
+  zero-width characters, joiners, direction marks, word joiner, invisible
+  operators, BOM and soft hyphen next to a letter removed
+  (`pa\u200Bssword=x`); when that reading hides more, it is the output.
+- **Fixed (redaction text gaps, S-L1):** CDATA element text,
+  `<key>NAME</key><value>x</value>`, `setx NAME value`, a properties line with
+  a space separator, a connection string's `AccountKey=...==;` (the value ends
+  at the `;` before the next `Name=`; `AccountKey` and `SharedKey` are secret
+  names) and Markdown table cells under a secret-named header. Prose
+  (`password is x`) is left as a documented limit.
+- **Fixed (base64 of a DER key behind a byte or two, S-L3):** the run is
+  judged after one or two leading bytes of any value, so `cat`, `grep` and
+  `search_code` refuse or redact it. Keys reached through `ish -b git show`,
+  `tar -T` lists and `xargs` input stay a documented limit (`src/posix.rs`).
+- **Fixed (`MAGIC` was not a steering name, S-L4).**
+- **Fixed (`tool_exec` skipped option-attached values, S-L6):** for tools
+  other than curl, the text after `=` and after the first one and two letters
+  of an option word is judged as a URL or a path (`-C../x`, `--git-dir=../x`,
+  `-cf../x.tar`).
+- **Fixed (a glob's not-found hint counted matches past links, S-L5 part):**
+  in agent mode the hint no longer says how many matches were links leading
+  out of the workspace. The `--explain` answers that are looser than the run
+  (`approve` or `allow` for `delete_role` on a key, `gpg_decrypt`, `rga`
+  through a junction) are unchanged: the run refuses those calls, so each
+  errs on the safe side.
+
 ### Security (round 90a)
 
 - **Fixed (`--explain` allowed reads and calls the run refuses, S-H1):** the

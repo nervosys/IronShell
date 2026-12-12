@@ -2594,44 +2594,87 @@ fn base64_der_key_spans(buf: &[u8]) -> Vec<(usize, usize)> {
         if spans.last().is_some_and(|&(_, end)| at < end) {
             continue;
         }
-        let (head, _) = b64_run_chars(buf, at, 16);
-        if head.len() < 16 {
-            continue;
+        if let Some(end) = base64_der_key_at(buf, at, 0) {
+            spans.push((at, end));
+            from = end;
         }
-        let dec = decode_b64_chars(&head);
-        let Some((0x30, hdr, Some(len))) = der_header(&dec) else {
-            continue;
-        };
-        let whole = hdr + len;
-        if whole < B64_DER_MIN_BYTES || whole.div_ceil(3) * 4 > B64_DER_MAX_CHARS {
-            continue;
-        }
-        // The shapes `binary_protected_kind` accepts, from their first bytes:
-        // version 0, 1 or 3 (an INTEGER), or the SEQUENCE of an encrypted key.
-        let body = &dec[hdr.min(dec.len())..];
-        let opens = matches!(body.get(..3), Some([0x02, 0x01, 0x00 | 0x01 | 0x03]))
-            || body.first() == Some(&0x30);
-        if !opens {
-            continue;
-        }
-        let need = whole.div_ceil(3) * 4;
-        let (chars, pos) = b64_run_chars(buf, at, need);
-        let dec = decode_b64_chars(&chars);
-        if dec.len() < whole {
-            continue;
-        }
-        let key = &dec[..whole];
-        if binary_protected_kind(key, whole as u64, |_| true).is_none() {
-            continue;
-        }
-        let mut end = pos.last().map_or(at, |p| p + 1);
-        while end < buf.len() && buf[end] == b'=' {
-            end += 1;
-        }
-        spans.push((at, end));
-        from = end;
     }
+    // Round 92a S-L3: the same key behind one or two bytes of anything (`ab`,
+    // zero bytes), which moves the SEQUENCE off the start of the base64 run.
+    // Behind one byte the run's second character carries the tag's `3` (`D`,
+    // `T`, `j` or `z`) and the third the top bits of the length (`A` to `C`);
+    // behind two the fourth character is the tag's `w`.
+    let mut i = 0usize;
+    while i < buf.len() {
+        if b64_value(buf[i]).is_none() || (i > 0 && b64_value(buf[i - 1]).is_some()) {
+            i += 1;
+            continue;
+        }
+        let at = i;
+        i += 1;
+        if spans.iter().any(|&(s, e)| at >= s && at < e) {
+            continue;
+        }
+        let one = matches!(buf.get(at + 1), Some(b'D' | b'T' | b'j' | b'z'))
+            && matches!(buf.get(at + 2), Some(b'A'..=b'C'));
+        let two = buf.get(at + 3) == Some(&b'w')
+            && buf
+                .get(at + 2)
+                .and_then(|&c| b64_value(c))
+                .is_some_and(|v| v & 3 == 0);
+        for (skip, hit) in [(1usize, one), (2, two)] {
+            if !hit {
+                continue;
+            }
+            if let Some(end) = base64_der_key_at(buf, at, skip) {
+                spans.push((at, end));
+                i = end;
+                break;
+            }
+        }
+    }
+    spans.sort_unstable();
     spans
+}
+
+/// Where the base64 of a DER private key that starts at `at` ends, when the run
+/// there decodes, after `skip` leading bytes, to one (see
+/// [`base64_der_key_spans`]); `None` otherwise.
+fn base64_der_key_at(buf: &[u8], at: usize, skip: usize) -> Option<usize> {
+    let (head, _) = b64_run_chars(buf, at, 20);
+    if head.len() < 20 {
+        return None;
+    }
+    let dec = decode_b64_chars(&head);
+    let dec = dec.get(skip..)?;
+    let Some((0x30, hdr, Some(len))) = der_header(dec) else {
+        return None;
+    };
+    let whole = hdr + len;
+    if whole < B64_DER_MIN_BYTES || (skip + whole).div_ceil(3) * 4 > B64_DER_MAX_CHARS {
+        return None;
+    }
+    // The shapes `binary_protected_kind` accepts, from their first bytes:
+    // version 0, 1 or 3 (an INTEGER), or the SEQUENCE of an encrypted key.
+    let body = &dec[hdr.min(dec.len())..];
+    let opens = matches!(body.get(..3), Some([0x02, 0x01, 0x00 | 0x01 | 0x03]))
+        || body.first() == Some(&0x30);
+    if !opens {
+        return None;
+    }
+    let need = (skip + whole).div_ceil(3) * 4;
+    let (chars, pos) = b64_run_chars(buf, at, need);
+    let dec = decode_b64_chars(&chars);
+    if dec.len() < skip + whole {
+        return None;
+    }
+    let key = &dec[skip..skip + whole];
+    binary_protected_kind(key, whole as u64, |_| true)?;
+    let mut end = pos.last().map_or(at, |p| p + 1);
+    while end < buf.len() && buf[end] == b'=' {
+        end += 1;
+    }
+    Some(end)
 }
 
 /// Whether `buf` holds base64 of a DER private key with no armor lines.
