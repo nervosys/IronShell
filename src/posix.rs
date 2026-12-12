@@ -10386,6 +10386,10 @@ impl Shell {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
+        // The program is counted as the writer of its stage's pipe before it
+        // starts, so a reader that ends at once hands the pipe back to it
+        // (see `hand_back`); dropped on every way out.
+        let release = claim_writer(&program_name, direct_mode);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -10452,8 +10456,15 @@ impl Shell {
                 src.map(|mut src| std::thread::spawn(move || relay_crlf(&mut *src, &mut to)))
             });
             EXTERNAL_PROGRAMS.with(|p| p.borrow_mut().push(program_name.clone()));
-            let status =
-                self.wait_streaming(child, bounded, local_deadline, name, &program_name, sink);
+            let status = self.wait_streaming(
+                child,
+                bounded,
+                local_deadline,
+                name,
+                &program_name,
+                release,
+                sink,
+            );
             if let Some(t) = relay {
                 let _ = t.join();
             }
@@ -10791,6 +10802,7 @@ impl Shell {
         local_deadline: Option<std::time::Instant>,
         name: &str,
         program_name: &str,
+        release: ReleaseWriter,
         sink: &mut Sink,
     ) -> i32 {
         let cap = program_output_cap();
@@ -10802,24 +10814,13 @@ impl Shell {
         });
         let guard = bounded.then(|| crate::builtins::TreeGuard::new(&child));
         let gone = STREAM_CTX.with(|c| c.borrow().as_ref().map(|c| c.gone.clone()));
-        let orphan = STREAM_CTX.with(|c| c.borrow().as_ref().map(|c| c.orphan.clone()));
         // Set when the program wrote to its pipe after the reader had ended
         // (Windows: see `hand_back`).
         let wrote_late = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        if let Some(o) = orphan.as_ref() {
-            if let Ok(mut s) = o.lock() {
-                s.writers += 1;
-            }
-        }
-        // On every way out (also the early return when the run ends), the
-        // pipe a watcher holds is let go, so a relay writing to it is not
-        // left blocked on a full pipe.
-        let release = ReleaseWriter {
-            released: std::sync::Arc::clone(&released),
-            orphan: orphan.clone(),
-        };
+        let released = std::sync::Arc::clone(&release.released);
+        let orphan = release.orphan.clone();
         let mut watching = false;
+        let mut gone_since: Option<std::time::Instant> = None;
         let (mut killed, mut timed_out) = (false, false);
         let status = loop {
             match child.try_wait() {
@@ -10880,8 +10881,22 @@ impl Shell {
                         });
                 }
             }
-            let stale =
-                reader_ended && watching && wrote_late.load(std::sync::atomic::Ordering::SeqCst);
+            // A program to be watched whose reader ended before the program
+            // was counted as its writer (the pipe was closed, not handed
+            // back) cannot be watched: as before round 96c, it is ended a
+            // second after its reader, since it may go on after its writes
+            // fail.
+            let unwatched = reader_ended
+                && !watching
+                && orphan.is_some()
+                && gone_since
+                    .get_or_insert_with(std::time::Instant::now)
+                    .elapsed()
+                    > std::time::Duration::from_secs(1);
+            let stale = unwatched
+                || (reader_ended
+                    && watching
+                    && wrote_late.load(std::sync::atomic::Ordering::SeqCst));
             if expired || stale {
                 match &guard {
                     Some(g) => g.kill(&mut child),
@@ -12080,6 +12095,38 @@ type Orphan = std::sync::Arc<std::sync::Mutex<OrphanSlot>>;
 struct ReleaseWriter {
     released: std::sync::Arc<std::sync::atomic::AtomicBool>,
     orphan: Option<Orphan>,
+}
+
+/// The [`ReleaseWriter`] of a program about to start in a streaming stage.
+/// A program of the MSYS runtime (Git's `tee`, `sh`, `yes`) ends itself at a
+/// write to a closed pipe, as SIGPIPE ends it on Unix: its pipe is closed
+/// when the reader is done, so that write fails, and nothing it writes after
+/// reaches a file it was told to write (`sh ... | env tee m.log | sed 1q`).
+/// Any other Windows program may go on after a failed write, so its reader's
+/// end is kept and watched, and it is ended at its first write after the
+/// reader (round 96c).
+fn claim_writer(program_name: &str, direct: bool) -> ReleaseWriter {
+    #[cfg(windows)]
+    let watch = direct && !is_msys_program(program_name);
+    #[cfg(not(windows))]
+    let watch = {
+        let _ = (program_name, direct);
+        false
+    };
+    let orphan = if watch {
+        STREAM_CTX.with(|c| c.borrow().as_ref().map(|c| c.orphan.clone()))
+    } else {
+        None
+    };
+    if let Some(o) = orphan.as_ref() {
+        if let Ok(mut s) = o.lock() {
+            s.writers += 1;
+        }
+    }
+    ReleaseWriter {
+        released: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        orphan,
+    }
 }
 
 impl Drop for ReleaseWriter {
@@ -13916,12 +13963,33 @@ fn is_msys_program(program: &str) -> bool {
 /// Whether the executable at `path` imports the MSYS or Cygwin runtime.
 #[cfg(windows)]
 fn imports_msys_runtime(path: &std::path::Path) -> bool {
+    // Remembered per file and modification time: a pipeline asks for each
+    // program it runs (round 96c), and a large program is read whole.
+    type Seen = std::collections::HashMap<std::path::PathBuf, (std::time::SystemTime, bool)>;
+    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    let stamp = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    if let Some(stamp) = stamp {
+        if let Ok(seen) = SEEN.lock() {
+            if let Some((t, v)) = seen.as_ref().and_then(|m| m.get(path)) {
+                if *t == stamp {
+                    return *v;
+                }
+            }
+        }
+    }
     let Ok(bytes) = std::fs::read(path) else {
         return false;
     };
-    pe_imports(&bytes)
+    let found = pe_imports(&bytes)
         .iter()
-        .any(|d| d == "msys-2.0.dll" || d == "cygwin1.dll")
+        .any(|d| d == "msys-2.0.dll" || d == "cygwin1.dll");
+    if let Some(stamp) = stamp {
+        if let Ok(mut seen) = SEEN.lock() {
+            seen.get_or_insert_with(Default::default)
+                .insert(path.to_path_buf(), (stamp, found));
+        }
+    }
+    found
 }
 
 /// The DLLs a Windows executable imports, lower-cased, read from the import

@@ -405,7 +405,11 @@ fn bm1_readers_in_a_group_share_the_pipe() {
 // ── S-L4 (R93): more wrappers are read to the command they run ───────────────
 
 fn refused(script: &str, needle: &str) {
-    let dir = scratch("sec");
+    // One folder per call: the tests that call this run at the same time,
+    // and each removes its folder when done.
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = scratch(&format!("sec{n}"));
     let (out, err, rc) = ish_agent(script, &dir, "");
     assert_eq!(
         rc,
