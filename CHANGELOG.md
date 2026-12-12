@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Shell language (round 100c)
+
+- **Security (`ish -b`, agent mode):**
+  - S-M2: the `xargs` binding was lost behind `env` (`echo p.py | env xargs python`, `env -- xargs`, `env A=1 xargs`, `nice env xargs`, `env xargs -a names python`: a rewritten `p.py` ran on the old token). One walk (`wrapper_chain`) now follows every wrapper (`env` past its options, `-S STRING` and `NAME=value` words, each of `COMMAND_WRAPPERS`, a wrapper script on PATH, `start "title"`, `flock -c`, `parallel :::`, nested), and every per-program rule applies to each command it reaches: the `xargs` input binding, the key check of the words (also the words of `env -S "od k.der"`), the walk of a directory given to a program that reads it whole (`env tar cf - kd`), and, new, the key check of the names `xargs` reads as the words of the program it runs (`echo k.der | env xargs od`, `echo kd | xargs tar cf -` are E_POLICY_DENY; they asked for approval). `--explain -b` follows the same walk.
+  - S-L4: `IRONSHELL_PARENT_STDIN` is honoured only in the form the parent shell writes: `file:PATH:SHA256` or `stream:PATH:SHA256`, naming a temporary file of the parent's (`ish-stdin-*` in the temporary folder, not a link) whose content has that hash; `file` also needs the shell's standard input to be that very file, `stream` a pipe (the words are in the file). An operator's `stream:X` no longer makes the top-level shell bind a program's input by `X`.
+  - The operator's `IRONSHELL_APPROVE` is passed to the child `ish -b` that runs a script as a command (`sh FILE`, `./FILE`), and to no other program, so an approved program in a script runs; it asked for the same token forever, as the child had the variable stripped.
+- **Fixed (`ish -b`):**
+  - B-M1: at the top level an in-process `head -n N`, `sed Nq`, `grep -m N` took the shell's whole standard input (`ish -b -c 'head -n1; cat' < f` printed one line, and the parent lost its offset). A regular file is now left just after what the tool used (`grep -q` excepted, as in GNU), and a pipe is read in GNU's blocks (`head -n` 8 KiB, `head -c N` exactly N bytes, `sed` 4 KiB, `grep` 64 KiB), so a program after it gets the rest.
+  - B-L3: a stopping reader in a group or loop fed by a pipe took all of it; it takes GNU's blocks (`seq 1 5000 | { read a; head -n1; wc -l; }` is `2 3140`).
+  - B-M2: `mktemp -p ""`, `-p "$UNSET"` and `--tmpdir=` used the root of the drive; an empty directory is none, as in GNU (`$TMPDIR`, else the temporary directory).
+  - `x=$(cat)` read nothing of the shell's own standard input; `$( )` and backticks now read it (`input=$(cat)`), a program in them inherits it, and every read ends at `--timeout`.
+  - B-L1: the unquoted text of a `${x:-word}`/`${x:+word}` operand is split by IFS, not at its own blanks (`IFS=:; printf '[%s]' ${u:-x y}` is `[x y]`; `${u:-a:b}` is two fields, the documented difference gone).
+  - B-L2: a later prefix value's `$( )` runs its program with the earlier prefix assignments exported (`A=1 B=$(sh -c 'echo $A') cmd`).
+  - B-L4: `mkdir`, `mktemp`, `find`, `tr` and `timeout` (also `timeout -v`) quote names as GNU's `quote()` does, `‘x’` (ASCII in the C locale); `mkdir -p a.txt/x` says `cannot create directory ‘a.txt’: Not a directory`.
+  - CI: `tests/round96c_posix.rs` streamed 100,000 random bytes, which redaction could read as a secret (99,998 on macOS); it uses `/dev/zero`.
+  - Not changed: a script run as a command that holds an endless program (`yes | sh s.sh | head -2` with `env cat` in `s.sh`) still holds that program's output until the memory cap (E_BUDGET_EXCEEDED), in both modes.
+
 ### Shell language (round 98c)
 
 - **Security (`ish -b`, agent mode):**
