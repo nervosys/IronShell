@@ -12757,6 +12757,7 @@ fn bi_from_csv(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             .delimiter(delimiter)
             .has_headers(header),
         delimiter,
+        None,
     )
 }
 
@@ -12838,6 +12839,7 @@ fn parse_delimited(
     text: &str,
     builder: &mut csv::ReaderBuilder,
     delimiter: u8,
+    path: Option<&str>,
 ) -> Result<Value> {
     if builtin == "from_csv" {
         if let Some(e) = csv_quote_error(builtin, text, delimiter as char) {
@@ -12869,28 +12871,13 @@ fn parse_delimited(
     // (E_BAD_ARG) whatever its rows hold, so one wrong-shaped column is never
     // the answer; into two, it is read as asked, and a note on stderr (stdout is
     // unchanged) says how to read it as separated.
-    let other_sep = if headers.len() == 1 && delimiter == b',' {
-        other_separator_in(text)
+    // `open` hands its path on, so the advice names the file it read.
+    let asked = if path.is_some() { "open" } else { builtin };
+    let other_sep = if delimiter == b',' {
+        other_separator_check(builtin, asked, &headers, text, path)?
     } else {
         None
     };
-    if let Some(sep) = other_sep {
-        let columns = headers[0].split(sep).count();
-        if columns >= 3 {
-            return Err(crate::safety::bad_arg_in(
-                builtin,
-                format!(
-                    "{builtin}: the header is one column named {:?}, and the text looks {}-separated ({columns} columns), not comma-separated",
-                    headers[0],
-                    sep_name(sep)
-                ),
-                &format!(
-                    r#"read it with from_csv(cat("f.csv"), {{delimiter: {}}}) (open takes no options)"#,
-                    sep_literal(sep)
-                ),
-            ));
-        }
-    }
     // Each row is a Record: one map node and one key String per cell, besides
     // the row's own StringRecord. Refuse before building them when the line
     // count says the rows would pass the memory budget, and look again while
@@ -12909,18 +12896,15 @@ fn parse_delimited(
         }
         // A malformed row (unequal field counts, bad quoting) is the caller's
         // text, so E_BAD_ARG; it was an uncoded csv::Error, E_UNKNOWN.
-        records.push(record.map_err(|e| csv_row_error(builtin, text, &e, delimiter as char))?);
+        records.push(
+            record.map_err(|e| csv_row_error(builtin, text, &e, delimiter as char, asked, path))?,
+        );
     }
 
     // Said after the rows were read, so a file that fails with the same advice
     // in its error does not also print the note.
     if let Some(sep) = other_sep {
-        eprintln!(
-            r#"ish: {builtin}: the header is one column named {:?} and the text looks {}-separated; read it with from_csv(cat("f.csv"), {{delimiter: {}}})"#,
-            headers[0],
-            sep_name(sep),
-            sep_literal(sep)
-        );
+        other_separator_note(builtin, asked, &headers[0], sep, path);
     }
     let rows = csv_rows(&headers, &records);
     Ok(Value::Array(rows.into_iter().map(Value::Record).collect()))
@@ -12942,6 +12926,90 @@ fn other_separator_in(text: &str) -> Option<char> {
     [';', '\t']
         .into_iter()
         .find(|&c| header.contains(c) && first_row.contains(c))
+}
+
+/// The check `open`, `from_csv`, `sql`, `sql_value` and `csv_columns` make on
+/// CSV text read with commas whose header is one column: when the text looks
+/// separated by `;` or a tab, three or more columns that way are refused
+/// (E_BAD_ARG) whatever the rows hold, so one wrong-shaped column is never the
+/// answer, and two are read as asked: `Some(sep)` then, for the caller to print
+/// `other_separator_note` once the rows are read. `reader` is the builtin the
+/// caller called and `path` the file it read, for the advice.
+pub(crate) fn other_separator_check(
+    builtin: &str,
+    reader: &str,
+    headers: &[String],
+    text: &str,
+    path: Option<&str>,
+) -> Result<Option<char>> {
+    if headers.len() != 1 {
+        return Ok(None);
+    }
+    let Some(sep) = other_separator_in(text) else {
+        return Ok(None);
+    };
+    let columns = headers[0].split(sep).count();
+    if columns >= 3 {
+        return Err(crate::safety::bad_arg_in(
+            builtin,
+            format!(
+                "{builtin}: the header is one column named {:?}, and the text looks {}-separated ({columns} columns), not comma-separated",
+                headers[0],
+                sep_name(sep)
+            ),
+            &delimiter_advice(sep, reader, path),
+        ));
+    }
+    Ok(Some(sep))
+}
+
+/// The note on stderr for a two-column text that `other_separator_check` let
+/// through (stdout is unchanged).
+pub(crate) fn other_separator_note(
+    builtin: &str,
+    reader: &str,
+    header: &str,
+    sep: char,
+    path: Option<&str>,
+) {
+    eprintln!(
+        "ish: {builtin}: the header is one column named {header:?} and the text looks {}-separated; {}",
+        sep_name(sep),
+        delimiter_advice(sep, reader, path)
+    );
+}
+
+/// How to read a `;`- or tab-separated text that was read with commas, for the
+/// builtin the caller called (`reader`), naming the file it read (`path`), or
+/// the text itself when there is no file.
+fn delimiter_advice(sep: char, reader: &str, path: Option<&str>) -> String {
+    let delim = sep_literal(sep);
+    if reader == "csv_columns" {
+        let subject = path.map_or_else(
+            || "text".to_string(),
+            |p| serde_json::to_string(p).unwrap_or_else(|_| format!("{p:?}")),
+        );
+        return format!("pass the delimiter: csv_columns({subject}, {{delimiter: {delim}}})");
+    }
+    let Some(path) = path else {
+        return format!("read it with from_csv(text, {{delimiter: {delim}}})");
+    };
+    let quoted = serde_json::to_string(path).unwrap_or_else(|_| format!("{path:?}"));
+    // A `.gz` is read whole by gzip_read; cat refuses it.
+    let source = if path.to_ascii_lowercase().ends_with(".gz") {
+        format!("gzip_read({quoted})")
+    } else {
+        format!("cat({quoted})")
+    };
+    match reader {
+        "sql" | "sql_value" => format!(
+            r#"read it with from_csv({source}, {{delimiter: {delim}}}) and pipe the rows in: from_csv({source}, {{delimiter: {delim}}}) | {reader}("select ... from t")"#
+        ),
+        "open" => format!(
+            "read it with from_csv({source}, {{delimiter: {delim}}}) (open takes no options)"
+        ),
+        _ => format!("read it with from_csv({source}, {{delimiter: {delim}}})"),
+    }
 }
 
 fn sep_name(sep: char) -> &'static str {
@@ -12985,7 +13053,14 @@ pub(crate) fn check_csv_headers(builtin: &str, headers: &[String]) -> Result<()>
 /// from the byte the error names: the newlines up to and including that byte,
 /// plus one. A row with the wrong number of fields is named by its line and by
 /// the two counts.
-fn csv_row_error(builtin: &str, text: &str, e: &csv::Error, delim: char) -> anyhow::Error {
+fn csv_row_error(
+    builtin: &str,
+    text: &str,
+    e: &csv::Error,
+    delim: char,
+    reader: &str,
+    path: Option<&str>,
+) -> anyhow::Error {
     // A quote that is never closed swallows the rest of the text into one field,
     // which then shows as a short row; say what is wrong, not its symptom.
     if builtin == "from_csv" {
@@ -13015,9 +13090,9 @@ fn csv_row_error(builtin: &str, text: &str, e: &csv::Error, delim: char) -> anyh
         if delim == ',' && *expected_len == 1 {
             if let Some(sep) = other_separator_in(text) {
                 let hint = format!(
-                    r#"the text looks {}-separated, not comma-separated; read it with from_csv(cat("f.csv"), {{delimiter: {}}}) (open takes no options)"#,
+                    "the text looks {}-separated, not comma-separated; {}",
                     sep_name(sep),
-                    sep_literal(sep)
+                    delimiter_advice(sep, reader, path)
                 );
                 return crate::safety::bad_arg_in(
                     builtin,
@@ -13544,13 +13619,37 @@ fn bi_csv_columns(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         let validated = validate_read_path(&subject)?;
         let file = std::fs::File::open(&validated)
             .map_err(|e| crate::safety::fs_error("csv_columns", &validated, &e))?;
-        let tsv = !delimiter_given && subject.to_ascii_lowercase().ends_with(".tsv");
+        // A `.gz` is decompressed and read by its inner extension, as `open`
+        // reads it: x.csv.gz as CSV, x.tsv.gz as TSV.
+        let lower = subject.to_ascii_lowercase();
+        let gz = lower.ends_with(".gz");
+        let inner = lower.strip_suffix(".gz").unwrap_or(&lower);
+        let tsv = !delimiter_given && inner.ends_with(".tsv");
         let (delimiter, quoting) = if tsv {
             (b'\t', false)
         } else {
             (delimiter, true)
         };
-        return csv_header_row(std::io::BufReader::new(file), delimiter, quoting, header);
+        // A comma-read header of one column is judged as `open` judges it
+        // (refused when the text looks `;`- or tab-separated into 3+ columns).
+        let check = (!delimiter_given && !tsv && header).then_some(subject.as_str());
+        if gz {
+            let bytes = gunzip_to_vec(
+                "csv_columns",
+                &subject,
+                std::io::BufReader::new(file),
+                crate::security::max_file_size_bytes()?,
+            )?;
+            refuse_private_key_text("csv_columns", &subject, &String::from_utf8_lossy(&bytes))?;
+            return csv_header_row(bytes.as_slice(), delimiter, quoting, header, check);
+        }
+        return csv_header_row(
+            std::io::BufReader::new(file),
+            delimiter,
+            quoting,
+            header,
+            check,
+        );
     }
     // One line that ends like a file name and names no file is a mistyped path,
     // not a header: refuse it rather than return the name as the only column.
@@ -13566,23 +13665,56 @@ fn bi_csv_columns(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             "pass CSV text with a newline, or an existing file",
         ));
     }
-    csv_header_row(subject.as_bytes(), delimiter, true, header)
+    let check = (!delimiter_given && header).then_some("");
+    csv_header_row(subject.as_bytes(), delimiter, true, header, check)
 }
 
 /// The first record of a CSV source as its column names. Only the header is
 /// read, so a large file costs one row. A leading UTF-8 byte-order mark is
 /// stripped before CSV parsing so a quoted first header after a BOM still
 /// parses as quoted.
+///
+/// `check` asks for `open`'s check of a one-column header that looks `;`- or
+/// tab-separated (refused at 3+ columns, a stderr note at 2): `Some(path)`
+/// for a file, `Some("")` for text. The header and the first data row are
+/// read for it, no more.
 fn csv_header_row(
-    mut source: impl std::io::Read,
+    source: impl std::io::Read,
     delimiter: u8,
     quoting: bool,
     header: bool,
+    check: Option<&str>,
 ) -> Result<Value> {
+    let mut source = std::io::BufReader::new(source);
+    // The first two non-empty lines, kept to be read again by the CSV reader.
+    let mut lines: Vec<u8> = Vec::new();
+    if check.is_some() && delimiter == b',' {
+        let mut seen = 0;
+        while seen < 2 && lines.len() < 1 << 20 {
+            let before = lines.len();
+            match std::io::BufRead::read_until(&mut source, b'\n', &mut lines) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if !lines[before..].iter().all(|b| matches!(b, b'\n' | b'\r')) {
+                        seen += 1;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(crate::safety::bad_arg(
+                        "csv_columns",
+                        "CSV text",
+                        &e.to_string(),
+                    ))
+                }
+            }
+        }
+    }
+    let mut source = std::io::Read::chain(lines.as_slice(), source);
     let mut head = [0u8; 3];
     let mut n = 0usize;
     while n < head.len() {
-        match source.read(&mut head[n..]) {
+        match std::io::Read::read(&mut source, &mut head[n..]) {
             Ok(0) => break,
             Ok(k) => n += k,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -13618,6 +13750,14 @@ fn csv_header_row(
     if !header {
         // No header row: the columns are c1, c2, ..., as from_csv names them.
         names = (1..=names.len()).map(|i| format!("c{i}")).collect();
+    }
+    if let (Some(path), b',') = (check, delimiter) {
+        let path = (!path.is_empty()).then_some(path);
+        let text = String::from_utf8_lossy(&lines);
+        if let Some(sep) = other_separator_check("csv_columns", "csv_columns", &names, &text, path)?
+        {
+            other_separator_note("csv_columns", "csv_columns", &names[0], sep, path);
+        }
     }
     Ok(Value::Array(names.into_iter().map(Value::Str).collect()))
 }
@@ -38561,13 +38701,22 @@ fn bi_open(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
                     format!("fix the YAML at {e}"),
                 )
             }),
-        "csv" => bi_from_csv(vec![], Some(Value::Str(text))),
+        // Read as from_csv reads it, with the path for the advice on another
+        // delimiter.
+        "csv" => parse_delimited(
+            "from_csv",
+            &text,
+            &mut csv::ReaderBuilder::new(),
+            b',',
+            Some(&path),
+        ),
         // Tab-separated: the same header row and type inference as CSV.
         "tsv" => parse_delimited(
             "open",
             &text,
             csv::ReaderBuilder::new().delimiter(b'\t').quoting(false),
             b'\t',
+            Some(&path),
         ),
         _ => Ok(Value::Str(text)),
     }

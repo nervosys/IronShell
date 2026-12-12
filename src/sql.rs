@@ -252,10 +252,32 @@ fn table_from_file(builtin: &str, path: &str, kind: &str) -> Result<Vec<Loaded>>
                 .map(str::to_string)
                 .collect();
             crate::builtins::check_csv_headers(builtin, &headers)?;
+            // A `;`- or tab-separated `.csv` is judged as `open` judges it:
+            // refused at three or more columns, read with a note at two.
+            let other_sep = if kind == "csv" {
+                crate::builtins::other_separator_check(
+                    builtin,
+                    builtin,
+                    &headers,
+                    &text,
+                    Some(path),
+                )?
+            } else {
+                None
+            };
             // Typed as from_csv and open type them, blanks in numeric columns included.
             let mut records = Vec::new();
             for (i, record) in reader.records().enumerate() {
                 records.push(record.map_err(|e| parse_err(Some(i + 2), &e))?);
+            }
+            if let Some(sep) = other_sep {
+                crate::builtins::other_separator_note(
+                    builtin,
+                    builtin,
+                    &headers[0],
+                    sep,
+                    Some(path),
+                );
             }
             let rows = crate::builtins::csv_rows_sql(&headers, &records);
             vec![Loaded {
