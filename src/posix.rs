@@ -4046,8 +4046,7 @@ fn xargs_input(words: &[String]) -> XargsInput {
         let Some(flags) = w.strip_prefix('-').filter(|f| !f.is_empty()) else {
             break;
         };
-        let mut chars = flags.char_indices();
-        while let Some((at, c)) = chars.next() {
+        for (at, c) in flags.char_indices() {
             let inline = &flags[at + c.len_utf8()..];
             match c {
                 '0' => x.split = XargsSplit::Delim(0),
