@@ -12151,7 +12151,7 @@ fn discard_available(pipe: &mut std::io::PipeReader) {
         // SAFETY: a valid pipe handle owned by `pipe`; only the count is asked.
         let ok = unsafe {
             PeekNamedPipe(
-                pipe.as_raw_handle() as *mut std::ffi::c_void,
+                pipe.as_raw_handle(),
                 std::ptr::null_mut(),
                 0,
                 std::ptr::null_mut(),
