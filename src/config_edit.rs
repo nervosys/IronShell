@@ -1002,11 +1002,34 @@ fn yaml_edit_value(
         if trimmed.starts_with('\t') {
             return Err(EditError::Unsafe("the file indents with a tab".to_string()));
         }
-        if line == "---" || line.starts_with("--- ") || line == "..." {
+        // A directive (`%YAML 1.2`, `%TAG ...`) before the first document is
+        // no content: the `---` after it starts the one document.
+        if !seen_content && line.starts_with('%') {
+            continue;
+        }
+        if line == "---"
+            || line.starts_with("--- ")
+            || line.starts_with("---\t")
+            || line == "..."
+            || line.starts_with("... ")
+            || line.starts_with("...\t")
+        {
+            // A marker after the content starts another document only when
+            // content follows it: on its own line (`--- x`) or below it. An
+            // end marker (`...`) or a `---` with only comments and blank
+            // lines after it closes the one document the reader sees.
             if seen_content {
-                return Err(EditError::Unsafe(
-                    "the file holds several YAML documents".to_string(),
-                ));
+                let own = line[3..].trim_start_matches([' ', '\t']);
+                let more_here = !own.is_empty() && !own.starts_with('#');
+                let more_below = lines[n + 1..].iter().any(|l| {
+                    let t = l.trim_end_matches(['\n', '\r']).trim();
+                    !t.is_empty() && !t.starts_with('#') && t != "---" && t != "..."
+                });
+                if more_here || more_below {
+                    return Err(EditError::Unsafe(
+                        "the file holds several YAML documents".to_string(),
+                    ));
+                }
             }
             continue;
         }
@@ -1048,6 +1071,15 @@ fn yaml_edit_value(
                 break;
             }
             if rest.is_empty() || rest.starts_with('#') {
+                // An item with nothing on its line (`-` then a nested node, or
+                // an empty item) is not a value that can be set in place.
+                let path: Vec<&String> = stack.iter().map(|(_, k, _)| k).collect();
+                if path.len() == keys.len() && path.iter().zip(keys).all(|(a, b)| *a == b) {
+                    return Err(EditError::Unsafe(format!(
+                        "`{}` has no value on its line (a mapping, a list or an empty value)",
+                        keys.join(".")
+                    )));
+                }
                 continue;
             }
         }
