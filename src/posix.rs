@@ -3679,13 +3679,27 @@ fn exec_key_operand_refusal(program: &str, args: &[String]) -> Option<String> {
     if let Some(r) = exec_operand_candidates(args).iter().find_map(|f| refuse(f)) {
         return Some(r);
     }
+    key_dir_operand_refusal(name, args, &refuse)
+}
+
+/// The refusal of a program that reads all of a directory it is given
+/// ([`RECURSIVE_READERS`]) when a directory among its words holds a file
+/// `refuse` refuses, or is too large to judge: `None` when there is none.
+/// The run judges with the read check and `--explain -b` with its own, so the
+/// prediction is the run's (round 90 merge).
+pub(crate) fn key_dir_operand_refusal(
+    program: &str,
+    args: &[String],
+    refuse: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
     let stem = name.to_ascii_lowercase();
     let stem = stem.strip_suffix(".exe").unwrap_or(&stem);
     if !RECURSIVE_READERS.contains(&stem) {
         return None;
     }
     for d in exec_operand_dirs(args) {
-        let message = match protected_in_dir(std::path::Path::new(&d), &refuse) {
+        let message = match protected_in_dir(std::path::Path::new(&d), refuse) {
             Ok(None) => continue,
             Ok(Some(f)) => format!(
                 "access denied: the directory '{d}' holds '{f}', a private key, PKCS#12 container or registry hive (judged by its content), and `{name}` reads all of the directory"

@@ -495,6 +495,30 @@ fn sec_m2_a_key_is_refused_in_every_spelling_and_inside_a_directory() {
     // A directory that holds no key goes to the approval gate as before.
     let (_, err, rc) = ish_agent_env("tar cf - plain", &dir, &[]);
     assert_eq!(rc, 75, "{err}");
+    // `--explain` walks the directory as the run does (round 90 merge).
+    for (script, want) in [
+        ("tar -cf out.tar kd", "deny"),
+        ("tar -cf out.tar plain", "approve"),
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_ish"))
+            .args(["--explain", "-b", "-c", script])
+            .current_dir(&work)
+            .env("IRONSHELL_SESSION_DIR", dir.join("state"))
+            .env("IRONSHELL_WORKSPACE", &work)
+            .env_remove("IRONSHELL_SECRETS")
+            .env_remove("IRONSHELL_POLICY")
+            .output()
+            .expect("run ish --explain");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let field = format!("\"decision\":\"{want}\"");
+        assert!(text.contains(&field), "{script}: explain: {text}");
+        if want == "approve" {
+            assert!(
+                !text.contains("\"decision\":\"deny\""),
+                "{script}: explain: {text}"
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

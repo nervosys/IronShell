@@ -2057,6 +2057,26 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                         calls.push(Value::Record(fr));
                     }
                 }
+                // A directory given to a program that reads all of it
+                // (`tar cf - kd`) is refused when it holds such a file
+                // (round 90c), so the prediction walks it as the run does.
+                let refuse =
+                    |f: &str| crate::security::explain_key_refusal("cat", Effect::ReadLocal, f);
+                if let Some(reason) =
+                    crate::posix::key_dir_operand_refusal(&head, &cmd.args, &refuse)
+                {
+                    let mut fr = BTreeMap::new();
+                    fr.insert("call".to_string(), Value::Str(head.clone()));
+                    fr.insert(
+                        "effect".to_string(),
+                        Value::Str(Effect::ReadLocal.as_str().to_string()),
+                    );
+                    fr.insert("decision".to_string(), Value::Str("deny".to_string()));
+                    fr.insert("reason".to_string(), Value::Str(reason));
+                    effects.insert(Effect::ReadLocal as u8, Effect::ReadLocal.as_str());
+                    decision = "deny";
+                    calls.push(Value::Record(fr));
+                }
             }
             effects.insert(effect as u8, effect.as_str());
             if rank(decision) > rank(verdict) {
