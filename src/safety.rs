@@ -16467,7 +16467,8 @@ fn html_value_span(text: &str, at: usize, value: &str) -> Option<Option<(usize, 
 /// value (name, separator and gap, with the line break). A `\` before the
 /// break is a continuation; otherwise the next line must not be a new
 /// `key=`/`key:` line, a `[section]`, an `export`, or a comment, and must
-/// open with a quote or be indented deeper than the line of the name.
+/// open with a quote, be indented deeper than the line of the name, or be
+/// one word with a secret's shape.
 fn next_line_continues_value(text: &str, start: usize, head: &str) -> bool {
     let Some(nl) = head.rfind('\n') else {
         return true;
@@ -16493,7 +16494,11 @@ fn next_line_continues_value(text: &str, start: usize, head: &str) -> bool {
     {
         return false;
     }
-    body.starts_with(['"', '\'', '`']) || indent(next) > name_indent
+    // A lone word at the name's own indent that has a secret's shape
+    // (`API_TOKEN =` then `Zk3p9Qw2...`): no entry of the file's syntax, so
+    // the value carried down; an ordinary word there (`END`) is not.
+    let lone_word = !body.trim_end().contains([' ', '\t']) && literal_looks_secret(body.trim_end());
+    body.starts_with(['"', '\'', '`']) || indent(next) > name_indent || lone_word
 }
 
 /// Whether an unquoted value is itself a field (`role=admin`, `--user=x`,
