@@ -39412,6 +39412,33 @@ fn expand_glob_one(builtin: &str, pattern: &str) -> Result<Vec<String>> {
     Ok(kept)
 }
 
+/// The paths a typed builtin that globs its path argument (`cat`, `grep`,
+/// `ls`) would read for `pattern`, for `--explain` (round 96a S-H2): the
+/// matches [`expand_glob_for`] gathers, in the same pattern syntax (`**`,
+/// `{a,b}`, `[...]`, either separator, either case on Windows), before the
+/// run drops a match that leads outside the workspace. Empty when `pattern`
+/// is no glob or names an existing file, which the run reads as itself; `None`
+/// when the expansion is over the run's cap, which the run refuses.
+pub(crate) fn explain_glob_matches(pattern: &str) -> Option<Vec<String>> {
+    if !has_glob_syntax(pattern) || std::path::Path::new(pattern).exists() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for alt in brace_alternatives(pattern) {
+        let alt = alt.replace(char::from(92), "/");
+        #[cfg(windows)]
+        let alt = fold_glob_case(&alt);
+        let (paths, over) = crate::posix::glob_paths_capped(&alt, WALK_MAX_ENTRIES);
+        if over {
+            return None;
+        }
+        out.extend(paths);
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
 fn bi_fs_glob(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     // This matched `*.rs` against any name *containing* ".rs" -- `main.rsx`
     // and `x.rs.bak` included -- had no `**`, returned directory order, and
