@@ -1698,8 +1698,12 @@ fn key_marker_at(
     // `-----BEGIN ` then upper-case/digit/hyphen words (`ED25519`, `X25519`,
     // `SSH2`, `PKCS8`, `PGP`), then `PRIVATE KEY-----` or `PRIVATE KEY BLOCK-----`.
     let tail = &rest[BEGIN.len()..];
+    // At most 128 bytes: the words of a marker are short, and a run of them
+    // read to the end of the text made a line of markers quadratic (round
+    // 100a S-H3).
     let raw_words = tail
         .iter()
+        .take(128)
         .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(**c, b' ' | b'-'))
         .count();
     if raw_words == tail.len() && !at_end && raw_words < 64 {
@@ -2996,7 +3000,8 @@ fn decode_literal_escapes(buf: &[u8]) -> Option<MappedView> {
 /// optional string prefix (`b`, `r`, `f`, `u`, `L`, `@`, `u8`) and an opening
 /// quote vanish, so the pieces of a key written as Java `"..." +`, Python's
 /// implicit concatenation or a list, adjacent C literals, PHP `.`, SQL `||` or
-/// one quoted string per line read as one base64 run. Literals more than
+/// one quoted string per line read as one base64 run; a line may open with a
+/// row index (`1,"..."`, round 100a). Literals more than
 /// [`JOIN_GAP_MAX`] bytes of white space apart are not joined. `None` when
 /// nothing was joined.
 fn join_literals_mapped(buf: &[u8]) -> Option<MappedView> {
@@ -3016,6 +3021,22 @@ fn join_literals_mapped(buf: &[u8]) -> Option<MappedView> {
         if quote(c) {
             let mut j = i + 1;
             skip_ws(&mut j);
+            // A row of a table that numbers its pieces (round 100a D-L4:
+            // `part,blob` then `0,"MIIE..."` and `1,"..."`): at the start of
+            // a line, an index of up to 10 digits and its field separator.
+            if buf[i + 1..j].contains(&b'\n') {
+                let digits = buf[j..]
+                    .iter()
+                    .take(11)
+                    .take_while(|d| d.is_ascii_digit())
+                    .count();
+                if (1..=10).contains(&digits)
+                    && matches!(buf.get(j + digits), Some(b',' | b';' | b'\t' | b'|'))
+                {
+                    j += digits + 1;
+                    skip_ws(&mut j);
+                }
+            }
             let mut joiners = 0usize;
             while joiners < 2
                 && j < buf.len()
@@ -4941,6 +4962,10 @@ static OTHER_KEY_FORMATS: std::sync::LazyLock<regex::bytes::Regex> =
 /// body, the normalized view (escapes, markup, joined literals), base64 of a
 /// PEM, and a JWK private member.
 fn views_hold_key(buf: &[u8], file_start: bool, at_end: bool) -> bool {
+    // Each view below is linear in `buf`; between them the run's deadline is
+    // read, and a scan it stops counts as a hit (round 100a S-H3: fail closed,
+    // so the caller refuses the read rather than print what it never judged).
+    let cut = scan_deadline_passed;
     [
         b"-----BEGIN ".as_slice(),
         b"PuTTY-User-Key-File-".as_slice(),
@@ -4951,10 +4976,23 @@ fn views_hold_key(buf: &[u8], file_start: bool, at_end: bool) -> bool {
             .any(|at| key_marker_at(buf, at, file_start, at_end, false) == Some(true))
     }) || AGE_IDENTITY_BYTES.is_match(buf)
         || OTHER_KEY_FORMATS.is_match(buf)
+        || cut()
         || normalized_view_holds_key(buf, at_end)
+        || cut()
         || buffer_holds_base64_pem(buf)
+        || cut()
         || buffer_holds_base64_der(buf)
+        || cut()
         || buffer_holds_private_jwk(buf)
+        || cut()
+}
+
+/// Whether the run's deadline has passed, for the key scan's loops: a scan
+/// that stops there counts as having found a key (round 100a S-H3), and the
+/// read it was judging is refused with E_BUDGET_EXCEEDED (see
+/// [`refuse_private_key_read`]).
+fn scan_deadline_passed() -> bool {
+    crate::safety::deadline_passed()
 }
 
 /// [`views_hold_key`] on the buffer, and on its UTF-16 view when it is UTF-16.
@@ -5263,10 +5301,22 @@ fn der_private_key_content(content: &[u8]) -> bool {
     if version(0) && el.len() == 6 && all_ints(1, 6) {
         return true;
     }
-    // SEC1 EC.
+    // SEC1 EC, exactly (round 100a D-M1: an SNMPv2c GetRequest,
+    // `{ INTEGER 1, OCTET STRING community, [0] { INTEGER ... } }`, has the
+    // same outline): the private key is an OCTET STRING of a curve's size
+    // (14 to 72 bytes, secp112 to sect571), `[0]` holds the curve's OBJECT
+    // IDENTIFIER or its ECParameters SEQUENCE, and `[1]` a BIT STRING.
+    let curve_key = el
+        .get(1)
+        .is_some_and(|(t, b)| ber_octets_len(*t, b, 0).is_some_and(|n| (14..=72).contains(&n)));
+    let sec1_tail_ok = (2..el.len()).all(|i| match el[i].0 {
+        0xa0 => matches!(el[i].1.first(), Some(0x06 | 0x30)),
+        0xa1 => el[i].1.first() == Some(&0x03),
+        _ => false,
+    });
     if version(1)
-        && octets(1)
-        && (2..el.len()).all(|i| matches!(el[i].0, 0xa0 | 0xa1))
+        && curve_key
+        && sec1_tail_ok
         && el.len() <= 4
         && el[2..].windows(2).all(|w| w[0].0 < w[1].0)
     {
@@ -5412,7 +5462,178 @@ fn protected_content_single(path: &str, meta: &fs::Metadata) -> Option<Protected
     if sqlite_file_header(&head) && sqlite_holds_der_key(path) {
         return Some(ProtectedContent::PrivateKey);
     }
+    if let Some(kind) = container_protected_content(path, &head, file_len) {
+        return Some(kind);
+    }
     text_holds_private_key(path, meta).then_some(ProtectedContent::PrivateKey)
+}
+
+/// The most bytes a container is read and expanded to when it is judged for
+/// what it holds (round 100a S-H2): the file itself and everything decompressed
+/// from it, across every level.
+const CONTAINER_SCAN_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// The most members of all levels of one container that are judged.
+const CONTAINER_SCAN_MAX_ENTRIES: usize = 10_000;
+/// The most container levels opened (`.tar.gz` inside a `.zip` is three).
+const CONTAINER_SCAN_MAX_DEPTH: usize = 4;
+
+/// What a container file holds that is protected (round 100a S-H2): a tar
+/// archive, a zip archive (stored and deflated members) or a gzip stream, and
+/// any of them inside another, judged member by member by the rules a file is
+/// judged by ([`bytes_protected_content`]), so a DER key in `d.tar`, a stored
+/// `d.zip` or `k.der.gz` makes the container a protected file, read, edited and
+/// transformed as the key itself would be. The work is bounded: at most
+/// [`CONTAINER_SCAN_MAX_BYTES`] read and expanded, [`CONTAINER_SCAN_MAX_ENTRIES`]
+/// members and [`CONTAINER_SCAN_MAX_DEPTH`] levels; what lies past a bound is
+/// not judged, and a member that cannot be read (encrypted, another method) is
+/// passed over, so an ordinary archive stays readable. `None` for a file that
+/// is no such container.
+fn container_protected_content(path: &str, head: &[u8], file_len: u64) -> Option<ProtectedContent> {
+    use std::io::Read;
+    let gzip = head.starts_with(&[0x1f, 0x8b]);
+    let zip = head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06");
+    let tar = has_valid_tar_header(head);
+    if !(gzip || zip || tar) || file_len > CONTAINER_SCAN_MAX_BYTES {
+        return None;
+    }
+    let mut data = Vec::with_capacity(file_len as usize);
+    fs::File::open(path)
+        .ok()?
+        .take(CONTAINER_SCAN_MAX_BYTES)
+        .read_to_end(&mut data)
+        .ok()?;
+    let mut budget = ContainerBudget {
+        bytes: CONTAINER_SCAN_MAX_BYTES.saturating_sub(data.len() as u64),
+        entries: CONTAINER_SCAN_MAX_ENTRIES,
+    };
+    container_bytes_protected(&data, 0, &mut budget, true)
+}
+
+/// What is left of the bounds of one [`container_protected_content`] call.
+struct ContainerBudget {
+    bytes: u64,
+    entries: usize,
+}
+
+/// [`container_protected_content`] over bytes in memory: `buf` itself when it
+/// is a member (`member`), then what it holds when it is a container.
+fn container_bytes_protected(
+    buf: &[u8],
+    depth: usize,
+    budget: &mut ContainerBudget,
+    top: bool,
+) -> Option<ProtectedContent> {
+    use std::io::Read;
+    if !top {
+        if let Some(kind) = bytes_protected_content(buf) {
+            return Some(kind);
+        }
+    }
+    if depth >= CONTAINER_SCAN_MAX_DEPTH || crate::safety::deadline_passed() {
+        return None;
+    }
+    if buf.starts_with(&[0x1f, 0x8b]) {
+        let mut out = Vec::new();
+        let _ = flate2::read::MultiGzDecoder::new(buf)
+            .take(budget.bytes)
+            .read_to_end(&mut out);
+        budget.bytes = budget.bytes.saturating_sub(out.len() as u64);
+        return container_bytes_protected(&out, depth + 1, budget, false);
+    }
+    if buf.starts_with(b"PK\x03\x04") || buf.starts_with(b"PK\x05\x06") {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(buf)).ok()?;
+        for i in 0..zip.len() {
+            if budget.entries == 0 || budget.bytes == 0 {
+                return None;
+            }
+            budget.entries -= 1;
+            let Ok(entry) = zip.by_index(i) else {
+                continue;
+            };
+            if entry.is_dir() {
+                continue;
+            }
+            let mut member = Vec::new();
+            if entry.take(budget.bytes).read_to_end(&mut member).is_err() {
+                continue;
+            }
+            budget.bytes = budget.bytes.saturating_sub(member.len() as u64);
+            if let Some(kind) = container_bytes_protected(&member, depth + 1, budget, false) {
+                return Some(kind);
+            }
+        }
+        return None;
+    }
+    if has_valid_tar_header(buf) {
+        let mut archive = tar::Archive::new(buf);
+        for entry in archive.entries().ok()? {
+            if budget.entries == 0 || budget.bytes == 0 {
+                return None;
+            }
+            budget.entries -= 1;
+            let Ok(entry) = entry else {
+                return None;
+            };
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            // The member's bytes lie in `buf` already: they count once.
+            let mut member = Vec::with_capacity((entry.size() as usize).min(1 << 20));
+            if entry.take(budget.bytes).read_to_end(&mut member).is_err() {
+                return None;
+            }
+            if let Some(kind) = container_bytes_protected(&member, depth + 1, budget, false) {
+                return Some(kind);
+            }
+        }
+    }
+    None
+}
+
+/// The compressed format of a file whose content cannot be judged in-process
+/// (round 100a S-H2): xz, bzip2, zstd, lzip, lzop, lz4, 7z, RAR and Unix
+/// `compress`. In agent mode its bytes are not printed, since a private key
+/// inside them could not be seen; it can still be listed, hashed, copied as a
+/// whole name, and decompressed (`xz_decompress`), after which what it held is
+/// judged as any file is. `None` for any other file.
+pub(crate) fn opaque_compressed_format(path: &str) -> Option<&'static str> {
+    use std::io::Read;
+    let mut head = [0u8; 16];
+    let n = fs::File::open(path).ok()?.read(&mut head).ok()?;
+    let head = &head[..n];
+    if head.len() >= 10
+        && head.starts_with(b"BZh")
+        && (b'1'..=b'9').contains(&head[3])
+        && (head[4..10] == [0x31, 0x41, 0x59, 0x26, 0x53, 0x59]
+            || head[4..10] == [0x17, 0x72, 0x45, 0x38, 0x50, 0x90])
+    {
+        return Some("bzip2");
+    }
+    if head.starts_with(b"\xfd7zXZ\x00") {
+        return Some("xz");
+    }
+    if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        return Some("zstd");
+    }
+    if head.starts_with(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) {
+        return Some("7z");
+    }
+    if head.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
+        return Some("lz4");
+    }
+    if head.starts_with(b"Rar!\x1a\x07") {
+        return Some("RAR");
+    }
+    if head.starts_with(b"LZIP") {
+        return Some("lzip");
+    }
+    if head.starts_with(b"\x89LZO\x00") {
+        return Some("lzop");
+    }
+    if head.starts_with(&[0x1f, 0x9d]) {
+        return Some("compress (.Z)");
+    }
+    None
 }
 
 /// Whether `head` opens a SQLite database, its write-ahead log or its rollback
@@ -5560,7 +5781,7 @@ fn text_holds_private_key(path: &str, meta: &fs::Metadata) -> bool {
         let at_end = n == 0;
         buf.extend_from_slice(&chunk[..n]);
         read += n as u64;
-        if buffer_holds_key(&buf, file_start, at_end) {
+        if scan_deadline_passed() || buffer_holds_key(&buf, file_start, at_end) {
             return true;
         }
         let base = read - buf.len() as u64;
@@ -5672,6 +5893,10 @@ struct JwkAround {
     braces: Vec<usize>,
     memo: JMemo,
     covered_to: u64,
+    /// The file range of a line found to be no block (see [`jwk_block_around`]):
+    /// a later marker on that line is not looked at again (round 100a S-H3: a
+    /// line of thousands of markers was walked back to its start for each).
+    no_block_line: (u64, u64),
     work: usize,
     budget: usize,
 }
@@ -5686,6 +5911,7 @@ impl JwkAround {
             braces: Vec::new(),
             memo: JMemo::default(),
             covered_to: 0,
+            no_block_line: (0, 0),
             work: 0,
             budget: (len as usize).saturating_mul(32).saturating_add(64 << 20),
         }
@@ -5696,6 +5922,9 @@ impl JwkAround {
         use std::io::{Read, Seek, SeekFrom};
         if h < self.covered_to {
             return false;
+        }
+        if scan_deadline_passed() {
+            return true;
         }
         let need_from = h.saturating_sub(JWK_OBJECT_MAX as u64);
         let need_to = (h + JWK_OBJECT_MAX as u64).min(self.len);
@@ -5759,7 +5988,19 @@ impl JwkAround {
             }
         }
         self.work += work;
-        if let Some((bs, be, cut)) = jwk_block_around(reg, rel, at_file_start) {
+        let (nl_from, nl_to) = self.no_block_line;
+        let block = if nl_from <= h && h < nl_to {
+            None
+        } else {
+            let found = jwk_block_around(reg, rel, at_file_start);
+            if found.is_none() {
+                let ls = memchr::memrchr(b'\n', &reg[..rel]).map_or(0, |p| p + 1);
+                let le = memchr::memchr(b'\n', &reg[rel..]).map_or(reg.len(), |o| rel + o);
+                self.no_block_line = (self.start + ls as u64, self.start + le as u64);
+            }
+            found
+        };
+        if let Some((bs, be, cut)) = block {
             let block = &reg[bs..be];
             self.work += 4 * block.len();
             if buffer_holds_private_jwk(block) || parsed_holds_private_jwk(block) {
@@ -5936,6 +6177,14 @@ fn jwk_enclosing(
     while k > 0 && braces[k - 1] >= lo {
         k -= 1;
         let s = braces[k];
+        // Each brace passed over is work too (round 100a S-H3): a line of
+        // `{{{{"d"` passed every brace before each marker, all in the memo, and
+        // was quadratic with none of it counted.
+        *work += 8;
+        mine += 8;
+        if mine > JWK_MARKER_WORK {
+            return Around::Unjudged;
+        }
         if memo.failed.contains(&s) {
             failed = true;
             continue;
@@ -6086,6 +6335,9 @@ fn jwk_markers_hold(buf: &[u8]) -> bool {
         if judged.0 < h && h < judged.1 {
             continue;
         }
+        if scan_deadline_passed() {
+            return true;
+        }
         if work > budget {
             if private_member_at(buf, h, true) {
                 return true;
@@ -6112,8 +6364,11 @@ fn jwk_markers_hold(buf: &[u8]) -> bool {
 /// ([`jwk_markers_hold`]), and the same on the UTF-16 view.
 fn bytes_hold_private_jwk(buf: &[u8]) -> bool {
     buffer_holds_private_jwk(buf)
+        || scan_deadline_passed()
         || parsed_holds_private_jwk(buf)
+        || scan_deadline_passed()
         || jwk_markers_hold(buf)
+        || scan_deadline_passed()
         || utf16_ascii_view(buf)
             .is_some_and(|v| buffer_holds_private_jwk(&v) || jwk_markers_hold(&v))
 }
@@ -6160,14 +6415,44 @@ pub fn refuse_private_key_read(builtin: &str, path: &str) -> Result<()> {
     if !key_rules_apply() {
         return Ok(());
     }
-    if let Some(kind) = protected_content(path) {
+    let path = &crate::safety::resolve_path_str(path);
+    let found = protected_content(path);
+    // A scan the deadline stopped could not say the file holds no key: the
+    // read is refused, never printed (round 100a S-H3, fail closed).
+    if crate::safety::deadline_passed() {
+        return Err(crate::safety::budget_exceeded(
+            builtin,
+            format!(
+                "{} could not be scanned for private keys before the run's deadline, so it is not read",
+                shown_for_refusal(path)
+            ),
+            "give the run a longer --timeout SECONDS, or read a smaller file",
+        ));
+    }
+    if let Some(kind) = found {
         return Err(crate::safety::policy_deny(
             builtin,
             format!("access denied: {} {}", shown_for_refusal(path), kind.phrase()),
             "this is a security policy, not a malformed call; no other spelling of the same path will pass",
         ));
     }
+    if let Some(format) = opaque_compressed_format(path) {
+        return Err(opaque_compressed_refusal(builtin, path, format));
+    }
     Ok(())
+}
+
+/// The refusal of a read of a compressed stream that cannot be judged for a
+/// private key in-process (see [`opaque_compressed_format`]).
+fn opaque_compressed_refusal(builtin: &str, path: &str, format: &str) -> anyhow::Error {
+    crate::safety::policy_deny(
+        builtin,
+        format!(
+            "access denied: {} is {format} compressed data, which cannot be inspected for private keys in agent mode, so its bytes are not printed",
+            shown_for_refusal(path)
+        ),
+        "decompress it first (xz_decompress, bzip2_decompress, or the tool for its format) and read what it holds; listing, hashing and decompressing it are allowed",
+    )
 }
 
 /// Whether in-memory bytes hold a protected secret (binary container / DER key,
@@ -7564,6 +7849,14 @@ pub fn explain_key_refusal_excluding(
             shown_for_refusal(&resolved),
             kind.phrase()
         ));
+    }
+    if reads {
+        if let Some(format) = opaque_compressed_format(&resolved) {
+            return Some(format!(
+                "{} is {format} compressed data, which cannot be inspected for private keys, so the run refuses to print it with E_POLICY_DENY",
+                shown_for_refusal(&resolved)
+            ));
+        }
     }
     if uploads {
         if let Err(err) = refuse_private_key_in_archive_always(builtin, &resolved) {
