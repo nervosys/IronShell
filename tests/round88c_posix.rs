@@ -411,7 +411,7 @@ fn bash_m4_printf_time_conversion() {
                 b"1970-01-01 01\n",
                 0,
             ),
-            ("export TZ=UTC; printf '%(%Y)T\\n' abc; echo \"rc=$?\"", b"1970\nrc=0\n", 0),
+            ("export TZ=UTC; printf '%(%Y)T\\n' abc; echo \"rc=$?\"", b"1970\nrc=1\n", 0),
             ("export TZ=UTC; printf '%(%Y)T\\n' ''", b"1970\n", 0),
         ],
     );
