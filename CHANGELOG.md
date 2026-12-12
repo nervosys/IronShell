@@ -87,6 +87,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   forms (the old hint said to pass separate arguments, which a computed list
   cannot do).
 
+### Shell language (round 92c)
+
+- **Changed (`ish -b` endless producers, B-H1, B-H2, B-M3):** the list of reader spellings that could stop an endless producer (`head -n N`, `sed Nq`, `grep -m N`...) is replaced by one mechanism for any filter and any reader. Each tool declares once (`stage_use` in `src/posix.rs`) whether it passes its input on and whether it may stop before the end; the stages after an endless producer (an in-process `yes`, a huge `seq`, a device, a `while :` loop or a program) are run on growing prefixes of its output (256 bytes doubling, or 64 KiB / 1 MiB / 16 MiB for a program or compound stage), with every shell state saved and put back, and the producer is stopped once they finish without reading all of it. `env yes | sed 1d | head -1`, `env yes | grep -m1 -n .`, `env yes | head --lines=1`, `env yes | sed -n '1{p;q}'`, `env yes | { head -1; }`, a breaking `while read` loop, `yes | head`, `yes | tail -n +2 | head -1`, `seq 1 100000000 | uniq | head -1` and an endless loop into `sed 1d | head -1` end at once with bash's output; they hung or grew until `--timeout`. A trial run is made only on stages with no outside effect (and, in agent mode, no program); its `>`/`>>` redirections write nothing. `head`/`tail` take `--lines`, `--bytes`, `--quiet` and `--silent`. The refusal of an endless input that nothing stops now names the stages that read all of it.
+- **Fixed (`ish -b`):**
+  - B-M1: a program ended under `--timeout` inside a Windows job object is not also given to `taskkill` (1 to 3 s each).
+  - B-M2: a word with a `[` and no later `]` is not globbed, so `[ $i -lt N ]` in a loop no longer reads the directory.
+  - B-M4: on Windows a program given `/dev/stdin`, `/dev/fd/0` or `/proc/self/fd/0` as a word gets its piped input as a file it can open by that name.
+  - B-L1: `[ -v PIPESTATUS ]` is true.
+  - `sed` takes GNU's `first~step` address (`sed -n '1~2p'`), which ran the external sed.
+  - B-L2: `wc -w` and `wc -L` follow a script's own C locale (ASCII blanks; one column per printable ASCII byte).
+  - B-L3: `printf %Q` is bash 5.2's (`%q` with the precision applied first).
+  - B-L4: `grep -E` with a quantifier that has nothing before it (`*a`, `x|+a`) runs in-process with GNU's warning; it fell to the external grep, which printed none.
+  - B-L5: the warning for an unclosed `%(` names the NUL byte, as bash's does.
+  - B-L6: an arithmetic error in a variable's value names that value, and a self-referring variable stops at bash's 1024th level with bash's message and error token.
+- **Security (`ish -b`, agent mode; exit 77, E_POLICY_DENY, before approval):**
+  - S-L2: a program word naming a link-local or cloud-metadata host, in any spelling the shared `safety` check reads (`curl http://169.254.169.254/`, `0xa9fea9fe`, `metadata.google.internal`).
+  - S-M2: on Windows, a device-namespace path that is not a drive path (`//?/GLOBALROOT/Device/...`, `\\.\HarddiskVolume3\...`); the key-file check also judges the canonical path of each operand.
+  - S-M4: the command of `find -exec`/`-execdir`/`-ok`/`-okdir` and of any wrapper is judged as a program; `env -S` with `${` is refused; `xargs` running `env`, `sudo` or `doas` is refused.
+
 ### Security (round 90a)
 
 - **Fixed (`--explain` allowed reads and calls the run refuses, S-H1):** the

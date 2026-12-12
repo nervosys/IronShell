@@ -76184,9 +76184,11 @@ pub(crate) fn run_tree_cmd_observed(
             Ok(Some(status)) => break Some(status),
             Ok(None) => {}
             Err(e) => {
-                #[cfg(windows)]
-                kill_job(job.as_ref());
-                kill_tree(&mut child);
+                kill_tree_in_job(
+                    #[cfg(windows)]
+                    job.as_ref(),
+                    &mut child,
+                );
                 return Err(TreeError::Wait(e));
             }
         }
@@ -76217,9 +76219,11 @@ pub(crate) fn run_tree_cmd_observed(
             )
         }
         None => {
-            #[cfg(windows)]
-            kill_job(job.as_ref());
-            kill_tree(&mut child);
+            kill_tree_in_job(
+                #[cfg(windows)]
+                job.as_ref(),
+                &mut child,
+            );
             let (out_closed, err_closed) = wait_pipes(&out, &err, PIPE_GRACE);
             (false, None, None, true, out_closed, err_closed)
         }
@@ -76518,6 +76522,19 @@ fn kill_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// [`kill_tree`] for a child in a job: a job that was terminated has ended
+/// the whole tree, so `taskkill /T` (about a second by itself) runs only
+/// when there is no job or terminating it failed.
+fn kill_tree_in_job(#[cfg(windows)] job: Option<&TreeJob>, child: &mut std::process::Child) {
+    #[cfg(windows)]
+    if job.is_some_and(TreeJob::terminate) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return;
+    }
+    kill_tree(child);
+}
+
 /// Kills a child's process tree: made right after the spawn, used at a
 /// deadline. On unix the child must have been started as the leader of its own
 /// process group (`process_group(0)`); on Windows it holds the child's job
@@ -76542,11 +76559,15 @@ impl TreeGuard {
         }
     }
 
-    /// Kill the whole tree, then reap the child.
+    /// Kill the whole tree, then reap the child. On Windows a job that was
+    /// terminated has ended the whole tree: `taskkill /T` (about a second by
+    /// itself) is run only when there is no job or terminating it failed.
     pub(crate) fn kill(&self, child: &mut std::process::Child) {
-        #[cfg(windows)]
-        kill_job(self.job.as_ref());
-        kill_tree(child);
+        kill_tree_in_job(
+            #[cfg(windows)]
+            self.job.as_ref(),
+            child,
+        );
     }
 }
 
@@ -76589,12 +76610,10 @@ impl TreeJob {
     }
 
     /// Kill every process in the job, the child's descendants included, whether
-    /// or not their parent is still alive.
-    fn terminate(&self) {
+    /// or not their parent is still alive. Whether the job was terminated.
+    fn terminate(&self) -> bool {
         // SAFETY: `self.0` is a live job handle owned by `self`.
-        unsafe {
-            TerminateJobObject(self.0, 1);
-        }
+        unsafe { TerminateJobObject(self.0, 1) != 0 }
     }
 }
 
@@ -76614,7 +76633,7 @@ impl Drop for TreeJob {
 #[cfg(windows)]
 fn kill_job(job: Option<&TreeJob>) {
     if let Some(job) = job {
-        job.terminate();
+        let _ = job.terminate();
     }
 }
 

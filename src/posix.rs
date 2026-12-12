@@ -2964,6 +2964,11 @@ thread_local! {
 /// (`ls > o` lists `o`, `sort f > f` reads nothing). The journal records the
 /// file's earlier state first, as one step with the write that follows.
 fn open_target(path: &str, append: bool) -> Result<(), String> {
+    // A trial run of a pipeline's later stages (see `Shell::probe_downstream`)
+    // opens and writes no file: what it would write is thrown away.
+    if probing() {
+        return Ok(());
+    }
     let res = open_target_inner(path, append);
     // Windows says "Permission denied" for a directory, and a name ending in
     // `/` is one to bash whatever it names.
@@ -3022,6 +3027,9 @@ fn open_target_inner(path: &str, append: bool) -> Result<(), String> {
 /// wrote), at its end for `>>`. A file the command removed meanwhile takes
 /// the data, as bash's open descriptor does, and is not made again.
 fn write_opened(path: &str, data: &[u8], append: bool) -> Result<(), String> {
+    if probing() {
+        return Ok(());
+    }
     note_endless_write(path, append);
     if data.is_empty() {
         return Ok(());
@@ -3122,7 +3130,7 @@ fn refuse_steering(sink: &mut Sink, name: &str, value: Option<&str>) -> bool {
 /// Like the run, it judges only in agent mode (`--explain` must call it with
 /// the agent mode in effect to get the agent's answer).
 pub(crate) fn env_program_refusal(argv: &[String]) -> Option<String> {
-    wrapped_env_refusal(argv, 0)
+    wrapped_env_refusal(argv, 0).or_else(|| program_words_refusal(argv, 0))
 }
 
 thread_local! {
@@ -3146,7 +3154,175 @@ pub(crate) fn env_program_refusal_as_agent(argv: &[String]) -> Option<String> {
         }
     }
     let _reset = Reset(JUDGE_AS_AGENT.with(|c| c.replace(true)));
-    wrapped_env_refusal(argv, 0)
+    wrapped_env_refusal(argv, 0).or_else(|| program_words_refusal(argv, 0))
+}
+
+/// The index in `argv` of the command a wrapper of [`COMMAND_WRAPPERS`] runs
+/// (`nice -n 5 prog`, `timeout 5 prog`, `xargs -n1 prog`), past its options
+/// and leading operands; `None` when `argv` is no such wrapper or names no
+/// command.
+fn wrapped_command_index(argv: &[String]) -> Option<usize> {
+    let program = program_base(argv.first()?);
+    let (_, takes_value, operands) = COMMAND_WRAPPERS.iter().find(|(n, _, _)| *n == program)?;
+    let mut i = 1usize;
+    let mut skipped = 0usize;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            i += if takes_value.contains(&a) { 2 } else { 1 };
+            continue;
+        }
+        if matches!(program.as_str(), "sudo" | "doas") && a.contains('=') {
+            i += 1;
+            continue;
+        }
+        if skipped < *operands {
+            skipped += 1;
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    while skipped < *operands && i < argv.len() {
+        skipped += 1;
+        i += 1;
+    }
+    (i < argv.len()).then_some(i)
+}
+
+/// The refusal, in agent mode, for words of a program's command that no
+/// approval may lift (round 92c):
+/// - a word that names a link-local or cloud-metadata host
+///   (`curl http://169.254.169.254/`, in any spelling the shared check in
+///   `safety` reads), as `tool_exec` refuses it;
+/// - on Windows, a word that is a device-namespace path other than a drive
+///   (`//?/GLOBALROOT/Device/HarddiskVolume3/...`, `\\.\HarddiskVolume3\...`,
+///   `\\?\Volume{...}\...`): such a path reaches a file by no name the
+///   private-key and jail checks can judge;
+/// - a command that `find -exec`, `-execdir`, `-ok` or `-okdir` runs, judged
+///   as the program itself is (`find . -exec env NODE_OPTIONS=... node \;`);
+/// - `xargs` running `env`, `sudo` or `doas`, whose `NAME=value` words then
+///   come from data the shell cannot see.
+///
+/// A wrapper's command (`nice`, `timeout`, `xargs`...) is judged the same way.
+fn program_words_refusal(argv: &[String], depth: usize) -> Option<String> {
+    if depth > 16 || !judging_as_agent() {
+        return None;
+    }
+    let name = program_base(argv.first()?);
+    for w in argv {
+        let mut forms = vec![w.as_str()];
+        if let Some((_, v)) = w.split_once('=') {
+            forms.push(v);
+        }
+        if let Some(rest) = w.strip_prefix('-').filter(|r| !r.starts_with('-')) {
+            if rest.len() > 1 {
+                forms.push(&rest[1..]);
+            }
+        }
+        if let Some(rest) = w.strip_prefix('@') {
+            forms.push(rest);
+        }
+        for f in forms {
+            if cfg!(windows) && device_namespace_path(f) {
+                return Some(
+                    crate::safety::policy_deny(
+                        &name,
+                        format!(
+                            "{name}: '{f}' is a device-namespace path, which agent mode does not pass to a program: it names a file by no path the workspace and private-key checks can judge"
+                        ),
+                        "this is a security policy, not a malformed call; name the file by its drive path (C:/...)",
+                    )
+                    .to_string(),
+                );
+            }
+            for host in crate::safety::extract_metadata_hosts(f) {
+                let literal = crate::safety::host_literal_ip(&host)
+                    .is_some_and(crate::safety::is_metadata_address);
+                let refused = literal || crate::safety::refuse_metadata_host(&name, &host).is_err();
+                if refused {
+                    return Some(
+                        crate::safety::policy_deny(
+                            &name,
+                            format!(
+                                "{name}: {host} is a link-local or cloud-metadata address, which agent mode never reaches"
+                            ),
+                            "this is a security policy, not a malformed call, and no approval or IRONSHELL_NET_ALLOW setting lifts it",
+                        )
+                        .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    if name == "find" {
+        let mut i = 1;
+        while i < argv.len() {
+            if matches!(argv[i].as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                let start = i + 1;
+                let mut end = start;
+                while end < argv.len() && !matches!(argv[end].as_str(), ";" | "+") {
+                    end += 1;
+                }
+                let cmd = &argv[start..end.min(argv.len())];
+                if !cmd.is_empty() {
+                    if let Some(r) = wrapped_env_refusal(cmd, depth + 1)
+                        .or_else(|| program_words_refusal(cmd, depth + 1))
+                    {
+                        return Some(r);
+                    }
+                }
+                i = end;
+            }
+            i += 1;
+        }
+    }
+    let inner = wrapped_command_index(argv)?;
+    let cmd = &argv[inner..];
+    if name == "xargs" {
+        // The command xargs runs, through any wrapper (`xargs nice env`).
+        let mut c = cmd;
+        for _ in 0..16 {
+            let base = program_base(c.first()?);
+            if matches!(base.as_str(), "env" | "sudo" | "doas") {
+                return Some(
+                    crate::safety::policy_deny(
+                        "xargs",
+                        format!(
+                            "xargs: the words xargs gives `{base}` come from its input, so the variables they set (NAME=value) cannot be judged; an agent may not run `{base}` through xargs"
+                        ),
+                        "this is a security policy, not a malformed call; run the program directly, with the variables written in the command",
+                    )
+                    .to_string(),
+                );
+            }
+            match wrapped_command_index(c) {
+                Some(k) => c = &c[k..],
+                None => break,
+            }
+        }
+    }
+    program_words_refusal(cmd, depth + 1)
+}
+
+/// Whether `p` is a Windows device-namespace path (`\\?\`, `\\.\`,
+/// `\??\`, in either slash) that names something other than a drive letter's
+/// path (`\\?\C:\x` is `C:\x`, see [`native_operand`]).
+fn device_namespace_path(p: &str) -> bool {
+    let n = p.replace('\\', "/");
+    let Some(rest) = ["//?/", "//./", "/??/"]
+        .iter()
+        .find_map(|pre| n.strip_prefix(pre))
+    else {
+        return false;
+    };
+    let b = rest.as_bytes();
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    !drive && !rest.is_empty()
 }
 
 /// The base name of a program word, lower case, without `.exe`.
@@ -3290,6 +3466,22 @@ fn wrapped_env_refusal(argv: &[String], depth: usize) -> Option<String> {
     wrapped_env_refusal(args.get(i..)?, depth + 1)
 }
 
+/// The refusal for an `env -S` string that holds `${`: GNU env expands
+/// `${NAME}` itself from its environment, so what the words set is not the
+/// text this shell judges (round 92c).
+fn env_split_expands(text: &str) -> Option<String> {
+    text.contains("${").then(|| {
+        crate::safety::policy_deny(
+            "env",
+            format!(
+                "env: the -S string '{text}' holds ${{...}}, which env expands itself, so the variables it sets cannot be judged"
+            ),
+            "this is a security policy, not a malformed call; write the values out in the -S string",
+        )
+        .to_string()
+    })
+}
+
 /// The words of `env -S STRING` (`--split-string`), as GNU env splits them:
 /// at white space outside quotes, with the quotes taken off and `\_` read as
 /// a space. Only the variables in it are judged, so the split need not be
@@ -3422,6 +3614,9 @@ fn env_words_refusal(args: &[String], depth: usize) -> Option<String> {
                             Some(v) => (v.to_string(), 1),
                             None => (args.get(i + 1).cloned().unwrap_or_default(), 2),
                         };
+                        if let Some(r) = env_split_expands(&text) {
+                            return Some(r);
+                        }
                         let mut words = env_split_string(&text);
                         words.extend(args[(i + used).min(args.len())..].iter().cloned());
                         return env_words_refusal(&words, depth + 1);
@@ -3479,6 +3674,9 @@ fn env_words_refusal(args: &[String], depth: usize) -> Option<String> {
                             } else {
                                 (rest.to_string(), 1)
                             };
+                            if let Some(r) = env_split_expands(&text) {
+                                return Some(r);
+                            }
                             let mut words = env_split_string(&text);
                             words.extend(args[(i + used).min(args.len())..].iter().cloned());
                             return env_words_refusal(&words, depth + 1);
@@ -3562,6 +3760,21 @@ pub(crate) fn exec_operand_candidates(args: &[String]) -> Vec<String> {
         }
     }
     out.retain(|c| has_file(c));
+    // The file each one names, whatever spelling reached it (a device path,
+    // a link, a short name): the key check judges that path too (round 92c).
+    let canonical: Vec<String> = out
+        .iter()
+        .filter_map(|c| std::fs::canonicalize(c).ok())
+        .map(|p| {
+            let s = p.to_string_lossy().into_owned();
+            s.strip_prefix("\\\\?\\").map(str::to_string).unwrap_or(s)
+        })
+        .collect();
+    for c in canonical {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
     out
 }
 
@@ -3856,6 +4069,93 @@ struct Need {
     points: Vec<(usize, f64)>,
     /// When the stage was stopped for writing after its reader had gone.
     died_at: Option<f64>,
+    /// The reader is not one of the forms above: what the stage writes is
+    /// given to the later stages now and then to see whether one of them
+    /// stops (see [`Shell::probe_step`]).
+    probe: Option<Box<Probe>>,
+}
+
+/// The later stages of a pipeline whose reader is judged by running it: they
+/// are run on what the stage before them has written so far, as a closed
+/// input, and when one of them stops (leaves some of it unread) through
+/// stages that pass it on (see [`StageUse`]), that stage has what it takes.
+struct Probe {
+    /// The stages after the producer.
+    cmds: Vec<Cmd>,
+    /// The first stage that may stop is a program, a loop or a group: its
+    /// runs cost more, so they are spaced further apart.
+    costly: bool,
+    /// What the producer has written, as far as it is kept.
+    data: Vec<u8>,
+    /// The size at which it is run again, and when and at what size it ran.
+    next: usize,
+    last_len: usize,
+    last_at: std::time::Instant,
+    /// How long after the last run a slow producer's output is tried again:
+    /// a tenth of a second, doubled after each such try when the runs cost
+    /// more (so a slow program feeding `awk` is not tried every moment).
+    interval: std::time::Duration,
+    /// The stage (counted from the first after the producer) that stopped.
+    stopped: Option<usize>,
+    /// Past [`ENDLESS_LAST`] it is no longer run: the producer goes on as
+    /// any producer does, up to the run's deadline and memory budget.
+    gave_up: bool,
+    /// The producer is a native Windows program: its CRLF line ends are
+    /// given to the later stages as LF, as its output will be (see
+    /// [`native_text`]).
+    native: bool,
+}
+
+impl Probe {
+    fn new(cmds: Vec<Cmd>, costly: bool) -> Self {
+        Probe {
+            cmds,
+            costly,
+            data: Vec::new(),
+            next: if costly { ENDLESS_FIRST } else { 256 },
+            last_len: 0,
+            last_at: std::time::Instant::now(),
+            interval: std::time::Duration::from_millis(if costly { 250 } else { 100 }),
+            stopped: None,
+            gave_up: false,
+            native: false,
+        }
+    }
+    /// Whether the later stages should be run on the data now: at each
+    /// size step, and for a producer that writes slowly, once it has
+    /// written more and a tenth of a second has passed.
+    fn due(&self) -> bool {
+        let len = self.data.len();
+        if self.stopped.is_some() || self.gave_up || len == 0 {
+            return false;
+        }
+        len >= self.next
+            || (len > self.last_len
+                && len < PIPE_CAPACITY
+                && self.last_at.elapsed() >= self.interval)
+    }
+    /// After a run that did not stop: the size of the next one.
+    fn schedule(&mut self) {
+        let len = self.data.len();
+        if self.costly && len < self.next {
+            self.interval *= 2;
+        }
+        self.last_len = len;
+        self.last_at = std::time::Instant::now();
+        if len >= ENDLESS_LAST {
+            self.gave_up = true;
+            self.data = Vec::new();
+            return;
+        }
+        self.next = if self.costly {
+            [ENDLESS_FIRST, 1 << 20, ENDLESS_LAST]
+                .into_iter()
+                .find(|&s| s > len)
+                .unwrap_or(ENDLESS_LAST)
+        } else {
+            (len * 2).max(256)
+        };
+    }
 }
 
 impl Need {
@@ -3878,7 +4178,24 @@ impl Need {
             satisfied_at: None,
             points: Vec::new(),
             died_at: None,
+            probe: None,
         }
+    }
+
+    /// A need whose reader is judged by running the later stages (see
+    /// [`Probe`]), for stage `k` of `cmds`; `None` when no later stage may
+    /// stop it.
+    fn probed(cmds: &[Cmd], k: usize) -> Option<Self> {
+        let costly = stop_candidate(&cmds[k + 1..])?;
+        let mut need = Need::new(
+            NeedKind::Never,
+            Vec::new(),
+            false,
+            cmd_forks(&cmds[k]),
+            false,
+        );
+        need.probe = Some(Box::new(Probe::new(cmds[k + 1..].to_vec(), costly)));
+        Some(need)
     }
 
     /// Note that the stage had written `bytes` by the time `t`.
@@ -3904,6 +4221,15 @@ impl Need {
                 d.len()
             }
         };
+        if let Some(p) = self.probe.as_mut() {
+            if out.len() > self.scanned {
+                if p.stopped.is_none() && !p.gave_up {
+                    p.data.extend_from_slice(&out[self.scanned..]);
+                }
+                self.scanned = out.len();
+            }
+            return;
+        }
         if self.chain.is_empty() {
             if out.len() > self.scanned {
                 self.seen += count(&out[self.scanned..]);
@@ -4044,6 +4370,15 @@ impl Sink {
             return true;
         }
         let total = need.offset + self.out.len();
+        // A probed reader (see `Shell::probe_step`) that has stopped: the
+        // stage is stopped as for a known reader, at once when it forks,
+        // else once it wrote more than a pipe holds.
+        if let Some(p) = &need.probe {
+            let gone = p.stopped.is_some() && (need.slow || total >= PIPE_CAPACITY);
+            need.gone = gone;
+            self.need = Some(need);
+            return gone;
+        }
         if !need.chain.is_empty() {
             if total < need.gate_at {
                 self.need = Some(need);
@@ -4128,6 +4463,12 @@ impl Sink {
     /// approve or rewrite the command reads it. A `2>` file around a group or
     /// loop is opened before it runs, as bash opens it, and stays empty.
     fn refusal_line(&mut self, s: &str) {
+        // A trial run (see `Shell::probe_downstream`) is not reported: the
+        // real one is.
+        if PROBING.with(|f| f.get()) {
+            PROBE_SPOILED.with(|f| f.set(true));
+            return;
+        }
         flush_real_stderr();
         let _ = std::io::stderr().write_all(&redacted(format!("{s}\n").as_bytes()));
     }
@@ -4778,10 +5119,25 @@ impl Shell {
         }
         let mut out = Vec::new();
         for (text, mask) in fields {
-            let globby = text
-                .chars()
-                .zip(mask.iter())
-                .any(|(c, &m)| m && matches!(c, '*' | '?' | '['));
+            // Bash globs a word only when it holds an unquoted `*` or `?`, or
+            // an unquoted `[` with an unquoted `]` after it: a lone `[` (the
+            // `[` command itself) cannot match anything but itself, and the
+            // directory is not read for it.
+            let mut open = false;
+            let globby = text.chars().zip(mask.iter()).any(|(c, &m)| {
+                if !m {
+                    return false;
+                }
+                match c {
+                    '*' | '?' => true,
+                    '[' => {
+                        open = true;
+                        false
+                    }
+                    ']' => open,
+                    _ => false,
+                }
+            });
             if globby {
                 // Escape quoted/backslash-escaped glob characters (`\-`, `\*`,
                 // `\]`, etc.) inside any path component that goes through
@@ -5089,7 +5445,7 @@ impl Shell {
             Ok(n) => n,
             Err(why) => {
                 if self.unbound.is_none() {
-                    let shown: String = offset_text.trim().chars().take(200).collect();
+                    let (shown, why) = arith_error_place(&offset_text, &why);
                     self.unbound = Some(self.expansion_message(&format!("{name}: {shown}"), &why));
                     self.arith_failed = true;
                 }
@@ -5115,7 +5471,7 @@ impl Shell {
                     }
                     Err(why) => {
                         if self.unbound.is_none() {
-                            let shown: String = t.trim().chars().take(200).collect();
+                            let (shown, why) = arith_error_place(&t, &why);
                             self.unbound =
                                 Some(self.expansion_message(&format!("{name}: {shown}"), &why));
                             self.arith_failed = true;
@@ -5536,7 +5892,7 @@ impl Shell {
             Err(why) => {
                 if self.unbound.is_none() {
                     // The message names the expression; a huge one is cut.
-                    let shown: String = text.trim().chars().take(200).collect();
+                    let (shown, why) = arith_error_place(&text, &why);
                     self.unbound = Some(self.expansion_message(&shown, &why));
                     self.arith_failed = true;
                 }
@@ -5554,7 +5910,7 @@ impl Shell {
             // writes now gets SIGPIPE in bash, after it did its other work.
             // A stage that runs programs is timed: its write gets SIGPIPE
             // when it comes after the reader has exited.
-            let gone = sink.need.is_some() && sink.reader_gone();
+            let gone = sink.need.is_some() && (sink.reader_gone() || self.probe_sink(sink));
             let before = sink.out.len();
             let mark = sink.need.as_ref().map_or(0, |nd| nd.points.len());
             let flow = self.run_and_or(ao, stdin, sink);
@@ -5587,6 +5943,191 @@ impl Shell {
             sink.flush_stream();
         }
         Flow::Next(status)
+    }
+
+    /// For a stage whose reader is judged by running it (see [`Probe`]):
+    /// run the later stages on what the stage has written when it is due,
+    /// and whether the reader has now gone (see [`Sink::reader_gone`]).
+    fn probe_sink(&mut self, sink: &mut Sink) -> bool {
+        let Some(mut need) = sink.need.take() else {
+            return false;
+        };
+        if need.probe.is_none() {
+            sink.need = Some(need);
+            return false;
+        }
+        need.advance(&sink.out);
+        let stopped = self.probe_step(&mut need);
+        sink.need = Some(need);
+        stopped && sink.reader_gone()
+    }
+
+    /// Run the later stages of a probed need on the producer's output when
+    /// that is due (see [`Probe::due`]); whether one of them has stopped.
+    fn probe_step(&mut self, need: &mut Need) -> bool {
+        let Some(mut p) = need.probe.take() else {
+            return false;
+        };
+        if p.due() {
+            let data = std::mem::take(&mut p.data);
+            let stopped = if p.native {
+                let lf = native_text_crlf(&data);
+                self.probe_downstream(&p.cmds, &lf)
+            } else {
+                self.probe_downstream(&p.cmds, &data)
+            };
+            p.data = data;
+            match stopped {
+                Some(j) => {
+                    p.stopped = Some(j);
+                    p.data = Vec::new();
+                    need.satisfied_at = Some(bash_time::now());
+                    need.exit_after = reader_timing_of(&p.cmds[j], j + 1).exit;
+                }
+                None => p.schedule(),
+            }
+        }
+        let stopped = p.stopped.is_some();
+        need.probe = Some(p);
+        stopped
+    }
+
+    /// Run `cmds`, the stages after a producer, on `data` (what it has
+    /// written so far) as a closed input, each on the output of the one
+    /// before, up to the first that leaves some of its input unread: that
+    /// one stopped, and with more input it would stop at the same place,
+    /// when every stage before it passes a prefix on (see [`StageUse`]).
+    /// Its index, or `None` when none stopped. Only whole lines are given
+    /// (all of `data` when it holds no newline, to the first stage alone).
+    /// Nothing here is kept: the stages run on scratch output, with the
+    /// shell's state put back after, and the pipeline runs them for real on
+    /// the producer's output once it has stopped. A stage that writes or
+    /// removes a file is not run (see [`stage_pure`]), and in agent mode
+    /// neither is a program: the gate is not asked for a trial run.
+    fn probe_downstream(&mut self, cmds: &[Cmd], data: &[u8]) -> Option<usize> {
+        let (data, partial) = match data.iter().rposition(|&b| b == b'\n') {
+            Some(p) => (&data[..p + 1], false),
+            None => (data, true),
+        };
+        if data.is_empty() || crate::safety::deadline_passed() {
+            return None;
+        }
+        // The shell's state, which the stages may change.
+        let state = self.subshell_state();
+        let scalars = (
+            self.last,
+            self.line,
+            self.errexit_off,
+            self.subst_depth,
+            self.unbound.take(),
+            self.arith_failed,
+            self.discarded,
+            self.compound_redir_failed,
+            self.body_entered,
+            self.cmd_sub_status,
+            self.glob_refused.take(),
+            self.pending_opens.take(),
+        );
+        let clock = bash_time::now();
+        let flags = (
+            ENDLESS_BYTES.with(|b| b.replace(ENDLESS_FIRST)),
+            ENDLESS_USED.with(|f| f.replace(false)),
+            ENDLESS_ARMED.with(|f| f.replace(false)),
+            LIMIT_HIT.with(|f| f.replace(false)),
+            SOURCE_REFUSED.with(|f| f.replace(false)),
+            EXTERNAL_RAN.with(|f| f.get()),
+        );
+        let lists = (
+            ENDLESS_WRITTEN.with(|w| std::mem::take(&mut *w.borrow_mut())),
+            STREAM_LIMIT.with(|l| l.take()),
+            EXTERNAL_PROGRAMS.with(|p| std::mem::take(&mut *p.borrow_mut())),
+            DEFERRED_PRE.with(|d| d.borrow_mut().take()),
+            DEFERRED_TEE.with(|d| d.borrow_mut().take()),
+            STDOUT_FILE.with(|f| f.borrow_mut().take()),
+            PENDING_REFUSAL.with(|p| p.borrow_mut().take()),
+            RESOLVED_PROGRAM.with(|r| r.borrow_mut().take()),
+            EXEC_REDIRS.with(|r| std::mem::take(&mut *r.borrow_mut())),
+        );
+        let opened = OPENED.with(|o| o.borrow().len());
+        let preopened = PREOPENED.with(|x| x.borrow().len());
+        let outer = PROBING.with(|f| f.replace(true));
+        let spoiled = PROBE_SPOILED.with(|f| f.replace(false));
+        let mut cur = data.to_vec();
+        let mut found = None;
+        for (j, cmd) in cmds.iter().enumerate() {
+            let usage = stage_use(cmd);
+            if (partial && j > 0)
+                || !stage_pure(cmd)
+                || (!usage.streams && !usage.may_stop)
+                || crate::safety::deadline_passed()
+            {
+                break;
+            }
+            let mut input = Input::buf(std::mem::take(&mut cur));
+            let mut scratch = Sink::new(ErrMode::Null);
+            self.loop_depth = 0;
+            self.subst_depth += 1;
+            let _ = self.run_cmd(cmd, &mut input, &mut scratch);
+            self.subst_depth -= 1;
+            self.restore_subshell(SubshellState {
+                vars: state.vars.clone(),
+                exported: state.exported.clone(),
+                unset_env: state.unset_env.clone(),
+                positional: state.positional.clone(),
+                options: state.options,
+                cwd: state.cwd.clone(),
+                loop_depth: state.loop_depth,
+            });
+            if PROBE_SPOILED.with(|f| f.get())
+                || RUN_TIMEOUT_STATUS.load(std::sync::atomic::Ordering::SeqCst) != 0
+            {
+                break;
+            }
+            if input.unconsumed() > 0 {
+                found = Some(j);
+                break;
+            }
+            if !usage.streams {
+                break;
+            }
+            cur = scratch.out;
+        }
+        PROBING.with(|f| f.set(outer));
+        PROBE_SPOILED.with(|f| f.set(spoiled));
+        OPENED.with(|o| o.borrow_mut().truncate(opened));
+        PREOPENED.with(|x| x.borrow_mut().truncate(preopened));
+        ENDLESS_BYTES.with(|b| b.set(flags.0));
+        ENDLESS_USED.with(|f| f.set(flags.1));
+        ENDLESS_ARMED.with(|f| f.set(flags.2));
+        LIMIT_HIT.with(|f| f.set(flags.3));
+        SOURCE_REFUSED.with(|f| f.set(flags.4));
+        EXTERNAL_RAN.with(|f| f.set(flags.5));
+        ENDLESS_WRITTEN.with(|w| *w.borrow_mut() = lists.0);
+        STREAM_LIMIT.with(|l| l.set(lists.1));
+        EXTERNAL_PROGRAMS.with(|p| *p.borrow_mut() = lists.2);
+        DEFERRED_PRE.with(|d| *d.borrow_mut() = lists.3);
+        DEFERRED_TEE.with(|d| *d.borrow_mut() = lists.4);
+        STDOUT_FILE.with(|f| *f.borrow_mut() = lists.5);
+        PENDING_REFUSAL.with(|p| *p.borrow_mut() = lists.6);
+        RESOLVED_PROGRAM.with(|r| *r.borrow_mut() = lists.7);
+        EXEC_REDIRS.with(|r| *r.borrow_mut() = lists.8);
+        bash_time::set(clock);
+        self.restore_subshell(state);
+        (
+            self.last,
+            self.line,
+            self.errexit_off,
+            self.subst_depth,
+            self.unbound,
+            self.arith_failed,
+            self.discarded,
+            self.compound_redir_failed,
+            self.body_entered,
+            self.cmd_sub_status,
+            self.glob_refused,
+            self.pending_opens,
+        ) = scalars;
+        found
     }
 
     fn run_and_or(&mut self, ao: &AndOr, stdin: &mut Input, sink: &mut Sink) -> Flow {
@@ -5821,7 +6362,7 @@ impl Shell {
         let saved_flags = (
             ENDLESS_BYTES.with(|b| b.replace(ENDLESS_FIRST)),
             ENDLESS_USED.with(|f| f.replace(false)),
-            ENDLESS_ARMED.with(|f| f.replace(plan.is_some())),
+            ENDLESS_ARMED.with(|f| f.replace(plan)),
             LIMIT_HIT.with(|f| f.replace(false)),
         );
         let saved_written = ENDLESS_WRITTEN.with(|w| std::mem::take(&mut *w.borrow_mut()));
@@ -5831,7 +6372,7 @@ impl Shell {
         let flow = if p.cmds.len() == 1 {
             loop {
                 let f = self.run_cmd(&p.cmds[0], stdin, sink);
-                if plan.is_some() && endless_retry(&mut cap) {
+                if plan && endless_retry(&mut cap) {
                     sink.out.truncate(out_mark);
                     sink.err.truncate(err_mark);
                     continue;
@@ -5841,6 +6382,8 @@ impl Shell {
         } else {
             let mut data: Option<Vec<u8>> = None;
             let mut statuses: Vec<i32> = Vec::new();
+            // The stage that stopped the endless source, once one has.
+            let mut limiter: Option<usize> = None;
             // Per stage: the bytes and lines it wrote and the bytes its
             // reader left unread (see `pipe_sigpipe`).
             let mut out_lens: Vec<usize> = Vec::new();
@@ -5884,9 +6427,24 @@ impl Shell {
                 // writes for the status of a stage that its reader stopped.
                 bash_time::set(origin + k as f64 * bash_time::FORK + bash_time::SUBSHELL);
                 if k + 1 < n {
-                    stage.need = Some(consumer_need(&p.cmds, k, origin).unwrap_or_else(|| {
-                        Need::new(NeedKind::Never, Vec::new(), false, false, false)
-                    }));
+                    // A reader of a form the timing model does not know is
+                    // judged by running it (see `Probe`).
+                    // The known reader's own need is used only when no
+                    // later stage may stop sooner (`head -n 1000000 | head
+                    // -1` stops at the second).
+                    let known = if stops_later(&p.cmds, k) {
+                        None
+                    } else {
+                        consumer_need(&p.cmds, k, origin)
+                    };
+                    stage.need = Some(
+                        known
+                            .filter(|nd| !matches!(nd.kind, NeedKind::Never))
+                            .or_else(|| Need::probed(&p.cmds, k))
+                            .unwrap_or_else(|| {
+                                Need::new(NeedKind::Never, Vec::new(), false, false, false)
+                            }),
+                    );
                 }
                 // Each stage of a pipeline is a subshell in bash: `exit` and
                 // `break` end the stage, not the script, and a variable it
@@ -5902,7 +6460,14 @@ impl Shell {
                 // A program that feeds `head` is stopped once `head` has what
                 // it wants, as SIGPIPE stops it in bash (`yes | head -3`).
                 if k + 1 < n && matches!(cmd, Cmd::Simple { .. }) {
-                    STREAM_LIMIT.with(|l| l.set(stream_limit(&p.cmds, k)));
+                    STREAM_LIMIT.with(|l| {
+                        let known = if stops_later(&p.cmds, k) {
+                            None
+                        } else {
+                            stream_limit(&p.cmds, k)
+                        };
+                        l.set(known.or_else(|| Need::probed(&p.cmds, k)))
+                    });
                 }
                 EXTERNAL_PROGRAMS.with(|p| p.borrow_mut().clear());
                 let piped_file = if k + 1 < n {
@@ -5947,17 +6512,36 @@ impl Shell {
                 if stage.err_mode == ErrMode::Capture {
                     sink.err.extend_from_slice(&stage.err);
                 }
-                // A group of `read`s or a `while read ...; break` that left
-                // some of an endless source unread has what it takes.
-                if plan == Some(k)
-                    && matches!(cmd, Cmd::Group { .. } | Cmd::While { .. })
-                    && local_in.unconsumed() > 0
-                {
-                    note_limit();
+                // An endless source: the first stage that left some of what
+                // it was given unread stopped it, whatever its form (`head`,
+                // `sed -n '1{p;q}'`, a loop that breaks, a program that
+                // exits), when every stage before it passed a prefix on. A
+                // stage that read it all and passes it on leaves the question
+                // to the next one; any other got too little of it, and the
+                // pipeline goes again from the start with more.
+                let mut retry = false;
+                // The source itself stopped on the endless device it reads
+                // (`head -c 16 /dev/urandom | wc -c`): what it wrote is all.
+                if plan && k == 0 && LIMIT_HIT.with(|f| f.get()) {
+                    limiter = Some(0);
                 }
-                // The reader that stops an endless source got too little of
-                // it: go again from the start with more.
-                if plan == Some(k) && endless_retry(&mut cap) {
+                if plan && k > 0 && limiter.is_none() && ENDLESS_USED.with(|f| f.get()) {
+                    if local_in.unconsumed() > 0
+                        && p.cmds[1..k].iter().all(|c| stage_use(c).streams)
+                    {
+                        limiter = Some(k);
+                        note_limit();
+                    } else if k + 1 == n || !stage_use(cmd).streams {
+                        LIMIT_HIT.with(|f| f.set(false));
+                        retry = endless_retry(&mut cap);
+                        if !retry {
+                            // Past the last prefix: the pipeline is refused
+                            // below, so the later stages need not run.
+                            break;
+                        }
+                    }
+                }
+                if retry {
                     sink.err.truncate(err_mark);
                     statuses.clear();
                     out_lens.clear();
@@ -5986,7 +6570,7 @@ impl Shell {
             }
             // The stages before the reader that stopped an endless source
             // were still writing: SIGPIPE ends them, status 141.
-            if let Some(limiter) = plan {
+            if let Some(limiter) = limiter {
                 if ENDLESS_USED.with(|f| f.get()) && LIMIT_HIT.with(|f| f.get()) {
                     for c in statuses.iter_mut().take(limiter) {
                         *c = 141;
@@ -6021,16 +6605,16 @@ impl Shell {
         // that does not end is refused, with no output.
         let mine = ENDLESS_WRITTEN.with(|w| std::mem::take(&mut *w.borrow_mut()));
         ENDLESS_WRITTEN.with(|w| *w.borrow_mut() = saved_written);
-        let mut flow =
-            if ENDLESS_USED.with(|f| f.get()) && (plan.is_none() || !LIMIT_HIT.with(|f| f.get())) {
-                sink.out.truncate(out_mark);
-                sink.err.truncate(err_mark);
-                undo_endless_writes(mine);
-                endless_refusal(sink);
-                Flow::Next(1)
-            } else {
-                flow
-            };
+        let mut flow = if ENDLESS_USED.with(|f| f.get()) && (!plan || !LIMIT_HIT.with(|f| f.get()))
+        {
+            sink.out.truncate(out_mark);
+            sink.err.truncate(err_mark);
+            undo_endless_writes(mine);
+            endless_refusal(sink);
+            Flow::Next(1)
+        } else {
+            flow
+        };
         // A source that refused (`seq` past its cap) fails the pipeline, and
         // its reader's count of nothing is not shown.
         if SOURCE_REFUSED.with(|f| f.replace(outer_refused)) && p.cmds.len() > 1 {
@@ -8140,6 +8724,13 @@ impl Shell {
         sink: &mut Sink,
         why: Option<&str>,
     ) -> i32 {
+        // A trial run of a pipeline's later stages (see `probe_downstream`)
+        // does not ask the approval gate: in agent mode its program is not run.
+        if PROBING.with(|f| f.get()) && crate::safety::current_mode() == crate::safety::Mode::Agent
+        {
+            PROBE_SPOILED.with(|f| f.set(true));
+            return 0;
+        }
         if let Some(message) = sed_missing_refusal(argv, why) {
             sink.eline(&message);
             return 2;
@@ -8392,12 +8983,31 @@ impl Shell {
                 }
             }
         }
-        let feed = stdin.is_buffered();
-        cmd.stdin(if feed {
-            std::process::Stdio::piped()
-        } else {
-            std::process::Stdio::inherit()
-        });
+        let mut feed = stdin.is_buffered();
+        // Windows: a program of the MSYS runtime (Git's `sh`, `cat`, `sed`)
+        // cannot open `/dev/stdin` or `/dev/fd/0` when its standard input is
+        // a pipe that is not one of its own runtime's, which is what any other
+        // program makes (Rust's, Python's); it can when it is a file. A
+        // program that names its standard input so in its words is given the
+        // bytes in a temporary file, removed when it is done.
+        let mut _stdin_file: Option<TempFile> = None;
+        if feed && cfg!(windows) && names_own_stdin(&cmd) {
+            let data = stdin.read_all();
+            if let Some((tmp, file)) = TempFile::with(&data) {
+                cmd.stdin(file);
+                _stdin_file = Some(tmp);
+                feed = false;
+            } else {
+                stdin.unread_any(data.len());
+            }
+        }
+        if _stdin_file.is_none() {
+            cmd.stdin(if feed {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::inherit()
+            });
+        }
         // With a run deadline (`--timeout`) the child leads its own process
         // group (unix), so the whole tree can be killed when the deadline passes.
         let local_deadline = LOCAL_DEADLINE.with(|d| d.get());
@@ -8454,7 +9064,7 @@ impl Shell {
         // reads it is watched: if it exits while its input is still open (or
         // stops reading and the pipe breaks), it stopped by itself, as `awk
         // 'NR==3{exit}'` does, and the prefix was enough (see `endless_plan`).
-        let watch = ENDLESS_USED.with(|f| f.get());
+        let watch = ENDLESS_USED.with(|f| f.get()) || PROBING.with(|f| f.get());
         let reader_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (mut fed_len, mut fed_head) = (0, Vec::new());
         let writer = if feed {
@@ -8516,6 +9126,9 @@ impl Shell {
                 || local_deadline.is_some_and(|t| std::time::Instant::now() >= t)
         };
         let out = if let Some(mut need) = limit {
+            if let Some(p) = need.probe.as_mut() {
+                p.native = cfg!(windows) && is_native_pe(&program_name);
+            }
             let want = match need.kind {
                 NeedKind::Lines(n) | NeedKind::Bytes(n) => n,
                 NeedKind::Never => usize::MAX,
@@ -8560,13 +9173,21 @@ impl Shell {
                             // pass on (`| grep y | head -2`) and its own
                             // filter keeps (`grep -m N`): whole lines only.
                             need.advance(&stdout);
-                            if need.seen >= want {
+                            if need.seen >= want
+                                || (need.probe.is_some() && self.probe_step(&mut need))
+                            {
                                 cut_at = Some(stdout.len());
                                 break;
                             }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             if over.load(std::sync::atomic::Ordering::SeqCst) {
+                                break;
+                            }
+                            // A program that writes slowly: its reader is
+                            // tried on what it wrote so far.
+                            if need.probe.is_some() && self.probe_step(&mut need) {
+                                cut_at = Some(stdout.len());
                                 break;
                             }
                             if bounded && expired() {
@@ -8737,6 +9358,45 @@ impl Shell {
             sink.ewrite(&out.stderr);
         }
         exit_status_code(&out.status, &program_name)
+    }
+}
+
+/// Whether a program's words name its own standard input by a path
+/// (`/dev/stdin`, `/dev/fd/0`, `/proc/self/fd/0`), as `sh -c 'cat /dev/stdin'`
+/// and `sed '1r /dev/stdin' f` do.
+fn names_own_stdin(cmd: &std::process::Command) -> bool {
+    cmd.get_args().any(|a| {
+        let a = a.to_string_lossy();
+        a.contains("/dev/stdin") || a.contains("/dev/fd/0") || a.contains("/proc/self/fd/0")
+    })
+}
+
+/// A temporary file that holds a program's standard input (see
+/// `Shell::run_piped`), removed when dropped.
+struct TempFile(std::path::PathBuf);
+
+impl TempFile {
+    /// A new file holding `data`, and a handle to it for reading.
+    fn with(data: &[u8]) -> Option<(TempFile, std::fs::File)> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!("ish-stdin-{}-{n}", std::process::id()));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .ok()?;
+        let tmp = TempFile(path);
+        f.write_all(data).ok()?;
+        drop(f);
+        let r = std::fs::File::open(&tmp.0).ok()?;
+        Some((tmp, r))
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -8962,6 +9622,18 @@ fn is_native_program(p: &str) -> bool {
 /// file, as it does on Linux. Binary output, a mixed text, the output of a
 /// program on the MSYS runtime and the output of the in-process tools are
 /// returned as they are.
+/// `out` with each CRLF read as LF.
+fn native_text_crlf(out: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(out.len());
+    for (i, &b) in out.iter().enumerate() {
+        if b == b'\r' && out.get(i + 1) == Some(&b'\n') {
+            continue;
+        }
+        v.push(b);
+    }
+    v
+}
+
 fn native_text(program: &str, out: Vec<u8>) -> Vec<u8> {
     if !cfg!(windows) || !out.contains(&b'\n') || out.contains(&0) {
         return out;
@@ -9113,8 +9785,21 @@ thread_local! {
     /// Set when the pipeline running has a reader that stops (see
     /// [`endless_plan`]), so `seq` may give a prefix too.
     static ENDLESS_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while the later stages of a pipeline run on a prefix of a
+    /// producer's output to see whether one stops (see
+    /// [`Shell::probe_downstream`]).
+    static PROBING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set when such a run met something it may not do on trial (a program
+    /// in agent mode, a policy refusal): its answer is not used.
+    static PROBE_SPOILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Set when `head`, `sed q` or `grep -m` has what it wanted.
     static LIMIT_HIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a trial run of a pipeline's later stages is under way (see
+/// [`Shell::probe_downstream`]).
+fn probing() -> bool {
+    PROBING.with(|f| f.get())
 }
 
 /// The first prefix of an endless stream a pipeline reads, in bytes. When the
@@ -9188,130 +9873,526 @@ fn all_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Whether `a` is a `sed` script that ends by `q`: `5q`, `q`, `/re/q`, `2q3`,
-/// or one with a `q` among its commands (`3{p;q}`, `p;q`).
-fn sed_quit_script(a: &str) -> bool {
-    quit_after_address(a)
-        || a.split(';').any(|piece| {
-            let piece = piece.rsplit('{').next().unwrap_or(piece);
-            quit_after_address(piece.trim().trim_end_matches('}').trim())
-        })
+/// How a pipeline stage uses what it reads, as far as its words tell before it
+/// runs. This is the one place that knows the tools: what a stage does with
+/// an endless input is decided by running it on a prefix of that input and
+/// seeing whether it stopped (left some of it unread, see [`Input::unconsumed`]),
+/// whatever its spelling; this only says which stages may pass that prefix on
+/// and which may be the one that stops.
+///
+/// `streams`: the stage's output for the first lines of its input is the start
+/// of its output for all of it (`cat`, `tr`, `cut`, `grep`, `sed` without `$`
+/// or `N`, `head`, `tail -n +N`, `uniq`, a `while read` loop that never leaves
+/// early), so what it wrote for a prefix is what it would write anyway.
+/// `may_stop`: it may be done before the end of its input (`head`, `sed q`,
+/// `grep -m`/`-q`, a group or loop that reads a few lines, a program, a command
+/// that does not read at all). A stage that does neither (`sort`, `wc`,
+/// `tail -n N`, `uniq -c`, `sed '$d'`) needs all of its input: an endless
+/// producer before it is never stopped.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct StageUse {
+    streams: bool,
+    may_stop: bool,
 }
 
-fn quit_after_address(a: &str) -> bool {
-    let rest = if let Some(tail) = a.strip_prefix('/') {
-        tail.find('/').map(|i| &tail[i + 1..])
-    } else {
-        Some(a.trim_start_matches(|c: char| c.is_ascii_digit()))
+const USE_FILTER: StageUse = StageUse {
+    streams: true,
+    may_stop: false,
+};
+const USE_LIMITER: StageUse = StageUse {
+    streams: true,
+    may_stop: true,
+};
+const USE_WHOLE: StageUse = StageUse {
+    streams: false,
+    may_stop: false,
+};
+const USE_OTHER: StageUse = StageUse {
+    streams: false,
+    may_stop: true,
+};
+
+/// The options and operands of a tool's words: each short option letter (with
+/// its value when it takes one: `valued`), each long option (with its value,
+/// after `=` or, for a name in `long_valued`, the next word), and the operands.
+struct ToolArgs {
+    short: Vec<(char, Option<String>)>,
+    long: Vec<(String, Option<String>)>,
+    operands: Vec<String>,
+}
+
+impl ToolArgs {
+    fn new(args: &[String], valued: &str, long_valued: &[&str]) -> Self {
+        let mut t = ToolArgs {
+            short: Vec::new(),
+            long: Vec::new(),
+            operands: Vec::new(),
+        };
+        let mut i = 0;
+        let mut done = false;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if done || a == "-" || !a.starts_with('-') {
+                t.operands.push(a.to_string());
+            } else if a == "--" {
+                done = true;
+            } else if let Some(long) = a.strip_prefix("--") {
+                match long.split_once('=') {
+                    Some((n, v)) => t.long.push((n.to_string(), Some(v.to_string()))),
+                    None if long_valued.contains(&long) => {
+                        i += 1;
+                        t.long.push((long.to_string(), args.get(i).cloned()));
+                    }
+                    None => t.long.push((long.to_string(), None)),
+                }
+            } else {
+                let cluster: Vec<char> = a[1..].chars().collect();
+                for (j, &c) in cluster.iter().enumerate() {
+                    if valued.contains(c) {
+                        let rest: String = cluster[j + 1..].iter().collect();
+                        let value = if rest.is_empty() {
+                            i += 1;
+                            args.get(i).cloned()
+                        } else {
+                            Some(rest)
+                        };
+                        t.short.push((c, value));
+                        break;
+                    }
+                    t.short.push((c, None));
+                }
+            }
+            i += 1;
+        }
+        t
+    }
+    fn has(&self, shorts: &str, longs: &[&str]) -> bool {
+        self.short.iter().any(|(c, _)| shorts.contains(*c))
+            || self.long.iter().any(|(n, _)| longs.contains(&n.as_str()))
+    }
+    /// The value of the last of these options given.
+    fn value(&self, shorts: &str, longs: &[&str]) -> Option<String> {
+        let s = self
+            .short
+            .iter()
+            .rev()
+            .find(|(c, _)| shorts.contains(*c))
+            .and_then(|(_, v)| v.clone());
+        s.or_else(|| {
+            self.long
+                .iter()
+                .rev()
+                .find(|(n, _)| longs.contains(&n.as_str()))
+                .and_then(|(_, v)| v.clone())
+        })
+    }
+    /// Whether an operand names something other than standard input.
+    fn reads_files(&self) -> bool {
+        self.operands.iter().any(|o| o != "-")
+    }
+}
+
+/// What an in-process tool called `name` does with its input, by its words
+/// (see [`StageUse`]). A tool that reads files of its own, or one this does
+/// not know, is judged only by whether it stopped.
+fn tool_use(name: &str, args: &[String]) -> StageUse {
+    match name {
+        "cat" => {
+            let t = ToolArgs::new(args, "", &[]);
+            if t.reads_files() {
+                USE_OTHER
+            } else {
+                USE_FILTER
+            }
+        }
+        "tr" | "tee" => USE_FILTER,
+        "cut" => {
+            let t = ToolArgs::new(
+                args,
+                "bcdf",
+                &[
+                    "bytes",
+                    "characters",
+                    "delimiter",
+                    "fields",
+                    "output-delimiter",
+                ],
+            );
+            if t.reads_files() || t.has("z", &["zero-terminated"]) {
+                USE_OTHER
+            } else {
+                USE_FILTER
+            }
+        }
+        "grep" => {
+            let t = ToolArgs::new(
+                args,
+                "efmABCdD",
+                &[
+                    "regexp",
+                    "file",
+                    "max-count",
+                    "after-context",
+                    "before-context",
+                    "context",
+                    "include",
+                    "exclude",
+                    "exclude-dir",
+                    "label",
+                    "group-separator",
+                    "devices",
+                    "directories",
+                    "binary-files",
+                ],
+            );
+            let given = t.has("ef", &["regexp", "file"]);
+            let files = if given {
+                t.reads_files()
+            } else {
+                t.operands.iter().skip(1).any(|o| o != "-")
+            };
+            if files
+                || t.has(
+                    "zrRclL",
+                    &[
+                        "null-data",
+                        "recursive",
+                        "dereference-recursive",
+                        "count",
+                        "files-with-matches",
+                        "files-without-match",
+                    ],
+                )
+            {
+                USE_OTHER
+            } else if t.has("qm", &["quiet", "silent", "max-count"]) {
+                USE_LIMITER
+            } else {
+                USE_FILTER
+            }
+        }
+        "sed" => sed_use(args),
+        "head" => {
+            let t = ToolArgs::new(args, "nc", &["lines", "bytes"]);
+            if t.reads_files() || t.has("z", &["zero-terminated"]) {
+                USE_OTHER
+            } else {
+                USE_LIMITER
+            }
+        }
+        "tail" => {
+            // `tail +N` (the old form) reads from line N.
+            if let [a] = args {
+                if a.strip_prefix('+').is_some_and(all_digits) {
+                    return USE_FILTER;
+                }
+            }
+            let t = ToolArgs::new(
+                args,
+                "ncs",
+                &[
+                    "lines",
+                    "bytes",
+                    "sleep-interval",
+                    "pid",
+                    "max-unchanged-stats",
+                ],
+            );
+            if t.reads_files() || t.has("fFz", &["follow", "retry", "zero-terminated"]) {
+                USE_OTHER
+            } else if t
+                .value("nc", &["lines", "bytes"])
+                .is_some_and(|v| v.starts_with('+'))
+            {
+                USE_FILTER
+            } else {
+                USE_WHOLE
+            }
+        }
+        "uniq" => {
+            let t = ToolArgs::new(args, "fsw", &["skip-fields", "skip-chars", "check-chars"]);
+            if t.reads_files() || t.has("z", &["zero-terminated"]) {
+                USE_OTHER
+            } else if t.has("cu", &["count", "unique"]) {
+                USE_WHOLE
+            } else {
+                USE_FILTER
+            }
+        }
+        "sort" => {
+            let t = ToolArgs::new(
+                args,
+                "kotTS",
+                &[
+                    "key",
+                    "output",
+                    "field-separator",
+                    "temporary-directory",
+                    "buffer-size",
+                    "files0-from",
+                    "parallel",
+                    "batch-size",
+                    "compress-program",
+                    "random-source",
+                ],
+            );
+            if t.reads_files() || t.has("cCo", &["check", "output", "files0-from"]) {
+                USE_OTHER
+            } else {
+                USE_WHOLE
+            }
+        }
+        "wc" => {
+            let t = ToolArgs::new(args, "", &["files0-from"]);
+            if t.reads_files() || t.has("", &["files0-from"]) {
+                USE_OTHER
+            } else {
+                USE_WHOLE
+            }
+        }
+        _ => USE_OTHER,
+    }
+}
+
+/// [`tool_use`] for `sed`, from its parsed script: it streams unless an
+/// address is `$` or a command is `N` (both look at the end of the input),
+/// and it may stop when a command is `q` or `Q`.
+fn sed_use(args: &[String]) -> StageUse {
+    let Ok(parsed) = sed_args(args) else {
+        return USE_OTHER;
     };
-    rest.is_some_and(|r| {
-        r.strip_prefix('q')
-            .is_some_and(|d| d.is_empty() || all_digits(d))
+    if parsed.inplace.is_some()
+        || parsed.files.iter().any(|f| f != "-")
+        || parsed.scripts.is_empty()
+        || sed_scripts_decline(&parsed.scripts).is_some()
+    {
+        return USE_OTHER;
+    }
+    let Ok(prog) = sed_parse(&parsed.scripts.join("\n"), parsed.ere) else {
+        return USE_OTHER;
+    };
+    let at_end = prog.iter().any(|l| {
+        matches!(l.a1, Some(Addr::Last))
+            || matches!(l.a2, Some(Addr::Last))
+            || matches!(l.cmd, SedCmd::NextAppend)
+    });
+    let quits = prog
+        .iter()
+        .any(|l| matches!(l.cmd, SedCmd::Quit | SedCmd::QuitSilent));
+    match (at_end, quits) {
+        (false, false) => USE_FILTER,
+        (false, true) => USE_LIMITER,
+        (true, true) => USE_OTHER,
+        (true, false) => USE_WHOLE,
+    }
+}
+
+/// What a pipeline stage does with its input (see [`StageUse`]).
+fn stage_use(cmd: &Cmd) -> StageUse {
+    match cmd {
+        Cmd::Simple {
+            assigns,
+            words,
+            redirs,
+        } => {
+            // Its own input or output elsewhere, or a prefix assignment (the
+            // program of that name runs): only seen by whether it stopped.
+            if !assigns.is_empty()
+                || !redirs
+                    .iter()
+                    .all(|r| matches!(r, Redir::Dup { .. } | Redir::Out { fd: 2, .. }))
+            {
+                return USE_OTHER;
+            }
+            let Some(w) = words.iter().map(lit_text).collect::<Option<Vec<String>>>() else {
+                return USE_OTHER;
+            };
+            match w.split_first() {
+                Some((name, args)) if SUBSET_NAMES.contains(&name.as_str()) => tool_use(name, args),
+                _ => USE_OTHER,
+            }
+        }
+        // `while read l; do ...; done` with no way out but the end of its
+        // input passes each line on as it comes.
+        Cmd::While {
+            until: false,
+            cond,
+            body,
+            redirs,
+        } if redirs.is_empty() && cond_only_reads(cond) && !list_leaves(body) => USE_FILTER,
+        _ => USE_OTHER,
+    }
+}
+
+/// Whether a loop condition is one plain `read`.
+fn cond_only_reads(cond: &List) -> bool {
+    matches!(cond.as_slice(), [ao] if ao.rest.is_empty()
+        && !ao.first.negate
+        && matches!(ao.first.cmds.as_slice(), [Cmd::Simple { words, redirs, .. }]
+            if redirs.is_empty()
+                && words.first().and_then(lit_text).as_deref() == Some("read")))
+}
+
+/// Whether a command list may leave the loop it is in before its input ends:
+/// a `break`, `exit` or `return` anywhere in it, or a word that is not plain
+/// text where a command name goes.
+fn list_leaves(list: &List) -> bool {
+    list.iter().any(|ao| {
+        std::iter::once(&ao.first)
+            .chain(ao.rest.iter().map(|(_, p)| p))
+            .any(|p| p.cmds.iter().any(cmd_leaves))
     })
 }
 
-/// Whether `cmd` ends its reading by itself once it has its share: `head -n N`
-/// or `-c N` (or `-N`), `sed Nq`, `grep -m N`, `grep -q`, a group of `read`s
-/// and a `while read ...; do ...; break; done`.
-fn is_limiter(cmd: &Cmd) -> bool {
-    if matches!(cmd, Cmd::Group { .. } | Cmd::While { .. }) {
-        return reader_kind(cmd).is_some();
-    }
-    let Some(w) = simple_words(cmd) else {
-        return false;
-    };
-    let args: Vec<&str> = w.iter().skip(1).filter_map(|a| a.as_deref()).collect();
-    match w.first().and_then(|n| n.as_deref()) {
-        Some("head") => args.iter().enumerate().any(|(i, a)| {
-            ((*a == "-n" || *a == "-c") && args.get(i + 1).is_some_and(|n| all_digits(n)))
-                || a.strip_prefix("-n")
-                    .or_else(|| a.strip_prefix("-c"))
-                    .is_some_and(all_digits)
-                || a.strip_prefix('-').is_some_and(all_digits)
-        }),
-        Some("sed") => args
-            .iter()
-            .any(|a| !a.starts_with('-') && sed_quit_script(a)),
-        Some("grep") => {
-            !args.iter().any(|a| {
-                a.starts_with('-') && !a.starts_with("--") && a[1..].contains(['c', 'l', 'L'])
-            }) && args.iter().enumerate().any(|(i, a)| {
-                (*a == "-m" && args.get(i + 1).is_some_and(|n| all_digits(n)))
-                    || a.strip_prefix("-m").is_some_and(all_digits)
-                    || a.starts_with("--max-count=")
-                    || matches!(*a, "--quiet" | "--silent")
-                    || (a.starts_with('-')
-                        && !a.starts_with("--")
-                        && a[1..].chars().all(|c| c.is_ascii_alphabetic())
-                        && a.contains('q'))
-            })
+fn cmd_leaves(cmd: &Cmd) -> bool {
+    match cmd {
+        Cmd::Simple { words, .. } => match words.first() {
+            None => false,
+            Some(w) => match lit_text(w) {
+                Some(n) => matches!(n.as_str(), "break" | "exit" | "return"),
+                None => true,
+            },
+        },
+        Cmd::If {
+            branches,
+            otherwise,
+            ..
+        } => {
+            branches
+                .iter()
+                .any(|(c, b)| list_leaves(c) || list_leaves(b))
+                || otherwise.as_ref().is_some_and(list_leaves)
         }
-        // A program run as one (`awk 'NR==3{exit}'`) may stop reading: it is
-        // given a prefix, and when it exits before it has read to the end of
-        // it, it stopped (see `Shell::run_piped`).
-        Some(name) => is_external_name(name),
-        None => false,
+        Cmd::For { body, .. } | Cmd::Group { body, .. } => list_leaves(body),
+        Cmd::While { cond, body, .. } => list_leaves(cond) || list_leaves(body),
     }
 }
 
-/// Whether a command name is run as a program: not a builtin of the shell and
-/// not a tool the subset runs itself.
-fn is_external_name(name: &str) -> bool {
-    !name.contains(['/', '\\'])
-        && !SUBSET_NAMES.contains(&name)
-        && !matches!(
-            name,
-            "true"
-                | ":"
-                | "false"
-                | "exit"
-                | "break"
-                | "continue"
-                | "export"
-                | "unset"
-                | "set"
-                | "shift"
-                | "cd"
-                | "read"
-                | "command"
-                | "timeout"
-                | "mktemp"
-                | "pwd"
-                | "yes"
-                | "seq"
-        )
+/// Whether a word runs a command that may change something outside the
+/// shell: a command substitution whose commands are not all pure (see
+/// [`stage_pure`]); `$(head -1)` is pure.
+fn parts_impure(parts: &[Part]) -> bool {
+    parts.iter().any(|p| match p {
+        Part::Cmd(body, _) => parse(body).map_or(true, |l| !list_pure(&l)),
+        Part::Var(_, Some((_, w)), _) => parts_impure(w),
+        Part::Arith(w, _) => parts_impure(w),
+        _ => false,
+    })
 }
 
-/// Whether a stage before a limiter passes on a prefix of what it reads as a
-/// prefix of what it writes, so a longer input could only add to its output.
-fn is_streaming_stage(cmd: &Cmd) -> bool {
-    let Some(w) = simple_words(cmd) else {
+/// Whether a stage can be run on a prefix of its input to see whether it
+/// stops, and then run again for real: it writes no file and removes none
+/// (no `>` but to `/dev/null`, no `tee FILE`, `sed -i`, `sort -o`, `mkdir`,
+/// `touch`, `rm`, `mktemp`, `find`), and substitutes no command that does. A program
+/// may run (outside agent mode, see [`Shell::probe_downstream`]): it is given
+/// the prefix bash would give it.
+fn stage_pure(cmd: &Cmd) -> bool {
+    let redirs_pure = |redirs: &[Redir]| {
+        redirs.iter().all(|r| match r {
+            Redir::Dup { .. } => true,
+            Redir::In(w) | Redir::Str(w) => !parts_impure(w),
+            // A trial run writes no file (see `open_target`).
+            Redir::Out { target, .. } | Redir::Both(target) => !parts_impure(target),
+        })
+    };
+    match cmd {
+        Cmd::Simple {
+            assigns,
+            words,
+            redirs,
+        } => {
+            if !redirs_pure(redirs)
+                || assigns.iter().any(|(_, w)| parts_impure(w))
+                || words.iter().any(|w| parts_impure(w))
+            {
+                return false;
+            }
+            let Some(name) = words.first().map(lit_text) else {
+                return true;
+            };
+            let Some(name) = name else {
+                return false;
+            };
+            let args: Vec<String> = words.iter().skip(1).filter_map(lit_text).collect();
+            match name.as_str() {
+                "mkdir" | "touch" | "rm" | "rmdir" | "mktemp" | "find" | "eval" | "source"
+                | "." => false,
+                "tee" => args
+                    .iter()
+                    .all(|a| a.starts_with('-') || a.starts_with("/dev/")),
+                "sed" => sed_args(&args).is_ok_and(|a| a.inplace.is_none()),
+                "sort" => !ToolArgs::new(&args, "kotTS", &["output"]).has("o", &["output"]),
+                "uniq" => {
+                    ToolArgs::new(&args, "fsw", &["skip-fields", "skip-chars", "check-chars"])
+                        .operands
+                        .len()
+                        < 2
+                }
+                _ => true,
+            }
+        }
+        Cmd::If {
+            branches,
+            otherwise,
+            redirs,
+        } => {
+            redirs_pure(redirs)
+                && branches.iter().all(|(c, b)| list_pure(c) && list_pure(b))
+                && otherwise.as_ref().is_none_or(list_pure)
+        }
+        Cmd::For {
+            items,
+            body,
+            redirs,
+            ..
+        } => redirs_pure(redirs) && !items.iter().any(|w| parts_impure(w)) && list_pure(body),
+        Cmd::While {
+            cond, body, redirs, ..
+        } => redirs_pure(redirs) && list_pure(cond) && list_pure(body),
+        Cmd::Group { body, redirs } => redirs_pure(redirs) && list_pure(body),
+    }
+}
+
+fn list_pure(list: &List) -> bool {
+    list.iter().all(|ao| {
+        std::iter::once(&ao.first)
+            .chain(ao.rest.iter().map(|(_, p)| p))
+            .all(|p| p.cmds.iter().all(stage_pure))
+    })
+}
+
+/// Whether the stages `cmds` (those after a producer) may stop it: through
+/// stages that pass a prefix on, a stage that may stop. `Some(costly)` when
+/// so, `costly` when that stage is not an in-process tool (a program, a loop
+/// or a group), whose runs on a prefix are spaced further apart.
+fn stop_candidate(cmds: &[Cmd]) -> Option<bool> {
+    for cmd in cmds {
+        let u = stage_use(cmd);
+        if u.may_stop {
+            let tool = simple_words(cmd)
+                .and_then(|w| w.first().cloned().flatten())
+                .is_some_and(|n| SUBSET_NAMES.contains(&n.as_str()));
+            return Some(!tool);
+        }
+        if !u.streams {
+            return None;
+        }
+    }
+    None
+}
+
+/// Whether a pipeline starts on an endless source (`yes`, a huge `seq`,
+/// `/dev/zero`, `/dev/urandom`) and has a stage after it that may stop it
+/// (see [`stop_candidate`]). Such a pipeline is run on a prefix of the source
+/// and, when no stage stopped within it, again on a longer one; which stage
+/// stops is seen as it runs (see `Shell::run_pipeline`).
+fn endless_plan(p: &Pipeline) -> bool {
+    let Some(Cmd::Simple { words, redirs, .. }) = p.cmds.first() else {
         return false;
     };
-    let args: Vec<&str> = w.iter().skip(1).filter_map(|a| a.as_deref()).collect();
-    match w.first().and_then(|n| n.as_deref()) {
-        Some("yes" | "seq" | "cat" | "tr" | "cut" | "tee") => true,
-        Some("timeout") => args.iter().any(|a| matches!(*a, "yes" | "seq")),
-        Some("grep") => !args.iter().any(|a| {
-            a.starts_with('-') && !a.starts_with("--") && a[1..].contains(['c', 'l', 'L', 'q'])
-        }),
-        Some("sed") => !args
-            .iter()
-            .any(|a| *a == "-i" || *a == "-s" || *a == "-z" || a.contains('$')),
-        _ => false,
+    if simple_words(&p.cmds[0]).is_none() {
+        return false;
     }
-}
-
-/// For a pipeline that starts on an endless source, the index of the first
-/// stage that stops reading, when every stage before it is a streaming one.
-/// Such a pipeline is run on a prefix of the source and, when that was too
-/// short for the reader, again on a longer one (the stages up to that reader
-/// have no effects to repeat). `None` for any other pipeline.
-fn endless_plan(p: &Pipeline) -> Option<usize> {
-    let Cmd::Simple { words, redirs, .. } = p.cmds.first()? else {
-        return None;
-    };
-    simple_words(&p.cmds[0])?;
     let name = words.first().and_then(lit_text);
     let device = |w: &Word| lit_text(w).is_some_and(|t| endless_device(&t).is_some());
     // `timeout 1 yes | head -1`: the program the timeout runs is the source.
@@ -9328,19 +10409,33 @@ fn endless_plan(p: &Pipeline) -> Option<usize> {
             .iter()
             .any(|r| matches!(r, Redir::In(w) if device(w)));
     if !mention {
-        return None;
+        return false;
     }
-    let limiter = p.cmds.iter().position(is_limiter)?;
-    p.cmds[..limiter]
-        .iter()
-        .all(is_streaming_stage)
-        .then_some(limiter)
+    // The source passes what it reads on as it reads it (`cat /dev/zero`,
+    // `tr -dc a-z < /dev/urandom`), and a stage after it may stop it.
+    // A source that reads a device may stop by itself (`head -c 16
+    // /dev/urandom`, `grep -m1 x /dev/zero`).
+    let (source, stops) = match name.as_deref() {
+        Some("yes" | "seq" | "timeout") => (true, false),
+        Some(n) => {
+            let args: Vec<String> = words
+                .iter()
+                .skip(1)
+                .filter(|w| !device(w))
+                .filter_map(lit_text)
+                .collect();
+            let u = tool_use(n, &args);
+            (SUBSET_NAMES.contains(&n) && u.streams, u.may_stop)
+        }
+        None => (false, false),
+    };
+    source && (stops || stop_candidate(&p.cmds[1..]).is_some())
 }
 
 /// The refusal for an endless source with no reader that stops it.
 fn endless_refusal(sink: &mut Sink) {
     sink.eline(&format!(
-        "{SHELL_NAME}: an endless input (yes, /dev/zero, /dev/urandom, a huge seq) has no reader that stops it, or none that stops it within {} MiB; end it with head, sed Nq or grep -m, or put only cat, tr, cut, grep and sed in between",
+        "{SHELL_NAME}: an endless input (yes, /dev/zero, /dev/urandom, a huge seq) has no reader that stops it, or none that stops it within {} MiB; a stage that reads all of its input (sort, wc, tail, a sed with a $ address) never finishes on it; end it with head, sed Nq or grep -m, or another reader that stops (a read loop that breaks)",
         ENDLESS_LAST >> 20
     ));
 }
@@ -9642,6 +10737,27 @@ fn stage_timeline(
         }
     }
     tl
+}
+
+/// For the timing model only: whether a stage passes its input on as it
+/// reads it, as bash's timing of it was measured (`yes`, `seq`, `cat`, `tr`,
+/// `cut`, `tee`, `grep` without `-c`/`-l`/`-L`/`-q`, `sed` without `$`).
+fn is_streaming_stage(cmd: &Cmd) -> bool {
+    let Some(w) = simple_words(cmd) else {
+        return false;
+    };
+    let args: Vec<&str> = w.iter().skip(1).filter_map(|a| a.as_deref()).collect();
+    match w.first().and_then(|n| n.as_deref()) {
+        Some("yes" | "seq" | "cat" | "tr" | "cut" | "tee") => true,
+        Some("timeout") => args.iter().any(|a| matches!(*a, "yes" | "seq")),
+        Some("grep") => !args.iter().any(|a| {
+            a.starts_with('-') && !a.starts_with("--") && a[1..].contains(['c', 'l', 'L', 'q'])
+        }),
+        Some("sed") => !args
+            .iter()
+            .any(|a| *a == "-i" || *a == "-s" || *a == "-z" || a.contains('$')),
+        _ => false,
+    }
 }
 
 /// `tail -n +N` (also `-n+N` and `+N` forms of `-c`): it passes what it reads on
@@ -10178,6 +11294,21 @@ fn grep_need(args: &[String]) -> Option<(Vec<String>, usize)> {
 /// `while read ...; break`, directly or through a plain `cat` and the
 /// in-process filters `tr`, `cut`, `sed s///`, `grep` and `uniq`, whose effect
 /// on the count is run as the output comes (see `consumer_need`).
+/// Whether, after the first stage past `k` that may stop early, another stage
+/// may stop too: the first one's own need is then not the pipeline's.
+fn stops_later(cmds: &[Cmd], k: usize) -> bool {
+    let rest = &cmds[k + 1..];
+    let Some(i) = rest.iter().position(|c| stage_use(c).may_stop) else {
+        return false;
+    };
+    // A program there keeps its known need: a trial run of a program is not
+    // made in agent mode.
+    let tool = simple_words(&rest[i])
+        .and_then(|w| w.first().cloned().flatten())
+        .is_some_and(|n| SUBSET_NAMES.contains(&n.as_str()));
+    tool && rest[i + 1..].iter().any(|c| stage_use(c).may_stop)
+}
+
 fn stream_limit(cmds: &[Cmd], k: usize) -> Option<Need> {
     let need = consumer_need(cmds, k, 0.0)?;
     (!matches!(need.kind, NeedKind::Never)).then_some(need)
@@ -10859,6 +11990,9 @@ fn write_file(path: &str, data: &[u8], append: bool) -> Result<(), String> {
 /// [`write_file`] without the journal: for a caller that has recorded the paths
 /// itself, as one step (`sed -i.bak` records the edit and its backup together).
 fn write_file_unrecorded(path: &str, data: &[u8], append: bool) -> Result<(), String> {
+    if probing() {
+        return Ok(());
+    }
     // The handle is judged for hard links and truncated only after that check.
     crate::safety::open_in_place("posix", Path::new(path), append)
         .and_then(|mut f| f.write_all(data).map_err(anyhow::Error::from))
@@ -11256,7 +12390,8 @@ impl Gather {
 
 /// Whether a string contains glob metacharacters.
 pub fn has_glob_meta(s: &str) -> bool {
-    s.contains(['*', '?', '['])
+    // A `[` is a bracket only with a `]` after it (as bash judges it).
+    s.contains(['*', '?']) || s.find('[').is_some_and(|i| s[i + 1..].contains(']'))
 }
 
 /// The directories beneath `dir`, depth first, not following symbolic links
@@ -11752,6 +12887,14 @@ fn wc_words(d: &[u8]) -> usize {
             words += 1;
         }
     };
+    // The script's C locale (`LC_ALL=C`): only the ASCII blanks separate
+    // words, and every other byte is part of one.
+    if c_locale_tool() {
+        for &b in d {
+            step(matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c));
+        }
+        return words;
+    }
     for chunk in d.utf8_chunks() {
         for c in chunk.valid().chars() {
             step(c.is_whitespace() && c != '\u{85}');
@@ -12825,7 +13968,7 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                     // and then stops at `%Y`).
                     _ => {
                         complaints.push((
-                            "printf: warning: ` ': invalid time format specification".to_string(),
+                            "printf: warning: `\0': invalid time format specification".to_string(),
                             false,
                         ));
                         let written: String = fmt[pct..=i].iter().collect();
@@ -13035,6 +14178,15 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                     Some(b) => byte_char(b).to_string(),
                 },
                 'q' => shell_quote_q(&arg),
+                // bash 5.2's `%Q`: `%q`, with the precision applied to the
+                // argument before it is quoted.
+                'Q' => match precision {
+                    Some(p) => {
+                        let b = shell_bytes(arg.as_bytes());
+                        shell_quote_q(&shell_text(b[..p.min(b.len())].to_vec()))
+                    }
+                    None => shell_quote_q(&arg),
+                },
                 'T' => {
                     let Some(layout) = time_layout.take() else {
                         return Util::Decline;
@@ -14243,6 +15395,9 @@ fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>, env: &[(String,
             "-z" => a.is_empty(),
             "-n" => !a.is_empty(),
             // A variable that is set (an array element is not in the subset).
+            // `PIPESTATUS` is an array bash always has set (the subset
+            // refuses its elements, but whether it is set has one answer).
+            "-v" if a == "PIPESTATUS" => true,
             "-v" => {
                 valid_name(a)
                     && (env.iter().any(|(k, _)| k == a)
@@ -15876,6 +17031,30 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
             return head_tail(false, &modern, stdin, sink);
         }
     }
+    // GNU's long options, as their short forms: `--lines=N`, `--lines N`,
+    // `--bytes=N`, `--quiet`, `--silent`.
+    if args.iter().any(|a| a.starts_with("--") && a != "--") {
+        let mut short = Vec::with_capacity(args.len() + 1);
+        for a in args {
+            match a.as_str() {
+                "--lines" => short.push("-n".to_string()),
+                "--bytes" => short.push("-c".to_string()),
+                "--quiet" | "--silent" => short.push("-q".to_string()),
+                _ => {
+                    if let Some(v) = a.strip_prefix("--lines=") {
+                        short.extend(["-n".to_string(), v.to_string()]);
+                    } else if let Some(v) = a.strip_prefix("--bytes=") {
+                        short.extend(["-c".to_string(), v.to_string()]);
+                    } else if a.starts_with("--") {
+                        return Util::Decline;
+                    } else {
+                        short.push(a.clone());
+                    }
+                }
+            }
+        }
+        return head_tail(head, &short, stdin, sink);
+    }
     let mut count: u64 = 10;
     let mut from_start = false;
     let mut from_end = false;
@@ -16246,6 +17425,22 @@ fn wc(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
 /// and a control character or a byte that is not UTF-8 takes none.
 fn wc_max_width(d: &[u8]) -> usize {
     let (mut max, mut pos) = (0usize, 0usize);
+    // The script's C locale: each printable ASCII byte is one column, and a
+    // byte of 0x80 or more is not printable there.
+    if c_locale_tool() {
+        for &b in d {
+            match b {
+                b'\n' | b'\r' | 0x0c => {
+                    max = max.max(pos);
+                    pos = 0;
+                }
+                b'\t' => pos += 8 - pos % 8,
+                0x20..=0x7e => pos += 1,
+                _ => {}
+            }
+        }
+        return max.max(pos);
+    }
     for chunk in d.utf8_chunks() {
         for ch in chunk.valid().chars() {
             match ch {
@@ -16476,6 +17671,12 @@ fn ere_translate(p: &str, icase: bool, literal_bad_brace: bool) -> Option<String
         }
         if ch == '{' {
             if let Some(end) = ere_interval_end(&c, i) {
+                // Nothing to repeat (the start, after `(` or `|`): GNU grep
+                // drops the `{` and reads the rest as text (`{1}a` is
+                // `1}a`), which the engine would refuse.
+                if literal_bad_brace && pieces.nothing_before(&out) {
+                    continue;
+                }
                 pieces.quantifier(&mut out);
                 for &d in &c[i - 1..end] {
                     out.push(d);
@@ -16495,6 +17696,11 @@ fn ere_translate(p: &str, icase: bool, literal_bad_brace: bool) -> Option<String
             continue;
         }
         if ch != '\\' {
+            // A quantifier with nothing to repeat repeats the empty string
+            // in GNU grep (`grep -E '*a'` is `a`); GNU sed refuses it.
+            if literal_bad_brace && matches!(ch, '*' | '+' | '?') && pieces.nothing_before(&out) {
+                continue;
+            }
             match ch {
                 '*' | '+' | '?' => pieces.quantifier(&mut out),
                 '(' => pieces.open(out.len()),
@@ -16566,6 +17772,15 @@ impl Pieces {
     fn close(&mut self) {
         self.start = self.groups.pop();
         self.quantified = false;
+    }
+
+    /// Whether a quantifier here has nothing before it to repeat: the start
+    /// of the regex, or just after `(` or `|` (after an anchor, `^*`, the
+    /// engine repeats the anchor, as glibc does).
+    fn nothing_before(&self, out: &str) -> bool {
+        self.start.is_none()
+            && !self.quantified
+            && (out.is_empty() || out.ends_with('(') || out.ends_with('|'))
     }
 
     /// An alternation or an anchor: no piece to quantify.
@@ -19264,6 +20479,8 @@ fn cut(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
 #[derive(Clone)]
 enum Addr {
     Line(usize),
+    /// GNU's `first~step`: every step-th line from `first` on.
+    Step(usize, usize),
     Last,
     /// `/re/`; `None` is the empty regex `//`, which stands for the last regex
     /// used when the program runs.
@@ -19633,6 +20850,20 @@ fn sed_addr(
             while let Some(d) = c.get(*k).filter(|d| d.is_ascii_digit()) {
                 n = n * 10 + (*d as usize - '0' as usize);
                 *k += 1;
+            }
+            // `first~step` (a step of 0 is the line `first`).
+            if c.get(*k) == Some(&'~') && c.get(*k + 1).is_some_and(|d| d.is_ascii_digit()) {
+                *k += 1;
+                let mut step = 0usize;
+                while let Some(d) = c.get(*k).filter(|d| d.is_ascii_digit()) {
+                    step = step
+                        .saturating_mul(10)
+                        .saturating_add(*d as usize - '0' as usize);
+                    *k += 1;
+                }
+                if step > 0 {
+                    return Ok(Some(Addr::Step(n, step)));
+                }
             }
             Ok(Some(Addr::Line(n)))
         }
@@ -20873,6 +22104,7 @@ fn sed_run(
                 |a: &Addr, line: &[u8], last: &mut Option<PosixRegex>| -> Result<bool, String> {
                     Ok(match a {
                         Addr::Line(k) => *k == ln,
+                        Addr::Step(f, s) => ln >= *f && (ln - *f).is_multiple_of(*s),
                         Addr::Last => ln == n,
                         Addr::Re(r) => sed_resolve(r, last)?.is_match(line),
                     })
@@ -22542,6 +23774,21 @@ fn arith_eval(sh: &mut Shell, text: &str) -> Result<i64, String> {
     .run()
 }
 
+/// Opens an arithmetic error that names its own expression (a variable's
+/// value, evaluated as one): `\u{1}EXPR\u{1}MESSAGE`. See [`arith_error_place`].
+const ARITH_PLACE: char = '\u{1}';
+
+/// The expression an arithmetic error names, and its message: the value it
+/// arose in for an error inside a variable's value, else `text` itself.
+fn arith_error_place(text: &str, why: &str) -> (String, String) {
+    if let Some(rest) = why.strip_prefix(ARITH_PLACE) {
+        if let Some((expr, msg)) = rest.split_once(ARITH_PLACE) {
+            return (expr.to_string(), msg.to_string());
+        }
+    }
+    (text.trim().chars().take(200).collect(), why.to_string())
+}
+
 /// How deep an arithmetic expression may nest (parentheses, prefix operators,
 /// right-hand sides, and the variables whose values are expressions) before
 /// bash's `expression recursion level exceeded`.
@@ -22693,9 +23940,14 @@ impl ArithEval<'_> {
         if let Some(n) = arith_number(t) {
             return Ok(n);
         }
-        if self.depth >= ARITH_MAX_NEST || self.nest >= ARITH_MAX_NEST {
+        // bash counts the expression it was given as the first level, so
+        // the 1024th is the last: it names that expression and the variable
+        // in it that would open one more.
+        if self.depth + 1 >= ARITH_MAX_NEST || self.nest >= ARITH_MAX_NEST {
+            let here: String = self.s.iter().collect();
+            let here: String = here.trim().chars().take(200).collect();
             return Err(format!(
-                "{t}: expression recursion level exceeded (error token is \"{name}\")"
+                "{ARITH_PLACE}{here}{ARITH_PLACE}expression recursion level exceeded (error token is \"{name}\")"
             ));
         }
         let mut inner = ArithEval {
@@ -22706,7 +23958,16 @@ impl ArithEval<'_> {
             nest: self.nest + 1,
             sh: &mut *self.sh,
         };
-        inner.run()
+        // An error in the value is bash's about that value, not about the
+        // expression that named it (`a=1/0; $((a+1))` names `1/0`).
+        inner.run().map_err(|why| {
+            if why.starts_with(ARITH_PLACE) {
+                why
+            } else {
+                let shown: String = t.chars().take(200).collect();
+                format!("{ARITH_PLACE}{shown}{ARITH_PLACE}{why}")
+            }
+        })
     }
 
     fn store(&mut self, name: &str, value: i64) -> Result<(), String> {
