@@ -9192,6 +9192,16 @@ pub fn egress_permitted(targets: &[String], allow: &str) -> Result<(), String> {
     // remote share is never asked about: probing `\\host\x` is itself traffic
     // to `host`, which is what this check decides about.
     let urls: Vec<&String> = targets.iter().filter(|t| t.contains("://")).collect();
+    // A URL whose host two parsers read differently names no host the
+    // allowlist can admit (round 94a S-M1): `http://allowed\@other/` is
+    // `allowed` to one client and `other` to another.
+    for u in &urls {
+        if let Some(reason) = crate::security::url_authority_ambiguity(u) {
+            return Err(format!(
+                "the URL has {reason}, so its host cannot be read unambiguously"
+            ));
+        }
+    }
     let has_urls = !urls.is_empty();
     let destinations: Vec<(String, Option<u16>)> = if has_urls {
         urls.iter()
@@ -11347,7 +11357,137 @@ pub(crate) fn extract_metadata_hosts(s: &str) -> Vec<String> {
     }
     // Also consider the whole string bare (covers unbracketed IPv6 like `fe80::1`).
     out.push(trimmed.to_string());
+    // Every word of the text, cut at quotes, brackets, parentheses, white space,
+    // `=` and the URL delimiters, for a host inside code or an option
+    // (`fetch("http://169.254.169.254")`, `ProxyCommand=nc 169.254.169.254 80`),
+    // after curl's globbing is expanded (`169.254.169.{254}`,
+    // `169.254.169.[250-254]`), which curl applies to a URL by default
+    // (round 94a S-L4).
+    for word in trimmed.split(|c: char| {
+        !(c.is_ascii_alphanumeric()
+            || matches!(c, '.' | ':' | '[' | ']' | '{' | '}' | ',' | '%' | '-' | '_'))
+    }) {
+        let texts = if word.len() <= 512 {
+            expand_curl_glob(word)
+        } else {
+            vec![word.to_string()]
+        };
+        for tok in texts.iter().flat_map(|t| t.split([',', '{', '}'])) {
+            let tok = tok.trim_matches(|c| matches!(c, '[' | ']' | '.' | ':' | '-'));
+            if tok.is_empty() {
+                continue;
+            }
+            if host_literal_ip(tok).is_some() || tok.contains('.') {
+                out.push(tok.to_string());
+            }
+            if tok.matches(':').count() == 1 {
+                if let Some((h, _)) = tok.split_once(':') {
+                    if !h.is_empty() {
+                        out.push(h.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
     out
+}
+
+/// The texts curl's URL globbing makes of `s`: each `{a,b,c}` set and each
+/// `[N-M]` or `[a-z]` range (with an optional `:step`) is expanded, at most
+/// 256 texts in all. A `[...]` that is no range (an IPv6 address) is kept as
+/// written. `s` itself is always the first text.
+pub(crate) fn expand_curl_glob(s: &str) -> Vec<String> {
+    const CAP: usize = 256;
+    let mut out = vec![s.to_string()];
+    if !s.contains(['{', '[']) {
+        return out;
+    }
+    let mut texts: Vec<String> = vec![String::new()];
+    let mut rest = s;
+    while !rest.is_empty() {
+        let Some(open) = rest.find(['{', '[']) else {
+            for t in &mut texts {
+                t.push_str(rest);
+            }
+            break;
+        };
+        let (lit, tail) = rest.split_at(open);
+        for t in &mut texts {
+            t.push_str(lit);
+        }
+        let close_ch = if tail.starts_with('{') { '}' } else { ']' };
+        let Some(close) = tail.find(close_ch) else {
+            for t in &mut texts {
+                t.push_str(tail);
+            }
+            break;
+        };
+        let inner = &tail[1..close];
+        let alts: Vec<String> = if close_ch == '}' {
+            inner.split(',').map(str::to_string).collect()
+        } else {
+            glob_range(inner).unwrap_or_else(|| vec![format!("[{inner}]")])
+        };
+        let mut next = Vec::new();
+        'outer: for t in &texts {
+            for a in &alts {
+                if next.len() >= CAP {
+                    break 'outer;
+                }
+                next.push(format!("{t}{a}"));
+            }
+        }
+        texts = next;
+        rest = &tail[close + 1..];
+    }
+    for t in texts {
+        if t != s {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// The values of a curl glob range `N-M` or `a-z` (optionally `:step`), or
+/// `None` when `inner` is no range.
+fn glob_range(inner: &str) -> Option<Vec<String>> {
+    let (range, step) = match inner.split_once(':') {
+        Some((r, s)) => (r, s.parse::<u64>().ok().filter(|s| *s > 0)?),
+        None => (inner, 1),
+    };
+    let (a, b) = range.split_once('-')?;
+    if let (Ok(x), Ok(y)) = (a.parse::<u64>(), b.parse::<u64>()) {
+        let width = if a.len() > 1 && a.starts_with('0') {
+            a.len()
+        } else {
+            0
+        };
+        let (lo, hi) = (x.min(y), x.max(y));
+        return Some(
+            (lo..=hi)
+                .step_by(step as usize)
+                .take(256)
+                .map(|n| format!("{n:0width$}"))
+                .collect(),
+        );
+    }
+    let (ca, cb) = (a.chars().next()?, b.chars().next()?);
+    if a.chars().count() == 1
+        && b.chars().count() == 1
+        && ca.is_ascii_alphabetic()
+        && cb.is_ascii_alphabetic()
+    {
+        let (lo, hi) = (ca.min(cb) as u8, ca.max(cb) as u8);
+        return Some(
+            (lo..=hi)
+                .step_by(step as usize)
+                .map(|c| (c as char).to_string())
+                .collect(),
+        );
+    }
+    None
 }
 
 /// Collect every string leaf from a `Value` (recursing into Arrays and Records).
@@ -11870,7 +12010,11 @@ lazy_static! {
         r"|glpat-[A-Za-z0-9_-]{20,}",                                         // GitLab PAT
         r"|\bnpm_[A-Za-z0-9]{36}\b",                                          // npm token (round 90a)
         r"|\bSG\.[A-Za-z0-9_-]{16,32}\.[A-Za-z0-9_-]{16,64}",                // SendGrid (round 90a)
-    ), crate::security::AGE_IDENTITY_PATTERN].join("|")).unwrap();
+        // Incoming-webhook URLs carry their credential in the path (round 94a
+        // S-L3): Slack's and Discord's.
+        r"|hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9_/-]{20,}",
+        r"|discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]{30,}",
+    ),crate::security::AGE_IDENTITY_PATTERN].join("|")).unwrap();
 
     /// Secret-named URL query parameters: `?key=…`, `&token=…`. Only a `?` or `&`
     /// before the name counts, so prose such as "the key=value syntax" is left
@@ -13002,6 +13146,19 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         // libmagic consumer read; a crafted database has been a parser
         // memory-corruption vector.
         "MAGIC",
+        // Round 94a S-L1: program and library paths, and tool homes whose
+        // hooks or configuration run code.
+        "CHROME_PATH",
+        "GETCONF_DIR",
+        "TNS_ADMIN",
+        "GHC_ENVIRONMENT",
+        "GHC_PACKAGE_PATH",
+        "STACK_ROOT",
+        "STACK_YAML",
+        "CABAL_DIR",
+        "CABAL_CONFIG",
+        "LDAPCONF",
+        "LDAPNOINIT",
     ];
     const PREFIXES: &[&str] = &[
         "IRONSHELL_",
@@ -13134,6 +13291,28 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "PULUMI_",
         "VALGRIND_",
         "MSYS2_",
+        // Round 94a S-L1: Erlang and Elixir (`ERL_AFLAGS=-eval ...` runs code
+        // at every start), Cypress, Electron, Puppeteer and Playwright (the
+        // browser or binary they run), the SASL, ODBC, LDAP and Kerberos
+        // libraries (plugin paths and config files), Oracle's client, OCaml,
+        // Nix, Guix, Conan (hooks run code) and vcpkg.
+        "ERL_",
+        "ELIXIR_",
+        "MIX_",
+        "CYPRESS_",
+        "ELECTRON_",
+        "PUPPETEER_",
+        "PLAYWRIGHT_",
+        "SASL_",
+        "ODBC",
+        "LDAPTLS_",
+        "KRB5",
+        "ORACLE_",
+        "OCAML",
+        "NIX_",
+        "GUIX_",
+        "CONAN_",
+        "VCPKG_",
     ];
     const SUFFIXES: &[&str] = &[
         "_PROXY",
@@ -13174,6 +13353,19 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "_RSH",
         "_EMULATOR_HOST",
         "_WRAPPER",
+        // Round 94a S-L1: the program a tool runs (`SWIFT_EXEC`,
+        // `CYPRESS_RUN_BINARY`, `CHROME_BIN`, `PUPPETEER_EXECUTABLE_PATH`), a
+        // distribution or package path it loads (`ELECTRON_OVERRIDE_DIST_PATH`,
+        // `GUIX_PACKAGE_PATH`) and a library search list (`ERL_LIBS`).
+        "_EXEC",
+        "_EXECUTABLE",
+        "_EXECUTABLE_PATH",
+        "_BINARY",
+        "_BINARY_PATH",
+        "_BIN",
+        "_DIST_PATH",
+        "_PACKAGE_PATH",
+        "_LIBS",
     ];
     // Round 90a: a name that is not plain ASCII is refused whatever it spells.
     // Python on Windows builds `os.environ` with `str.upper()`, which folds
@@ -14202,14 +14394,27 @@ fn redact_escaped_age_keys(text: &str) -> (String, usize) {
 }
 
 /// Whether `c` is a character that draws nothing and joins or splits no word
-/// for a reader: zero-width spaces and joiners, direction marks, the word
-/// joiner, invisible operators, the byte-order mark, the soft hyphen and the
-/// Mongolian vowel separator. A name is matched with them removed.
-fn is_invisible_name_char(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x00AD | 0x180E | 0x200B..=0x200F | 0x2060..=0x2064 | 0xFEFF
-    )
+/// for a reader. A name is matched with them removed.
+///
+/// The set is Unicode's `Default_Ignorable_Code_Point` property, read from the
+/// Unicode data ICU compiles in (the zero-width spaces and joiners, direction
+/// marks and isolates, the word joiner and invisible operators, the soft
+/// hyphen, the combining grapheme joiner, the Arabic letter mark, the Hangul
+/// fillers, the Khmer inherent vowels, the Mongolian and the other variation
+/// selectors, the musical format characters, the tag characters and the
+/// byte-order mark), and three blank characters that property leaves out: the
+/// braille blank U+2800 and the interlinear annotation marks U+FFF9 to U+FFFB.
+/// It was a short list made by hand, and the 15 or so characters it missed
+/// hid a name (round 94a S-M4).
+pub(crate) fn is_invisible_name_char(c: char) -> bool {
+    if c.is_ascii() {
+        return false;
+    }
+    matches!(c as u32, 0x2800 | 0xFFF9..=0xFFFB)
+        || icu_properties::CodePointSetData::new::<
+            icu_properties::props::DefaultIgnorableCodePoint,
+        >()
+        .contains(c)
 }
 
 /// `s` with each invisible character (see [`is_invisible_name_char`]) that
@@ -14249,14 +14454,114 @@ fn invisible_folded_view(s: &str) -> Option<String> {
 /// folded). When that reading finds more secrets, it is the one returned: the
 /// output then lacks those invisible characters, and hides the values.
 fn redact_str_counted(s: &str) -> (String, usize) {
-    let (plain, n) = redact_str_counted_plain(s);
-    if let Some(view) = invisible_folded_view(s) {
-        let (folded, m) = redact_str_counted_plain(&view);
-        if m > n {
-            return (folded, m);
+    let (mut best, mut n) = redact_str_counted_plain(s);
+    // The text with its escaped quotes written as quotes (round 94a S-M4):
+    // `{"password":"x"}` as System.Text.Json writes it,
+    // `{&quot;password&quot;: ...}` in an HTML attribute, `{\'password\': ...}`
+    // and `{\\"password\\": ...}`.
+    let quoted = quote_escape_view(s);
+    let mut views: Vec<String> = Vec::new();
+    if let Some(q) = &quoted {
+        if let Some(v) = invisible_folded_view(q) {
+            views.push(v);
         }
     }
-    (plain, n)
+    if let Some(v) = invisible_folded_view(s) {
+        views.push(v);
+    }
+    if let Some(q) = quoted {
+        views.push(q);
+    }
+    for view in views {
+        let (text, m) = redact_str_counted_plain(&view);
+        if m > n {
+            best = text;
+            n = m;
+        }
+    }
+    (best, n)
+}
+
+/// The escape of a quote or a backslash at `b[i..]`, as `(length, char)`:
+/// `"`, `'`, `\` (any case), `\x22`, `\x27`, `\x5c`, and the
+/// HTML entities `&quot;`, `&#34;`, `&#x22;`, `&apos;`, `&#39;`, `&#x27;`.
+fn quote_escape_at(b: &[u8], i: usize) -> Option<(usize, char)> {
+    const ESCAPES: [(&[u8], char); 12] = [
+        (b"\\u0022", '"'),
+        (b"\\u0027", '\''),
+        (b"\\u005c", '\\'),
+        (b"\\x22", '"'),
+        (b"\\x27", '\''),
+        (b"\\x5c", '\\'),
+        (b"&quot;", '"'),
+        (b"&#34;", '"'),
+        (b"&#x22;", '"'),
+        (b"&apos;", '\''),
+        (b"&#39;", '\''),
+        (b"&#x27;", '\''),
+    ];
+    let rest = &b[i..];
+    if !matches!(rest.first(), Some(b'\\' | b'&')) {
+        return None;
+    }
+    ESCAPES.iter().find_map(|(e, c)| {
+        rest.get(..e.len())
+            .filter(|s| s.eq_ignore_ascii_case(e))
+            .map(|_| (e.len(), *c))
+    })
+}
+
+/// `s` with each escaped quote written as the quote (see [`quote_escape_at`]),
+/// and each run of backslashes before a quote removed, when `s` holds such an
+/// escape, a backslash before a single quote, or two or more backslashes
+/// before a double quote; `None` otherwise (a plain `\"` is decoded by
+/// [`redact_escaped_json_strings`] and [`redact_bare_escaped_pairs`]).
+fn quote_escape_view(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let trigger = (0..b.len()).any(|i| {
+        quote_escape_at(b, i).is_some()
+            || (b[i] == b'\\' && b.get(i + 1) == Some(&b'\''))
+            || (b[i] == b'\\' && b.get(i + 1) == Some(&b'\\') && b.get(i + 2) == Some(&b'"'))
+    });
+    if !trigger {
+        return None;
+    }
+    // First the escapes, then the backslashes before a quote.
+    let mut decoded = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let mut lit = 0usize;
+    while i < b.len() {
+        if let Some((len, c)) = quote_escape_at(b, i) {
+            decoded.push_str(&s[lit..i]);
+            decoded.push(c);
+            i += len;
+            lit = i;
+        } else {
+            i += 1;
+        }
+    }
+    decoded.push_str(&s[lit..]);
+    let mut out = String::with_capacity(decoded.len());
+    let db = decoded.as_bytes();
+    let mut lit = 0usize;
+    let mut i = 0usize;
+    while i < db.len() {
+        if db[i] == b'\\' {
+            let mut j = i;
+            while j < db.len() && db[j] == b'\\' {
+                j += 1;
+            }
+            if j < db.len() && matches!(db[j], b'"' | b'\'') {
+                out.push_str(&decoded[lit..i]);
+                lit = j;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&decoded[lit..]);
+    (out != s).then_some(out)
 }
 
 thread_local! {
@@ -14322,7 +14627,9 @@ fn decode_json_string_body(body: &str) -> String {
 /// is written back with JSON's escapes. A string with nothing to hide is left
 /// exactly as it was written.
 fn redact_escaped_json_strings(text: &str) -> (String, usize) {
-    if !text.contains("\\\"") {
+    // `\u0022` is an escaped quote too: System.Text.Json writes `"` inside a
+    // string that way (round 94a S-M4).
+    if !text.contains("\\\"") && !has_unicode_escaped_quote(text) {
         return (text.to_string(), 0);
     }
     let depth = ESCAPED_JSON_DEPTH.with(|d| d.get());
@@ -14348,7 +14655,7 @@ fn redact_escaped_json_strings(text: &str) -> (String, usize) {
         while j < b.len() {
             match b[j] {
                 b'\\' if j + 1 < b.len() => {
-                    if b[j + 1] == b'"' {
+                    if b[j + 1] == b'"' || unicode_escaped_quote_at(b, j) {
                         escaped_quote = true;
                     }
                     if b[j + 1] == b'\n' {
@@ -14391,6 +14698,18 @@ fn redact_escaped_json_strings(text: &str) -> (String, usize) {
     }
     out.push_str(&text[last..]);
     (out, count)
+}
+
+/// Whether `b[i..]` starts with `\u0022` or `\u0027` (a JSON escape of a
+/// quote).
+fn unicode_escaped_quote_at(b: &[u8], i: usize) -> bool {
+    b.get(i..i + 6)
+        .is_some_and(|s| s == b"\\u0022" || s == b"\\u0027")
+}
+
+/// Whether `text` holds `\u0022` or `\u0027`.
+fn has_unicode_escaped_quote(text: &str) -> bool {
+    text.contains("\\u0022") || text.contains("\\u0027")
 }
 
 /// Escaped name/value pairs that stand outside any whole string on their line
@@ -15486,11 +15805,13 @@ fn redact_assignments(text: &str) -> (String, usize) {
 }
 
 lazy_static::lazy_static! {
-    /// Windows `setx NAME value` (also `setx.exe`, the value quoted or bare).
+    /// Windows `setx NAME value` (also `setx.exe`, the value quoted or bare),
+    /// with any of setx's options before the name (`setx /M NAME value`,
+    /// `setx /S host /U user NAME value`; round 94a S-L3).
     /// Group 1 is kept, group 2 is the name, group 3 a quoted value, group 4 a
     /// bare one.
     static ref SETX_RE: regex::Regex = regex::Regex::new(
-        r#"(?im)(\bsetx(?:\.exe)?[ \t]+"?([A-Za-z_][\w.-]*)"?[ \t]+)(?:"([^"\r\n]*)"|([^\s"]+))"#
+        r#"(?im)(\bsetx(?:\.exe)?[ \t]+(?:(?:/[SUPsup][ \t]+[^\s/]\S*|/[A-Za-z])[ \t]+)*"?([A-Za-z_][\w.-]*)"?[ \t]+)(?:"([^"\r\n]*)"|([^\s"]+))"#
     ).unwrap();
     /// A Java properties line whose separator is white space
     /// (`key.store.password value`): a dotted name at the start of the line,

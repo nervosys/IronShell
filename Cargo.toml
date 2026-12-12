@@ -192,6 +192,9 @@ hmac = "0.12"
 # a deployment running under IRONSHELL_FIPS have an all-approved chain rather than
 # one documented exception (AS-2026-08).
 url = "2.5"
+# Already locked (behind url's IDNA): the Unicode Default_Ignorable_Code_Point
+# set that secret-name matching folds out of a name (round 94a S-M4).
+icu_properties = { version = "2.1", default-features = false, features = ["compiled_data"] }
 urlencoding = "2.1"
 flate2 = "1.0"
 tar = "0.4"

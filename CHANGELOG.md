@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (round 94a)
+
+- **Fixed (a URL whose host two parsers read differently, S-M1):**
+  `http://example.com\@127.0.0.1/` is `example.com` to the WHATWG parser the
+  checks used (and to curl 8.23) and 127.0.0.1 to older curl, so a loopback or
+  metadata URL reached the approval gate in `tool_exec("curl")`, the agent
+  API and the `ish mcp serve` curl tool. `security::url_authority_ambiguity`
+  now refuses (E_POLICY_DENY, before any approval, in every mode) an http(s)
+  or ws(s) URL with a control character anywhere, anything but two slashes
+  after the scheme, a backslash or white space in the authority, more than
+  one `@` there, a percent-encoded `@`, `/`, `\`, `:`, `?` or `#` there, or a
+  `%` in a host that is not a bracketed IPv6 address. Every host check runs
+  it (`refuse_literal_internal_url`, so `web_*`, `http_*`, `tool_exec` curl,
+  wget and the other URL words, the MCP tools; `reach_of_url`; service
+  endpoints; the `IRONSHELL_NET_ALLOW` matcher). The host the WHATWG parser
+  finds must also equal the host RFC 3986 delimits in the same text, and an
+  `@` after the authority (`http://a/b@127.0.0.1/`) is judged by the host
+  after it too, so that reading cannot reach an internal address. A test
+  compares the judged host with the host the installed curl picks.
+- **Fixed (curl globbing came back on, S-M2):** `--no-globoff` is refused,
+  and `tool_exec` puts `--globoff`, `--proto =http,https` and
+  `--max-redirs 0` back at the start of every operation `--next` or `-:`
+  opens, since curl resets them there; so `-T "{../outside/f,up.txt}"` and
+  `-o "#1"` are one literal name, as the jail judged them. The prefix now
+  also applies in human mode under an egress allowlist.
+- **Fixed (escaped quotes and invisible characters hid secret names, S-M4):**
+  JSON whose quotes are written `"` (System.Text.Json's default) or
+  `'` is decoded as `\"` is, inside a string and bare; the text is also
+  judged with `\x22`, `&quot;`, `&#34;`, `&apos;`, `\'` and `\\"` read as
+  quotes (S-L3). The invisible characters folded out of a name are now
+  Unicode's whole `Default_Ignorable_Code_Point` set (read from the ICU data
+  the URL parser already links), plus U+2800 and U+FFF9 to U+FFFB, where a
+  hand-made list of 11 missed U+034F, U+061C, the variation selectors, the tag
+  characters, the Hangul fillers and others.
+- **Fixed (LOWs):** `ERL_*`, `ELIXIR_*`, `MIX_*`, `CYPRESS_*`, `ELECTRON_*`,
+  `PUPPETEER_*`, `PLAYWRIGHT_*`, `SASL_*`, `ODBC*`, `LDAPTLS_*`, `LDAPCONF`, `KRB5*`,
+  `ORACLE_*`, `OCAML*`, `NIX_*`, `GUIX_*`, `CONAN_*`, `VCPKG_*`, the suffixes
+  `_EXEC`, `_EXECUTABLE`, `_EXECUTABLE_PATH`, `_BINARY`, `_BINARY_PATH`,
+  `_BIN`, `_DIST_PATH`, `_PACKAGE_PATH`, `_LIBS`, and `CHROME_PATH`,
+  `GETCONF_DIR`, `TNS_ADMIN`, `GHC_ENVIRONMENT`, `GHC_PACKAGE_PATH`,
+  `STACK_ROOT`, `STACK_YAML`, `CABAL_DIR`, `CABAL_CONFIG` are steering names
+  (S-L1). Base64 of a DER key is found behind a prefix of any length, at every
+  4-character boundary of a run (S-L2). `setx /M NAME v` and setx's other
+  options, and Slack and Discord webhook URLs, are redacted (S-L3). A metadata
+  address in a curl glob (`169.254.169.{254}`, `[250-254]`) or inside code or
+  an option (`fetch("http://169.254.169.254")`, `ProxyCommand="nc ... 80"`)
+  is found by `extract_metadata_hosts` (S-L4).
+- **Tests:** the installed-curl option-table check moved from `src/builtins.rs`
+  to `tests/round94a_security.rs` (a source file may not spawn a program
+  directly), reads an argument written `[x]` or as a bare word (macOS curl's
+  `--preproxy [protocol://]host[:port]`), and compares only options both know.
+
 ### Security (round 92a)
 
 - **Fixed (a curl flag hid the URL after it, S-M1):** `tool_exec("curl")`
