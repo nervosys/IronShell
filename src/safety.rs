@@ -12291,7 +12291,13 @@ lazy_static! {
         // Round 98a D-M1: the gap after the separator stays on its line, so an
         // empty value (`SMTP_PASSWORD=`) does not take the next line as its
         // value; a YAML value on the next line is judged by the YAML rules.
-        r#"(?i)(([\p{L}\p{N}_.\-@$]+)["']?\s*(?:=>|:=|[:=])[ \t]*(?:[!&][A-Za-z0-9!:/._-]*[ \t]+){0,2}(?:[rbfu]{1,2}["']|["']?))((?:[^\s"',}\\]|\\[^nrtbfu"\\/\s]){4,})"#
+        // Round 100a D-H1: the gap may cross one line break, after an optional
+        // `\` (a `.properties` continuation) or `(` (a parenthesised value);
+        // `redact_assignments` keeps such a match only when the next line
+        // continues the value (see `next_line_continues_value`). D-M2: a value
+        // does not start with `;` or `&`, the separators of the fields of a
+        // connection string or a query.
+        r#"(?i)(([\p{L}\p{N}_.\-@$]+)["']?\s*(?:=>|:=|[:=])(?:[ \t]*[\\(]?[ \t]*\r?\n)?[ \t]*(?:[!&][A-Za-z0-9!:/._-]*[ \t]+){0,2}(?:[rbfu]{1,2}["']|["']?))((?:[^\s"',}\\;&]|\\[^nrtbfu"\\/\s])(?:[^\s"',}\\]|\\[^nrtbfu"\\/\s]){3,})"#
     ).unwrap();
 
     /// A JSON object whose `name` (or `key`, `variable`, `var`, `env`) member
@@ -13478,6 +13484,24 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "MOZ_CRASHREPORTER",
         "PINENTRY_USER_DATA",
         "GPG_TTY",
+        // Round 100a S-L1: library roots, link and loader commands, toolchain
+        // and SDK selection, installer roots whose shims run, where a tool
+        // publishes or connects, and bash's idle timeout.
+        "RAKULIB",
+        "LDSHARED",
+        "WINEPATH",
+        "DEVELOPER_DIR",
+        "SDKROOT",
+        "GRADLE_HOME",
+        "RYE_HOME",
+        "PIXI_HOME",
+        "SCOOP",
+        "CHOCOLATEYINSTALL",
+        "NIMBLE_DIR",
+        "OPAMSWITCH",
+        "GEMRC_PATH",
+        "DATABASE_URL",
+        "TMOUT",
     ];
     const PREFIXES: &[&str] = &[
         "IRONSHELL_",
@@ -13694,6 +13718,19 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "_DIST_PATH",
         "_PACKAGE_PATH",
         "_LIBS",
+        // Round 100a S-L1, generic rules: a module search path
+        // (`GUILE_LOAD_PATH`), a local library root (`PERL_LOCAL_LIB_ROOT`),
+        // option strings (`JAVA_OPTIONS`, `CPANM_OPT`), an install or loader
+        // prefix (`QEMU_LD_PREFIX`, `GCOV_PREFIX`, `MAMBA_ROOT_PREFIX`,
+        // `GHCUP_INSTALL_BASE_PREFIX`) and a repository a tool publishes to
+        // (`TWINE_REPOSITORY_URL`).
+        "_LOAD_PATH",
+        "_LIB_ROOT",
+        "_OPTIONS",
+        "_OPT",
+        "_PREFIX",
+        "_REPOSITORY_URL",
+        "_INDEX_URL",
     ];
     // Round 90a: a name that is not plain ASCII is refused whatever it spells.
     // Python on Windows builds `os.environ` with `str.upper()`, which folds
@@ -16425,6 +16462,56 @@ fn html_value_span(text: &str, at: usize, value: &str) -> Option<Option<(usize, 
     Some(Some((0, b)))
 }
 
+/// Whether the line after an assignment whose value starts on the next line
+/// continues that value (round 100a D-H1): `head` is the match up to the
+/// value (name, separator and gap, with the line break). A `\` before the
+/// break is a continuation; otherwise the next line must not be a new
+/// `key=`/`key:` line, a `[section]`, an `export`, or a comment, and must
+/// open with a quote or be indented deeper than the line of the name.
+fn next_line_continues_value(text: &str, start: usize, head: &str) -> bool {
+    let Some(nl) = head.rfind('\n') else {
+        return true;
+    };
+    let before_break = head[..nl].trim_end_matches(['\r', ' ', '\t']);
+    if before_break.ends_with('\\') {
+        return true;
+    }
+    let line_start = text[..start + nl].rfind('\n').map_or(0, |i| i + 1);
+    let indent = |s: &str| s.len() - s.trim_start_matches([' ', '\t']).len();
+    let name_indent = indent(&text[line_start..]);
+    let next_at = start + nl + 1;
+    let next_end = text[next_at..]
+        .find('\n')
+        .map_or(text.len(), |i| next_at + i);
+    let next = &text[next_at..next_end];
+    let body = next.trim_start_matches([' ', '\t']);
+    if body.is_empty()
+        || body.starts_with(['[', '#', ';'])
+        || body.starts_with("//")
+        || body.to_ascii_lowercase().starts_with("export ")
+        || NEXT_KEY_LINE_RE.is_match(body)
+    {
+        return false;
+    }
+    body.starts_with(['"', '\'', '`']) || indent(next) > name_indent
+}
+
+/// Whether an unquoted value is itself a field (`role=admin`, `--user=x`,
+/// `status=200`): the next field of a line whose own value was empty.
+fn value_is_next_field(value: &str) -> bool {
+    NEXT_FIELD_RE.is_match(value)
+}
+
+lazy_static::lazy_static! {
+    /// A line that opens with a key and its separator (`key=`, `key:`,
+    /// `"key":`, `key =>`): the next entry, never a value.
+    static ref NEXT_KEY_LINE_RE: regex::Regex =
+        regex::Regex::new(r#"^(?:"[^"\n]*"|'[^'\n]*'|[\p{L}\p{N}_.\-@$]+)[ \t]*(?:=>|:=|[:=])"#).unwrap();
+    /// A field written `name=...`, with up to two leading dashes.
+    static ref NEXT_FIELD_RE: regex::Regex =
+        regex::Regex::new(r#"^-{0,2}[\p{L}\p{N}_.\-@$]+="#).unwrap();
+}
+
 fn redact_assignments(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
@@ -16495,6 +16582,25 @@ fn redact_assignments(text: &str) -> (String, usize) {
         // line break is the next key, not the value of `session` (a key name is
         // never redacted).
         if !quoted && caps[1].contains('\n') && value.ends_with(':') {
+            pos = val.start();
+            continue;
+        }
+        // Round 100a D-H1: a value on the line after an empty `NAME =` is taken
+        // only when that line continues it (a quoted literal, a line indented
+        // deeper, a `\` continuation), never a new `key=` line, a section, an
+        // `export`, a comment or a blank line (round 98a D-M1).
+        if caps[1].contains('\n') && !next_line_continues_value(text, whole.start(), &caps[1]) {
+            pos = val.start();
+            continue;
+        }
+        // Round 100a D-M2: an empty value never takes the next field of its
+        // line: after a gap, `role=admin` (or `--user=x`) is that field.
+        if !quoted
+            && !caps[1].contains('\n')
+            && caps[1].ends_with([' ', '\t'])
+            && caps[1].trim_end().ends_with('=')
+            && value_is_next_field(value)
+        {
             pos = val.start();
             continue;
         }
@@ -16781,6 +16887,18 @@ fn setting_value_is_no_secret(value: &str) -> bool {
         || crate::signature::Ty::is_type_name(v)
 }
 
+/// Whether the value of an explicit setting (`$env:TOKEN_TTL = 3600`,
+/// `Set-Item env:API_KEY_COUNT 3`) is shown by the rule `key = value` text and
+/// `--flag value` share (round 100a D-L1): a number under a name whose numbers
+/// are no secret, or, under a name that describes a setting about a secret,
+/// a string that does not look like one.
+fn setting_value_is_shown(name: &str, value: &str) -> bool {
+    let v = value.trim_end_matches([';', ',', ')']);
+    let number = !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.');
+    (number && !secret_name_hides_number(name))
+        || (names_a_secret_setting(name) && !setting_string_looks_secret(v))
+}
+
 /// Flag names that say where a secret comes from, not the secret
 /// (`--password-stdin`, `--token-from-env`). Round 75: a setting word
 /// (`length`, `ttl`, `count`, `file`, `header`, ...) no longer exempts a flag
@@ -16805,7 +16923,10 @@ fn redact_env_and_flags(text: &str) -> (String, usize) {
         cur = ENV_SET_RE
             .replace_all(&cur, |caps: &regex::Captures| {
                 let value = caps[3].trim_end();
-                if !is_secret_name(&caps[2]) || setting_value_is_no_secret(value) {
+                if !is_secret_name(&caps[2])
+                    || setting_value_is_no_secret(value)
+                    || setting_value_is_shown(&caps[2], value)
+                {
                     return caps[0].to_string();
                 }
                 count += 1;
@@ -16889,6 +17010,7 @@ fn redact_cli_passwords(text: &str) -> (String, usize) {
                 if value.is_empty()
                     || !is_secret_name(&caps[2])
                     || setting_value_is_no_secret(value)
+                    || setting_value_is_shown(&caps[2], value)
                 {
                     return caps[0].to_string();
                 }
@@ -16925,7 +17047,10 @@ fn redact_cli_passwords(text: &str) -> (String, usize) {
     if SET_ITEM_ENV_RE.is_match(&cur) {
         cur = SET_ITEM_ENV_RE
             .replace_all(&cur, |caps: &regex::Captures| {
-                if !is_secret_name(&caps[2]) || setting_value_is_no_secret(&caps[3]) {
+                if !is_secret_name(&caps[2])
+                    || setting_value_is_no_secret(&caps[3])
+                    || setting_value_is_shown(&caps[2], &caps[3])
+                {
                     return caps[0].to_string();
                 }
                 count += 1;

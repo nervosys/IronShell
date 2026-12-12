@@ -3468,6 +3468,12 @@ fn defaults_to_pipeline(p: &crate::signature::Param) -> bool {
 
 /// Build a catalogue entry from a declared signature, so the description an
 /// agent reads and the check the dispatcher runs come from one place.
+pub(crate) fn signature_json_schema(sig: &crate::signature::Signature) -> JsonValue {
+    definition_from_signature(sig, sig.name, &0, &HashMap::new()).json_schema
+}
+
+/// The definition of a builtin from its declared signature, so the schema an
+/// agent reads and the check the dispatcher runs come from one place.
 fn definition_from_signature(
     sig: &crate::signature::Signature,
     primary_name: &str,

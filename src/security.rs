@@ -1392,9 +1392,12 @@ const EXTRA_PATH_PARAMS: &[(&str, &str)] = &[
 /// Builtins whose subject (direct first argument or piped input) is always a path.
 const PATH_SUBJECT: &[&str] = &["file_exists", "file_backup", "gzip_read", "plugin_load"];
 
-/// Whether `name`, a parameter of `builtin`, takes a file-system path.
-fn is_path_param(builtin: &str, name: &str) -> bool {
-    if NOT_A_PATH.contains(&(builtin, name)) {
+/// Whether `name`, a parameter of `builtin`, takes a file-system path. The
+/// one rule of the dispatcher's read jail and of `--explain`; an alias is
+/// judged as the builtin it names.
+pub(crate) fn is_path_param(builtin: &str, name: &str) -> bool {
+    let canonical = crate::signature::signature_of(builtin).map_or(builtin, |s| s.name);
+    if NOT_A_PATH.contains(&(builtin, name)) || NOT_A_PATH.contains(&(canonical, name)) {
         return false;
     }
     if names_a_path_param(name) {
@@ -1416,6 +1419,10 @@ const NOT_A_PATH: &[(&str, &str)] = &[
     ("docker_build", "tag"),
     ("podman_build", "tag"),
     ("buildah_build", "tag"),
+    // Round 100a D-L2: a label for a document or the id of an entity of the
+    // process-local stores, never read from disk.
+    ("rag_index", "source"),
+    ("kg_relate", "source"),
 ];
 
 /// Builtins whose path parameters also take a remote location.
