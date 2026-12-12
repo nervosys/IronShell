@@ -646,8 +646,9 @@ fn sm1_tool_exec_curl_parses_clusters_and_allowlists_options() {
         );
     }
     // Non-vacuity: ordinary options and a workspace output reach the gate.
+    // (`-L` is refused since round 90a: a redirect reaches an unjudged host.)
     for args in [
-        r#"["-sSL", "https://example.com"]"#,
+        r#"["-sS", "https://example.com"]"#,
         r#"["-s", "-o", "out.txt", "https://example.com"]"#,
         r#"["-sSo", "out.txt", "https://example.com"]"#,
         r#"["-X", "POST", "-H", "Content-Type: application/json", "-d", "{}", "https://example.com"]"#,

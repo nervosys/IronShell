@@ -187,7 +187,7 @@ const ALLOWED_CURL_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE",
 /// `-q` MUST be the very first argument so curl does not read `~/.curlrc`.
 /// `-g` (`--globoff`) disables `[1-100000]` URL glob amplification.
 pub(crate) fn curl_spawn_prefix() -> &'static [&'static str] {
-    &["-q", "-g", "--proto", "=http,https"]
+    &["-q", "-g", "--proto", "=http,https", "--max-redirs", "0"]
 }
 
 /// The argv of a call to the `curl` OS tool, built from its declared parameters

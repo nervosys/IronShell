@@ -4168,6 +4168,18 @@ pub(crate) fn file_content_hash16(path: &str) -> Option<String> {
 }
 
 /// Hex of the first 8 bytes of the SHA-256 of a file's bytes, read in chunks.
+/// The first 16 hex digits of the SHA-256 of `text`: how a network approval
+/// binds the body it sends without showing it (round 90a S-M3).
+pub(crate) fn text_hash16(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    match hasher.finalize() {
+        Ok(digest) => hex(&digest)[..16].to_string(),
+        // The token must still differ by body: fall back to the length.
+        Err(_) => format!("len{}", text.len()),
+    }
+}
+
 fn file_hash16(path: &str) -> Option<String> {
     use std::io::Read as _;
     let mut file = std::fs::File::open(path).ok()?;
@@ -4513,6 +4525,68 @@ fn bind_exec_context(
             ),
         ));
     }
+    bind_operand_hashes(builtin, operands, radius)
+}
+
+/// Bind a network approval to what the request sends (round 89 S-M3): each
+/// String of the call (its targets and blast radius, nested values included)
+/// that names an existing file is bound by its content, as an exec approval
+/// binds the files a command names, so `scp_upload("up.txt", ...)`,
+/// `gh.pr("create", "--body-file", "up.txt")` and `ai(p, {images: [...]})`
+/// approved for one file do not send another; and the environment this
+/// process changed. A body the builtin sends is bound by the builtin itself
+/// (a hash in its blast radius). A String is not split into words: a request
+/// body or a prompt is text, not a list of files, so only a whole String, and
+/// the name after an `=` or a leading `@` of a flag (`--body-file=x`), is tried.
+fn bind_network_context(
+    builtin: &str,
+    targets: &[String],
+    radius: &mut Json,
+) -> Result<(), SafetyError> {
+    fn strings(v: &Json, out: &mut Vec<String>, depth: usize) {
+        if depth > 16 {
+            return;
+        }
+        match v {
+            Json::String(s) => out.push(s.clone()),
+            Json::Array(items) => items.iter().for_each(|i| strings(i, out, depth + 1)),
+            Json::Object(map) => {
+                for (k, val) in map {
+                    if !matches!(k.as_str(), "operand_hashes" | "env_changes") {
+                        strings(val, out, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut texts: Vec<String> = targets.to_vec();
+    strings(radius, &mut texts, 0);
+    let mut operands = Vec::new();
+    for t in texts {
+        if t.is_empty() || t.len() > OPERAND_SPLIT_MAX_CHARS || t.contains(['\n', '\r', '\0']) {
+            continue;
+        }
+        let mut words = Vec::new();
+        push_name_variants(&t, &mut words);
+        word_forms(&t, &mut words);
+        for w in words {
+            push_path_spellings(w, &mut operands);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    operands.retain(|o| !o.is_empty() && !o.starts_with('-') && seen.insert(o.clone()));
+    bind_operand_hashes(builtin, operands, radius)
+}
+
+/// Add to `radius` a content hash of each of `operands` that names an existing
+/// regular file (`operand_hashes`) and the environment changes this process
+/// made (`env_changes`); see [`bind_exec_context`].
+fn bind_operand_hashes(
+    builtin: &str,
+    operands: Vec<String>,
+    radius: &mut Json,
+) -> Result<(), SafetyError> {
     let mut hashes = serde_json::Map::new();
     let mut files = std::collections::HashSet::new();
     for operand in operands {
@@ -4575,9 +4649,9 @@ fn bind_exec_context(
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_nanos())
                         .unwrap_or(0);
-                    format!("stamp:{}:{}", m.len(), mtime)
+                    format!("{OUTSIDE_STAMP}{}:{}", m.len(), mtime)
                 })
-                .unwrap_or_else(|_| "unreadable".to_string())
+                .unwrap_or_else(|_| format!("{OUTSIDE_STAMP}unreadable"))
         };
         hashes.insert(operand, Json::String(hash));
     }
@@ -4609,29 +4683,28 @@ fn bind_exec_context(
     Ok(())
 }
 
-/// Add the environment changes this process made (`env_changes`, sorted) to an
-/// approval's blast radius. Nothing is added when there are none, so the token
-/// of a call that follows no `set_env` is as it was.
-fn bind_env_changes(radius: &mut Json) {
-    let env: Vec<Json> = ENV_CHANGES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .map(|(k, v)| json!([k, v]))
-        .collect();
-    if env.is_empty() {
+/// The prefix of the binding of a file outside the workspace: its size and
+/// modification time, which the token binds and the agent is not shown.
+const OUTSIDE_STAMP: &str = "stamp:";
+
+/// Remove from the blast radius an agent is shown the bindings of files outside
+/// the workspace (see [`bind_exec_context`]), after the token has been computed
+/// over them. A `../../Windows/win.ini` operand printed its size and
+/// nanosecond modification time before any approval, and its presence said the
+/// file exists (round 89 S-M5). The token still binds them.
+fn hide_outside_stamps(radius: &mut Json) {
+    let Some(map) = radius.as_object_mut() else {
         return;
-    }
-    if !radius.is_object() {
-        let old = std::mem::take(radius);
-        *radius = if old.is_null() {
-            json!({})
-        } else {
-            json!({ "detail": old })
-        };
-    }
-    if let Some(map) = radius.as_object_mut() {
-        map.insert("env_changes".to_string(), Json::Array(env));
+    };
+    let emptied = match map.get_mut("operand_hashes").and_then(Json::as_object_mut) {
+        Some(hashes) => {
+            hashes.retain(|_, v| !v.as_str().is_some_and(|s| s.starts_with(OUTSIDE_STAMP)));
+            hashes.is_empty()
+        }
+        None => false,
+    };
+    if emptied {
+        map.remove("operand_hashes");
     }
 }
 
@@ -10521,8 +10594,9 @@ fn guard_inner(ctx: GuardCtx) -> Result<(), SafetyError> {
             } else if ctx.effect == Effect::Network {
                 // A network builtin may run a child program (`gh.pr()` runs
                 // `gh`), which reads the environment this process changed, so
-                // the approval binds the changes as an exec approval does.
-                bind_env_changes(&mut blast_radius);
+                // the approval binds the changes as an exec approval does, and
+                // the files it sends by their content (round 90a S-M3).
+                bind_network_context(ctx.builtin, &ctx.targets, &mut blast_radius)?;
             }
             let mut descriptor = ApprovalDescriptor::new(
                 ctx.what,
@@ -10532,6 +10606,7 @@ fn guard_inner(ctx: GuardCtx) -> Result<(), SafetyError> {
                 ctx.reversible,
             )
             .map_err(|e| ic_refusal(ctx.builtin, e))?;
+            hide_outside_stamps(&mut descriptor.blast_radius);
             descriptor.env = env_summary(&descriptor.blast_radius);
             if is_token_approved(&descriptor.token) {
                 let _ = audit(
@@ -10975,10 +11050,18 @@ pub fn guard_dispatch(builtin: &str, args: &[crate::value::Value]) -> Result<(),
     // them: `web_get`, `web_robots_txt`, `web_sitemap`, `web_websocket`, and
     // `web_browser_open` must refuse internal/metadata URLs before issuing any
     // approval token. A `ws://` or `wss://` address is checked as `http`/`https`.
-    if matches!(
-        builtin,
-        "web_get" | "web_robots_txt" | "web_sitemap" | "web_websocket" | "web_browser_open"
-    ) {
+    // An alias (`curl` is `web_get`) is judged as its implementation: `curl`
+    // of a metadata URL was given a token before the refusal (round 90a S-L2).
+    let url_checked_here = [
+        "web_get",
+        "web_robots_txt",
+        "web_sitemap",
+        "web_websocket",
+        "web_browser_open",
+    ]
+    .iter()
+    .any(|n| crate::builtins::same_implementation(builtin, n));
+    if url_checked_here {
         if let Some(text) = args_as_strings.first() {
             let as_http = if let Some(rest) = text.strip_prefix("wss://") {
                 format!("https://{rest}")
@@ -11727,6 +11810,10 @@ lazy_static! {
         // `X25519`, `SSH2`, `PKCS8`, `PGP PRIVATE KEY BLOCK`).
         r"-----BEGIN [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 -]*PRIVATE KEY(?: BLOCK)?-----|\z)",
         r"|PuTTY-User-Key-File-[23]:[^\r\n]*(?:\r?\n(?:(?:Encryption|Comment|Public-Lines|Private-Lines|Private-MAC|Key-Derivation|Argon2-[A-Za-z0-9-]+):[^\r\n]*|[A-Za-z0-9+/=]{4,}))*",
+        // An SSH.com (SECSH) private key block and a minisign secret key
+        // (round 90a S-M4).
+        r"|---- BEGIN SSH2 [A-Z ]*PRIVATE KEY ----[\s\S]*?(?:---- END SSH2 [A-Z ]*PRIVATE KEY ----|\z)",
+        r"|\b(?:RWRTY0Iy|RWQAAEIy)[A-Za-z0-9+/]{92,}={0,2}",
         r"|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}", // JWT
         r"|AKIA[0-9A-Z]{16}",                                                 // AWS access key id
         r"|\bsk-[A-Za-z0-9_-]{12,}",                  // OpenAI / Anthropic (sk-, sk-proj-, sk-ant-)
@@ -11737,6 +11824,8 @@ lazy_static! {
         r"|\bhf_[A-Za-z0-9]{30,}",                                            // Hugging Face
         r"|github_pat_[A-Za-z0-9_]{22,}",                                     // GitHub fine-grained PAT
         r"|glpat-[A-Za-z0-9_-]{20,}",                                         // GitLab PAT
+        r"|\bnpm_[A-Za-z0-9]{36}\b",                                          // npm token (round 90a)
+        r"|\bSG\.[A-Za-z0-9_-]{16,32}\.[A-Za-z0-9_-]{16,64}",                // SendGrid (round 90a)
     ), crate::security::AGE_IDENTITY_PATTERN].join("|")).unwrap();
 
     /// Secret-named URL query parameters: `?key=…`, `&token=…`. Only a `?` or `&`
@@ -11914,6 +12003,21 @@ lazy_static! {
     static ref DIGEST_LINE_RE: regex::Regex = regex::Regex::new(
         r#"(?im)^([ \t]*(?:response|cnonce)[ \t]*=[ \t]*["']?)([^\s"',}\\]{16,})"#
     ).unwrap();
+}
+
+/// `text` with its secrets redacted, for a caller about to cut it short for a
+/// preview (`match: no arm matches "aaaa ghp_A1b..."`): a secret cut in two no
+/// longer has the shape redaction recognises, so its prefix reached the agent
+/// (round 89 S-L3). In agent mode with redaction on; elsewhere `text` itself.
+pub fn redact_before_cut(text: &str) -> std::borrow::Cow<'_, str> {
+    if current_mode() == Mode::Agent && redaction_enabled() {
+        let (out, n) = redact_str_counted(text);
+        if n > 0 {
+            add_redactions(n);
+            return std::borrow::Cow::Owned(out);
+        }
+    }
+    std::borrow::Cow::Borrowed(text)
 }
 
 /// Whether secret redaction is active. On by default; `IRONSHELL_REDACT=off`
@@ -12824,6 +12928,28 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
         "RESOLV_HOST_CONF",
         "_NT_SYMBOL_PATH",
+        // Round 90a: rc files, startup and plugin directories, the compiler
+        // driver's extra flags, the MSYS2 runtime's path conversion, editors a
+        // tool launches, binutils a build runs, and jq's module path.
+        "CONDARC",
+        "MAMBARC",
+        "R_ENVIRON",
+        "RUBYGEMS_GEMDEPS",
+        "IPYTHONDIR",
+        "MPLCONFIGDIR",
+        "NMAPDIR",
+        "JUSTFILE",
+        "MSYSTEM",
+        "CHERE_INVOKING",
+        "EMACS",
+        "AS",
+        "RANLIB",
+        "NM",
+        "OBJCOPY",
+        "STRIP",
+        "OBJDUMP",
+        "READELF",
+        "LESSSECURE",
     ];
     const PREFIXES: &[&str] = &[
         "IRONSHELL_",
@@ -12947,9 +13073,22 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "SOPS_",
         "CCACHE_",
         "RESOLV_",
+        // Round 90a: CUDA's compiler driver flags, Jupyter and IPython paths,
+        // Pulumi's home and backend, Valgrind's tool directory, and the MSYS2
+        // runtime's settings.
+        "NVCC_",
+        "JUPYTER_",
+        "IPYTHON",
+        "PULUMI_",
+        "VALGRIND_",
+        "MSYS2_",
     ];
     const SUFFIXES: &[&str] = &[
         "_PROXY",
+        // Round 90a: the editor a tool launches (`SUDO_EDITOR`,
+        // `SYSTEMD_EDITOR`) and a module search path (`JQ_LIBRARY_PATH`).
+        "_EDITOR",
+        "_LIBRARY_PATH",
         "_API_KEY",
         "_TOKEN",
         "_BASE_URL",
@@ -12984,6 +13123,14 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "_EMULATOR_HOST",
         "_WRAPPER",
     ];
+    // Round 90a: a name that is not plain ASCII is refused whatever it spells.
+    // Python on Windows builds `os.environ` with `str.upper()`, which folds
+    // `ı` (U+0131) to `I` and `ſ` (U+017F) to `S`, so `PıP_INDEX_URL` reached a
+    // child as `PIP_INDEX_URL`; other runtimes fold ligatures and compatibility
+    // forms. No list can name every look-alike, and no real variable needs one.
+    if !name.is_ascii() {
+        return true;
+    }
     let upper = name.trim().to_ascii_uppercase();
     // Names the generic rules and prefixes would block that only select a mode
     // or hold a return code: `NODE_ENV` picks production or development, and
@@ -13000,7 +13147,8 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
 
 /// Whether the upper-cased name is a program's run-control file (`GEMRC`,
 /// `NPMRC`, `WGETRC`, `MYVIMRC`, `FOO_RC`): a name ending in `RC`. `SRC`, `ARC`
-/// and `ORC` are common words and stay allowed, and a name must be at least five
+/// and `ORC` are common words and stay allowed alone or after `_` (`MY_SRC`), but
+/// not glued to a name (`CONDARC`, `MAMBARC`), and a name must be at least five
 /// characters long unless it ends in `_RC`.
 fn names_a_run_control_file(upper: &str) -> bool {
     if !upper.ends_with("RC") {
@@ -13015,10 +13163,14 @@ fn names_a_run_control_file(upper: &str) -> bool {
         let last = stem.rsplit('_').next().unwrap_or(stem);
         return !STATUS_WORDS.contains(&last);
     }
-    upper.len() >= 5
-        && !upper.ends_with("SRC")
-        && !upper.ends_with("ARC")
-        && !upper.ends_with("ORC")
+    // Round 90a: the words themselves, alone or as the last word after an
+    // underscore (`MY_SRC`), and nothing else: `CONDARC` and `MAMBARC` are rc
+    // files that merely end in `ARC`.
+    let word = matches!(upper, "SRC" | "ARC" | "ORC")
+        || upper.ends_with("_SRC")
+        || upper.ends_with("_ARC")
+        || upper.ends_with("_ORC");
+    upper.len() >= 5 && !word
 }
 
 /// Whether `value` makes the variable `name` name a file: a `TZ` that starts
@@ -14074,6 +14226,16 @@ fn redact_str_counted(s: &str) -> (String, usize) {
         cur = text;
         count += n;
     }
+    if cur.contains('<') && cur.contains('>') {
+        let (text, n) = redact_xml_secrets(&cur);
+        cur = text;
+        count += n;
+    }
+    if cur.contains("\\u") || cur.contains("\\x") {
+        let (text, n) = redact_escaped_key_pairs(&cur);
+        cur = text;
+        count += n;
+    }
     if SECRET_TOKEN_RE.is_match(&cur) {
         let mut hits = 0usize;
         cur = SECRET_TOKEN_RE
@@ -14298,6 +14460,167 @@ fn looks_like_a_path(s: &str) -> bool {
             && b[0].is_ascii_alphabetic()
             && b[1] == b':'
             && (b[2] == b'/' || b[2] == b'\\'))
+}
+
+lazy_static::lazy_static! {
+    /// An XML element with text and nothing else inside: `<password>x</password>`,
+    /// `<Setting Name="ClientSecret">x</Setting>`. Group 1 is the open tag's
+    /// name, 2 its attributes, 3 the text, 4 the close tag's name.
+    static ref XML_ELEMENT_RE: regex::Regex = regex::Regex::new(
+        r#"<((?:[A-Za-z_][\w.-]*:)?[A-Za-z_][\w.-]*)(\s[^<>]*?)?>([^<>]*)</((?:[A-Za-z_][\w.-]*:)?[A-Za-z_][\w.-]*)\s*>"#
+    ).unwrap();
+    /// An XML start or empty-element tag.
+    static ref XML_TAG_RE: regex::Regex = regex::Regex::new(r#"<[A-Za-z_][^<>]*>"#).unwrap();
+    /// One attribute of a tag: its name, and its value in double or single quotes.
+    static ref XML_ATTR_RE: regex::Regex = regex::Regex::new(
+        r#"([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#
+    ).unwrap();
+    /// A quoted key that holds a `\uXXXX` or `\xHH` escape, then `:` or `=`
+    /// and its value: `{"pass\u0077ord": "x"}`, `"pass\u0077ord" = "x"`.
+    static ref ESCAPED_KEY_PAIR_RE: regex::Regex = regex::Regex::new(
+        r#""((?:[^"\\\n]|\\.)*\\[ux][0-9A-Fa-f]{2}(?:[^"\\\n]|\\.)*)"([ \t]*[:=][ \t]*)(?:"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)'|([^\s,}\]"']+))"#
+    ).unwrap();
+}
+
+/// The local name of an XML name: `ns:password` is `password`.
+fn xml_local_name(name: &str) -> &str {
+    name.rsplit_once(':').map_or(name, |(_, local)| local)
+}
+
+/// The attribute of a tag that names the setting it holds: `key`, `name` or
+/// `id` (`<add key="ApiKey" value="x"/>`, `<Setting Name="ClientSecret">`).
+fn xml_setting_name(attrs: &str) -> Option<String> {
+    XML_ATTR_RE.captures_iter(attrs).find_map(|c| {
+        let attr = xml_local_name(&c[1]).to_ascii_lowercase();
+        matches!(attr.as_str(), "key" | "name" | "id")
+            .then(|| c.get(2).or(c.get(3)).map(|m| m.as_str().to_string()))
+            .flatten()
+    })
+}
+
+/// Secrets in XML (round 89 S-L3): the text of an element whose name is a
+/// secret name (`<password>x</password>`) or whose `key`, `name` or `id`
+/// attribute is one (`<Setting Name="ClientSecret">x</Setting>`), and the
+/// `value` attribute of a tag whose `key` or `name` is one (`<add key="ApiKey"
+/// value="x"/>`, as .NET `appSettings` write it). A secret-named attribute
+/// itself (`password="x"`) is a `name="value"` pair, which the assignment pass
+/// already hides.
+fn redact_xml_secrets(s: &str) -> (String, usize) {
+    let mut count = 0usize;
+    let out = XML_ELEMENT_RE
+        .replace_all(s, |c: &regex::Captures| {
+            let (Some(whole), Some(text)) = (c.get(0), c.get(3)) else {
+                return c[0].to_string();
+            };
+            let value = text.as_str().trim();
+            if c[1] != c[4] || value.is_empty() || value.contains(REDACTION_MARKER) {
+                return c[0].to_string();
+            }
+            let attrs = c.get(2).map_or("", |m| m.as_str());
+            let hides = assignment_value_hides(xml_local_name(&c[1]), value)
+                || xml_setting_name(attrs).is_some_and(|n| assignment_value_hides(&n, value));
+            if !hides {
+                return c[0].to_string();
+            }
+            count += 1;
+            format!(
+                "{}{REDACTION_MARKER}{}",
+                &s[whole.start()..text.start()],
+                &s[text.end()..whole.end()]
+            )
+        })
+        .into_owned();
+    let out = XML_TAG_RE
+        .replace_all(&out, |t: &regex::Captures| {
+            let tag = &t[0];
+            let Some(setting) = xml_setting_name(tag) else {
+                return tag.to_string();
+            };
+            let mut changed = String::with_capacity(tag.len());
+            let mut at = 0usize;
+            for a in XML_ATTR_RE.captures_iter(tag) {
+                if !xml_local_name(&a[1]).eq_ignore_ascii_case("value") {
+                    continue;
+                }
+                let Some(v) = a.get(2).or(a.get(3)) else {
+                    continue;
+                };
+                if v.as_str().is_empty() || !assignment_value_hides(&setting, v.as_str()) {
+                    continue;
+                }
+                count += 1;
+                changed.push_str(&tag[at..v.start()]);
+                changed.push_str(REDACTION_MARKER);
+                at = v.end();
+            }
+            changed.push_str(&tag[at..]);
+            changed
+        })
+        .into_owned();
+    (out, count)
+}
+
+/// Decode the `\uXXXX` and `\xHH` escapes of a quoted key (JSON, TOML, YAML)
+/// so its name can be judged: `pass\u0077ord` is `password`.
+fn decode_key_escapes(key: &str) -> String {
+    let mut out = String::with_capacity(key.len());
+    let mut chars = key.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        let width = match chars.peek() {
+            Some('u') => 4,
+            Some('x') => 2,
+            Some(&other) => {
+                chars.next();
+                out.push(other);
+                continue;
+            }
+            None => break,
+        };
+        chars.next();
+        let digits: String = chars.clone().take(width).collect();
+        match u32::from_str_radix(&digits, 16)
+            .ok()
+            .and_then(char::from_u32)
+        {
+            Some(ch) if digits.len() == width => {
+                out.push(ch);
+                for _ in 0..width {
+                    chars.next();
+                }
+            }
+            _ => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// The value under a quoted key written with escapes (`{"pass\u0077ord": "x"}`
+/// in `cat` of a JSON or TOML file; `open` decodes the key and hides the value
+/// already) is judged by the decoded name (round 89 S-L3).
+fn redact_escaped_key_pairs(s: &str) -> (String, usize) {
+    let mut count = 0usize;
+    let out = ESCAPED_KEY_PAIR_RE
+        .replace_all(s, |c: &regex::Captures| {
+            let name = decode_key_escapes(&c[1]);
+            let (value, quote) = if let Some(m) = c.get(3) {
+                (m.as_str(), "\"")
+            } else if let Some(m) = c.get(4) {
+                (m.as_str(), "'")
+            } else {
+                (c.get(5).map_or("", |m| m.as_str()), "")
+            };
+            if value.is_empty() || !assignment_value_hides(&name, value) {
+                return c[0].to_string();
+            }
+            count += 1;
+            format!("\"{}\"{}{quote}{REDACTION_MARKER}{quote}", &c[1], &c[2])
+        })
+        .into_owned();
+    (out, count)
 }
 
 /// Whether the assignment `name` `:`/`=` `value` is one whose value is a secret.
@@ -15088,6 +15411,9 @@ const PLACEHOLDER_WORDS: &[&str] = &[
     "required", "optional", "strong", "weak", "none", "set", "unset", "enabled", "disabled",
     "true", "false", "null", "nil", "hidden", "redacted", "masked", "empty", "unknown", "missing",
     "n/a",
+    // Round 90a: the verb of the shell's own messages, `input_read_password:
+    // requires approval (exec)`, read as the value of a `password:` pair.
+    "requires", "needs",
 ];
 
 /// Words a `session` field holds as a state, not as an id.
