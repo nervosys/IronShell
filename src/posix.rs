@@ -3543,7 +3543,7 @@ pub(crate) fn exec_operand_candidates(args: &[String]) -> Vec<String> {
         // `\\?\C:\x` are the native `C:/x` and `C:\x` too (round 90c).
         let mut push = |c: &str| {
             for c in [c.to_string(), native_operand(c)] {
-                if !c.is_empty() && !out.iter().any(|o| *o == c) {
+                if !c.is_empty() && !out.contains(&c) {
                     out.push(c);
                 }
             }
@@ -3716,7 +3716,7 @@ fn exec_operand_dirs(args: &[String]) -> Vec<String> {
         for c in words {
             for c in [c.to_string(), native_operand(c)] {
                 if !c.is_empty()
-                    && !out.iter().any(|o| *o == c)
+                    && !out.contains(&c)
                     && !crate::safety::names_a_remote_share(&c)
                     && std::path::Path::new(&c).is_dir()
                 {
