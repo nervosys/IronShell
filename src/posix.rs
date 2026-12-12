@@ -22104,7 +22104,7 @@ fn sed_run(
                 |a: &Addr, line: &[u8], last: &mut Option<PosixRegex>| -> Result<bool, String> {
                     Ok(match a {
                         Addr::Line(k) => *k == ln,
-                        Addr::Step(f, s) => ln >= *f && (ln - *f) % *s == 0,
+                        Addr::Step(f, s) => ln >= *f && (ln - *f).is_multiple_of(*s),
                         Addr::Last => ln == n,
                         Addr::Re(r) => sed_resolve(r, last)?.is_match(line),
                     })
