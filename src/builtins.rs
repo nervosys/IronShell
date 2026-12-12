@@ -6430,7 +6430,14 @@ fn bi_median(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let m = if n % 2 == 1 {
         v[n / 2]
     } else {
-        v[n / 2 - 1] + (v[n / 2] - v[n / 2 - 1]) / 2.0
+        let (a, b) = (v[n / 2 - 1], v[n / 2]);
+        // The gap of two values of opposite sign can pass f64::MAX when their
+        // mean does not ([-1.7e308, 1.7e308] is 0.0): halve them first then.
+        if (b - a).is_finite() {
+            a + (b - a) / 2.0
+        } else {
+            a / 2.0 + b / 2.0
+        }
     };
     stats_result("median", m)
 }
@@ -6533,7 +6540,14 @@ fn bi_percentile(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let rank = p / 100.0 * (v.len() - 1) as f64;
     let lo = rank.floor() as usize;
     let hi = rank.ceil() as usize;
-    let result = v[lo] + (v[hi] - v[lo]) * (rank - lo as f64);
+    let (a, b, t) = (v[lo], v[hi], rank - lo as f64);
+    // As in median: a gap past f64::MAX between finite values whose blend is
+    // finite is weighted value by value.
+    let result = if (b - a).is_finite() {
+        a + (b - a) * t
+    } else {
+        a * (1.0 - t) + b * t
+    };
     stats_result("percentile", result)
 }
 
@@ -12783,6 +12797,7 @@ fn bi_from_csv(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             .delimiter(delimiter)
             .has_headers(header),
         delimiter,
+        None,
     )
 }
 
@@ -12864,6 +12879,7 @@ fn parse_delimited(
     text: &str,
     builder: &mut csv::ReaderBuilder,
     delimiter: u8,
+    path: Option<&str>,
 ) -> Result<Value> {
     if builtin == "from_csv" {
         if let Some(e) = csv_quote_error(builtin, text, delimiter as char) {
@@ -12895,28 +12911,13 @@ fn parse_delimited(
     // (E_BAD_ARG) whatever its rows hold, so one wrong-shaped column is never
     // the answer; into two, it is read as asked, and a note on stderr (stdout is
     // unchanged) says how to read it as separated.
-    let other_sep = if headers.len() == 1 && delimiter == b',' {
-        other_separator_in(text)
+    // `open` hands its path on, so the advice names the file it read.
+    let asked = if path.is_some() { "open" } else { builtin };
+    let other_sep = if delimiter == b',' {
+        other_separator_check(builtin, asked, &headers, text, path)?
     } else {
         None
     };
-    if let Some(sep) = other_sep {
-        let columns = headers[0].split(sep).count();
-        if columns >= 3 {
-            return Err(crate::safety::bad_arg_in(
-                builtin,
-                format!(
-                    "{builtin}: the header is one column named {:?}, and the text looks {}-separated ({columns} columns), not comma-separated",
-                    headers[0],
-                    sep_name(sep)
-                ),
-                &format!(
-                    r#"read it with from_csv(cat("f.csv"), {{delimiter: {}}}) (open takes no options)"#,
-                    sep_literal(sep)
-                ),
-            ));
-        }
-    }
     // Each row is a Record: one map node and one key String per cell, besides
     // the row's own StringRecord. Refuse before building them when the line
     // count says the rows would pass the memory budget, and look again while
@@ -12935,18 +12936,15 @@ fn parse_delimited(
         }
         // A malformed row (unequal field counts, bad quoting) is the caller's
         // text, so E_BAD_ARG; it was an uncoded csv::Error, E_UNKNOWN.
-        records.push(record.map_err(|e| csv_row_error(builtin, text, &e, delimiter as char))?);
+        records.push(
+            record.map_err(|e| csv_row_error(builtin, text, &e, delimiter as char, asked, path))?,
+        );
     }
 
     // Said after the rows were read, so a file that fails with the same advice
     // in its error does not also print the note.
     if let Some(sep) = other_sep {
-        eprintln!(
-            r#"ish: {builtin}: the header is one column named {:?} and the text looks {}-separated; read it with from_csv(cat("f.csv"), {{delimiter: {}}})"#,
-            headers[0],
-            sep_name(sep),
-            sep_literal(sep)
-        );
+        other_separator_note(builtin, asked, &headers[0], sep, path);
     }
     let rows = csv_rows(&headers, &records);
     Ok(Value::Array(rows.into_iter().map(Value::Record).collect()))
@@ -12968,6 +12966,90 @@ fn other_separator_in(text: &str) -> Option<char> {
     [';', '\t']
         .into_iter()
         .find(|&c| header.contains(c) && first_row.contains(c))
+}
+
+/// The check `open`, `from_csv`, `sql`, `sql_value` and `csv_columns` make on
+/// CSV text read with commas whose header is one column: when the text looks
+/// separated by `;` or a tab, three or more columns that way are refused
+/// (E_BAD_ARG) whatever the rows hold, so one wrong-shaped column is never the
+/// answer, and two are read as asked: `Some(sep)` then, for the caller to print
+/// `other_separator_note` once the rows are read. `reader` is the builtin the
+/// caller called and `path` the file it read, for the advice.
+pub(crate) fn other_separator_check(
+    builtin: &str,
+    reader: &str,
+    headers: &[String],
+    text: &str,
+    path: Option<&str>,
+) -> Result<Option<char>> {
+    if headers.len() != 1 {
+        return Ok(None);
+    }
+    let Some(sep) = other_separator_in(text) else {
+        return Ok(None);
+    };
+    let columns = headers[0].split(sep).count();
+    if columns >= 3 {
+        return Err(crate::safety::bad_arg_in(
+            builtin,
+            format!(
+                "{builtin}: the header is one column named {:?}, and the text looks {}-separated ({columns} columns), not comma-separated",
+                headers[0],
+                sep_name(sep)
+            ),
+            &delimiter_advice(sep, reader, path),
+        ));
+    }
+    Ok(Some(sep))
+}
+
+/// The note on stderr for a two-column text that `other_separator_check` let
+/// through (stdout is unchanged).
+pub(crate) fn other_separator_note(
+    builtin: &str,
+    reader: &str,
+    header: &str,
+    sep: char,
+    path: Option<&str>,
+) {
+    eprintln!(
+        "ish: {builtin}: the header is one column named {header:?} and the text looks {}-separated; {}",
+        sep_name(sep),
+        delimiter_advice(sep, reader, path)
+    );
+}
+
+/// How to read a `;`- or tab-separated text that was read with commas, for the
+/// builtin the caller called (`reader`), naming the file it read (`path`), or
+/// the text itself when there is no file.
+fn delimiter_advice(sep: char, reader: &str, path: Option<&str>) -> String {
+    let delim = sep_literal(sep);
+    if reader == "csv_columns" {
+        let subject = path.map_or_else(
+            || "text".to_string(),
+            |p| serde_json::to_string(p).unwrap_or_else(|_| format!("{p:?}")),
+        );
+        return format!("pass the delimiter: csv_columns({subject}, {{delimiter: {delim}}})");
+    }
+    let Some(path) = path else {
+        return format!("read it with from_csv(text, {{delimiter: {delim}}})");
+    };
+    let quoted = serde_json::to_string(path).unwrap_or_else(|_| format!("{path:?}"));
+    // A `.gz` is read whole by gzip_read; cat refuses it.
+    let source = if path.to_ascii_lowercase().ends_with(".gz") {
+        format!("gzip_read({quoted})")
+    } else {
+        format!("cat({quoted})")
+    };
+    match reader {
+        "sql" | "sql_value" => format!(
+            r#"read it with from_csv({source}, {{delimiter: {delim}}}) and pipe the rows in: from_csv({source}, {{delimiter: {delim}}}) | {reader}("select ... from t")"#
+        ),
+        "open" => format!(
+            "read it with from_csv({source}, {{delimiter: {delim}}}) (open takes no options)"
+        ),
+        _ => format!("read it with from_csv({source}, {{delimiter: {delim}}})"),
+    }
 }
 
 fn sep_name(sep: char) -> &'static str {
@@ -13011,7 +13093,14 @@ pub(crate) fn check_csv_headers(builtin: &str, headers: &[String]) -> Result<()>
 /// from the byte the error names: the newlines up to and including that byte,
 /// plus one. A row with the wrong number of fields is named by its line and by
 /// the two counts.
-fn csv_row_error(builtin: &str, text: &str, e: &csv::Error, delim: char) -> anyhow::Error {
+fn csv_row_error(
+    builtin: &str,
+    text: &str,
+    e: &csv::Error,
+    delim: char,
+    reader: &str,
+    path: Option<&str>,
+) -> anyhow::Error {
     // A quote that is never closed swallows the rest of the text into one field,
     // which then shows as a short row; say what is wrong, not its symptom.
     if builtin == "from_csv" {
@@ -13041,9 +13130,9 @@ fn csv_row_error(builtin: &str, text: &str, e: &csv::Error, delim: char) -> anyh
         if delim == ',' && *expected_len == 1 {
             if let Some(sep) = other_separator_in(text) {
                 let hint = format!(
-                    r#"the text looks {}-separated, not comma-separated; read it with from_csv(cat("f.csv"), {{delimiter: {}}}) (open takes no options)"#,
+                    "the text looks {}-separated, not comma-separated; {}",
                     sep_name(sep),
-                    sep_literal(sep)
+                    delimiter_advice(sep, reader, path)
                 );
                 return crate::safety::bad_arg_in(
                     builtin,
@@ -13570,13 +13659,37 @@ fn bi_csv_columns(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         let validated = validate_read_path(&subject)?;
         let file = std::fs::File::open(&validated)
             .map_err(|e| crate::safety::fs_error("csv_columns", &validated, &e))?;
-        let tsv = !delimiter_given && subject.to_ascii_lowercase().ends_with(".tsv");
+        // A `.gz` is decompressed and read by its inner extension, as `open`
+        // reads it: x.csv.gz as CSV, x.tsv.gz as TSV.
+        let lower = subject.to_ascii_lowercase();
+        let gz = lower.ends_with(".gz");
+        let inner = lower.strip_suffix(".gz").unwrap_or(&lower);
+        let tsv = !delimiter_given && inner.ends_with(".tsv");
         let (delimiter, quoting) = if tsv {
             (b'\t', false)
         } else {
             (delimiter, true)
         };
-        return csv_header_row(std::io::BufReader::new(file), delimiter, quoting, header);
+        // A comma-read header of one column is judged as `open` judges it
+        // (refused when the text looks `;`- or tab-separated into 3+ columns).
+        let check = (!delimiter_given && !tsv && header).then_some(subject.as_str());
+        if gz {
+            let bytes = gunzip_to_vec(
+                "csv_columns",
+                &subject,
+                std::io::BufReader::new(file),
+                crate::security::max_file_size_bytes()?,
+            )?;
+            refuse_private_key_text("csv_columns", &subject, &String::from_utf8_lossy(&bytes))?;
+            return csv_header_row(bytes.as_slice(), delimiter, quoting, header, check);
+        }
+        return csv_header_row(
+            std::io::BufReader::new(file),
+            delimiter,
+            quoting,
+            header,
+            check,
+        );
     }
     // One line that ends like a file name and names no file is a mistyped path,
     // not a header: refuse it rather than return the name as the only column.
@@ -13592,23 +13705,56 @@ fn bi_csv_columns(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             "pass CSV text with a newline, or an existing file",
         ));
     }
-    csv_header_row(subject.as_bytes(), delimiter, true, header)
+    let check = (!delimiter_given && header).then_some("");
+    csv_header_row(subject.as_bytes(), delimiter, true, header, check)
 }
 
 /// The first record of a CSV source as its column names. Only the header is
 /// read, so a large file costs one row. A leading UTF-8 byte-order mark is
 /// stripped before CSV parsing so a quoted first header after a BOM still
 /// parses as quoted.
+///
+/// `check` asks for `open`'s check of a one-column header that looks `;`- or
+/// tab-separated (refused at 3+ columns, a stderr note at 2): `Some(path)`
+/// for a file, `Some("")` for text. The header and the first data row are
+/// read for it, no more.
 fn csv_header_row(
-    mut source: impl std::io::Read,
+    source: impl std::io::Read,
     delimiter: u8,
     quoting: bool,
     header: bool,
+    check: Option<&str>,
 ) -> Result<Value> {
+    let mut source = std::io::BufReader::new(source);
+    // The first two non-empty lines, kept to be read again by the CSV reader.
+    let mut lines: Vec<u8> = Vec::new();
+    if check.is_some() && delimiter == b',' {
+        let mut seen = 0;
+        while seen < 2 && lines.len() < 1 << 20 {
+            let before = lines.len();
+            match std::io::BufRead::read_until(&mut source, b'\n', &mut lines) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if !lines[before..].iter().all(|b| matches!(b, b'\n' | b'\r')) {
+                        seen += 1;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return Err(crate::safety::bad_arg(
+                        "csv_columns",
+                        "CSV text",
+                        &e.to_string(),
+                    ))
+                }
+            }
+        }
+    }
+    let mut source = std::io::Read::chain(lines.as_slice(), source);
     let mut head = [0u8; 3];
     let mut n = 0usize;
     while n < head.len() {
-        match source.read(&mut head[n..]) {
+        match std::io::Read::read(&mut source, &mut head[n..]) {
             Ok(0) => break,
             Ok(k) => n += k,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -13644,6 +13790,14 @@ fn csv_header_row(
     if !header {
         // No header row: the columns are c1, c2, ..., as from_csv names them.
         names = (1..=names.len()).map(|i| format!("c{i}")).collect();
+    }
+    if let (Some(path), b',') = (check, delimiter) {
+        let path = (!path.is_empty()).then_some(path);
+        let text = String::from_utf8_lossy(&lines);
+        if let Some(sep) = other_separator_check("csv_columns", "csv_columns", &names, &text, path)?
+        {
+            other_separator_note("csv_columns", "csv_columns", &names[0], sep, path);
+        }
     }
     Ok(Value::Array(names.into_iter().map(Value::Str).collect()))
 }
@@ -13760,6 +13914,17 @@ fn semver_of(builtin: &str, v: &Value) -> Result<crate::semver_ops::Semver> {
             v.type_name(),
         ));
     };
+    // White space around the version is refused, as semver_valid refuses it,
+    // so a list filtered with where(semver_valid) and one these builtins take
+    // are the same list.
+    if s.trim() != s {
+        return Err(crate::safety::bad_arg_with_hint(
+            builtin,
+            "a semantic version (major.minor.patch with optional -prerelease and +build; a leading v is allowed)",
+            &format!("{s:?}: it has white space around it"),
+            "trim it first: v | trim",
+        ));
+    }
     crate::semver_ops::parse(s).map_err(|why| {
         crate::safety::bad_arg_with_hint(
             builtin,
@@ -13806,7 +13971,7 @@ fn bi_semver_parse(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 
 /// semver_valid(version) - Whether a String is a semantic version: a leading
 /// `v` is allowed, white space around it is not (the other semver builtins
-/// read past it).
+/// refuse it too, so this is the filter for them).
 fn bi_semver_valid(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "semver_valid";
     if args.len() > usize::from(input.is_none()) {
@@ -20205,24 +20370,106 @@ fn parse_with_layout(builtin: &str, text: &str, layout: &str) -> Result<Value> {
 const CLF_LAYOUT: &str = "%d/%b/%Y:%H:%M:%S %z";
 
 /// An RFC 2822 stamp, as mail and HTTP headers write it (`Thu, 29 Feb 2024
-/// 10:00:00 GMT`), with or without the weekday and the seconds, the zone an
-/// offset (`+0530`) or `GMT`, `UT`, `UTC` or `Z`. A weekday that is not the
-/// date's is no match. `None` for any other text.
+/// 10:00:00 GMT`), read as Python's `email.utils` reads it: with or without
+/// the weekday (and the comma or space after it) and the seconds, month and
+/// zone names in any case, the zone an offset (`+0530`; `+0099` is 99
+/// minutes) or `GMT`, `UT`, `UTC`, `Z` or an obsolete US zone (`EST`, `EDT`,
+/// `CST`, `CDT`, `MST`, `MDT`, `PST`, `PDT`), and comments in parentheses
+/// after it dropped. A two-digit year is 2000 + yy under 50 and 1900 + yy
+/// from 50, and a three-digit year 1900 + yyy, as RFC 2822 §4.3 says. A
+/// weekday that is not the date's is no match. `None` for any other text.
 fn parse_rfc2822_stamp(text: &str) -> Option<crate::clock::Naive> {
-    let t = text.trim();
-    let zoned = ["GMT", "UT", "UTC", "Z"]
-        .iter()
-        .find_map(|z| t.strip_suffix(z).filter(|r| r.ends_with(' ')))
-        .map(|r| format!("{r}+0000"));
-    let t = zoned.as_deref().unwrap_or(t);
-    [
-        "%a, %d %b %Y %H:%M:%S %z",
-        "%d %b %Y %H:%M:%S %z",
-        "%a, %d %b %Y %H:%M %z",
-        "%d %b %Y %H:%M %z",
-    ]
-    .iter()
-    .find_map(|layout| crate::clock::parse_with_offset(t, layout))
+    const DAYS: [&str; 7] = [
+        "sunday",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let mut t = text.trim();
+    // Comments after the zone: `+0000 (UTC)`, `-0800 (PST) (x)`.
+    while let Some(rest) = t.strip_suffix(')') {
+        let open = rest.rfind('(')?;
+        t = rest[..open].trim_end();
+    }
+    let mut words: Vec<&str> = t.split_whitespace().collect();
+    let day_of = |w: &str| {
+        let w = w.to_ascii_lowercase();
+        DAYS.iter()
+            .position(|d| w == *d || (w.len() == 3 && d.starts_with(&w)))
+    };
+    let mut weekday = None;
+    let first = *words.first()?;
+    if let Some((name, rest)) = first.split_once(',') {
+        weekday = Some(day_of(name)?);
+        if rest.is_empty() {
+            words.remove(0);
+        } else {
+            words[0] = rest;
+        }
+    } else if let Some(d) = day_of(first) {
+        weekday = Some(d);
+        words.remove(0);
+    }
+    let [day, month, year, time, zone] = words.as_slice() else {
+        return None;
+    };
+    let number = |s: &str, lens: std::ops::RangeInclusive<usize>| {
+        if lens.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse::<u32>().ok()
+        } else {
+            None
+        }
+    };
+    let day = number(day, 1..=2)?;
+    let month = MONTHS.iter().position(|m| month.eq_ignore_ascii_case(m))? as u32 + 1;
+    let year = match (year.len(), number(year, 2..=4)?) {
+        (2, y) if y < 50 => 2000 + y,
+        (2 | 3, y) => 1900 + y,
+        (_, y) => y,
+    };
+    let mut hms = time.split(':');
+    let hour = number(hms.next()?, 1..=2)?;
+    let minute = number(hms.next()?, 2..=2)?;
+    let second = match hms.next() {
+        Some(s) => number(s, 2..=2)?,
+        None => 0,
+    };
+    if hms.next().is_some() {
+        return None;
+    }
+    let offset: i64 = match zone.to_ascii_uppercase().as_str() {
+        "GMT" | "UT" | "UTC" | "Z" => 0,
+        "EDT" => -4 * 3600,
+        "EST" | "CDT" => -5 * 3600,
+        "CST" | "MDT" => -6 * 3600,
+        "MST" | "PDT" => -7 * 3600,
+        "PST" => -8 * 3600,
+        z => {
+            let sign = match z.as_bytes().first()? {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            let n = number(&z[1..], 4..=4)?;
+            let secs = i64::from(n / 100) * 3600 + i64::from(n % 100) * 60;
+            // An offset of a day or more is none (Python's timezone refuses it).
+            if secs >= 86_400 {
+                return None;
+            }
+            sign * secs
+        }
+    };
+    let local = crate::clock::Naive::new(year as i32, month, day, hour, minute, second, 0)?;
+    if weekday.is_some_and(|w| w as u32 != local.weekday_from_sun()) {
+        return None;
+    }
+    local.add_secs(-offset)
 }
 
 /// An ISO datetime with a space before its offset (`2024-02-29T10:00:00
@@ -21717,13 +21964,20 @@ fn bi_json_set(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             crate::safety::fs_error("json_set", &path, &e)
         }
     })?;
+    // A UTF-8 byte-order mark is not part of the JSON: edit the rest and write
+    // the mark back, as config_edit and open do.
+    let (bom, text) = match text.strip_prefix('\u{feff}') {
+        Some(rest) => ("\u{feff}", rest.to_string()),
+        None => ("", text),
+    };
     // serde_json's Map keeps insertion order here, so a set key stays where it was.
-    let mut json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+    let original: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
         crate::safety::bad_value(
             format!("json_set: {path} is not valid JSON: {e}"),
             "json_set edits well-formed JSON only; fix the file's syntax first",
         )
     })?;
+    let mut json = original.clone();
     if let Err(reason) = set_json_path(&mut json, &segments, value_to_json(value.clone())) {
         return Err(crate::safety::bad_arg_in(
             "json_set",
@@ -21742,9 +21996,14 @@ fn bi_json_set(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         _ => false,
     }
     .then(|| crate::config_edit::edit(&text, crate::config_edit::Format::Json, &keys, value).ok())
-    .flatten();
-    let bytes = if let Some(edited) = spliced {
-        edited.text.into_bytes()
+    .flatten()
+    .map(|edited| edited.text)
+    // A key that is not there yet is added as the last member of the
+    // deepest object of the path that exists, so the rest of the file keeps
+    // its bytes too.
+    .or_else(|| json_add_member(&text, &original, &json, &segments));
+    let mut bytes = if let Some(edited) = spliced {
+        edited.into_bytes()
     } else {
         // Written as the file was indented, with its line endings and its final newline.
         let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
@@ -21762,6 +22021,9 @@ fn bi_json_set(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         }
         bytes
     };
+    if !bom.is_empty() {
+        bytes.splice(0..0, bom.bytes());
+    }
 
     crate::tx::snapshot(&path); // record pre-write state if a transaction is active
     write_file_atomically("json_set", &path, &bytes)?;
@@ -21771,6 +22033,110 @@ fn bi_json_set(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     result.insert("key".to_string(), Value::Str(key_path.clone()));
     result.insert("success".to_string(), Value::Bool(true));
     Ok(Value::Record(result))
+}
+
+/// `text` with the member that `json_set` adds spliced in as the last member
+/// of the deepest object on `segments` that `original` already holds, in the
+/// layout of that object's first member (its line break and indent, the space
+/// after its colon). `None` when the path is all there (a replacement), the
+/// object cannot be located, or the result would not read back as `updated`.
+fn json_add_member(
+    text: &str,
+    original: &serde_json::Value,
+    updated: &serde_json::Value,
+    segments: &[&str],
+) -> Option<String> {
+    // The first segment the original lacks; everything before it exists.
+    let mut node = original;
+    let mut k = 0;
+    while k < segments.len() {
+        let next = match node {
+            serde_json::Value::Object(map) => map.get(segments[k]),
+            serde_json::Value::Array(items) => {
+                segments[k].parse::<usize>().ok().and_then(|i| items.get(i))
+            }
+            _ => return None,
+        };
+        match next {
+            Some(n) => {
+                node = n;
+                k += 1;
+            }
+            None => break,
+        }
+    }
+    if k == segments.len() || !node.is_object() {
+        return None;
+    }
+    let parent: Vec<String> = segments[..k].iter().map(|s| s.to_string()).collect();
+    let mut added = updated;
+    for s in &segments[..=k] {
+        added = match added {
+            serde_json::Value::Object(map) => map.get(*s)?,
+            serde_json::Value::Array(items) => items.get(s.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    let (start, end) = crate::config_edit::json_span(text, &parent)?;
+    let b = text.as_bytes();
+    let ws = |i: usize| {
+        let mut i = i;
+        while i < end && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        i
+    };
+    let first_key = ws(start + 1);
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let key = serde_json::to_string(segments[k]).ok()?;
+    let new_text = if b.get(first_key) == Some(&b'}') {
+        // An empty object: `{"key": value}`, on one line.
+        let value = serde_json::to_string(added).ok()?;
+        format!("{}{{{key}: {value}}}{}", &text[..start], &text[end..])
+    } else {
+        // The break and indent before the first member, and its colon.
+        let lead = &text[start + 1..first_key];
+        let mut i = first_key + 1;
+        while i < end && b[i] != b'"' {
+            i += if b[i] == b'\\' { 2 } else { 1 };
+        }
+        let mut colon = i + 1;
+        while colon < end && b[colon] != b':' {
+            colon += 1;
+        }
+        let colon_text = &text[i + 1..ws(colon + 1).min(end)];
+        // A composite value is written in the file's own indentation, nested
+        // under the member's indent; a scalar or a one-line file stays compact.
+        let indent = lead.rsplit('\n').next().unwrap_or("");
+        let value = match (lead.contains('\n'), json_indent_unit(text)) {
+            (true, Some(unit)) if added.is_object() || added.is_array() => {
+                let pretty = String::from_utf8(serialize_with_unit(added, &unit).ok()?).ok()?;
+                pretty.replace('\n', &format!("{newline}{indent}"))
+            }
+            _ => serde_json::to_string(added).ok()?,
+        };
+        // After the last member: the closing brace less its white space.
+        let mut last = end - 1;
+        while last > start && matches!(b[last - 1], b' ' | b'\t' | b'\n' | b'\r') {
+            last -= 1;
+        }
+        // A one-line object puts a space after its commas when it puts one
+        // after its colons (`{"b": 2, "c": 3}`), and none when compact.
+        let lead = if lead.contains('\n') {
+            lead.replace("\r\n", "\n").replace('\n', newline)
+        } else if colon_text.ends_with([' ', '\t']) {
+            " ".to_string()
+        } else {
+            String::new()
+        };
+        format!(
+            "{},{lead}{key}{colon_text}{value}{}",
+            &text[..last],
+            &text[last..]
+        )
+    };
+    let back: serde_json::Value = serde_json::from_str(&new_text).ok()?;
+    (back == *updated).then_some(new_text)
 }
 
 /// Set the value at `segments` inside `node`. An object gets a missing key; an
@@ -27862,6 +28228,24 @@ fn aecon_flatten_into(
     }
 }
 
+thread_local! {
+    /// Set while `aecon_render_partial` renders some rows of a larger table.
+    static AECON_PARTIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `aecon_render` of rows that are part of a larger table (a handle's preview,
+/// a `budget` page that is not the whole table). The column directives that
+/// state something of a whole column (`@const`, `@dict`, `@prefix`,
+/// `@suffix`) are left out, so nothing printed reads as true of the rows that
+/// were not shown: each shown row is printed in full. `@same` and `@delta`,
+/// which relate a row to the one above it, are kept.
+fn aecon_render_partial(v: &Value) -> String {
+    let before = AECON_PARTIAL.with(|p| p.replace(true));
+    let out = aecon_render(v);
+    AECON_PARTIAL.with(|p| p.set(before));
+    out
+}
+
 /// Render a Value as AECON (IronShell Compact Object Notation). Tabular values
 /// (Table, or a homogeneous Array<Record>) become a `@aecon` header + TSV rows;
 /// single records become `{k=v ...}`; scalar arrays become `[a,b,c]`; scalars
@@ -27965,7 +28349,10 @@ fn aecon_render(v: &Value) -> String {
             // constant status/type/owner fields. (No constants → unchanged.)
             let (mut const_keys, mut var_keys): (Vec<String>, Vec<String>) =
                 (Vec::new(), Vec::new());
-            if rows.len() >= 2 {
+            // Some rows of a larger table: no directive that speaks for a
+            // whole column (see `aecon_render_partial`).
+            let partial = AECON_PARTIAL.with(std::cell::Cell::get);
+            if rows.len() >= 2 && !partial {
                 for k in &keys {
                     let first = rows[0].get(k);
                     if rows.iter().all(|r| r.get(k) == first) {
@@ -28013,7 +28400,7 @@ fn aecon_render(v: &Value) -> String {
                 std::collections::BTreeMap::new();
             let mut suffix_cols: std::collections::BTreeMap<String, String> =
                 std::collections::BTreeMap::new();
-            for k in &var_keys {
+            for k in var_keys.iter().filter(|_| !partial) {
                 let mut vals: Vec<&str> = Vec::with_capacity(rows.len());
                 let mut all_bare = true;
                 for r in &rows {
@@ -29198,7 +29585,12 @@ pub fn budget_value(value: &Value, max: usize, cursor: usize) -> Value {
         Value::Array(a) => a[start..end].to_vec(),
         _ => unreachable!("row value was checked"),
     });
-    let page_str = aecon_render(&page_slice);
+    // A page that is not the whole table states nothing of the other rows.
+    let page_str = if start > 0 || end < total {
+        aecon_render_partial(&page_slice)
+    } else {
+        aecon_render(&page_slice)
+    };
     let page_tokens = est_token_count(&page_str);
     let shown = end - start;
 
@@ -29206,6 +29598,9 @@ pub fn budget_value(value: &Value, max: usize, cursor: usize) -> Value {
     r.insert("page".to_string(), Value::Str(page_str));
     r.insert("shown".to_string(), Value::Int(shown as i64));
     r.insert("from".to_string(), Value::Int(start as i64));
+    // The budget the page was cut to, so the page renders with the hint for
+    // the next one whether it came from `--budget` or from `budget(N, K)`.
+    r.insert("max_tokens".to_string(), Value::Int(max as i64));
     r.insert("total".to_string(), Value::Int(total as i64));
     r.insert("elided".to_string(), Value::Int((total - end) as i64));
     r.insert("page_tokens".to_string(), Value::Int(page_tokens as i64));
@@ -29293,6 +29688,15 @@ pub fn render_agent(v: &Value, budget: Option<usize>) -> Option<String> {
                 });
             }
             Some(text)
+        }
+        // A page `budget(N, K)` returned prints as `--budget` prints its first
+        // page: the rows, the `@page` line and the hint for the next page.
+        Value::Record(m) if is_budget_page(m) => {
+            let max = match m.get("max_tokens") {
+                Some(Value::Int(n)) => usize::try_from(*n).unwrap_or(0),
+                _ => 0,
+            };
+            Some(render_budget_envelope(v.as_ref(), max))
         }
         _ => {
             let full = match budget {
@@ -29835,7 +30239,13 @@ fn render_handle(v: Value, full_bytes: usize) -> anyhow::Result<String> {
     if matches!(preview, Value::Record(_)) {
         out.push_str("@preview scalar fields show their values; an Array, a Record or a long String shows its type\n");
     }
-    out.push_str(&aecon_render(&preview));
+    // The preview's rows are some of the value's: rendered without the column
+    // directives that would speak for the rows it omits.
+    if omitted > 0 {
+        out.push_str(&aecon_render_partial(&preview));
+    } else {
+        out.push_str(&aecon_render(&preview));
+    }
     if omitted > 0 {
         // Stated explicitly: a preview that looks like a result is how silent
         // truncation misleads.
@@ -30391,6 +30801,25 @@ pub fn render_canonical(v: &Value) -> Option<String> {
     Some(canonical_render(v))
 }
 
+/// Whether `m` is a row page as `budget_value` makes it: exactly its fields,
+/// the page AECON text.
+fn is_budget_page(m: &BTreeMap<String, Value>) -> bool {
+    const FIELDS: [&str; 9] = [
+        "elided",
+        "from",
+        "max_tokens",
+        "next_cursor",
+        "page",
+        "page_tokens",
+        "shown",
+        "total",
+        "truncated",
+    ];
+    m.len() == FIELDS.len()
+        && FIELDS.iter().all(|f| m.contains_key(*f))
+        && matches!(m.get("page"), Some(Value::Str(_)))
+}
+
 /// Format a `budget_value`/`budget_string_record` envelope as AECON page text plus
 /// a single `@page k=v…` metadata line (the page field is already AECON text, so
 /// it is emitted raw rather than re-quoted).
@@ -30402,7 +30831,7 @@ fn render_budget_envelope(env: &Value, max: usize) -> String {
         };
         let meta: Vec<String> = m
             .iter()
-            .filter(|(k, _)| k.as_str() != "page")
+            .filter(|(k, _)| k.as_str() != "page" && k.as_str() != "max_tokens")
             .map(|(k, val)| format!("{}={}", k, aecon_atom(val)))
             .collect();
         if meta.is_empty() {
@@ -38679,13 +39108,22 @@ fn bi_open(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
                     format!("fix the YAML at {e}"),
                 )
             }),
-        "csv" => bi_from_csv(vec![], Some(Value::Str(text))),
+        // Read as from_csv reads it, with the path for the advice on another
+        // delimiter.
+        "csv" => parse_delimited(
+            "from_csv",
+            &text,
+            &mut csv::ReaderBuilder::new(),
+            b',',
+            Some(&path),
+        ),
         // Tab-separated: the same header row and type inference as CSV.
         "tsv" => parse_delimited(
             "open",
             &text,
             csv::ReaderBuilder::new().delimiter(b'\t').quoting(false),
             b'\t',
+            Some(&path),
         ),
         _ => Ok(Value::Str(text)),
     }

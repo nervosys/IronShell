@@ -888,6 +888,12 @@ fn significant_lines(src: &str, offset: usize) -> Result<DocLines> {
             } else if after_anchor.starts_with(['"', '\'']) && quote_end(after_anchor).is_none() {
                 let al = anchor_len(inline);
                 join_quoted_lines(rest, al, &mut rows, number)?
+            } else if let Some(joined) =
+                // A plain scalar on the `---` line goes on over the lines
+                // below it, at any indentation (`--- x` then `y` is "x y").
+                join_plain_lines(inline, 0, None, true, &mut rows, number)?
+            {
+                joined
             } else {
                 inline.to_string()
             };
@@ -1062,6 +1068,10 @@ fn join_plain_lines(
             ),
             None => (item, Some(indent)),
         }
+    } else if content.starts_with(": ") {
+        // The value of an explicit key (`? a` then `: x`), which goes on over
+        // the lines indented past its `:`.
+        (content[1..].trim_start(), Some(indent))
     } else if content == "-" || content.starts_with(['?', ':']) {
         return Ok(None);
     } else if let Some((_, v)) = split_key(content) {
@@ -1472,7 +1482,13 @@ fn parse_block(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Value> 
         parse_scalar(content, number)
     } else if content.starts_with(['{', '['])
         && (serde_json::from_str::<serde_json::Value>(content).is_ok()
-            || parse_flow(content, lines[*pos].number).is_ok())
+            || match parse_flow(content, lines[*pos].number) {
+                Ok(_) => true,
+                // A well-formed collection whose scalar is refused (`{@x: 1}`)
+                // is that refusal, not a mapping key that starts with `{`.
+                Err(e) if e.downcast_ref::<FlowSyntax>().is_none() => return Err(e),
+                Err(_) => false,
+            })
     {
         // A whole JSON-style flow collection on its own line: the `{}` or `[]`
         // that `to-yaml` writes for an empty top-level value.
@@ -1736,8 +1752,27 @@ fn key_name(raw: &str, number: usize) -> Result<String> {
     } else if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
         Ok(t[1..t.len() - 1].replace("''", "'"))
     } else {
+        if let Some(e) = reserved_start(t, "key", number) {
+            return Err(e);
+        }
         Ok(t.to_string())
     }
+}
+
+/// The refusal for a plain scalar (a value, a key or a flow item: `what`) that
+/// starts with a character YAML reserves: `@` and the backtick are reserved,
+/// `%` begins a directive, and `,`, `]` and `}` belong to flow collections.
+/// PyYAML refuses each, so the text is not read as a String.
+fn reserved_start(s: &str, what: &str, number: usize) -> Option<anyhow::Error> {
+    let c = s
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '@' | '`' | '%' | ',' | ']' | '}'))?;
+    Some(anyhow!(
+        "line {number}: a plain scalar cannot start with `{c}` (YAML reserves it as an indicator, and PyYAML refuses it); \
+         quote the {what}, such as \"{}\"",
+        s.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
 }
 
 /// Parse a scalar: quoted string, JSON flow collection, or plain scalar.
@@ -1871,16 +1906,8 @@ fn parse_scalar(raw: &str, number: usize) -> Result<Value> {
     // `@` and the backtick are reserved, `%` begins a directive, and `,`, `]`
     // and `}` belong to flow collections: none of them may start a plain
     // scalar (PyYAML refuses each), so the value is not read as text.
-    if let Some(c) = s
-        .chars()
-        .next()
-        .filter(|c| matches!(c, '@' | '`' | '%' | ',' | ']' | '}'))
-    {
-        return Err(anyhow!(
-            "line {number}: a plain scalar cannot start with `{c}` (YAML reserves it as an indicator, and PyYAML refuses it); \
-             quote the value, such as \"{}\"",
-            s.replace('\\', "\\\\").replace('"', "\\\"")
-        ));
+    if let Some(e) = reserved_start(s, "value", number) {
+        return Err(e);
     }
 
     // A plain scalar cannot start a sequence entry (`a: - b`).
@@ -2011,7 +2038,13 @@ fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<
                         Value::Str(k) => k,
                         _ => return Err(anyhow::Error::new(FlowSyntax)),
                     },
-                    _ => flow_plain_text(c, i, true).trim().to_string(),
+                    _ => {
+                        let key = flow_plain_text(c, i, true).trim().to_string();
+                        if let Some(e) = reserved_start(&key, "key", number) {
+                            return Err(e);
+                        }
+                        key
+                    }
                 };
                 flow_skip_ws(c, i);
                 if c.get(*i) != Some(&':') {
@@ -2048,6 +2081,9 @@ fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<
             }
             if text.starts_with('!') {
                 return Err(tag_error(number));
+            }
+            if let Some(e) = reserved_start(text, "item", number) {
+                return Err(e);
             }
             if text.starts_with(['|', '>']) {
                 return Err(anyhow!(

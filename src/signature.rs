@@ -939,7 +939,7 @@ run.forced && contains(cat("logs/app.log.1"), "service ready")"#, "true"),
     Signature {
         name: "budget", category: None, subject_required: false, aliases: &[], subject: Some(Ty::Any),
         params: &[req("max_tokens", Ty::Int, "positive representable token budget"), opt("cursor", Ty::Int, "nonnegative representable row offset; default zero")], returns: "Record",
-        doc: "Render a value using AECON and estimated tokens (or cl100k BPE with real-tokens). Arrays and tables produce a row page with from/shown/total/elided/next_cursor metadata; clamp the cursor to the row count and always include at least one remaining row even if oversized. Estimate rows conservatively and report actual page_tokens, which may exceed max_tokens due to an oversized row or framing. Other values produce a prefix with an explicit elision marker when over budget; nonzero cursors are refused for these values. Prefix length uses four Unicode characters per budget token, so the envelope is an approximate budget, not a hard cap. Clone only selected array/table rows.",
+        doc: "Render a value using AECON and estimated tokens (or cl100k BPE with real-tokens). Arrays and tables produce a row page with from/shown/total/elided/next_cursor metadata; clamp the cursor to the row count and always include at least one remaining row even if oversized. Estimate rows conservatively and report actual page_tokens, which may exceed max_tokens due to an oversized row or framing. A page that is not the whole table has no @const, @dict, @prefix or @suffix line, so nothing in it speaks for the rows not shown; aecon_decode(page) gives its rows. The record also carries max_tokens, and agent mode prints it as --budget prints a page: the rows, an @page line and the hint for the next page. Other values produce a prefix with an explicit elision marker when over budget; nonzero cursors are refused for these values. Prefix length uses four Unicode characters per budget token, so the envelope is an approximate budget, not a hard cap. Clone only selected array/table rows.",
         examples: &[(r#"budget([1,2,3], 100).shown"#, "3"), (r#"let result = [1,2,3] | budget(100, 1); result.from"#, "1"), (r#"budget("abc", 100).truncated"#, "false")],
     },
     Signature {
@@ -2029,7 +2029,7 @@ web_graphql(env("IRONSHELL_EXAMPLE_HTTP", "http://127.0.0.1:8080") + "/graphql",
         // sorted maps, so `open` alone cannot say it.
         name: "csv_columns", category: None, subject_required: false, aliases: &[],
         subject: Some(Ty::Str), params: &[opt("options", Ty::Record, "{header: false}: the file has no header row, so the columns are c1, c2, ...")], returns: "Array",
-        doc: "The header row of a CSV file or of CSV text, as an Array of Strings in file order, with quoting read as from_csv reads it. A String that names an existing file is read as that file; a single line that ends in .csv, .tsv or .txt and names no file is E_NOT_FOUND; any other String is CSV text. The path or text is piped in or passed as the argument: csv_columns(path_or_text). With {header: false} the first row is data and the names are c1, c2, ... for as many fields as it has, as from_csv(text, {header: false}) names them.",
+        doc: "The header row of a CSV file or of CSV text, as an Array of Strings in file order, with quoting read as from_csv reads it. A String that names an existing file is read as that file; a single line that ends in .csv, .tsv or .txt and names no file is E_NOT_FOUND; any other String is CSV text. The path or text is piped in or passed as the argument: csv_columns(path_or_text). With {header: false} the first row is data and the names are c1, c2, ... for as many fields as it has, as from_csv(text, {header: false}) names them. A .csv.gz or .tsv.gz file is decompressed and read by its inner extension, as open reads it. A header of one column that holds ; (or a tab), whose first data row holds it too, is judged as open judges it: E_BAD_ARG when it splits into 3 or more columns that way, else a note on stderr; pass {delimiter: \";\"} to read it.",
         examples: &[
             (r#""1,Ada\n" | csv_columns({header: false}) | last"#, r#""c2""#),
             (r#"csv_columns("id,customer\n1,Ada\n") | len"#, "2"),
@@ -2703,7 +2703,7 @@ make_targets("tools.mk")"#, r#"["lint", "format"]"#),
         subject: Some(Ty::Array),
         params: &[],
         returns: "Float",
-        doc: "Median of an array of numbers: the middle value, or the mean of the two middle values of an even-length array. Always a Float. An empty array is refused with E_BAD_ARG.",
+        doc: "Median of an array of numbers: the middle value, or the mean of the two middle values of an even-length array, finite whenever the numbers are ([-1.7e308, 1.7e308] gives 0.0). Always a Float. An empty array is refused with E_BAD_ARG.",
         examples: &[
             ("[1, 2, 3] | median", "2.0"),
             ("median([1, 2, 3, 4])", "2.5"),
@@ -3250,7 +3250,7 @@ contains(output, "local_staging channel=review candidate retries=3 preview=yes")
         subject: Some(Ty::Numeric),
         params: &[],
         returns: "String",
-        doc: "An instant given as seconds since 1970-01-01T00:00:00Z, as UTC ISO 8601 to the second, ending in Z. A Float's fraction is dropped. Years 0001 to 9999 only: outside them is E_BAD_VALUE.",
+        doc: "An instant given as seconds since 1970-01-01T00:00:00Z, as UTC ISO 8601 to the second, ending in Z. A Float is rounded down to the second that holds the instant, so 1.5 is 1970-01-01T00:00:01Z and -1.5 is 1969-12-31T23:59:58Z (not cut toward zero). Years 0001 to 9999 only: outside them is E_BAD_VALUE.",
         examples: &[
             (r#"from_epoch(0)"#, r#""1970-01-01T00:00:00Z""#),
             (r#"86400 | from_epoch"#, r#""1970-01-02T00:00:00Z""#),
@@ -4780,7 +4780,7 @@ let tag = git_tag("example-v1", {message: "Review snapshot", ref: "HEAD~1"})
         subject: Some(Ty::Str),
         params: &[],
         returns: "Record",
-        doc: "Parse a semantic version (semver.org 2.0.0) into {major, minor, patch, prerelease, build}. prerelease is an Array of identifiers, a numeric one as an Int and the rest as Strings; build is an Array of Strings. A leading v and surrounding whitespace are accepted. Anything else is E_BAD_ARG, and the hint says what is wrong: missing parts, a leading zero (01.2.3, 1.2.3-01), an empty identifier, a character outside [0-9A-Za-z-], or a number past 2^64.",
+        doc: "Parse a semantic version (semver.org 2.0.0) into {major, minor, patch, prerelease, build}. prerelease is an Array of identifiers, a numeric one as an Int and the rest as Strings; build is an Array of Strings. A leading v is accepted; white space around the version is not (E_BAD_ARG, as semver_valid is false for it, in every semver builtin). Anything else is E_BAD_ARG, and the hint says what is wrong: missing parts, a leading zero (01.2.3, 1.2.3-01), an empty identifier, a character outside [0-9A-Za-z-], or a number past 2^64.",
         examples: &[
             (r#"semver_parse("v1.2.3-rc.1+b5").prerelease"#, r#"["rc", 1]"#),
             (r#"semver_parse("1.2.3").minor"#, "2"),
@@ -8286,7 +8286,7 @@ approval.success && (contains(status, "Found RC allowed true") || contains(statu
             req("value", Ty::Any, "the value to set at key_path, as JSON"),
         ],
         returns: "Record",
-        doc: "Set one key of a JSON file and write it back in place. The file keeps its key order and its indentation (a tab, two or four spaces, or compact). A path that would create a key inside a value that is not an object is E_BAD_ARG, naming the path.",
+        doc: "Set one key of a JSON file and write it back in place. The file keeps its key order and its indentation (a tab, two or four spaces, or compact): a replaced scalar is written where it stands and a new key is added as the last member of its object, in that object's layout, so every other byte stays as it was. A UTF-8 byte-order mark is kept. A path that would create a key inside a value that is not an object is E_BAD_ARG, naming the path.",
         examples: &[
             (r#"let d = fs_tempdir("ae_jsonset"); let f = d + "/c.json"; file_write(f, "{\n  \"version\": \"1\"\n}\n"); json_set(f, "version", "2"); let v = open(f).version; rmdir(d, true); v"#, r#""2""#),
             (r#"let d = fs_tempdir("ae_jsonset"); let f = d + "/c.json"; file_write(f, "{\"a\": {}}"); json_set(f, "a.b", 2); let v = open(f).a.b; rmdir(d, true); v"#, "2"),
@@ -8821,7 +8821,7 @@ approval.success && (contains(status, "Found RC allowed true") || contains(statu
         subject: Some(Ty::Str),
         params: &[opt("format", Ty::Str, "a chrono strftime layout, such as \"%d/%b/%Y:%H:%M:%S %z\"; RFC 3339, YYYY-MM-DD and the nginx and Apache log stamp are read without one")],
         returns: "String",
-        doc: "Read a date or datetime (surrounding whitespace is trimmed; ISO week dates such as 2024-W09-4, Monday-based, and ordinal dates such as 2024-060 are read too) and answer it as ISO 8601 in UTC: a date as YYYY-MM-DD, a datetime as 2024-02-29T10:00:00Z, with any offset in the text converted. Seconds may be left out (13:05 is 13:05:00), the date and time may be in the basic form (20240229T130509Z), the separator may be T, t or a space, and an offset may be Z, +05:30, +0530 or -08. Text that is not a date is E_BAD_VALUE, and the refusal names it; a field that is short (2024-2-9) is E_BAD_ARG. date_add, date_diff and date_format read the same forms. The nginx and Apache access-log stamp (10/Oct/2026:13:55:36 +0000) is read without a format; any other layout takes a strftime format as the second argument, such as date_parse(s, \"%d/%m/%Y\").",
+        doc: "Read a date or datetime (surrounding whitespace is trimmed; ISO week dates such as 2024-W09-4, Monday-based, and ordinal dates such as 2024-060 are read too) and answer it as ISO 8601 in UTC: a date as YYYY-MM-DD, a datetime as 2024-02-29T10:00:00Z, with any offset in the text converted. Seconds may be left out (13:05 is 13:05:00), the date and time may be in the basic form (20240229T130509Z), the separator may be T, t or a space, and an offset may be Z, +05:30, +0530 or -08. Text that is not a date is E_BAD_VALUE, and the refusal names it; a field that is short (2024-2-9) is E_BAD_ARG. date_add, date_diff and date_format read the same forms. The nginx and Apache access-log stamp (10/Oct/2026:13:55:36 +0000) and an RFC 2822 stamp (Thu, 29 Feb 2024 10:00:00 GMT; read as Python's email.utils reads it, US zone names such as EST and a (comment) after the zone included, a two-digit year 2000 + yy under 50 and 1900 + yy from 50 as RFC 2822 says, a weekday that is not the date's refused) are read without a format; any other layout takes a strftime format as the second argument, such as date_parse(s, \"%d/%m/%Y\").",
         examples: &[
             (r#"date_parse("2024-02-29T13:05")"#, r#""2024-02-29T13:05:00Z""#),
             (r#"date_parse("10/Oct/2026:13:55:36 +0200")"#, r#""2026-10-10T11:55:36Z""#),
