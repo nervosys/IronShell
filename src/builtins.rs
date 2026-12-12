@@ -9648,11 +9648,21 @@ fn bi_ls(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             if !validated_path.is_dir() {
                 vec![validated_path]
             } else {
-                fs::read_dir(&validated_path)
+                let mut entries = fs::read_dir(&validated_path)
                     .map_err(|e| crate::safety::fs_error("ls", &validated_path, &e))?
                     .map(|e| e.map(|e| e.path()))
                     .collect::<std::io::Result<Vec<_>>>()
-                    .map_err(|e| crate::safety::fs_error("ls", &validated_path, &e))?
+                    .map_err(|e| crate::safety::fs_error("ls", &validated_path, &e))?;
+                // The rows come sorted by name, on every OS: the order the
+                // file system returns them in is its own (ext4 hashes names),
+                // so a list built from `ls()` differed between Linux and
+                // Windows (round 96a, CI of round 94).
+                entries.sort_by(|a, b| {
+                    a.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .cmp(&b.file_name().map(|n| n.to_string_lossy().into_owned()))
+                });
+                entries
             }
         };
     let mut files = Vec::new();

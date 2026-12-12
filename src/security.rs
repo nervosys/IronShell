@@ -8289,13 +8289,16 @@ pub fn rfc3986_url_host(url: &str) -> Option<String> {
 /// `example.com` to WHATWG and to curl 8.23, and 127.0.0.1 to older curl. A
 /// check that reads one host while the client dials another is no check, so
 /// each such spelling is refused, whatever host either reading finds:
-/// - a control character anywhere (a tab or line break, which WHATWG drops);
+/// - a control character anywhere (a tab or line break, which WHATWG drops;
+///   refused as a malformed argument, E_BAD_ARG, round 96a);
 /// - anything but exactly two slashes after the scheme (`http:/h`,
 ///   `http:///h`, `http:\\h`);
 /// - a backslash or white space in the authority;
 /// - more than one `@` in the authority;
-/// - a percent-encoded `@`, `/`, `\`, `:`, `?` or `#` in the authority, or a
-///   `%` in a host that is not a bracketed IPv6 address.
+/// - a percent-encoded `/`, `\`, `?` or `#` in the authority, a
+///   percent-encoded `@` or `:` in the host (not in the user information
+///   before it, where RFC 3986 asks for them to be encoded), or a `%` in a
+///   host that is not a bracketed IPv6 address.
 ///
 /// Every check that judges a URL's host calls it first, through
 /// [`refuse_literal_internal_url`], and the egress allowlist does too.
@@ -8324,16 +8327,24 @@ pub fn url_authority_ambiguity(url: &str) -> Option<String> {
     if authority.matches('@').count() > 1 {
         return Some("more than one '@' in the host part".to_string());
     }
+    // The host is what follows the last `@` (WHATWG, RFC 3986 and curl
+    // agree). A percent-encoded `@` or `:` in the user name or password before
+    // it is how RFC 3986 says to write one (`user%40corp.com:pw@h`), so those
+    // two are judged in the host part only (round 96a D-L1); an encoded `/`,
+    // `\`, `?` or `#` is refused anywhere in the authority, since a parser
+    // that decodes first would end the authority there.
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let lower = authority.to_ascii_lowercase();
-    if ["%40", "%2f", "%5c", "%3a", "%3f", "%23"]
+    let host_lower = host_port.to_ascii_lowercase();
+    if ["%2f", "%5c", "%3f", "%23"]
         .iter()
         .any(|e| lower.contains(e))
+        || ["%40", "%3a"].iter().any(|e| host_lower.contains(e))
     {
         return Some(
             "a percent-encoded '@', '/', '\\', ':', '?' or '#' in the host part".to_string(),
         );
     }
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     if !host_port.starts_with('[') && host_port.contains('%') {
         return Some("a percent-encoded host".to_string());
     }
@@ -8388,6 +8399,17 @@ pub fn whatwg_host_agrees_with_rfc3986(url: &str, parsed: &url::Url) -> bool {
 
 /// The refusal of a URL whose host two parsers read differently.
 fn refuse_ambiguous_url(builtin: &str, url: &str, reason: &str) -> anyhow::Error {
+    // A control character (a line break that would start a header, a bell) is
+    // a malformed argument, not an ambiguous host: E_BAD_ARG, still before any
+    // request or approval (round 96a, the web contract of round 94).
+    if url.chars().any(char::is_control) {
+        return crate::safety::bad_arg_with_hint(
+            builtin,
+            "a URL with no control characters",
+            "a URL that holds a control character (a tab, a line break or another)",
+            "remove the control character, or percent-encode it where it belongs to the path or the query",
+        );
+    }
     crate::safety::policy_deny(
         builtin,
         format!(
@@ -9383,7 +9405,6 @@ mod round94a_url_authority_tests {
         "https://u@a@127.0.0.1/",
         "http://example.com%40127.0.0.1/",
         "http://example.com%2f@127.0.0.1/",
-        "http://user%3Apw%40x@example.com/",
         "http://127.0.0.%31/",
         "http:/127.0.0.1/",
         "http:///127.0.0.1/",
@@ -9408,6 +9429,10 @@ mod round94a_url_authority_tests {
         ("https://medium.com/@user/post", "medium.com"),
         ("https://example.com/a%5cb", "example.com"),
         ("http://example.com./", "example.com."),
+        // Round 96a D-L1: RFC 3986 asks for an `@` or `:` in the user
+        // information to be encoded; every parser takes the last bare `@`.
+        ("http://user%3Apw%40x@example.com/", "example.com"),
+        ("http://user%40corp.com:pw@example.com/", "example.com"),
     ];
 
     #[test]
@@ -9419,8 +9444,14 @@ mod round94a_url_authority_tests {
             );
             assert_eq!(reach_of_url(url), Reach::Reserved, "{url:?}");
             let e = refuse_literal_internal_url("t", url).expect_err(url);
+            // A control character is a malformed argument (round 96a).
+            let bad_arg = url.chars().any(char::is_control);
             assert!(
-                e.to_string().contains("refused") || e.to_string().contains("blocked"),
+                if bad_arg {
+                    e.to_string().contains("control character")
+                } else {
+                    e.to_string().contains("refused") || e.to_string().contains("blocked")
+                },
                 "{url:?}: {e}"
             );
         }
