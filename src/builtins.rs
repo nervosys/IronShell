@@ -27112,6 +27112,16 @@ fn preflight_curl(tool_args: &[String], jailed: bool, resolve_dns: bool) -> Resu
             // How many words the option takes comes from curl's list; the
             // policy kind only says what is judged in them. `--no-silent` and
             // the like negate an option that takes no value.
+            // `--no-globoff` turns curl's `{a,b}` and `[1-3]` globbing back on
+            // after the forced `-g`, so a file operand the jail judged as one
+            // literal name names others (round 94a S-M2).
+            if name == "no-globoff" {
+                return Err(crate::safety::policy_deny(
+                    B,
+                    format!("{B}(curl): '{arg}' turns on curl's URL and file globbing, which the checks do not expand"),
+                    "drop --no-globoff and pass each URL and file explicitly; tool_exec always runs curl with --globoff",
+                ));
+            }
             let (takes_value, kind) = match curl_long_takes_value(name) {
                 Some(takes) => (takes, curl_long_opt(name)),
                 None => match name.strip_prefix("no-") {
@@ -27209,6 +27219,84 @@ fn preflight_curl(tool_args: &[String], jailed: bool, resolve_dns: bool) -> Resu
     Ok(reads)
 }
 
+/// The options `tool_exec` gives curl at the start of every operation in agent
+/// mode, under a workspace and under an egress allowlist: `--globoff` (no
+/// `{a,b}` or `[1-3]` expansion of a URL or an upload file), only http and
+/// https, and no redirects. `-q` (no `~/.curlrc`) counts only as the first word,
+/// so it leads the first operation alone.
+const CURL_OPERATION_PREFIX: [&str; 5] = ["-g", "--proto", "=http,https", "--max-redirs", "0"];
+
+/// The index of each word of `tool_args` that starts a new curl operation: the
+/// word after `--next` or after a cluster holding `-:` (and the value an
+/// option later in that cluster takes). curl resets every per-operation option
+/// there, `--globoff`, `--proto` and `--max-redirs` included, so the run puts
+/// [`CURL_OPERATION_PREFIX`] back at each of them (round 94a S-M2). The words
+/// are read with the same option tables as [`preflight_curl`].
+fn curl_operation_starts(tool_args: &[String]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut i = 0usize;
+    while i < tool_args.len() {
+        let arg = tool_args[i].as_str();
+        i += 1;
+        if arg == "--" {
+            break;
+        }
+        if !arg.starts_with('-') || arg == "-" {
+            continue;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            if name == "next" {
+                starts.push(i);
+                continue;
+            }
+            if inline.is_none() && curl_long_takes_value(name) == Some(true) {
+                i += 1;
+            }
+            continue;
+        }
+        let cluster: Vec<char> = arg[1..].chars().collect();
+        let mut next = false;
+        for (k, c) in cluster.iter().enumerate() {
+            if *c == ':' {
+                next = true;
+            }
+            if curl_short_takes_value(*c) == Some(true) {
+                if k + 1 == cluster.len() {
+                    i += 1;
+                }
+                break;
+            }
+        }
+        if next {
+            starts.push(i.min(tool_args.len()));
+        }
+    }
+    starts
+}
+
+/// `tool_args` with `-q` before them and [`CURL_OPERATION_PREFIX`] at the start
+/// of every operation (see [`curl_operation_starts`]).
+fn curl_guarded_run_args(tool_args: &[String]) -> Vec<String> {
+    let starts = curl_operation_starts(tool_args);
+    let mut out: Vec<String> = Vec::with_capacity(tool_args.len() + 6 * (starts.len() + 1));
+    out.push("-q".to_string());
+    out.extend(CURL_OPERATION_PREFIX.iter().map(|s| s.to_string()));
+    for (i, a) in tool_args.iter().enumerate() {
+        if starts.contains(&i) {
+            out.extend(CURL_OPERATION_PREFIX.iter().map(|s| s.to_string()));
+        }
+        out.push(a.clone());
+    }
+    if starts.contains(&tool_args.len()) {
+        out.extend(CURL_OPERATION_PREFIX.iter().map(|s| s.to_string()));
+    }
+    out
+}
+
 /// The refusal the run gives `tool_exec("curl", args)` before the approval
 /// gate in agent mode, for `--explain`: an option, URL or file the preflight
 /// refuses (round 90a S-L2: the explanation said `approve`). `None` for another
@@ -27266,6 +27354,61 @@ mod curl_option_table_tests {
                 assert!(curl_short_takes_value(c).is_some(), "-{c}");
             }
         }
+    }
+
+    /// `--no-globoff` is refused, and `--next` (`-:`) gets the forced options
+    /// back at the start of its operation (round 94a S-M2).
+    #[test]
+    fn globbing_stays_off_in_every_operation() {
+        let a = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for words in [
+            &["-s", "--no-globoff", "-T", "{a,b}", "https://example.com/"][..],
+            &["--no-globoff", "https://example.com/"][..],
+        ] {
+            let e = preflight_curl(&a(words), false, false).unwrap_err();
+            assert!(e.to_string().contains("globbing"), "{words:?}: {e}");
+        }
+        let g = |w: &[&str]| curl_guarded_run_args(&a(w));
+        let count = |v: &[String]| v.iter().filter(|x| *x == "-g").count();
+        assert_eq!(count(&g(&["-s", "https://example.com/"])), 1);
+        assert_eq!(g(&["https://e.com/"])[0], "-q");
+        for (words, ops) in [
+            (
+                &[
+                    "-s",
+                    "https://e.com/a",
+                    "--next",
+                    "-T",
+                    "f",
+                    "https://e.com/b",
+                ][..],
+                2,
+            ),
+            (
+                &[
+                    "https://e.com/a",
+                    "-:",
+                    "https://e.com/b",
+                    "-:",
+                    "https://e.com/c",
+                ][..],
+                3,
+            ),
+            (&["https://e.com/a", "-s:", "https://e.com/b"][..], 2),
+            (&["https://e.com/a", "-:T", "f", "https://e.com/b"][..], 2),
+            // A value that is `--next` is a value, not an operation.
+            (&["-A", "--next", "https://e.com/a"][..], 1),
+            (&["-o:", "https://e.com/a"][..], 1),
+            (&["--", "https://e.com/a", "--next"][..], 1),
+        ] {
+            let run = g(words);
+            assert_eq!(count(&run), ops, "{words:?}: {run:?}");
+        }
+        // The prefix after `-:T f` follows the value, so `-T` keeps it.
+        let run = g(&["https://e.com/a", "-:T", "f", "https://e.com/b"]);
+        let t = run.iter().position(|w| w == "-:T").unwrap();
+        assert_eq!(run[t + 1], "f", "{run:?}");
+        assert_eq!(run[t + 2], "-g", "{run:?}");
     }
 
     #[test]
@@ -27666,16 +27809,16 @@ fn bi_tool_exec(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     // and `[1-9]` in a URL into other hosts unless `-g` is given: the words the
     // preflight judged are run with the prefix the MCP `curl` tool uses, so
     // curl runs only what was judged (round 88a S-M1). The token above binds
-    // the caller's words; the prefix is fixed.
+    // the caller's words; the prefix is fixed. `--next` (`-:`) starts an
+    // operation with curl's defaults, globbing on, so the prefix is put back at
+    // the start of each (round 94a S-M2), and it applies whenever the preflight
+    // judged the words (an egress allowlist in human mode included).
     let run_args: Vec<String> = if tool_name.eq_ignore_ascii_case("curl")
         && (crate::safety::current_mode() == crate::safety::Mode::Agent
-            || crate::safety::jail_enforced(crate::safety::current_mode()))
+            || crate::safety::jail_enforced(crate::safety::current_mode())
+            || std::env::var_os("IRONSHELL_NET_ALLOW").is_some())
     {
-        ["-q", "-g", "--proto", "=http,https", "--max-redirs", "0"]
-            .iter()
-            .map(|s| s.to_string())
-            .chain(tool_args.iter().cloned())
-            .collect()
+        curl_guarded_run_args(&tool_args)
     } else {
         tool_args.clone()
     };

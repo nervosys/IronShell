@@ -2629,6 +2629,7 @@ dependencies = [
  "hf-hub",
  "hmac",
  "ic-rustls",
+ "icu_properties",
  "image",
  "ironcrypto",
  "ironsocketlayer",

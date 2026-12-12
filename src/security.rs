@@ -2604,38 +2604,60 @@ fn base64_der_key_spans(buf: &[u8]) -> Vec<(usize, usize)> {
     // Behind one byte the run's second character carries the tag's `3` (`D`,
     // `T`, `j` or `z`) and the third the top bits of the length (`A` to `C`);
     // behind two the fourth character is the tag's `w`.
+    //
+    // Round 94a S-L2: behind any number of bytes (a 4-byte SSH length, 3 to 9
+    // bytes of anything). A prefix of 3q + r bytes puts the SEQUENCE r bytes
+    // after the 4q-th character of the run, so each 4-character boundary of
+    // every run is tried with a skip of 0, 1 and 2 bytes.
     let mut i = 0usize;
     while i < buf.len() {
         if b64_value(buf[i]).is_none() || (i > 0 && b64_value(buf[i - 1]).is_some()) {
             i += 1;
             continue;
         }
-        let at = i;
-        i += 1;
-        if spans.iter().any(|&(s, e)| at >= s && at < e) {
-            continue;
-        }
-        let one = matches!(buf.get(at + 1), Some(b'D' | b'T' | b'j' | b'z'))
-            && matches!(buf.get(at + 2), Some(b'A'..=b'C'));
-        let two = buf.get(at + 3) == Some(&b'w')
-            && buf
-                .get(at + 2)
-                .and_then(|&c| b64_value(c))
-                .is_some_and(|v| v & 3 == 0);
-        for (skip, hit) in [(1usize, one), (2, two)] {
-            if !hit {
+        let run_start = i;
+        let (chars, pos) = b64_run_chars(buf, run_start, B64_DER_SCAN_MAX_CHARS);
+        i = pos
+            .last()
+            .map_or(run_start + 1, |p| p + 1)
+            .max(run_start + 1);
+        let mut q = 0usize;
+        while q + 4 <= chars.len() {
+            let at = pos[q];
+            let base = q;
+            let c = |k: usize| chars.get(base + k).copied();
+            q += 4;
+            if spans.iter().any(|&(s, e)| at >= s && at < e) {
                 continue;
             }
-            if let Some(end) = base64_der_key_at(buf, at, skip) {
-                spans.push((at, end));
-                i = end;
-                break;
+            let zero = c(0) == Some(b'M') && matches!(c(1), Some(b'A'..=b'I'));
+            let one = matches!(c(1), Some(b'D' | b'T' | b'j' | b'z'))
+                && matches!(c(2), Some(b'A'..=b'C'));
+            let two = c(3) == Some(b'w') && c(2).and_then(b64_value).is_some_and(|v| v & 3 == 0);
+            for (skip, hit) in [(0usize, zero), (1, one), (2, two)] {
+                if !hit {
+                    continue;
+                }
+                if let Some(end) = base64_der_key_at(buf, at, skip) {
+                    spans.push((at, end));
+                    // Go on after the key, at the next boundary of the run.
+                    while q < pos.len() && pos[q] < end {
+                        q += 4;
+                    }
+                    break;
+                }
             }
         }
     }
     spans.sort_unstable();
+    spans.dedup();
     spans
 }
+
+/// The most characters of one base64 run searched for a DER key at a
+/// 4-character boundary (round 94a S-L2): 1 Mi characters. A file is judged
+/// in windows smaller than that, and output past it is a handle.
+const B64_DER_SCAN_MAX_CHARS: usize = 1 << 20;
 
 /// Where the base64 of a DER private key that starts at `at` ends, when the run
 /// there decodes, after `skip` leading bytes, to one (see
@@ -7838,12 +7860,29 @@ fn reach_of_host(host: &str, literal: Option<IpAddr>) -> Reach {
 /// The reach of the host of `url`, from its text alone, or `Public` for a
 /// string that is not an http(s) URL. No name lookup is made.
 pub fn reach_of_url(url: &str) -> Reach {
+    // A URL two parsers read as two hosts is no public destination (round 94a
+    // S-M1): the caller refuses it as it refuses an unroutable one.
+    if url_authority_ambiguity(url).is_some() {
+        return Reach::Reserved;
+    }
+    if let Some(alt) = url_late_at_host(url) {
+        let literal = crate::safety::host_literal_ip(&alt);
+        let reach = reach_of_host(&alt, literal);
+        if reach != Reach::Public {
+            return reach;
+        }
+    }
     let Ok(parsed) = url::Url::parse(url) else {
         return Reach::Public;
     };
     let Some(host) = parsed.host_str() else {
         return Reach::Public;
     };
+    if matches!(parsed.scheme(), "http" | "https" | "ws" | "wss")
+        && !whatwg_host_agrees_with_rfc3986(url, &parsed)
+    {
+        return Reach::Reserved;
+    }
     let literal = match parsed.host() {
         Some(url::Host::Ipv4(v4)) => Some(IpAddr::V4(v4)),
         Some(url::Host::Ipv6(v6)) => Some(IpAddr::V6(v6)),
@@ -7951,7 +7990,46 @@ fn refuse_reach(builtin: &str, host: &str, shown: &str, reach: Reach) -> anyhow:
 /// parse, or a host that needs a lookup, passes: the full check answers for
 /// those.
 pub fn refuse_literal_internal_url(builtin: &str, url_str: &str) -> Result<()> {
+    // A URL whose authority two parsers read as two hosts is refused before
+    // anything else: the host judged below must be the one the client dials
+    // (round 94a S-M1).
+    if let Some(reason) = url_authority_ambiguity(url_str) {
+        return Err(refuse_ambiguous_url(builtin, url_str, &reason));
+    }
+    // An `@` after the authority (`http://a/b@127.0.0.1/`) is in the path by
+    // RFC 3986 and WHATWG alike, but a parser that takes the last `@` before
+    // the path reads the host after it: that host is judged too, so a reading
+    // that reaches an internal address is refused.
+    if let Some(alt) = url_late_at_host(url_str) {
+        let literal = crate::safety::host_literal_ip(&alt);
+        let refused = match reach_of_host(&alt, literal) {
+            Reach::Public => false,
+            Reach::Internal => {
+                !internal_allowed(&alt, 0, literal.is_none_or(|ip| is_loopback_ip(&ip)))
+            }
+            _ => true,
+        };
+        if refused {
+            return Err(refuse_ambiguous_url(
+                builtin,
+                url_str,
+                &format!("an '@' after the host, which some clients read as the end of the user name, so the host would be '{alt}'"),
+            ));
+        }
+    }
     let Ok(parsed) = url::Url::parse(url_str) else {
+        // Judge the host an RFC 3986 reading finds, when it is an address:
+        // a URL the WHATWG parser refuses may still be one a client dials.
+        if let Some(host) = rfc3986_url_host(url_str) {
+            if let Some(ip) = crate::safety::host_literal_ip(&host) {
+                let shown = ip.to_string();
+                return match reach_of_host(&shown, Some(ip)) {
+                    Reach::Public => Ok(()),
+                    Reach::Internal if internal_allowed(&shown, 0, is_loopback_ip(&ip)) => Ok(()),
+                    other => Err(refuse_reach(builtin, &shown, &shown, other)),
+                };
+            }
+        }
         // The URL parser refuses an IPv6 host with a zone id (`[fe80::1%25lo]`),
         // so such a URL passed here and reached the approval gate (round 87
         // S-L1). The address without its zone is judged as any literal is.
@@ -7978,6 +8056,15 @@ pub fn refuse_literal_internal_url(builtin: &str, url_str: &str) -> Result<()> {
     let Some(host) = parsed.host_str() else {
         return Ok(());
     };
+    // The host the WHATWG parser found must be the host RFC 3986 finds in the
+    // same text, read by the same host parser (round 94a S-M1).
+    if !whatwg_host_agrees_with_rfc3986(url_str, &parsed) {
+        return Err(refuse_ambiguous_url(
+            builtin,
+            url_str,
+            "a host that URL parsers read differently",
+        ));
+    }
     let literal = match parsed.host() {
         Some(url::Host::Ipv4(v4)) => Some(IpAddr::V4(v4)),
         Some(url::Host::Ipv6(v6)) => Some(IpAddr::V6(v6)),
@@ -8011,6 +8098,189 @@ fn zoned_ipv6_host(url_str: &str) -> Option<IpAddr> {
     match addr.parse::<IpAddr>() {
         Ok(ip @ IpAddr::V6(_)) => Some(ip),
         _ => None,
+    }
+}
+
+/// Whether `url` names a scheme whose authority is judged as an http(s) host:
+/// `http`, `https`, `ws` and `wss`, in any case, also when white space or a
+/// tab or line break (which the WHATWG parser drops) stands before or inside
+/// the scheme.
+fn url_has_web_scheme(url: &str) -> bool {
+    let squashed: String = url
+        .trim_start_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .take(6)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    ["http:", "https:", "ws:", "wss:"]
+        .iter()
+        .any(|p| squashed.starts_with(p))
+}
+
+/// The authority of an http(s) URL as RFC 3986 delimits it (the text after
+/// `scheme://` up to the first `/`, `?` or `#`), or `None` when the text has
+/// no `scheme://`.
+fn rfc3986_authority(url: &str) -> Option<&str> {
+    let url = url.trim_matches(|c: char| c == ' ');
+    let (scheme, rest) = url.split_once(':')?;
+    if scheme.is_empty()
+        || !scheme.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let rest = rest.strip_prefix("//")?;
+    Some(rest.split(['/', '?', '#']).next().unwrap_or(rest))
+}
+
+/// The host of an http(s) URL as RFC 3986 (and curl) reads it: the authority's
+/// text after its `@` and before its port, brackets kept on an IPv6 address.
+pub fn rfc3986_url_host(url: &str) -> Option<String> {
+    let authority = rfc3986_authority(url)?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if host_port.starts_with('[') {
+        match host_port.find(']') {
+            Some(end) => &host_port[..=end],
+            None => host_port,
+        }
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// Why two URL parsers could read the authority of the http(s) URL `url` as
+/// two different hosts, or `None` when they cannot (round 94a S-M1).
+///
+/// The WHATWG parser (behind `web_get`, `http_get` and the checks) and RFC 3986
+/// parsers (curl, wget, most libraries) differ on a few spellings, and curl's
+/// own versions differ among themselves: `http://example.com\@127.0.0.1/` is
+/// `example.com` to WHATWG and to curl 8.23, and 127.0.0.1 to older curl. A
+/// check that reads one host while the client dials another is no check, so
+/// each such spelling is refused, whatever host either reading finds:
+/// - a control character anywhere (a tab or line break, which WHATWG drops);
+/// - anything but exactly two slashes after the scheme (`http:/h`,
+///   `http:///h`, `http:\\h`);
+/// - a backslash or white space in the authority;
+/// - more than one `@` in the authority;
+/// - a percent-encoded `@`, `/`, `\`, `:`, `?` or `#` in the authority, or a
+///   `%` in a host that is not a bracketed IPv6 address.
+///
+/// Every check that judges a URL's host calls it first, through
+/// [`refuse_literal_internal_url`], and the egress allowlist does too.
+pub fn url_authority_ambiguity(url: &str) -> Option<String> {
+    if !url_has_web_scheme(url) {
+        return None;
+    }
+    if url.chars().any(char::is_control) {
+        return Some("a control character".to_string());
+    }
+    let trimmed = url.trim_matches(' ');
+    let (_, after_scheme) = trimmed.split_once(':')?;
+    let Some(rest) = after_scheme.strip_prefix("//") else {
+        return Some("a scheme not followed by exactly two slashes".to_string());
+    };
+    if rest.starts_with(['/', '\\']) {
+        return Some("a scheme not followed by exactly two slashes".to_string());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.contains('\\') {
+        return Some("a backslash in the host part".to_string());
+    }
+    if authority.chars().any(char::is_whitespace) {
+        return Some("white space in the host part".to_string());
+    }
+    if authority.matches('@').count() > 1 {
+        return Some("more than one '@' in the host part".to_string());
+    }
+    let lower = authority.to_ascii_lowercase();
+    if ["%40", "%2f", "%5c", "%3a", "%3f", "%23"]
+        .iter()
+        .any(|e| lower.contains(e))
+    {
+        return Some(
+            "a percent-encoded '@', '/', '\\', ':', '?' or '#' in the host part".to_string(),
+        );
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if !host_port.starts_with('[') && host_port.contains('%') {
+        return Some("a percent-encoded host".to_string());
+    }
+    None
+}
+
+/// The host a parser that ends the user name at the last `@` before the path
+/// would read in `url`, when that `@` stands after the authority RFC 3986 and
+/// WHATWG find (`http://a/b@127.0.0.1/` gives `127.0.0.1`). `None` otherwise.
+fn url_late_at_host(url: &str) -> Option<String> {
+    if !url_has_web_scheme(url) {
+        return None;
+    }
+    let trimmed = url.trim_matches(' ');
+    let (_, after_scheme) = trimmed.split_once(':')?;
+    let rest = after_scheme.trim_start_matches(['/', '\\']);
+    let authority_end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let at = rest.rfind('@')?;
+    if at < authority_end {
+        return None;
+    }
+    let tail = &rest[at + 1..];
+    let host_port = tail.split(['/', '?', '#', '\\']).next().unwrap_or(tail);
+    let host = if host_port.starts_with('[') {
+        match host_port.find(']') {
+            Some(end) => &host_port[..=end],
+            None => host_port,
+        }
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// Whether the host the WHATWG parser found in `url` is the host RFC 3986
+/// delimits in the same text, read by the same host parser (which applies the
+/// IDNA mapping and the IPv4 number forms curl applies too).
+pub fn whatwg_host_agrees_with_rfc3986(url: &str, parsed: &url::Url) -> bool {
+    let Some(rfc) = rfc3986_url_host(url) else {
+        // No `scheme://` in the text: the WHATWG parser accepted a form the
+        // ambiguity check refuses for a web scheme, so this is another scheme.
+        return !url_has_web_scheme(url);
+    };
+    let Some(whatwg) = parsed.host() else {
+        return false;
+    };
+    match url::Host::parse(&rfc) {
+        Ok(h) => h == whatwg.to_owned(),
+        Err(_) => false,
+    }
+}
+
+/// The refusal of a URL whose host two parsers read differently.
+fn refuse_ambiguous_url(builtin: &str, url: &str, reason: &str) -> anyhow::Error {
+    crate::safety::policy_deny(
+        builtin,
+        format!(
+            "the URL '{}' is refused: it has {reason}, so the shell's check and the program that makes the request could read different hosts (SSRF protection)",
+            redact_url_credentials_text(url)
+        ),
+        "this is a security policy, not a malformed call: write the URL as scheme://host[:port]/path with one plain host, and percent-encode a backslash or '@' that belongs to the path or the query",
+    )
+}
+
+/// `url` with the text between `://` and the last `@` of its authority (a
+/// user name and password) replaced, for an error message.
+fn redact_url_credentials_text(url: &str) -> String {
+    let Some(i) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[i + 3..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(at) => format!("{}://REDACTED@{}", &url[..i], &rest[at + 1..]),
+        None => url.to_string(),
     }
 }
 
@@ -8253,6 +8523,9 @@ pub fn validate_service_endpoint_url_pinned(
     builtin: &str,
     url_str: &str,
 ) -> Result<Option<(String, Vec<std::net::SocketAddr>)>> {
+    if let Some(reason) = url_authority_ambiguity(url_str) {
+        return Err(refuse_ambiguous_url(builtin, url_str, &reason));
+    }
     let Ok(parsed) = url::Url::parse(url_str) else {
         return Ok(None);
     };
@@ -8964,5 +9237,114 @@ mod tests {
         assert!(json_str.contains("\"event_type\":\"command_validation\""));
         assert!(json_str.contains("\"allowed\":true"));
         assert!(json_str.contains("\"resource\":\"echo\""));
+    }
+}
+
+/// Round 94a S-M1: the host the egress checks judge is the host the client
+/// dials, or the URL is refused.
+#[cfg(test)]
+mod round94a_url_authority_tests {
+    use super::*;
+
+    /// Spellings two URL parsers (or two curl versions) read as two hosts.
+    const AMBIGUOUS: &[&str] = &[
+        "http://example.com\\@127.0.0.1/",
+        "http://example.com\\@169.254.169.254/latest/meta-data/",
+        "http://a\\b@127.0.0.1:38902/",
+        "HTTP://example.com\\@127.0.0.1/",
+        "https://u@a@127.0.0.1/",
+        "http://example.com%40127.0.0.1/",
+        "http://example.com%2f@127.0.0.1/",
+        "http://user%3Apw%40x@example.com/",
+        "http://127.0.0.%31/",
+        "http:/127.0.0.1/",
+        "http:///127.0.0.1/",
+        "http:\\\\127.0.0.1\\",
+        "http://\\127.0.0.1/",
+        "http://exa\tmple.com/",
+        "http://example.com\n/",
+        "ht\ttp://127.0.0.1/",
+        "http://example.com @127.0.0.1/",
+        "ws://example.com\\@127.0.0.1/",
+    ];
+
+    /// Spellings every parser reads alike.
+    const PLAIN: &[(&str, &str)] = &[
+        ("http://example.com/", "example.com"),
+        ("https://Example.COM:8443/a?b=c#d", "example.com"),
+        ("http://user:pw@example.com/x", "example.com"),
+        ("http://127.0.0.1:38902/x", "127.0.0.1"),
+        ("http://0x7f.1/", "127.0.0.1"),
+        ("http://2130706433/", "127.0.0.1"),
+        ("http://[::1]:80/", "[::1]"),
+        ("https://medium.com/@user/post", "medium.com"),
+        ("https://example.com/a%5cb", "example.com"),
+        ("http://example.com./", "example.com."),
+    ];
+
+    #[test]
+    fn ambiguous_authorities_are_named() {
+        for url in AMBIGUOUS {
+            assert!(
+                url_authority_ambiguity(url).is_some(),
+                "{url:?} is not judged ambiguous"
+            );
+            assert_eq!(reach_of_url(url), Reach::Reserved, "{url:?}");
+            let e = refuse_literal_internal_url("t", url).expect_err(url);
+            assert!(
+                e.to_string().contains("refused") || e.to_string().contains("blocked"),
+                "{url:?}: {e}"
+            );
+        }
+        for (url, _) in PLAIN {
+            assert_eq!(url_authority_ambiguity(url), None, "{url:?}");
+        }
+        // Another scheme is not judged here.
+        assert_eq!(url_authority_ambiguity("file:///etc/passwd"), None);
+        assert_eq!(url_authority_ambiguity("mailto:a\\b@c"), None);
+    }
+
+    /// An `@` after the authority is judged by the host after it too.
+    #[test]
+    fn a_late_at_sign_is_judged_by_both_readings() {
+        for url in [
+            "http://a/b@127.0.0.1/",
+            "http://example.com/x@169.254.169.254/",
+            "https://example.com/?u=a@[::1]/",
+            "http://example.com#@0x7f.1/",
+        ] {
+            assert!(
+                refuse_literal_internal_url_as_agent("t", url).is_err(),
+                "{url} passed"
+            );
+            assert_ne!(reach_of_url(url), Reach::Public, "{url}");
+            // Human mode admits this machine, by either reading, but never a
+            // metadata address.
+            if url.contains("169.254") {
+                assert!(refuse_literal_internal_url("t", url).is_err(), "{url}");
+            }
+        }
+        for url in [
+            "https://medium.com/@user/post",
+            "https://example.com/?email=a@b.example",
+        ] {
+            assert!(refuse_literal_internal_url("t", url).is_ok(), "{url}");
+            assert_eq!(reach_of_url(url), Reach::Public, "{url}");
+        }
+    }
+
+    /// The host the checks judge is the host RFC 3986 delimits.
+    #[test]
+    fn plain_urls_have_one_host() {
+        for (url, want) in PLAIN {
+            assert!(rfc3986_url_host(url).is_some(), "{url}");
+            let parsed = url::Url::parse(url).unwrap();
+            assert!(whatwg_host_agrees_with_rfc3986(url, &parsed), "{url}");
+            assert_eq!(
+                parsed.host_str().unwrap().to_ascii_lowercase(),
+                want.to_ascii_lowercase(),
+                "{url}"
+            );
+        }
     }
 }
