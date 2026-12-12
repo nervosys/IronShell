@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Shell language (round 98c)
+
+- **Security (`ish -b`, agent mode):**
+  - S-H1 (regression from 96c): agent-mode `ish -b` blocked forever, before asking for approval and past `--timeout`, on any program command when its own standard input was a pipe its starter kept open (Node's `execFile`, Python's `stdin=PIPE`). The shell's own input at the top level comes from whoever started the shell, so it is no longer read or bound: a program inherits it, as before round 96. A script run as a command (`sh FILE`, `bash FILE`, `./FILE`) is given what its parent pipes into it as a regular temporary file, marked by `IRONSHELL_PARENT_STDIN` (an `IRONSHELL_` name, which an agent cannot set); the child reads that file (never blocking) and binds a program's approval to its bytes, so `echo ok | sh send.sh` approved still does not approve `cat s.env | sh send.sh`, and what the script leaves is the next command's through the shared offset. A stream that only a literal `yes` makes is passed on with the words that bind it. Every read of standard input (`read`, `cat`, `head`, `while read`, the round 96c buffer) waits no later than `--timeout`, and then ends the run with E_BUDGET_EXCEEDED (69).
+  - S-M1: on Windows a program's word that starts with three or more slashes (`///tmp/x`, `////c/x`, `///proc/self/cwd/x`, `/\/x`) is one slash, as POSIX and the MSYS runtime read it, so the key check refuses it and the approval binds the file's content; a word naming a network share (`//host/share/x`, `\\host\share`, also after `=`) is refused (E_POLICY_DENY) before any lookup, also by `--explain -b`.
+  - S-L7: `xargs PROG` splits its input as GNU `xargs` does (`-0`, `--null`, `-d` with escapes, quotes and backslashes, `-a FILE`, `--arg-file`, `-I`, `-E`) and binds each file named, so `printf 'p.py\0' | xargs -0 python` and `echo 'p\.py' | xargs python` need a new approval when `p.py` changes.
+- **Fixed (`ish -b`):**
+  - B-M3: at `--timeout`, a streamed pipeline from an in-process endless source into a program, as the script's last command (`yes | tr y n | env wc -l`, `cat /dev/zero | env wc -c`, `seq 1 1000000000000 | env wc -l`), exited 0 in about a third of runs; the run now checks the deadline when it ends and exits 69 with the E_BUDGET_EXCEEDED message (250 of 250 runs).
+  - B-M2: prefix assignments are expanded left to right, each seeing the earlier ones (`A=1 B=$A sh -c 'echo $B'` prints 1; `A=x B=${A}y C=$B`), for programs and the in-process utilities; the shell's variables are back afterwards, and the agent-mode steering and value rules judge the final values (also `--explain -b`: `A=/etc/x TZ=$A prog` is `deny`).
+  - B-M1: one file opened twice for writing (`>f 2>f`, `>f 2>>f`, `>>f 2>f`) gets two handles with their own offsets and append modes, as bash's two `open()`s: `{ echo err >&2; echo out; } >f 2>f` leaves `out`, `cat nofile a.txt >f 2>f` the file over the error, `cmd >f 2>>f` keeps the error after the output (it was lost for a program), and a program writes through the two handles itself (on Windows, when one appends or the program is native, its streams come through two pipes in arrival order).
+  - B-L1: a command of assignments only with an input redirection (`x=$(cat) < f`, `x=$(cat) <<< w`) expands the assignment with the shell's input, as bash does; the file is still opened (a missing one is the error, status 1).
+  - B-L2: a glob keeps the slashes written between its parts (`g//*.h` gives `g//B.h`).
+  - B-L3: `timeout -v` (`--verbose`) writes `timeout: sending signal TERM to command 'NAME'` (or the signal `-s` names) when the time is up.
+  - `read` takes a pipe a line at a time and nothing after it, as bash's does (`printf 'a\nb\n' | ish -b -c 'read x; env cat'` prints `b`); a regular file given as the shell's input is put back to just after what its commands used, before a program inherits it and when the run ends.
+  - Round 96 CI (`round71c_posix` on macOS and Windows): `seq 1 20000 | awk 'NR==2{exit}'` under `pipefail` was 0 there and 141 on Linux, as the streamed `seq` raced the pipe's buffer; a `seq` of at most 10M numbers feeding a program runs first again and the program is given its output, so the status is bash's on every OS. A larger `seq` still streams.
+  - Not changed: S-L5 (a pipeline whose program stage needs approval still runs its other stages, so `tee` truncates its file; the truncation is journaled and `undo` restores it), B-L5 (`tee -a` before an early reader, timing).
+
 ### Security (round 96a)
 
 - **Fixed (`--explain` judged a path word as written, S-H2):** `--explain -b`
