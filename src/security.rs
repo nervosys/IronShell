@@ -746,6 +746,7 @@ pub fn read_jail_dispatch(
         // directory is what is judged: `../*.rs` is outside, `src/*.rs` is not.
         // A name that exists is judged whole, even with `[` or `?` in it. A
         // `\\host\share` name is not probed: that opens an SMB connection.
+        let given = s;
         let exists = !crate::safety::names_a_remote_share(s) && Path::new(s).exists();
         let s = if exists { s } else { glob_base(s) };
         let resolved = crate::safety::resolve_path_str(s);
@@ -758,6 +759,13 @@ pub fn read_jail_dispatch(
         check_read_jail(builtin, &resolved)
             .map_err(|e| crate::safety::with_link_hint(builtin, &resolved, e))
             .map_err(|e| as_given_if_extraction(builtin, s, e))?;
+        // A glob given to a builtin that does not expand one names no file
+        // (round 98a S-L6: it was refused as outside the workspace).
+        if !is_write_target {
+            if let Some(e) = unexpanded_glob_refusal(builtin, given) {
+                return Err(e);
+            }
+        }
         // Declared write targets must pass the write jail (including
         // `.ironshell/` governance files, audit log, and `.git` control paths)
         // before any approval token is issued, even when the destination does
@@ -930,6 +938,18 @@ pub fn read_jail_dispatch(
         if let Some(Value::Str(s)) = args.first() {
             if !s.starts_with('-') {
                 judge(s, false, false)?;
+            }
+        }
+    } else if !piped && DIRECT_PATH_SUBJECT.contains(&sig.name) {
+        // `head(path)`, `tail(n, path)`, `csv_columns(path)`: the body judges
+        // the jail; a glob, which none of them expands, is refused here.
+        for a in args.iter().take(2) {
+            if let Value::Str(s) = a {
+                if direct_subject_is_path(sig.name, s) {
+                    if let Some(e) = unexpanded_glob_refusal(sig.name, s) {
+                        return Err(e);
+                    }
+                }
             }
         }
     }
@@ -1417,6 +1437,48 @@ fn glob_base(s: &str) -> &str {
         Some(sep) => &s[..sep],
         None => ".",
     }
+}
+
+/// The builtins that expand a glob given as their path argument (`cat("src/*.rs")`,
+/// `grep(p, "src/*.rs")`, `ls("*.txt")`, `glob(...)`): `--explain` judges each
+/// match, as the run reads each.
+pub(crate) const GLOB_EXPANDING: &[&str] = &["cat", "grep", "ls", "glob", "fs_glob"];
+
+/// Whether `s` is written as a glob: a `*` or `?`, or a `[` closed by a `]`,
+/// past any Windows verbatim or device prefix.
+pub(crate) fn written_as_glob(s: &str) -> bool {
+    let body = ["\\\\?\\", "\\\\.\\", "//?/", "//./"]
+        .iter()
+        .find(|p| s.starts_with(**p))
+        .map_or(s, |p| &s[p.len()..]);
+    body.contains(['*', '?']) || body.find('[').is_some_and(|i| body[i + 1..].contains(']'))
+}
+
+/// The refusal of a glob given as the path of a builtin that does not expand
+/// one (round 98a S-L6 and S-H4): `head("k*.der")`, `file_copy("a?.txt", d)`,
+/// `tar_create(o, ["k*"])`. Such a name names no file, and was refused as
+/// outside the workspace; it is E_BAD_ARG, naming `glob(...)`. A name that
+/// exists is itself, whatever its characters. `--explain` judges it with this
+/// same function. `None` for a builtin that expands globs.
+pub(crate) fn unexpanded_glob_refusal(builtin: &str, s: &str) -> Option<anyhow::Error> {
+    if GLOB_EXPANDING.contains(&builtin)
+        || s.is_empty()
+        || s.len() > 4096
+        || s.contains(['\0', '\n'])
+        || crate::safety::names_a_remote_share(s)
+        || !written_as_glob(s)
+        || Path::new(s).exists()
+    {
+        return None;
+    }
+    Some(crate::safety::bad_arg_with_hint(
+        builtin,
+        "the path of an existing file (this builtin does not expand globs)",
+        &format!("the glob '{s}'"),
+        &format!(
+            "{builtin} does not expand glob characters; list the files with glob(\"{s}\") and pass each (cat, grep and ls expand a glob themselves)"
+        ),
+    ))
 }
 
 /// Whether `resolved` names the audit log this shell writes.
@@ -2676,23 +2738,42 @@ fn base64_der_key_at(buf: &[u8], at: usize, skip: usize) -> Option<usize> {
     }
     let dec = decode_b64_chars(&head);
     let dec = dec.get(skip..)?;
-    let Some((0x30, hdr, Some(len))) = der_header(dec) else {
+    let Some((0x30, hdr, len)) = der_header(dec) else {
         return None;
     };
-    let whole = hdr + len;
-    if whole < B64_DER_MIN_BYTES || (skip + whole).div_ceil(3) * 4 > B64_DER_MAX_CHARS {
-        return None;
-    }
     // The shapes `binary_protected_kind` accepts, from their first bytes:
-    // version 0, 1 or 3 (an INTEGER), or the SEQUENCE of an encrypted key.
+    // a version (an INTEGER, its length written in any number of bytes, as
+    // BER allows), or the SEQUENCE of an encrypted key.
     let body = &dec[hdr.min(dec.len())..];
-    let opens = matches!(body.get(..3), Some([0x02, 0x01, 0x00 | 0x01 | 0x03]))
-        || body.first() == Some(&0x30);
+    let opens = matches!(body.first(), Some(0x02 | 0x30));
     if !opens {
         return None;
     }
-    let need = (skip + whole).div_ceil(3) * 4;
-    let (chars, pos) = b64_run_chars(buf, at, need);
+    let (whole, chars, pos) = match len {
+        Some(len) => {
+            let whole = hdr + len;
+            if whole < B64_DER_MIN_BYTES || (skip + whole).div_ceil(3) * 4 > B64_DER_MAX_CHARS {
+                return None;
+            }
+            let need = (skip + whole).div_ceil(3) * 4;
+            let (chars, pos) = b64_run_chars(buf, at, need);
+            (whole, chars, pos)
+        }
+        None => {
+            // BER's indefinite length (round 98a S-H2): the run is decoded up
+            // to the longest key judged, and the SEQUENCE's end found by
+            // parsing it.
+            let (chars, _) = b64_run_chars(buf, at, B64_DER_MAX_CHARS);
+            let dec = decode_b64_chars(&chars);
+            let (_, _, whole) = ber_tlv(dec.get(skip..)?, 0)?;
+            if whole < B64_DER_MIN_BYTES {
+                return None;
+            }
+            let need = (skip + whole).div_ceil(3) * 4;
+            let (chars, pos) = b64_run_chars(buf, at, need);
+            (whole, chars, pos)
+        }
+    };
     let dec = decode_b64_chars(&chars);
     if dec.len() < skip + whole {
         return None;
@@ -2708,7 +2789,279 @@ fn base64_der_key_at(buf: &[u8], at: usize, skip: usize) -> Option<usize> {
 
 /// Whether `buf` holds base64 of a DER private key with no armor lines.
 fn buffer_holds_base64_der(buf: &[u8]) -> bool {
-    !base64_der_key_spans(buf).is_empty()
+    !base64_der_key_spans(buf).is_empty() || !literal_der_key_spans(buf).is_empty()
+}
+
+/// A view of text with the byte range of the original each of its bytes came
+/// from: `map[k]` is `(start, end)` in the text the view was made from.
+type MappedView = (Vec<u8>, Vec<(usize, usize)>);
+
+/// One pass of the escapes source code and markup write in place of a byte,
+/// decoded, with each byte of the result mapped back to the escape it came
+/// from (round 98a S-H3): `\xHH`, `\uXXXX`, `\u{...}`, `\UXXXXXXXX`, octal
+/// `\NNN`, `\n` `\r` `\t` `\f` `\v` (as a line break, which a base64 run
+/// skips), `\/`, `\\`, `\"` and `\'`, a backslash that ends a line (a
+/// continued string: it goes, with the line break), HTML numeric entities and
+/// `&NewLine;` `&Tab;` `&quot;` `&apos;` `&amp;` `&plus;` `&sol;` `&equals;`,
+/// and percent-encoding (`%2B`, `%2F`, `%3D`). `None` when nothing was decoded.
+fn decode_literal_escapes(buf: &[u8]) -> Option<MappedView> {
+    let hexv = |s: &[u8]| -> Option<u32> {
+        if s.is_empty() || !s.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u32::from_str_radix(std::str::from_utf8(s).ok()?, 16).ok()
+    };
+    let mut out = Vec::with_capacity(buf.len());
+    let mut map = Vec::with_capacity(buf.len());
+    let mut changed = false;
+    let mut i = 0usize;
+    let push_cp =
+        |cp: u32, from: usize, to: usize, out: &mut Vec<u8>, map: &mut Vec<(usize, usize)>| {
+            let mut tmp = [0u8; 4];
+            let bytes: &[u8] = if (0x80..0x100).contains(&cp) {
+                // `\xHH` of a high byte: the byte itself.
+                tmp[0] = cp as u8;
+                &tmp[..1]
+            } else {
+                char::from_u32(cp)
+                    .unwrap_or('?')
+                    .encode_utf8(&mut tmp)
+                    .as_bytes()
+            };
+            for &b in bytes {
+                out.push(b);
+                map.push((from, to));
+            }
+        };
+    while i < buf.len() {
+        let c = buf[i];
+        let rest = &buf[i..];
+        let mut decoded: Option<(u32, usize)> = None;
+        let mut dropped: Option<usize> = None;
+        if c == b'\\' && rest.len() >= 2 {
+            let n = rest[1];
+            decoded = match n {
+                b'n' | b'r' | b'f' | b'v' => Some((u32::from(b'\n'), 2)),
+                b't' => Some((u32::from(b'\t'), 2)),
+                b'/' | b'\\' | b'"' | b'\'' => Some((u32::from(n), 2)),
+                b'x' => hexv(rest.get(2..4).unwrap_or(&[])).map(|v| (v, 4)),
+                b'u' if rest.get(2) == Some(&b'{') => rest
+                    .iter()
+                    .take(12)
+                    .position(|b| *b == b'}')
+                    .and_then(|close| hexv(&rest[3..close]).map(|v| (v, close + 1))),
+                b'u' => hexv(rest.get(2..6).unwrap_or(&[])).map(|v| (v, 6)),
+                b'U' => hexv(rest.get(2..10).unwrap_or(&[])).map(|v| (v, 10)),
+                b'0'..=b'7' => {
+                    let digits = rest[1..]
+                        .iter()
+                        .take(3)
+                        .take_while(|d| (b'0'..=b'7').contains(*d))
+                        .count();
+                    let v = rest[1..1 + digits]
+                        .iter()
+                        .fold(0u32, |a, d| a * 8 + u32::from(d - b'0'));
+                    (v < 0x100).then_some((v, 1 + digits))
+                }
+                _ => None,
+            };
+            if decoded.is_none() {
+                // A backslash at the end of a line (white space may follow it)
+                // continues the string on the next line.
+                let ws = rest[1..]
+                    .iter()
+                    .take_while(|b| matches!(**b, b' ' | b'\t'))
+                    .count();
+                let nl = match &rest[1 + ws..] {
+                    [b'\r', b'\n', ..] => 2,
+                    [b'\n', ..] | [b'\r', ..] => 1,
+                    _ => 0,
+                };
+                if nl > 0 {
+                    dropped = Some(1 + ws + nl);
+                }
+            }
+        } else if c == b'&' && rest.len() >= 4 {
+            let named: [(&[u8], u8); 8] = [
+                (b"&NewLine;", b'\n'),
+                (b"&Tab;", b'\t'),
+                (b"&quot;", b'"'),
+                (b"&apos;", b'\''),
+                (b"&amp;", b'&'),
+                (b"&plus;", b'+'),
+                (b"&sol;", b'/'),
+                (b"&equals;", b'='),
+            ];
+            if let Some((name, byte)) = named.iter().find(|(n, _)| rest.starts_with(n)) {
+                decoded = Some((u32::from(*byte), name.len()));
+            } else if rest[1] == b'#' {
+                let (hex, from) = if matches!(rest[2], b'x' | b'X') {
+                    (true, 3)
+                } else {
+                    (false, 2)
+                };
+                let digits = rest[from..]
+                    .iter()
+                    .take(8)
+                    .take_while(|d| {
+                        if hex {
+                            d.is_ascii_hexdigit()
+                        } else {
+                            d.is_ascii_digit()
+                        }
+                    })
+                    .count();
+                if digits > 0 && rest.get(from + digits) == Some(&b';') {
+                    let txt = std::str::from_utf8(&rest[from..from + digits]).unwrap_or("0");
+                    let v = u32::from_str_radix(txt, if hex { 16 } else { 10 }).ok();
+                    decoded = v.map(|v| (v, from + digits + 1));
+                }
+            }
+        } else if c == b'%' {
+            decoded = hexv(rest.get(1..3).unwrap_or(&[])).map(|v| (v, 3));
+        }
+        if let Some(n) = dropped {
+            i += n;
+            changed = true;
+        } else if let Some((cp, n)) = decoded {
+            push_cp(cp, i, i + n, &mut out, &mut map);
+            i += n;
+            changed = true;
+        } else {
+            out.push(c);
+            map.push((i, i + 1));
+            i += 1;
+        }
+    }
+    changed.then_some((out, map))
+}
+
+/// Adjacent string literals joined, with each byte mapped back (round 98a
+/// S-H3): a closing quote, white space (line breaks too), at most two joining
+/// characters (`+`, `,`, `.`, `&`, `|`, `~`, a backslash), white space, an
+/// optional string prefix (`b`, `r`, `f`, `u`, `L`, `@`, `u8`) and an opening
+/// quote vanish, so the pieces of a key written as Java `"..." +`, Python's
+/// implicit concatenation or a list, adjacent C literals, PHP `.`, SQL `||` or
+/// one quoted string per line read as one base64 run. Literals more than
+/// [`JOIN_GAP_MAX`] bytes of white space apart are not joined. `None` when
+/// nothing was joined.
+fn join_literals_mapped(buf: &[u8]) -> Option<MappedView> {
+    let quote = |c: u8| matches!(c, b'"' | b'\'' | b'`');
+    let skip_ws = |j: &mut usize| {
+        let from = *j;
+        while *j < buf.len() && *j - from < JOIN_GAP_MAX && buf[*j].is_ascii_whitespace() {
+            *j += 1;
+        }
+    };
+    let mut out = Vec::with_capacity(buf.len());
+    let mut map = Vec::with_capacity(buf.len());
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < buf.len() {
+        let c = buf[i];
+        if quote(c) {
+            let mut j = i + 1;
+            skip_ws(&mut j);
+            let mut joiners = 0usize;
+            while joiners < 2
+                && j < buf.len()
+                && matches!(buf[j], b'+' | b',' | b'.' | b'&' | b'|' | b'~' | b'\\')
+            {
+                j += 1;
+                joiners += 1;
+            }
+            skip_ws(&mut j);
+            let prefix = buf[j.min(buf.len())..]
+                .iter()
+                .take(2)
+                .take_while(|p| {
+                    matches!(
+                        **p,
+                        b'b' | b'B' | b'r' | b'R' | b'f' | b'F' | b'u' | b'U' | b'L' | b'@' | b'8'
+                    )
+                })
+                .count();
+            let open = (0..=prefix).rev().find(|p| {
+                buf.get(j + p).is_some_and(|q| quote(*q))
+                    && buf[j..j + p].iter().all(|x| !quote(*x))
+            });
+            // Adjacent quotes join too: a shell writes `"a""b"` for `ab`.
+            if let Some(p) = open {
+                i = j + p + 1;
+                changed = true;
+                continue;
+            }
+        }
+        out.push(c);
+        map.push((i, i + 1));
+        i += 1;
+    }
+    changed.then_some((out, map))
+}
+
+/// `outer` mapped through `inner`: the view `inner` was made from was itself
+/// a view of the text with map `outer`.
+fn compose_maps(outer: &[(usize, usize)], inner: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    inner
+        .into_iter()
+        .map(|(s, e)| {
+            let a = outer.get(s).map_or(usize::MAX, |m| m.0);
+            let b = outer.get(e.saturating_sub(1).max(s)).map_or(a, |m| m.1);
+            (a, b)
+        })
+        .collect()
+}
+
+/// The spans of `buf` that are base64 of a DER private key written as source
+/// code or markup writes text (round 98a S-H3): as string literals joined by
+/// `+`, `,`, white space and the like, or with its characters escaped (`\x4d`,
+/// `\u004d`, `&#77;`, `%2B`). The escapes are decoded (twice, so a doubly
+/// escaped text unwraps), the literals joined, and the view searched as
+/// [`base64_der_key_spans`] searches text; each span found is mapped back to the
+/// bytes it came from. Empty when the text holds no quote, backslash, `&` or
+/// `%`, or the view is the text itself.
+fn literal_der_key_spans(buf: &[u8]) -> Vec<(usize, usize)> {
+    if !buf
+        .iter()
+        .any(|c| matches!(*c, b'"' | b'\'' | b'`' | b'\\' | b'&' | b'%'))
+    {
+        return Vec::new();
+    }
+    let mut view: Option<MappedView> = None;
+    for _ in 0..2 {
+        let cur: &[u8] = view.as_ref().map_or(buf, |v| &v.0);
+        let Some((v, m)) = decode_literal_escapes(cur) else {
+            break;
+        };
+        view = Some(match view {
+            None => (v, m),
+            Some((_, outer)) => {
+                let m = compose_maps(&outer, m);
+                (v, m)
+            }
+        });
+    }
+    let cur: &[u8] = view.as_ref().map_or(buf, |v| &v.0);
+    if let Some((v, m)) = join_literals_mapped(cur) {
+        view = Some(match view {
+            None => (v, m),
+            Some((_, outer)) => {
+                let m = compose_maps(&outer, m);
+                (v, m)
+            }
+        });
+    }
+    let Some((view, map)) = view else {
+        return Vec::new();
+    };
+    base64_der_key_spans(&view)
+        .into_iter()
+        .filter_map(|(s, e)| {
+            let start = map.get(s)?.0;
+            let end = map.get(e.checked_sub(1)?)?.1;
+            (start < end && end <= buf.len()).then_some((start, end))
+        })
+        .collect()
 }
 
 /// Where the run of base64 pieces that starts at `start` ends: pieces are joined
@@ -2828,6 +3181,8 @@ pub fn base64_pem_spans(text: &str) -> Vec<(usize, usize)> {
     // the refusal to read the file.
     if !crate::safety::secrets_permitted() {
         spans.extend(base64_der_key_spans(buf));
+        // The same key written as string literals or escaped (round 98a S-H3).
+        spans.extend(literal_der_key_spans(buf));
     }
     spans.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
@@ -4681,7 +5036,7 @@ fn binary_protected_kind(
             return Some(ProtectedContent::JavaKeystore);
         }
     }
-    let (tag, hdr, len) = der_header(head)?;
+    let (tag, hdr, _) = der_header(head)?;
     if tag != 0x30 {
         return None;
     }
@@ -4689,33 +5044,102 @@ fn binary_protected_kind(
     // PKCS#12: version 3, then the authSafe ContentInfo, whose content type
     // is pkcs7-data (or signedData, in the public-key integrity mode). BER
     // (indefinite lengths) is common in PFX files, so no length is required.
-    if body.get(..4) == Some(&[0x02, 0x01, 0x03, 0x30]) {
-        let info = body.get(3..)?;
-        let (_, ih, _) = der_header(info)?;
-        let oid = info.get(ih..)?;
-        if oid.starts_with(&PKCS7_DATA_OID) || oid.starts_with(&PKCS7_SIGNED_DATA_OID) {
-            return Some(ProtectedContent::Pkcs12);
+    // Each header may be written in BER's longer forms (round 98a S-H2), and
+    // a PFX larger than what was read is judged by its first elements.
+    if let Some((0x02, vh, Some(vl))) = der_header(body) {
+        if body.get(vh..vh + vl) == Some(&[0x03][..]) {
+            let info = body.get(vh + vl..)?;
+            let (it, ih, _) = der_header(info)?;
+            if it != 0x30 {
+                return None;
+            }
+            let oid = info.get(ih..)?;
+            let (ot, oh, ol) = der_header(oid)?;
+            let oid = oid.get(oh..oh + ol?)?;
+            if ot == 0x06 && (oid == &PKCS7_DATA_OID[2..] || oid == &PKCS7_SIGNED_DATA_OID[2..]) {
+                return Some(ProtectedContent::Pkcs12);
+            }
+            return None;
         }
+    }
+    // A private key is one SEQUENCE at the start of the file, in DER or in BER
+    // (round 98a S-H2: indefinite lengths, non-minimal lengths and constructed
+    // OCTET STRINGs, all of which openssl reads). The whole structure is
+    // judged, element by element (round 96a D-M1): a CMS SignerInfo
+    // (`{ INTEGER 1, SEQUENCE { Name, serial } ... }`), a KeyTransRecipientInfo,
+    // an RFC 3161 TimeStampReq and a DigestInfo open like a key, and only their
+    // inner elements tell them apart.
+    let (_, content, whole) = ber_tlv(head, 0)?;
+    if whole as u64 > file_len || !der_private_key_content(content) {
         return None;
     }
-    // A DER private key is one SEQUENCE spanning the file, optionally followed
-    // by trailing ASCII whitespace or NUL padding (up to 64 KiB). Arbitrary
-    // non-padding trailing bytes (unrelated larger binaries) are rejected.
-    const MAX_DER_TRAILING_PADDING: u64 = 64 * 1024;
-    let whole = (hdr + len?) as u64;
-    if whole > file_len {
+    // What follows the key does not make it less of one (round 98a S-H2: a
+    // key with bytes appended is still read by openssl). A structure shorter
+    // than the smallest real key is taken only when nothing but white space or
+    // NUL padding follows it, so a stray match at the head of an unrelated
+    // binary is not.
+    let trailing = file_len - whole as u64;
+    if trailing > 0 && whole < B64_DER_MIN_BYTES && !trailing_is_padding(whole as u64) {
         return None;
     }
-    let trailing = file_len - whole;
-    if trailing > 0 && (trailing > MAX_DER_TRAILING_PADDING || !trailing_is_padding(whole)) {
+    Some(ProtectedContent::PrivateKey)
+}
+
+/// One BER (or DER) element at the start of `b`: its tag, its content and the
+/// bytes it takes, its header included (round 98a S-H2). A definite length may
+/// be written in more bytes than it needs; an indefinite length (constructed
+/// elements only) runs to the end-of-contents octets `00 00` that close it, and
+/// its content is the bytes of its elements, without them. `None` when the
+/// element does not fit in `b`, its tag is a high tag number, or the nesting
+/// passes 32 levels.
+fn ber_tlv(b: &[u8], depth: u8) -> Option<(u8, &[u8], usize)> {
+    let (tag, h, len) = der_header(b)?;
+    if tag & 0x1f == 0x1f || tag == 0 {
         return None;
     }
-    // The whole structure is judged, element by element (round 96a D-M1): a
-    // CMS SignerInfo (`{ INTEGER 1, SEQUENCE { Name, serial } ... }`), a
-    // KeyTransRecipientInfo, an RFC 3161 TimeStampReq and a DigestInfo open
-    // like a key, and only their inner elements tell them apart.
-    let content = head.get(hdr..hdr + len?)?;
-    der_private_key_content(content).then_some(ProtectedContent::PrivateKey)
+    match len {
+        Some(l) => {
+            let end = h.checked_add(l)?;
+            Some((tag, b.get(h..end)?, end))
+        }
+        None => {
+            if tag & 0x20 == 0 || depth >= 32 {
+                return None;
+            }
+            let mut i = h;
+            loop {
+                if b.get(i..i + 2)? == [0, 0] {
+                    return Some((tag, &b[h..i], i + 2));
+                }
+                let (_, _, n) = ber_tlv(&b[i..], depth + 1)?;
+                i += n;
+            }
+        }
+    }
+}
+
+/// The bytes of an OCTET STRING element with tag `tag` and content `content`,
+/// how many of them there are: a primitive one (`04`) holds them itself, a
+/// constructed one (`24`, BER) in the OCTET STRINGs inside it. `None` for any
+/// other element.
+fn ber_octets_len(tag: u8, content: &[u8], depth: u8) -> Option<usize> {
+    match tag {
+        0x04 => Some(content.len()),
+        0x24 if depth < 32 => {
+            let mut total = 0usize;
+            for (t, c) in ber_elements(content)? {
+                total += ber_octets_len(t, c, depth + 1)?;
+            }
+            Some(total)
+        }
+        _ => None,
+    }
+}
+
+/// Whether an element is an OCTET STRING, primitive or constructed, that holds
+/// at least one byte.
+fn ber_octets_nonempty(tag: u8, content: &[u8]) -> bool {
+    ber_octets_len(tag, content, 0).is_some_and(|n| n > 0)
 }
 
 /// The most bytes of a file that opens with a DER SEQUENCE read to judge it
@@ -4732,16 +5156,14 @@ const PKCS7_SIGNED_DATA_OID: [u8; 11] = [
     0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
 ];
 
-/// The elements of a DER constructed value's content, as `(tag, content)`:
-/// `None` unless they are definite-length and fill `content` exactly.
-fn der_elements(mut content: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+/// The elements of a constructed value's content, as `(tag, content)`, in DER
+/// or BER (see [`ber_tlv`]): `None` unless they fill `content` exactly.
+fn ber_elements(mut content: &[u8]) -> Option<Vec<(u8, &[u8])>> {
     let mut out = Vec::new();
     while !content.is_empty() {
-        let (tag, h, l) = der_header(content)?;
-        let l = l?;
-        let body = content.get(h..h + l)?;
+        let (tag, body, n) = ber_tlv(content, 0)?;
         out.push((tag, body));
-        content = &content[h + l..];
+        content = &content[n..];
         if out.len() > 64 {
             return None;
         }
@@ -4750,29 +5172,33 @@ fn der_elements(mut content: &[u8]) -> Option<Vec<(u8, &[u8])>> {
 }
 
 /// Whether `content`, the content of an outer SEQUENCE, is the content of a
-/// DER private key, exactly (round 96a D-M1):
+/// private key, exactly (round 96a D-M1), in DER or BER (round 98a S-H2):
 /// - PKCS#1 RSAPrivateKey: version 0 and eight INTEGERs (version 1 and the
 ///   multi-prime SEQUENCE after them), or OpenSSL's DSA key: version 0 and
 ///   five INTEGERs;
 /// - SEC1 ECPrivateKey: version 1, the key OCTET STRING, then an optional
 ///   `[0]` parameters and `[1]` public key;
 /// - PKCS#8 PrivateKeyInfo / OneAsymmetricKey: version 0 or 1, an
-///   AlgorithmIdentifier SEQUENCE that opens with an OID, and an OCTET STRING
-///   that holds one key structure exactly (a SEQUENCE, an OCTET STRING, an
-///   INTEGER or a `[0]` seed), then the optional `[0]` attributes and `[1]`
-///   public key;
+///   AlgorithmIdentifier SEQUENCE that opens with an OID (any algorithm), and
+///   an OCTET STRING that holds anything at all (round 98a S-H2: SLH-DSA holds
+///   raw bytes, and so may any algorithm to come), then the optional `[0]`
+///   attributes and `[1]` public key;
 /// - EncryptedPrivateKeyInfo: an AlgorithmIdentifier whose OID is a PKCS#5 or
 ///   PKCS#12 password-based encryption scheme, and the OCTET STRING.
 ///
-/// A certificate, a CSR, a public key, a signature, a CMS SignerInfo or
-/// RecipientInfo, a DigestInfo and a TimeStampReq match none of these.
+/// An OCTET STRING may be BER's constructed form. A certificate, a CSR, a
+/// public key, a signature, a CMS SignedData, SignerInfo or RecipientInfo (an
+/// OID, or a SEQUENCE that opens with a SEQUENCE, where the algorithm stands),
+/// a DigestInfo (no version) and a TimeStampReq (its MessageImprint opens with
+/// a SEQUENCE) match none of these.
 fn der_private_key_content(content: &[u8]) -> bool {
-    let Some(el) = der_elements(content) else {
+    let Some(el) = ber_elements(content) else {
         return false;
     };
     let int = |i: usize| el.get(i).is_some_and(|(t, b)| *t == 0x02 && !b.is_empty());
     let version = |v: u8| el.first().is_some_and(|(t, b)| *t == 0x02 && *b == [v]);
     let all_ints = |from: usize, to: usize| (from..to).all(int);
+    let octets = |i: usize| el.get(i).is_some_and(|(t, b)| ber_octets_nonempty(*t, b));
     // PKCS#1 RSA (two-prime) and OpenSSL DSA.
     if version(0) && el.len() == 9 && all_ints(1, 9) {
         return true;
@@ -4785,7 +5211,7 @@ fn der_private_key_content(content: &[u8]) -> bool {
     }
     // SEC1 EC.
     if version(1)
-        && el.get(1).is_some_and(|(t, b)| *t == 0x04 && !b.is_empty())
+        && octets(1)
         && (2..el.len()).all(|i| matches!(el[i].0, 0xa0 | 0xa1))
         && el.len() <= 4
         && el[2..].windows(2).all(|w| w[0].0 < w[1].0)
@@ -4797,41 +5223,17 @@ fn der_private_key_content(content: &[u8]) -> bool {
         && el.len() >= 3
         && el[1].0 == 0x30
         && el[1].1.first() == Some(&0x06)
-        && el[2].0 == 0x04
-        && one_key_structure(el[2].1)
+        && octets(2)
         && (3..el.len()).all(|i| matches!(el[i].0, 0xa0 | 0x81 | 0xa1))
         && el.len() <= 5
     {
         return true;
     }
     // EncryptedPrivateKeyInfo.
-    if el.len() == 2
-        && el[0].0 == 0x30
-        && el[1].0 == 0x04
-        && !el[1].1.is_empty()
-        && password_encryption_alg(el[0].1)
-    {
+    if el.len() == 2 && el[0].0 == 0x30 && octets(1) && password_encryption_alg(el[0].1) {
         return true;
     }
     false
-}
-
-/// Whether the content of a PKCS#8 privateKey OCTET STRING is one key
-/// structure that fills it: an RSA, DSA or EC key SEQUENCE, a CurvePrivateKey
-/// OCTET STRING (Ed25519, X25519, Ed448, X448), an INTEGER (DSA, DH), or the
-/// `[0]` seed of an ML-KEM or ML-DSA key.
-fn one_key_structure(b: &[u8]) -> bool {
-    let Some((tag, h, Some(l))) = der_header(b) else {
-        return false;
-    };
-    if h + l != b.len() || l == 0 {
-        return false;
-    }
-    match tag {
-        0x30 => der_elements(&b[h..]).is_some_and(|el| !el.is_empty()),
-        0x04 | 0x02 | 0x80 => true,
-        _ => false,
-    }
 }
 
 /// Whether the content of an AlgorithmIdentifier names a password-based
@@ -4839,14 +5241,16 @@ fn one_key_structure(b: &[u8]) -> bool {
 /// PKCS#12 (`1.2.840.113549.1.12.1.*`). A digest algorithm (a DigestInfo, a
 /// MessageImprint) is none of them.
 fn password_encryption_alg(alg: &[u8]) -> bool {
-    const PKCS5: [u8; 9] = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01];
-    const PKCS12_PBE: [u8; 12] = [
-        0x06, 0x0a, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x01, 0x00,
-    ];
-    if alg.starts_with(&PKCS5) && alg.get(9) == Some(&0x05) {
+    const PKCS5: [u8; 7] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01];
+    const PKCS12_PBE: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x01];
+    // The OID's header may be written in BER's longer forms (round 98a S-H2).
+    let Some((0x06, oid, _)) = ber_tlv(alg, 0) else {
+        return false;
+    };
+    if oid.len() == 9 && oid.starts_with(&PKCS5) && oid[7] == 0x05 {
         return true;
     }
-    alg.len() >= 12 && alg[..11] == PKCS12_PBE[..11]
+    oid.len() == 10 && oid.starts_with(&PKCS12_PBE)
 }
 
 /// What the file at `path` holds that is protected: a private key by its text
@@ -5032,14 +5436,21 @@ fn bytes_hold_embedded_der_key(buf: &[u8]) -> bool {
     ];
     for at in memchr::memchr_iter(0x30, buf) {
         let rest = &buf[at..];
-        let long = matches!(rest.get(1), Some(0x81..=0x83));
-        if !long && !SHORT.iter().any(|p| rest.starts_with(p)) {
+        // A long-form length (in any number of bytes, as BER allows), BER's
+        // indefinite length, or a short one before a version and the
+        // algorithm, key or encrypted-key element that follows it (round 98a
+        // S-H2: SLH-DSA in PKCS#8 is 84 bytes, and fits no fixed prefix).
+        let long = matches!(rest.get(1), Some(0x80..=0x84));
+        let short_shape = matches!(
+            rest.get(2..6),
+            Some([0x02, 0x01, 0x00 | 0x01, 0x30 | 0x04 | 0x02 | 0x24])
+        );
+        if !long && !short_shape && !SHORT.iter().any(|p| rest.starts_with(p)) {
             continue;
         }
-        let Some((_, hdr, Some(len))) = der_header(rest) else {
+        let Some((_, _, whole)) = ber_tlv(rest, 0) else {
             continue;
         };
-        let whole = hdr + len;
         if whole < 48 || whole > rest.len() {
             continue;
         }
@@ -6880,7 +7291,40 @@ pub fn explain_key_refusal(
     effect: crate::safety::Effect,
     path: &str,
 ) -> Option<String> {
+    explain_key_refusal_excluding(builtin, effect, path, &[])
+}
+
+/// Whether an entry an archive walk meets is left out by the caller's
+/// `{exclude: [...]}` patterns, as the run's archive builtins match them: a
+/// pattern matches the entry's name as stored (`member/sub/file`) or its last
+/// component.
+fn explain_archive_excluded(exclude: &[String], stored: &str) -> bool {
+    if exclude.is_empty() {
+        return false;
+    }
+    let stored = stored.replace('\\', "/");
+    let stored = stored.trim_start_matches("./").trim_end_matches('/');
+    let leaf = stored.rsplit('/').next().unwrap_or(stored);
+    exclude.iter().any(|p| {
+        let p = p.replace('\\', "/");
+        let p = p.trim_start_matches("./").trim_end_matches('/');
+        crate::posix::glob_match(p, stored) || crate::posix::glob_match(p, leaf)
+    })
+}
+
+/// [`explain_key_refusal`] for an archive builtin given `{exclude: [...]}`
+/// (round 98a S-H4): an entry of a walked folder that a pattern leaves out is
+/// not judged, as the run does not archive it.
+pub fn explain_key_refusal_excluding(
+    builtin: &str,
+    effect: crate::safety::Effect,
+    path: &str,
+    exclude: &[String],
+) -> Option<String> {
     use crate::safety::Effect;
+    if explain_archive_excluded(exclude, path) {
+        return None;
+    }
     if key_rules_lifted()
         || path.is_empty()
         || path.contains(['\n', '\0'])
@@ -6964,6 +7408,13 @@ pub fn explain_key_refusal(
                     return None;
                 }
                 let ep = e.path();
+                if !exclude.is_empty() {
+                    let rel = ep.strip_prefix(p).unwrap_or(&ep).to_string_lossy();
+                    let stored = format!("{}/{rel}", path.trim_end_matches(['/', '\\']));
+                    if explain_archive_excluded(exclude, &stored) {
+                        continue;
+                    }
+                }
                 let ft = match e.file_type() {
                     Ok(ft) => ft,
                     Err(err) => {
@@ -8318,14 +8769,17 @@ pub fn url_authority_ambiguity(url: &str) -> Option<String> {
         return Some("a scheme not followed by exactly two slashes".to_string());
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // Round 98a D-L4: each message names where the character was found: the
+    // host, or the authority (the user info or the host) when it may be in
+    // either.
     if authority.contains('\\') {
-        return Some("a backslash in the host part".to_string());
+        return Some("a backslash in the authority (user info or host)".to_string());
     }
     if authority.chars().any(char::is_whitespace) {
-        return Some("white space in the host part".to_string());
+        return Some("white space in the authority (user info or host)".to_string());
     }
     if authority.matches('@').count() > 1 {
-        return Some("more than one '@' in the host part".to_string());
+        return Some("more than one '@' in the authority (user info or host)".to_string());
     }
     // The host is what follows the last `@` (WHATWG, RFC 3986 and curl
     // agree). A percent-encoded `@` or `:` in the user name or password before
@@ -8336,13 +8790,20 @@ pub fn url_authority_ambiguity(url: &str) -> Option<String> {
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
     let lower = authority.to_ascii_lowercase();
     let host_lower = host_port.to_ascii_lowercase();
-    if ["%2f", "%5c", "%3f", "%23"]
+    if ["%40", "%3a", "%2f", "%5c", "%3f", "%23"]
         .iter()
-        .any(|e| lower.contains(e))
-        || ["%40", "%3a"].iter().any(|e| host_lower.contains(e))
+        .any(|e| host_lower.contains(e))
     {
         return Some(
             "a percent-encoded '@', '/', '\\', ':', '?' or '#' in the host part".to_string(),
+        );
+    }
+    if ["%2f", "%5c", "%3f", "%23"]
+        .iter()
+        .any(|e| lower.contains(e))
+    {
+        return Some(
+            "a percent-encoded '/', '\\', '?' or '#' in the user info of the authority".to_string(),
         );
     }
     if !host_port.starts_with('[') && host_port.contains('%') {
