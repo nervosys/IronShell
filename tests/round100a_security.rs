@@ -8,14 +8,16 @@
 //! D-L6. Each test reruns the tester's case and variants, and checks that the
 //! ordinary case still works.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use ironshell::safety::{redact_str, windows_path_spelling, PathSpelling};
-use ironshell::security::{bytes_hold_private_key, file_holds_private_key};
+use ironshell::security::{
+    bytes_hold_private_key, file_holds_private_key, protected_content, ProtectedContent,
+};
 
 /// The fake secret the redaction tests hide, written split so that no scanner
 /// reads it as a credential. It is no credential of any kind.
@@ -169,6 +171,13 @@ fn combined(out: &Output) -> String {
 }
 
 /// An ish string literal of `s`: backslashes and quotes escaped.
+/// Whether case `i` runs through an `ish` process: every case in a release
+/// build, one in `every` in a debug build (CI), where each process costs
+/// about ten times as much.
+fn sampled(i: usize, every: usize) -> bool {
+    !cfg!(debug_assertions) || i % every == 0
+}
+
 fn lit(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
@@ -429,6 +438,151 @@ fn sh2_a_key_inside_a_container_makes_it_protected() {
     // An ordinary archive stays readable.
     let out = d.agent_b("cat ok-k.tar | wc -c");
     assert!(out.status.success(), "{}", combined(&out));
+}
+
+/// A tar of `members` (name, bytes), written straight to `path`.
+fn write_tar(path: &std::path::Path, members: &mut dyn Iterator<Item = (String, Vec<u8>)>) {
+    let mut b = tar::Builder::new(std::fs::File::create(path).unwrap());
+    for (name, bytes) in members {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(bytes.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append_data(&mut h, name, bytes.as_slice()).unwrap();
+    }
+    b.into_inner().unwrap().flush().unwrap();
+}
+
+#[test]
+fn sh2_a_container_past_the_scan_bounds_fails_closed() {
+    let d = Dirs::new("sh2-bounds");
+    let key = unhex(EC_SEC1_TEST_KEY_HEX);
+    let unjudged = |name: &str| {
+        let p = d.ws.join(name);
+        assert_eq!(
+            protected_content(p.to_str().unwrap()),
+            Some(ProtectedContent::UnjudgedContainer),
+            "{name}"
+        );
+    };
+    // Past 64 MiB on disk: a key after 65 MiB of padding.
+    {
+        let mut b = tar::Builder::new(std::fs::File::create(d.ws.join("big.tar")).unwrap());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(65 << 20);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append_data(&mut h, "pad.bin", std::io::repeat(0).take(65 << 20))
+            .unwrap();
+        let mut h = tar::Header::new_gnu();
+        h.set_size(key.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append_data(&mut h, "k.der", key.as_slice()).unwrap();
+        b.into_inner().unwrap().flush().unwrap();
+    }
+    unjudged("big.tar");
+    // Past 10,000 members, the key last.
+    write_tar(
+        &d.ws.join("many.tar"),
+        &mut (0..10_001)
+            .map(|i| (format!("e{i}"), Vec::new()))
+            .chain(std::iter::once(("k.der".to_string(), key.clone()))),
+    );
+    unjudged("many.tar");
+    // Five levels of gzip, past the four the scan opens.
+    let mut deep = tar_of("k.der", &key);
+    for _ in 0..5 {
+        deep = gz_of(&deep);
+    }
+    std::fs::write(d.ws.join("deep.gz"), &deep).unwrap();
+    unjudged("deep.gz");
+    // A gzip that expands past 64 MiB: 66 members of 1 MiB of zeros, then the
+    // key (multi-member gzip, as `gzip -dc` reads it).
+    let mib = gz_of(&vec![0u8; 1 << 20]);
+    let mut bomb = mib.repeat(66);
+    bomb.extend(gz_of(&key));
+    std::fs::write(d.ws.join("bomb.gz"), &bomb).unwrap();
+    unjudged("bomb.gz");
+    // A zip member in a compression method the shell cannot read (bzip2,
+    // 12): the method fields of the local and central headers patched.
+    let mut odd = zip_of("k.der", &key, zip::CompressionMethod::Stored);
+    odd[8] = 12;
+    let cd = odd
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .expect("central directory");
+    odd[cd + 10] = 12;
+    std::fs::write(d.ws.join("odd.zip"), &odd).unwrap();
+    unjudged("odd.zip");
+    // Within the bounds an ordinary archive is judged, and read.
+    write_tar(
+        &d.ws.join("ok.tar"),
+        &mut (0..100).map(|i| (format!("e{i}"), b"plain\n".to_vec())),
+    );
+    assert_eq!(
+        protected_content(d.ws.join("ok.tar").to_str().unwrap()),
+        None
+    );
+    assert!(d.agent_b("cat ok.tar | wc -c").status.success());
+
+    // What returns or transforms its bytes is refused, naming the bounds.
+    for (i, code) in [
+        r#"cat("big.tar")"#,
+        r#"file.read("many.tar")"#,
+        r#"file.copy("big.tar", "c.tar")"#,
+        r#"gzip_compress("many.tar")"#,
+        r#"tar_create("x.tar", ["deep.gz"])"#,
+        r#"gzip_read("bomb.gz")"#,
+        r#"head("odd.zip")"#,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = d.agent(code);
+        let s = combined(&out);
+        assert!(s.contains("E_POLICY_DENY"), "{code}: {s}");
+        assert!(s.contains("64 MiB"), "{code}: {s}");
+        if sampled(i, 2) {
+            assert_eq!(d.explain(code), "deny", "explain {code}");
+        }
+    }
+    for script in [
+        "cat big.tar | wc -c",
+        "tr a b < many.tar",
+        "env true deep.gz",
+    ] {
+        let out = d.agent_b(script);
+        assert!(
+            combined(&out).contains("E_POLICY_DENY"),
+            "{script}: {}",
+            combined(&out)
+        );
+        // `wc -c` saw nothing of it.
+        assert!(
+            !String::from_utf8_lossy(&out.stdout).contains("6815"),
+            "{script}"
+        );
+    }
+    assert!(!d.ws.join("c.tar").exists());
+    // Listing, hashing and extracting stay allowed; what is extracted is
+    // judged on its own.
+    for code in [
+        r#"fs_stat("big.tar").size"#,
+        r#"crypto_hash_file("big.tar")"#,
+        r#"tar_list("many.tar") | len"#,
+        r#"tar_extract("big.tar", "out")"#,
+    ] {
+        let out = d.agent(code);
+        assert!(out.status.success(), "{code}: {}", combined(&out));
+    }
+    assert_eq!(d.explain(r#"tar_extract("big.tar", "out2")"#), "allow");
+    let out = d.agent(r#"cat("out/k.der")"#);
+    assert!(
+        combined(&out).contains("E_POLICY_DENY"),
+        "{}",
+        combined(&out)
+    );
 }
 
 #[test]

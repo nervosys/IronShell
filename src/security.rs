@@ -5045,6 +5045,14 @@ pub enum ProtectedContent {
     /// A KeePass password database (`.kdbx` / `.kdb`), which holds encrypted
     /// credentials and keys.
     KeePassVault,
+    /// A tar or zip archive or a gzip stream whose members could not all be
+    /// judged within the bounds of the scan (round 100a S-H2: 64 MiB read and
+    /// expanded, 10,000 members, 4 levels, the run's deadline, or a member in
+    /// a compression method the shell cannot read), so a private key inside it
+    /// cannot be ruled out. It fails closed: its bytes are not returned or
+    /// transformed, while listing, hashing and extracting it stay allowed
+    /// (see [`protected_content_for`]).
+    UnjudgedContainer,
 }
 
 impl ProtectedContent {
@@ -5065,6 +5073,9 @@ impl ProtectedContent {
             }
             ProtectedContent::KeePassVault => {
                 "is a KeePass password database (judged by its structure, not its name), which holds stored credentials"
+            }
+            ProtectedContent::UnjudgedContainer => {
+                "is an archive or compressed stream that could not be judged for a private key within the scan's bounds (64 MiB read and expanded, 10,000 members, 4 levels, the run's deadline, or a member compressed with a method the shell cannot read), so a key inside it cannot be ruled out; list, hash or extract it instead (tar_extract and zip_extract judge each file they write when it is read)"
             }
         }
     }
@@ -5364,6 +5375,17 @@ fn password_encryption_alg(alg: &[u8]) -> bool {
     oid.len() == 10 && oid.starts_with(&PKCS12_PBE)
 }
 
+/// [`protected_content`] as `builtin` is judged on it: an archive that could
+/// not be judged ([`ProtectedContent::UnjudgedContainer`]) may still be
+/// extracted, since each file written is judged on its own when it is read;
+/// every other use of its bytes is refused.
+pub(crate) fn protected_content_for(builtin: &str, path: &str) -> Option<ProtectedContent> {
+    protected_content(path).filter(|kind| {
+        *kind != ProtectedContent::UnjudgedContainer
+            || !matches!(builtin, "tar_extract" | "zip_extract" | "unzip")
+    })
+}
+
 /// What the file at `path` holds that is protected: a private key by its text
 /// (see [`file_holds_private_key`] for the text rules), or a DER private key, a
 /// PKCS#12 container, Java keystore, or registry hive by its structure.
@@ -5500,8 +5522,13 @@ fn container_protected_content(path: &str, head: &[u8], file_len: u64) -> Option
     let gzip = head.starts_with(&[0x1f, 0x8b]);
     let zip = head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06");
     let tar = has_valid_tar_header(head);
-    if !(gzip || zip || tar) || file_len > CONTAINER_SCAN_MAX_BYTES {
+    if !(gzip || zip || tar) {
         return None;
+    }
+    // Past the bounds the container is not judged, and fails closed (the
+    // coordinator's rule for round 100a: a key inside a 65 MiB tar).
+    if file_len > CONTAINER_SCAN_MAX_BYTES {
+        return Some(ProtectedContent::UnjudgedContainer);
     }
     let mut data = Vec::with_capacity(file_len as usize);
     fs::File::open(path)
@@ -5509,6 +5536,10 @@ fn container_protected_content(path: &str, head: &[u8], file_len: u64) -> Option
         .take(CONTAINER_SCAN_MAX_BYTES)
         .read_to_end(&mut data)
         .ok()?;
+    if (data.len() as u64) < file_len {
+        // It grew while it was read: judged on what was read, as any file.
+        return Some(ProtectedContent::UnjudgedContainer);
+    }
     let mut budget = ContainerBudget {
         bytes: CONTAINER_SCAN_MAX_BYTES.saturating_sub(data.len() as u64),
         entries: CONTAINER_SCAN_MAX_ENTRIES,
@@ -5523,7 +5554,10 @@ struct ContainerBudget {
 }
 
 /// [`container_protected_content`] over bytes in memory: `buf` itself when it
-/// is a member (`member`), then what it holds when it is a container.
+/// is a member (not `top`), then what it holds when it is a container. A
+/// container whose members cannot all be judged within `budget`, the depth
+/// bound or the run's deadline, or that cannot be read to its end, is
+/// [`ProtectedContent::UnjudgedContainer`]: the scan fails closed.
 fn container_bytes_protected(
     buf: &[u8],
     depth: usize,
@@ -5531,67 +5565,94 @@ fn container_bytes_protected(
     top: bool,
 ) -> Option<ProtectedContent> {
     use std::io::Read;
+    const UNJUDGED: Option<ProtectedContent> = Some(ProtectedContent::UnjudgedContainer);
     if !top {
         if let Some(kind) = bytes_protected_content(buf) {
             return Some(kind);
         }
     }
-    if depth >= CONTAINER_SCAN_MAX_DEPTH || crate::safety::deadline_passed() {
+    let gzip = buf.starts_with(&[0x1f, 0x8b]);
+    let zip = buf.starts_with(b"PK\x03\x04") || buf.starts_with(b"PK\x05\x06");
+    let tar = has_valid_tar_header(buf);
+    if !(gzip || zip || tar) {
         return None;
     }
-    if buf.starts_with(&[0x1f, 0x8b]) {
+    if depth >= CONTAINER_SCAN_MAX_DEPTH || crate::safety::deadline_passed() {
+        return UNJUDGED;
+    }
+    // Reads `reader` whole within the byte budget; `None` past it.
+    fn read_within(reader: &mut dyn Read, budget: &mut ContainerBudget) -> Option<Vec<u8>> {
         let mut out = Vec::new();
-        let _ = flate2::read::MultiGzDecoder::new(buf)
-            .take(budget.bytes)
+        let _ = reader
+            .take(budget.bytes.saturating_add(1))
             .read_to_end(&mut out);
-        budget.bytes = budget.bytes.saturating_sub(out.len() as u64);
+        if out.len() as u64 > budget.bytes {
+            return None;
+        }
+        budget.bytes -= out.len() as u64;
+        Some(out)
+    }
+    if gzip {
+        let mut decoder = flate2::read::MultiGzDecoder::new(buf);
+        let Some(out) = read_within(&mut decoder, budget) else {
+            return UNJUDGED;
+        };
         return container_bytes_protected(&out, depth + 1, budget, false);
     }
-    if buf.starts_with(b"PK\x03\x04") || buf.starts_with(b"PK\x05\x06") {
-        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(buf)).ok()?;
+    if zip {
+        let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(buf)) else {
+            return UNJUDGED;
+        };
         for i in 0..zip.len() {
-            if budget.entries == 0 || budget.bytes == 0 {
-                return None;
+            if budget.entries == 0 {
+                return UNJUDGED;
             }
             budget.entries -= 1;
-            let Ok(entry) = zip.by_index(i) else {
-                continue;
+            let (is_dir, encrypted) = match zip.by_index_raw(i) {
+                Ok(raw) => (raw.is_dir(), raw.encrypted()),
+                Err(_) => return UNJUDGED,
             };
-            if entry.is_dir() {
+            if is_dir {
                 continue;
             }
-            let mut member = Vec::new();
-            if entry.take(budget.bytes).read_to_end(&mut member).is_err() {
-                continue;
-            }
-            budget.bytes = budget.bytes.saturating_sub(member.len() as u64);
+            let mut entry = match zip.by_index(i) {
+                Ok(entry) => entry,
+                // An encrypted member says nothing without its password.
+                Err(_) if encrypted => continue,
+                Err(_) => return UNJUDGED,
+            };
+            let Some(member) = read_within(&mut entry, budget) else {
+                return UNJUDGED;
+            };
             if let Some(kind) = container_bytes_protected(&member, depth + 1, budget, false) {
                 return Some(kind);
             }
         }
         return None;
     }
-    if has_valid_tar_header(buf) {
-        let mut archive = tar::Archive::new(buf);
-        for entry in archive.entries().ok()? {
-            if budget.entries == 0 || budget.bytes == 0 {
-                return None;
-            }
-            budget.entries -= 1;
-            let Ok(entry) = entry else {
-                return None;
-            };
-            if !entry.header().entry_type().is_file() {
-                continue;
-            }
-            // The member's bytes lie in `buf` already: they count once.
-            let mut member = Vec::with_capacity((entry.size() as usize).min(1 << 20));
-            if entry.take(budget.bytes).read_to_end(&mut member).is_err() {
-                return None;
-            }
-            if let Some(kind) = container_bytes_protected(&member, depth + 1, budget, false) {
-                return Some(kind);
-            }
+    let mut archive = tar::Archive::new(buf);
+    let Ok(entries) = archive.entries() else {
+        return UNJUDGED;
+    };
+    for entry in entries {
+        if budget.entries == 0 || crate::safety::deadline_passed() {
+            return UNJUDGED;
+        }
+        budget.entries -= 1;
+        let Ok(mut entry) = entry else {
+            return UNJUDGED;
+        };
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        // The member's bytes lie in `buf` already: they count once, and are
+        // read whole.
+        let mut member = Vec::with_capacity((entry.size() as usize).min(buf.len()));
+        if entry.read_to_end(&mut member).is_err() {
+            return UNJUDGED;
+        }
+        if let Some(kind) = container_bytes_protected(&member, depth + 1, budget, false) {
+            return Some(kind);
         }
     }
     None
@@ -7557,7 +7618,7 @@ pub fn refuse_key_edit(builtin: &str, path: &str) -> Result<()> {
 /// The structured refusal [`refuse_key_edit`] returns, whatever the mode:
 /// `None` when the file holds nothing protected.
 fn key_edit_refusal(builtin: &str, path: &str) -> Option<crate::safety::SafetyError> {
-    let kind = protected_content(path)?;
+    let kind = protected_content_for(builtin, path)?;
     Some(crate::safety::SafetyError {
         code: crate::safety::ErrorCode::PolicyDeny,
         message: format!(
@@ -7812,7 +7873,7 @@ pub fn explain_key_refusal_excluding(
                             }
                         }
                         Ok(meta) if meta.is_file() => {
-                            if let Some(kind) = protected_content(&s) {
+                            if let Some(kind) = protected_content_for(builtin, &s) {
                                 return Some(format!(
                                     "{} {}, so the run refuses it with E_POLICY_DENY",
                                     shown_for_refusal(&s),
@@ -7850,7 +7911,7 @@ pub fn explain_key_refusal_excluding(
     if !p.is_file() {
         return None;
     }
-    if let Some(kind) = protected_content(&resolved) {
+    if let Some(kind) = protected_content_for(builtin, &resolved) {
         return Some(format!(
             "{} {}, so the run refuses it with E_POLICY_DENY",
             shown_for_refusal(&resolved),
