@@ -57,6 +57,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through a junction) are unchanged: the run refuses those calls, so each
   errs on the safe side.
 
+### Data & Ops (round 92b)
+
+- YAML: a block mapping key that holds an apostrophe or a lone `"`
+  (`it's: x`, `O'Reilly: author`, `a"b: 1`) is a key, as PyYAML reads it; a
+  quote opens a quoted scalar only at the start of a key (or after a flow
+  indicator, a tag or an anchor). A one-line file was a String and any other
+  was refused as invalid, so `config_edit` told the user to fix a valid file.
+  A `config_edit` key path takes such a key as written (`"O'Reilly"`): a quote
+  opens a quoted segment only at the start of a segment.
+- YAML: a quoted scalar over several lines inside a flow collection
+  (`{v: 'a\n\n  b'}`, `[ "a\` then `b" ]`) folds as PyYAML folds it, as it
+  already did in block context: each empty line is a line break, and in double
+  quotes a `\` at the end of a line joins the lines with nothing between (an
+  empty line was dropped and the escaped break left a space).
+- `project_version` and `project_name` read a `package.json` (and any other
+  manifest) that starts with a UTF-8 BOM; `project_version()` said the
+  version was missing and `{all: true}` left the file out.
+- `project_version` reports an unquoted number as the file writes it: a
+  Chart.yaml `appVersion: 1.10` is `"1.10"` and `version: 1.0` is `"1.0"`
+  (they were `"1.1"` and `"1"`); the same for a pyproject.toml
+  `version = 2.10`.
+- `tar_create`, `zip_create` and `zip_add` take an Array of member paths (a
+  computed list, flattened; an `ls()` row counts as its `path`), so
+  `tar_create("old.tar.gz", ls("logs") | where(...))` archives the files a
+  script selected. Each listed member goes through the same checks as a named
+  one (workspace jail, protected files, `{exclude: [...]}`); an empty list is
+  `E_BAD_ARG`, and a list element that is no path gets a hint naming both
+  forms (the old hint said to pass separate arguments, which a computed list
+  cannot do).
+
 ### Security (round 90a)
 
 - **Fixed (`--explain` allowed reads and calls the run refuses, S-H1):** the

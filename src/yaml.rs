@@ -1426,6 +1426,9 @@ fn join_flow_lines(
     // Only the flow part of the line is scanned; `key: ` before it is not.
     let start = flow_offset(first).unwrap_or(0);
     let mut joined = format!("{}{}", &first[..start], scan.line(&first[start..]));
+    // Empty lines met while a quoted scalar is open: each is a line break of
+    // the scalar, folded as in block context (see `join_quoted_lines`).
+    let mut breaks = 0usize;
     while scan.depth > 0 || scan.quote.is_some() {
         let Some((_, next)) = rows.next() else {
             return Err(anyhow!(
@@ -1438,10 +1441,34 @@ fn join_flow_lines(
             ));
         }
         let t = next.trim();
-        if t.is_empty() || (scan.quote.is_none() && t.starts_with('#')) {
+        if t.is_empty() {
+            if scan.quote.is_some() {
+                breaks += 1;
+            }
             continue;
         }
-        joined.push(' ');
+        if scan.quote.is_none() && t.starts_with('#') {
+            continue;
+        }
+        match scan.quote {
+            // A line break inside a quoted scalar folds as YAML folds a flow
+            // scalar: one break is a space, each empty line a line break, and
+            // in double quotes a `\` at the end of a line joins the lines with
+            // nothing between them.
+            Some(q) => {
+                let trailing = joined.len() - joined.trim_end_matches('\\').len();
+                if q == '"' && trailing % 2 == 1 {
+                    joined.pop();
+                } else if breaks > 0 {
+                    let brk = if q == '"' { "\\n" } else { "\n" };
+                    joined.push_str(&brk.repeat(breaks));
+                } else {
+                    joined.push(' ');
+                }
+            }
+            None => joined.push(' '),
+        }
+        breaks = 0;
         joined.push_str(scan.line(t).trim_end());
     }
     Ok(joined.trim_end().to_string())
@@ -1706,7 +1733,7 @@ fn split_key(line: &str) -> Option<(String, String)> {
                 }
             }
             None => {
-                if c == '"' || c == '\'' {
+                if (c == '"' || c == '\'') && quote_opens_here(&bytes[..i]) {
                     quote = Some(c);
                 } else if c == ':' {
                     // A `:` only separates when followed by space or EOL —
@@ -1723,6 +1750,20 @@ fn split_key(line: &str) -> Option<(String, String)> {
         i += 1;
     }
     None
+}
+
+/// Whether a quote after `before` (the text of the line before it) opens a
+/// quoted scalar: only at the start of the key, after a flow indicator (`[`,
+/// `{`, `,`), or after the key's properties (a tag `!!str` or an anchor `&a`).
+/// Inside a plain scalar a quote is an ordinary character, so `it's: x` and
+/// `O'Reilly: y` are keys, as YAML (and PyYAML) read them.
+fn quote_opens_here(before: &[char]) -> bool {
+    let text: String = before.iter().collect();
+    let t = text.trim_end();
+    t.is_empty()
+        || t.ends_with(['[', '{', ','])
+        || t.split_whitespace()
+            .all(|w| w.starts_with('!') || w.starts_with('&'))
 }
 
 /// Byte offset of the `n`th character.

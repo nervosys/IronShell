@@ -56,7 +56,9 @@ pub struct Edited {
 }
 
 /// Split `a.b.c` into its keys. A key holding a dot is written in quotes:
-/// `tool."my.key".x`.
+/// `tool."my.key".x`. A quote opens a quoted key only at the start of a key;
+/// inside one it is an ordinary character, so `O'Reilly` names the YAML key
+/// `O'Reilly:` (round 92b).
 pub fn split_key(key: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -66,7 +68,7 @@ pub fn split_key(key: &str) -> Option<Vec<String>> {
         match quote {
             Some(q) if c == q => quote = None,
             Some(_) => cur.push(c),
-            None if c == '"' || c == '\'' => {
+            None if (c == '"' || c == '\'') && cur.is_empty() && !quoted_seg => {
                 quote = Some(c);
                 quoted_seg = true;
             }

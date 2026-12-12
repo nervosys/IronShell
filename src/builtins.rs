@@ -45550,28 +45550,65 @@ fn bi_startup_list(_args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
 // 330-349: Archive & Compression
 // ============================================================================
 
-/// The file operands of a zip call: every argument after the archive, each of
-/// which must be a string. At least one is required.
-/// The refusal of an archive member that is not a String. An Array of names is
-/// the likely slip, so its hint shows the call with the names as separate
-/// arguments.
+/// The refusal of an archive member that is neither a path String, an Array
+/// of them, nor a row with a `path` or `name` (as `ls()` gives). The hint
+/// shows each accepted form.
 fn member_arg_error(builtin: &str, expected: &str, v: &Value) -> anyhow::Error {
-    if matches!(v, Value::Array(_)) {
-        let archive = if builtin == "tar_create" {
-            "a.tar"
-        } else {
-            "a.zip"
-        };
-        return crate::safety::bad_arg_with_hint(
-            builtin,
-            expected,
-            "Array",
-            &format!(
-                "pass the names as separate arguments, not an Array: {builtin}(\"{archive}\", \"src\", \"b.txt\")"
-            ),
-        );
+    let archive = if builtin == "tar_create" {
+        "a.tar"
+    } else {
+        "a.zip"
+    };
+    crate::safety::bad_arg_with_hint(
+        builtin,
+        expected,
+        v.type_name(),
+        &format!(
+            "pass member paths as Strings, or an Array of them (a computed list, or ls() rows, whose `path` is used): \
+             {builtin}(\"{archive}\", \"src\", \"b.txt\") or {builtin}(\"{archive}\", ls(\"logs\") | where(.size > 0))"
+        ),
+    )
+}
+
+/// The member paths of an archive call: every argument after the archive. An
+/// argument is a path String, or an Array (flattened, at any depth) of path
+/// Strings and of rows with a `path` (else `name`) String field, as `ls()`,
+/// `glob()` and `where` give them, so a computed list can be archived (round
+/// 92b). Every path then goes through the same checks as a named one.
+fn archive_member_args(builtin: &str, args: &[Value]) -> Result<Vec<String>> {
+    fn walk(builtin: &str, at: &str, v: &Value, out: &mut Vec<String>) -> Result<()> {
+        match v {
+            Value::Str(s) => out.push(s.clone()),
+            Value::Array(items) => {
+                for (j, item) in items.iter().enumerate() {
+                    walk(builtin, &format!("{at}[{j}]"), item, out)?;
+                }
+            }
+            Value::Record(r) => match r.get("path").or_else(|| r.get("name")) {
+                Some(Value::Str(s)) => out.push(s.clone()),
+                _ => {
+                    return Err(member_arg_error(
+                        builtin,
+                        &format!("{at}: a row with a `path` or `name` String"),
+                        v,
+                    ))
+                }
+            },
+            other => {
+                return Err(member_arg_error(
+                    builtin,
+                    &format!("{at}: a member path String, or an Array of them"),
+                    other,
+                ))
+            }
+        }
+        Ok(())
     }
-    crate::safety::bad_arg(builtin, expected, v.type_name())
+    let mut out = Vec::new();
+    for (i, v) in args.iter().enumerate().skip(1) {
+        walk(builtin, &format!("args[{i}]"), v, &mut out)?;
+    }
+    Ok(out)
 }
 
 /// The `{exclude: [...]}` option of `zip_create`, `zip_add` and `tar_create`
@@ -45668,14 +45705,7 @@ fn archive_keys_refused(builtin: &str, keys: &[String]) -> anyhow::Error {
 }
 
 fn zip_file_args(builtin: &str, args: &[Value]) -> Result<Vec<String>> {
-    let files = args
-        .iter()
-        .skip(1)
-        .map(|v| match v {
-            Value::Str(s) => Ok(s.clone()),
-            other => Err(member_arg_error(builtin, "a file name: String", other)),
-        })
-        .collect::<Result<Vec<String>>>()?;
+    let files = archive_member_args(builtin, args)?;
     if files.is_empty() {
         return Err(crate::safety::bad_arg(
             builtin,
@@ -47714,18 +47744,14 @@ fn bi_tar_create(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             &format!("the archive comes first, then what goes in it: tar_create(\"{}.tar.gz\", \"{archive}\")", archive.trim_end_matches(['/', '\\'])),
         ));
     }
-    let mut files: Vec<String> = Vec::with_capacity(args.len() - 1);
-    for (i, v) in args.iter().enumerate().skip(1) {
-        match v {
-            Value::Str(s) => files.push(s.clone()),
-            other => {
-                return Err(member_arg_error(
-                    "tar_create",
-                    &format!("args[{i}]: a member path string"),
-                    other,
-                ))
-            }
-        }
+    // A String, or an Array (a computed list, ls() rows) flattened into members.
+    let files = archive_member_args("tar_create", &args)?;
+    if files.is_empty() {
+        return Err(crate::safety::bad_arg(
+            "tar_create",
+            "an archive path, then at least one member path",
+            "an empty list of members",
+        ));
     }
 
     // Every name goes to tar positionally, so a leading `-` is an option.
@@ -67178,10 +67204,15 @@ fn bi_project_root(_args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
 }
 
 /// Read a manifest that may be absent. `None` means the file does not exist.
-/// Other read errors are coded errors, not an empty answer.
+/// Other read errors are coded errors, not an empty answer. A leading UTF-8
+/// byte order mark (PowerShell 5 and Visual Studio write one) is dropped, as
+/// `open` drops it, so every manifest reader sees the same text.
 fn project_manifest_optional(builtin: &str, path: &str) -> Result<Option<String>> {
     match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
+        Ok(text) => Ok(Some(match text.strip_prefix('\u{feff}') {
+            Some(rest) => rest.to_string(),
+            None => text,
+        })),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(crate::safety::fs_error(builtin, path, &e)),
     }
@@ -67301,8 +67332,11 @@ fn bi_project_name(_args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     ))
 }
 
-/// A string at `path` (keys) inside a parsed manifest.
-fn manifest_str(v: &Value, path: &[&str]) -> Option<String> {
+/// A string at `path` (keys) inside a parsed manifest. A number there (a
+/// Chart.yaml `appVersion: 1.10`, an unquoted `version = 1.0`) is the scalar's
+/// text as the file writes it, which `source` finds: read as a number it would
+/// be `1.1` and `1`, not the version the file names.
+fn manifest_str(v: &Value, path: &[&str], source: impl Fn() -> Option<String>) -> Option<String> {
     let mut cur = v;
     for k in path {
         match cur {
@@ -67312,11 +67346,85 @@ fn manifest_str(v: &Value, path: &[&str]) -> Option<String> {
     }
     match cur {
         Value::Str(s) => Some(s.clone()),
-        // A Chart.yaml `appVersion: 1.16` is read as a number; it is the text.
-        Value::Int(n) => Some(n.to_string()),
-        Value::Float(f) => Some(f.to_string()),
+        Value::Int(n) => Some(source().unwrap_or_else(|| n.to_string())),
+        Value::Float(f) => Some(source().unwrap_or_else(|| f.to_string())),
         _ => None,
     }
+}
+
+/// A scalar's text after a key, without a ` #` comment (or `#` in TOML) and
+/// without an anchor (`&v 1.10`): `None` when nothing plain is written there.
+fn manifest_scalar_text(rest: &str, toml: bool) -> Option<String> {
+    let mut t = rest.trim();
+    if !toml && t.starts_with('&') {
+        t = t
+            .split_once([' ', '\t'])
+            .map_or("", |(_, r)| r)
+            .trim_start();
+    }
+    let cut = if toml {
+        t.find('#')
+    } else {
+        t.find(" #").or_else(|| t.find("\t#"))
+    };
+    let t = cut.map_or(t, |i| &t[..i]).trim();
+    (!t.is_empty() && !t.starts_with(['"', '\'', '[', '{'])).then(|| t.to_string())
+}
+
+/// The text of the top-level `key:` of a YAML manifest (Chart.yaml), as written.
+fn yaml_top_scalar_text(text: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        if line.starts_with([' ', '\t', '#', '-']) {
+            continue;
+        }
+        let rest = [key.to_string(), format!("\"{key}\""), format!("'{key}'")]
+            .iter()
+            .find_map(|k| line.strip_prefix(k.as_str()))
+            .and_then(|r| r.trim_start_matches([' ', '\t']).strip_prefix(':'))
+            .filter(|r| r.is_empty() || r.starts_with([' ', '\t']));
+        if let Some(rest) = rest {
+            return manifest_scalar_text(rest, false);
+        }
+    }
+    None
+}
+
+/// The text of `key` in the TOML table `table` (`project`, `tool.poetry`), as
+/// written; also a dotted `table.key = ...` at the top level.
+fn toml_table_scalar_text(text: &str, table: &str, key: &str) -> Option<String> {
+    let squash = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !matches!(c, ' ' | '\t' | '"' | '\''))
+            .collect()
+    };
+    let mut current = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("[[") {
+            // An array of tables is never the table asked for.
+            current = "\u{0}".to_string();
+            continue;
+        }
+        if let Some(h) = t.strip_prefix('[') {
+            current = squash(h.split(']').next().unwrap_or(""));
+            continue;
+        }
+        let Some((k, v)) = t.split_once('=') else {
+            continue;
+        };
+        let k = squash(k);
+        let wanted = if current.is_empty() {
+            format!("{table}.{key}")
+        } else if current == table {
+            key.to_string()
+        } else {
+            continue;
+        };
+        if k == wanted {
+            return manifest_scalar_text(v, true);
+        }
+    }
+    None
 }
 
 /// The manifests in the working directory that name a version, in the order
@@ -67347,7 +67455,9 @@ fn project_version_rows(b: &str) -> Result<(Vec<(String, String, String)>, Vec<S
                 ("project.version", &["project", "version"][..]),
                 ("tool.poetry.version", &["tool", "poetry", "version"][..]),
             ] {
-                if let Some(v) = manifest_str(&parsed, path) {
+                let table = path[..path.len() - 1].join(".");
+                let source = || toml_table_scalar_text(&text, &table, "version");
+                if let Some(v) = manifest_str(&parsed, path, source) {
                     rows.push(("pyproject.toml".into(), key.into(), v));
                 }
             }
@@ -67357,7 +67467,8 @@ fn project_version_rows(b: &str) -> Result<(Vec<(String, String, String)>, Vec<S
         present.push("Chart.yaml".to_string());
         if let Ok(parsed) = crate::yaml::parse(&text) {
             for key in ["version", "appVersion"] {
-                if let Some(v) = manifest_str(&parsed, &[key]) {
+                if let Some(v) = manifest_str(&parsed, &[key], || yaml_top_scalar_text(&text, key))
+                {
                     rows.push(("Chart.yaml".into(), key.into(), v));
                 }
             }
