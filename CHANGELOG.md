@@ -7,6 +7,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (round 100a)
+
+- **Fixed (Windows path spellings, S-H1 and S-M1):** one function,
+  `safety::canonical_local_path`, now reads every Windows spelling of a path
+  (`\\?\`, `\\.\`, `//?/`, `//./`, the NT prefix `\??\` in any mix of
+  separators and nested, `UNC\`, `GLOBALROOT`, `Volume{...}`, a bare `C:`
+  after a prefix, the unnamed stream `::$DATA`, and the trailing dots and
+  spaces Win32 drops after `\\.\`) as a local path or as a share or device. The
+  read and write jails, the key-file refusal for reads, edits and transforms,
+  the approval file binding, `--explain` and the program words of `ish -b` all
+  use it. A share or device is E_POLICY_DENY in agent mode, decided from the
+  text alone, before any file system or network access; `\??\C:\ws\k.der` was
+  read, and `\??\UNC\host\s` was not judged as a share.
+- **Fixed (a key inside a container, S-H2):** the protected-file test looks
+  inside tar archives, zip archives (stored and deflated members) and gzip
+  streams, nested up to 4 levels, within 64 MiB read and expanded and 10,000
+  members, so `cat`, `tr`, `cut`, `sed` and `<` of `k.tar`, `k.zip`,
+  `k.der.gz` or a `.tar.gz` inside a `.zip` are refused as the key is. An
+  ordinary archive is read as before. Data compressed with xz, zstd, bzip2,
+  7z, lz4, RAR, lzip, lzop or `compress`, which the shell cannot decompress to
+  judge, is not printed in agent mode (E_POLICY_DENY, with a hint to
+  decompress it first); listing, `wc` and hashing still work.
+- **Fixed (the key scan was super-linear and ignored `--timeout`, S-H3):** a
+  YAML line of quoted words (the parsed JWK reading), a line of PEM markers
+  and a run of unclosed braces before JWK markers each made the scan
+  quadratic: 4 MB took minutes. Every view is now linear (a 4 MB adversarial
+  text takes at most a few seconds in a release build), the deadline is
+  checked inside the scan loops, and a scan the deadline stops counts as a
+  key: the read is refused with E_BUDGET_EXCEEDED, never printed.
+- **Fixed (the glob refusal answered outside the workspace, S-M3, D-L7):** the
+  jail judges a path, as written and normalized, before any check of whether
+  it exists, so `head("../x/canary.txt/[x]/..")` and the same with a missing
+  name both give E_OUTSIDE_WORKSPACE. A name Windows cannot hold (`kk.de?`)
+  is no longer judged as outside the workspace (S-L3).
+- **Fixed (D-H1, regression from 98a):** a secret value on the line after an
+  empty `NAME =` (prettier's line break after `=`, `apiKey :=` then a quoted
+  value, pretty JSON with the value on the next line) is redacted again. The
+  next line is taken as the value only when it continues it: a quoted
+  literal, a line indented deeper than the name, a lone word with a
+  secret's shape, or after a `\`
+  continuation (`.properties`) or an opening `(` (D-L6); never a new
+  `key=`/`key:` line, a `[section]`, an `export`, a comment or a blank line.
+- **Fixed (D-M2):** an empty value no longer takes the next field of its line:
+  `?token=&page=2`, `user=bob password= role=admin`,
+  `Password=;Pooling=true` and `level=info token= msg=x` print as written.
+- **Fixed (D-M1):** an SNMPv2c GetRequest or GetNextRequest was read as an EC
+  private key. The SEC1 rule is exact: version 1, an OCTET STRING of a curve's
+  private-key size (14 to 72 bytes), an optional `[0]` that holds an OBJECT
+  IDENTIFIER or ECParameters, and an optional `[1]` that holds a BIT STRING.
+- **LOWs:** S-L1, more steering names are refused (`RAKULIB`, `LDSHARED`,
+  `WINEPATH`, `DEVELOPER_DIR`, `SDKROOT`, `GRADLE_HOME`, `RYE_HOME`,
+  `PIXI_HOME`, `SCOOP`, `CHOCOLATEYINSTALL`, `NIMBLE_DIR`, `OPAMSWITCH`,
+  `GEMRC_PATH`, `DATABASE_URL`, `TMOUT`, and any name ending in `_LOAD_PATH`,
+  `_LIB_ROOT`, `_OPTIONS`, `_OPT`, `_PREFIX`, `_REPOSITORY_URL` or
+  `_INDEX_URL`); S-L2, the MCP server's banner names the working route
+  `POST /mcp/v1/tools/:name/execute`, and a tool that a builtin serves
+  (`wc`, `sort`, `strings`, `bat`) advertises the builtin's parameters; D-L1,
+  `$env:NAME = v`, `Set-Item env:NAME v`, `ENV NAME v` and
+  `SetEnvironmentVariable` show a number or setting under a setting name
+  (`TOKEN_TTL 3600`), as `key = value` does; D-L2, the `source` of
+  `rag_index` and `kg_relate` is a label, not a path; D-L3, a missing name
+  written with brackets gets a message that names both readings; D-L4, base64
+  of a key split over numbered CSV rows (`0,"MII..."`) is found; D-L5, a CSV
+  column whose every cell is empty is null, so `count` is 0 and `sum` null.
+
 ### Shell language (round 98c)
 
 - **Security (`ish -b`, agent mode):**
