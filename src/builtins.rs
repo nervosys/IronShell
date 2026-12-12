@@ -66675,8 +66675,11 @@ fn bi_project_name(_args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     ))
 }
 
-/// A string at `path` (keys) inside a parsed manifest.
-fn manifest_str(v: &Value, path: &[&str]) -> Option<String> {
+/// A string at `path` (keys) inside a parsed manifest. A number there (a
+/// Chart.yaml `appVersion: 1.10`, an unquoted `version = 1.0`) is the scalar's
+/// text as the file writes it, which `source` finds: read as a number it would
+/// be `1.1` and `1`, not the version the file names.
+fn manifest_str(v: &Value, path: &[&str], source: impl Fn() -> Option<String>) -> Option<String> {
     let mut cur = v;
     for k in path {
         match cur {
@@ -66686,11 +66689,85 @@ fn manifest_str(v: &Value, path: &[&str]) -> Option<String> {
     }
     match cur {
         Value::Str(s) => Some(s.clone()),
-        // A Chart.yaml `appVersion: 1.16` is read as a number; it is the text.
-        Value::Int(n) => Some(n.to_string()),
-        Value::Float(f) => Some(f.to_string()),
+        Value::Int(n) => Some(source().unwrap_or_else(|| n.to_string())),
+        Value::Float(f) => Some(source().unwrap_or_else(|| f.to_string())),
         _ => None,
     }
+}
+
+/// A scalar's text after a key, without a ` #` comment (or `#` in TOML) and
+/// without an anchor (`&v 1.10`): `None` when nothing plain is written there.
+fn manifest_scalar_text(rest: &str, toml: bool) -> Option<String> {
+    let mut t = rest.trim();
+    if !toml && t.starts_with('&') {
+        t = t
+            .split_once([' ', '\t'])
+            .map_or("", |(_, r)| r)
+            .trim_start();
+    }
+    let cut = if toml {
+        t.find('#')
+    } else {
+        t.find(" #").or_else(|| t.find("\t#"))
+    };
+    let t = cut.map_or(t, |i| &t[..i]).trim();
+    (!t.is_empty() && !t.starts_with(['"', '\'', '[', '{'])).then(|| t.to_string())
+}
+
+/// The text of the top-level `key:` of a YAML manifest (Chart.yaml), as written.
+fn yaml_top_scalar_text(text: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        if line.starts_with([' ', '\t', '#', '-']) {
+            continue;
+        }
+        let rest = [key.to_string(), format!("\"{key}\""), format!("'{key}'")]
+            .iter()
+            .find_map(|k| line.strip_prefix(k.as_str()))
+            .and_then(|r| r.trim_start_matches([' ', '\t']).strip_prefix(':'))
+            .filter(|r| r.is_empty() || r.starts_with([' ', '\t']));
+        if let Some(rest) = rest {
+            return manifest_scalar_text(rest, false);
+        }
+    }
+    None
+}
+
+/// The text of `key` in the TOML table `table` (`project`, `tool.poetry`), as
+/// written; also a dotted `table.key = ...` at the top level.
+fn toml_table_scalar_text(text: &str, table: &str, key: &str) -> Option<String> {
+    let squash = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !matches!(c, ' ' | '\t' | '"' | '\''))
+            .collect()
+    };
+    let mut current = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("[[") {
+            // An array of tables is never the table asked for.
+            current = "\u{0}".to_string();
+            continue;
+        }
+        if let Some(h) = t.strip_prefix('[') {
+            current = squash(h.split(']').next().unwrap_or(""));
+            continue;
+        }
+        let Some((k, v)) = t.split_once('=') else {
+            continue;
+        };
+        let k = squash(k);
+        let wanted = if current.is_empty() {
+            format!("{table}.{key}")
+        } else if current == table {
+            key.to_string()
+        } else {
+            continue;
+        };
+        if k == wanted {
+            return manifest_scalar_text(v, true);
+        }
+    }
+    None
 }
 
 /// The manifests in the working directory that name a version, in the order
@@ -66721,7 +66798,9 @@ fn project_version_rows(b: &str) -> Result<(Vec<(String, String, String)>, Vec<S
                 ("project.version", &["project", "version"][..]),
                 ("tool.poetry.version", &["tool", "poetry", "version"][..]),
             ] {
-                if let Some(v) = manifest_str(&parsed, path) {
+                let table = path[..path.len() - 1].join(".");
+                let source = || toml_table_scalar_text(&text, &table, "version");
+                if let Some(v) = manifest_str(&parsed, path, source) {
                     rows.push(("pyproject.toml".into(), key.into(), v));
                 }
             }
@@ -66731,7 +66810,8 @@ fn project_version_rows(b: &str) -> Result<(Vec<(String, String, String)>, Vec<S
         present.push("Chart.yaml".to_string());
         if let Ok(parsed) = crate::yaml::parse(&text) {
             for key in ["version", "appVersion"] {
-                if let Some(v) = manifest_str(&parsed, &[key]) {
+                if let Some(v) = manifest_str(&parsed, &[key], || yaml_top_scalar_text(&text, key))
+                {
                     rows.push(("Chart.yaml".into(), key.into(), v));
                 }
             }
