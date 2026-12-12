@@ -26650,6 +26650,20 @@ fn curl_value_reads_as_url(value: &str) -> bool {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
 }
 
+/// Whether curl's long option `name` takes a value, by the table `tool_exec`
+/// reads curl's words with; `None` for an option the table lacks. For the
+/// test that compares the table with the installed curl.
+#[doc(hidden)]
+pub fn curl_table_long_takes_value(name: &str) -> Option<bool> {
+    curl_long_takes_value(name)
+}
+
+/// [`curl_table_long_takes_value`] for a short option.
+#[doc(hidden)]
+pub fn curl_table_short_takes_value(c: char) -> Option<bool> {
+    curl_short_takes_value(c)
+}
+
 /// The curl short option `c`, or `None` when `tool_exec` does not run it.
 fn curl_short_opt(c: char) -> Option<CurlOpt> {
     use CurlOpt::*;
@@ -27251,46 +27265,6 @@ mod curl_option_table_tests {
             if curl_short_opt(c).is_some() {
                 assert!(curl_short_takes_value(c).is_some(), "-{c}");
             }
-        }
-    }
-
-    /// The table agrees with the `curl` on PATH, when there is one: each option
-    /// it lists that the table has takes a value in both or in neither.
-    #[test]
-    fn table_agrees_with_installed_curl() {
-        let Ok(out) = std::process::Command::new("curl")
-            .args(["--help", "all"])
-            .stdin(std::process::Stdio::null())
-            .output()
-        else {
-            return;
-        };
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut checked = 0usize;
-        for line in text.lines() {
-            let words: Vec<&str> = line.split_whitespace().collect();
-            let (short, rest) = match words.first() {
-                Some(w) if w.len() == 3 && w.starts_with('-') && w.ends_with(',') => {
-                    (w.chars().nth(1), &words[1..])
-                }
-                _ => (None, &words[..]),
-            };
-            let Some(long) = rest.first().and_then(|w| w.strip_prefix("--")) else {
-                continue;
-            };
-            let takes = rest.get(1).is_some_and(|w| w.starts_with('<'));
-            if let Some(t) = curl_long_takes_value(long) {
-                assert_eq!(t, takes, "--{long}: {line}");
-                checked += 1;
-            }
-            if let Some(c) = short {
-                if let Some(t) = curl_short_takes_value(c) {
-                    assert_eq!(t, takes, "-{c}: {line}");
-                }
-            }
-        }
-        if out.status.success() && !text.trim().is_empty() {
-            assert!(checked > 100, "parsed only {checked} options:\n{text}");
         }
     }
 
