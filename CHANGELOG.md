@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Data & Ops (round 90b)
+
+- `config_edit` edits a YAML file of one document that starts with `%YAML`
+  or `%TAG` directives and `---`, or ends in `...`, and keeps both (it said
+  the file "holds several YAML documents"); a second document after the
+  marker is still refused.
+- `sql`, `sql_value` and `csv_columns` judge a `;`- or tab-separated `.csv`
+  as `open` does: three or more columns are `E_BAD_ARG` with the delimiter
+  hint, two are read with a note on stderr (they read one column, exit 0).
+  The hint names the file (`from_csv(cat("b.csv"), ...)`, `gzip_read(...)`
+  for a `.gz`, `csv_columns("b.csv", {delimiter: ";"})`), or says
+  `from_csv(text, ...)` for text; it named `f.csv` whatever was read.
+- `date_parse` reads an RFC 2822 two-digit year as RFC 2822 section 4.3 says
+  (`24` is 2024, `99` is 1999; it was the year 0024) and a three-digit year as
+  1900 + yyy, and reads what Python's `email.utils` reads: `EST`, `PST` and
+  the other US zones, a `(comment)` after the zone, names in any case, a
+  weekday with no comma or space after it, and `+0099` as 99 minutes.
+- `json_set` edits a JSON file with a UTF-8 BOM and keeps the BOM (it was
+  "not valid JSON", with a hint to fix the syntax), and adds a key as the last
+  member of its object in that object's layout, leaving every other byte as
+  it was (the whole file was rewritten).
+- A handle's preview and a `budget` page that shows only some of a table's
+  rows print no `@const`, `@dict`, `@prefix` or `@suffix` line: `@const
+  currency=USD` under `@items 800` read as true of all 800 rows when only the
+  3 shown had it. A page still reads back as its rows with `aecon_decode`.
+- A page from `budget(N, K)` prints in agent mode as the `--budget` page does:
+  the rows, the `@page` line and the next-page `@hint` (it printed a Record
+  with the page as an escaped string); the Record gains `max_tokens`.
+- `semver_parse`, `semver_compare`, `semver_sort` and `semver_bump` refuse
+  white space around a version, as `semver_valid` does, so
+  `where(semver_valid)` keeps exactly what they take (`semver_sort` returned
+  the padded string).
+- The YAML reader refuses a key or a flow item that starts with `@`, a
+  backtick, `%`, `,`, `]` or `}`, as it refused such a value and as PyYAML
+  does (`@x: 1` was the key `@x`; `{@x: 1}` was the key `{@x`), and folds a
+  plain scalar on the `---` line or after `? key` and `:` that goes on over
+  the next lines (`--- x` then `y` is `"x y"`), which it refused.
+- `median` and `percentile` give the finite answer for finite data whose
+  spread passes the largest Float (`median([-1.7e308, 1.7e308])` is 0.0, not
+  "float overflow"); `csv_columns` reads a `.csv.gz` or `.tsv.gz` as `open`
+  does; `config_edit` of a list item with nothing on its line says so (it
+  blamed a flow collection or an alias); `help("from_epoch")` says a Float is
+  rounded down, not that its fraction is dropped.
+
 ### Security (round 88a)
 
 - **Fixed (CLI error JSON leaked secrets, S-H1):** `SafetyError::to_json` now
