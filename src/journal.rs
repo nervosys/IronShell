@@ -1195,6 +1195,24 @@ pub fn seal_steps(mark: usize) {
     seal_since(mark);
 }
 
+/// Seal the steps recorded after `mark` again with the state their paths are
+/// in now, for a caller whose steps were sealed while another thread was
+/// still writing their paths (the stages of an `ish -b` pipeline run at the
+/// same time, and a stage that ends first seals the file a later one then
+/// writes: round 96c).
+pub fn reseal_steps(mark: usize) {
+    let mut s = state();
+    for e in s.journal.iter_mut().skip(mark) {
+        if e.path.is_empty() || !e.reversible() {
+            continue;
+        }
+        if let Some(after) = Fingerprint::of_path(&e.path) {
+            e.after = Some(after);
+            persist(e);
+        }
+    }
+}
+
 /// Record the state that each step recorded after `mark` left its path in.
 /// A step that is already sealed (an inner call of the same operation) keeps
 /// its seal, since the state it was sealed in is the state it left.
