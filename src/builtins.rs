@@ -26607,6 +26607,10 @@ fn curl_value_reads_as_url(value: &str) -> bool {
     if v.is_empty() || v.chars().any(char::is_whitespace) {
         return false;
     }
+    // `http:/h`, `HTTP:///h`: curl reads a scheme with one to three slashes.
+    if curl_scheme_len(v).is_some_and(|n| v[n + 1..].starts_with('/')) {
+        return true;
+    }
     if let Some(i) = v.find("://") {
         let scheme = &v[..i];
         return !scheme.is_empty()
@@ -27030,6 +27034,24 @@ fn curl_flag_refusal(shown: &str) -> anyhow::Error {
 
 /// Judge a URL curl is given: http or https only, no internal or metadata host,
 /// and the egress allowlist (and, before the spawn, the resolved address).
+/// The length of the scheme `word` opens with when curl would read one: a
+/// letter, then letters, digits, `+`, `-` or `.`, then `:` (the index of the
+/// `:`). curl takes a scheme only when a `/` follows the `:` (it guesses the
+/// scheme of any other word), and the http names are reported whatever
+/// follows, since a word that opens with one is never a host name to curl.
+pub(crate) fn curl_scheme_len(word: &str) -> Option<usize> {
+    let w = word.trim_start_matches(|c: char| c <= ' ');
+    let lead = word.len() - w.len();
+    let b = w.as_bytes();
+    if !b.first()?.is_ascii_alphabetic() {
+        return None;
+    }
+    let n = b
+        .iter()
+        .position(|&c| !(c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.')))?;
+    (b[n] == b':' && n <= 40).then_some(lead + n)
+}
+
 fn curl_url(arg: &str, resolve_dns: bool) -> Result<()> {
     const B: &str = "tool_exec";
     // `--url @FILE` makes curl 8.x read its URLs from FILE, which no check sees;
@@ -27041,19 +27063,44 @@ fn curl_url(arg: &str, resolve_dns: bool) -> Result<()> {
             "pass each http(s) URL as an argument",
         ));
     }
-    let candidate = match arg.split_once("://") {
-        Some((scheme, _)) => {
+    // curl reads a word as `scheme:` plus one to three slashes (`http:/h`,
+    // `HTTP:///h`), not only `scheme://`; a word with no scheme it reads as
+    // `http://` plus the word (round 96a S-M1: `http:/127.0.0.1/` was wrapped
+    // as `http://http:/127.0.0.1/`, whose host is `http`, while curl dials
+    // 127.0.0.1). So every word that names a scheme is judged by curl's
+    // reading, and only `http://` or `https://` with one plain host passes.
+    let candidate = match curl_scheme_len(arg) {
+        Some(n)
+            if arg[n + 1..].starts_with(['/', '\\'])
+                || arg[..n].eq_ignore_ascii_case("http")
+                || arg[..n].eq_ignore_ascii_case("https") =>
+        {
+            let scheme = &arg[..n];
             if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
                 return Err(crate::safety::policy_deny(
                     B,
-                    format!("{B}(curl): scheme '{scheme}://' is blocked by security policy"),
+                    format!("{B}(curl): scheme '{scheme}:' is blocked by security policy"),
                     "only http:// and https:// URLs are permitted",
+                ));
+            }
+            let rest = &arg[n + 1..];
+            let two = rest
+                .strip_prefix("//")
+                .is_some_and(|r| !r.is_empty() && !r.starts_with(['/', '\\']));
+            if !two {
+                return Err(crate::safety::policy_deny(
+                    B,
+                    format!(
+                        "{B}(curl): URL '{arg}' is refused: its scheme is not followed by exactly two slashes, so curl and the shell's check could read different hosts (SSRF protection)"
+                    ),
+                    "write the URL as http://host[:port]/path or https://host[:port]/path",
                 ));
             }
             arg.to_string()
         }
-        // Bare host/path without scheme: curl defaults to http://.
-        None => format!("http://{arg}"),
+        // Bare host/path without scheme (`host:8080/x` included): curl
+        // defaults to http://.
+        _ => format!("http://{arg}"),
     };
     crate::security::refuse_literal_internal_url(B, &candidate)?;
     crate::safety::check_egress(B, std::slice::from_ref(&candidate))?;
