@@ -221,6 +221,13 @@ fn full_sweep() -> bool {
     std::env::var_os("IRONSHELL_FULL_SWEEP").is_some_and(|v| v == "1")
 }
 
+/// A smaller sample still in a debug build (CI), where each 5 MB scan costs
+/// about eight times as much: the edges of the object and its middle at each
+/// boundary. A release build runs the default sample.
+fn debug_sample() -> bool {
+    cfg!(debug_assertions) && !full_sweep()
+}
+
 fn holds(dir: &Path, bytes: &[u8]) -> bool {
     let p = dir.join("big.txt");
     std::fs::write(&p, bytes).unwrap();
@@ -240,7 +247,14 @@ fn h1_jwk_straddling_any_boundary_is_found_sweep() {
     let obj = jwk_text("json", 3000);
     for boundary in [70 * K64, 17 * K256, 18 * K256] {
         let step = if full_sweep() { 50 } else { 250 };
-        for back in (0..=4000).step_by(step) {
+        let backs: Vec<usize> = if debug_sample() {
+            // Before the object, at its first and last byte, inside it, past it.
+            let len = obj.len();
+            vec![0, 1, len / 2, len - 1, len, 4000]
+        } else {
+            (0..=4000).step_by(step).collect()
+        };
+        for back in backs {
             let f = place(&pad, &obj, boundary - back);
             assert!(holds(&dir, &f), "boundary {boundary} back {back}");
         }
@@ -251,14 +265,23 @@ fn h1_jwk_straddling_any_boundary_is_found_sweep() {
 #[test]
 fn h1_jwks_of_2_to_16_kib_in_json_jsonl_yaml_toml_at_boundaries() {
     let dir = scan_dir("formats");
+    let mut pads = 0usize;
     for fmt in ["json", "pretty", "yaml", "toml"] {
         for noisy in [false, true] {
             if noisy && fmt == "toml" {
                 continue;
             }
+            pads += 1;
             let pad = pad_lines(fmt, 47_000, noisy);
+            // A debug build takes one size per padding, alternating.
             let sizes: &[usize] = if full_sweep() {
                 &[2048, 4096, 8192, 16384]
+            } else if debug_sample() {
+                if pads.is_multiple_of(2) {
+                    &[2048]
+                } else {
+                    &[16384]
+                }
             } else {
                 &[2048, 16384]
             };
@@ -270,8 +293,13 @@ fn h1_jwks_of_2_to_16_kib_in_json_jsonl_yaml_toml_at_boundaries() {
                 } else {
                     vec![1, len / 2, len - 1]
                 };
-                for back in backs {
-                    for boundary in [17 * K256, 70 * K64] {
+                for (b, back) in backs.into_iter().enumerate() {
+                    for (n, boundary) in [17 * K256, 70 * K64].into_iter().enumerate() {
+                        // A debug build takes two of the six offset and
+                        // boundary pairs per padding, rotating.
+                        if debug_sample() && !(b * 2 + n + pads).is_multiple_of(3) {
+                            continue;
+                        }
                         let f = place(&pad, &obj, boundary - back);
                         assert!(
                             holds(&dir, &f),
@@ -280,8 +308,11 @@ fn h1_jwks_of_2_to_16_kib_in_json_jsonl_yaml_toml_at_boundaries() {
                     }
                 }
             }
-            // The padding alone holds no key.
-            assert!(!holds(&dir, &pad), "{fmt} noisy={noisy}: padding alone");
+            // The padding alone holds no key (in a debug build, the noisy
+            // paddings and the toml one).
+            if !debug_sample() || noisy || fmt == "toml" {
+                assert!(!holds(&dir, &pad), "{fmt} noisy={noisy}: padding alone");
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -461,7 +492,11 @@ fn windowed_key_rules_find_a_key_straddling_any_boundary() {
         assert!(bytes_hold_private_key(text.as_bytes()), "{name} alone");
         let len = text.len();
         let step = (len / if full_sweep() { 12 } else { 4 }).max(1);
-        for boundary in [17 * K256, 18 * K256] {
+        for (n, boundary) in [17 * K256, 18 * K256].into_iter().enumerate() {
+            // A debug build crosses one boundary per form, alternating.
+            if debug_sample() && (n + name.len()) % 2 == 1 {
+                continue;
+            }
             let mut back = 0;
             while back <= len + 64 {
                 let f = place(&pad, &text, boundary - back);

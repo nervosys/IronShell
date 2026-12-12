@@ -403,7 +403,18 @@ pub fn validate_safe_path(path: &str) -> Result<PathBuf> {
         ));
     }
 
+    if let Some(e) = crate::safety::share_or_device_refusal(
+        "",
+        path,
+        crate::safety::current_mode() == crate::safety::Mode::Agent,
+    ) {
+        return Err(e.into());
+    }
     check_share_egress("path", path)?;
+    // A verbatim, device or NT spelling of a drive path is judged, and opened,
+    // as the drive path (round 100a S-H1).
+    let peeled = crate::safety::peel_device_prefix(path);
+    let path: &str = peeled.as_ref();
 
     let config = PATH_CONFIG
         .lock()
@@ -586,7 +597,10 @@ fn outside_jail(path: &str, as_agent: bool) -> bool {
     {
         return false;
     }
-    let given = Path::new(path);
+    // `\??\C:\x` is the drive path it names, not a path rooted on the
+    // current drive (round 100a S-M1).
+    let peeled = crate::safety::peel_device_prefix(path);
+    let given = Path::new(peeled.as_ref());
     let absolute = if given.is_absolute() {
         given.to_path_buf()
     } else {
@@ -747,7 +761,16 @@ pub fn read_jail_dispatch(
         // A name that exists is judged whole, even with `[` or `?` in it. A
         // `\\host\share` name is not probed: that opens an SMB connection.
         let given = s;
-        let exists = !crate::safety::names_a_remote_share(s) && Path::new(s).exists();
+        // The jail decides first, on the whole name as written and lexically
+        // placed, identically whether or not anything exists there (round 100a
+        // S-M3: `../outside/f/[x]/..` was judged by whether `f` existed).
+        let whole = crate::safety::resolve_path_str(given);
+        if outside_read_jail(&whole) {
+            check_read_jail(builtin, &whole)
+                .map_err(|e| crate::safety::with_link_hint(builtin, &whole, e))
+                .map_err(|e| as_given_if_extraction(builtin, given, e))?;
+        }
+        let exists = !crate::safety::names_a_remote_share(s) && Path::new(&whole).exists();
         let s = if exists { s } else { glob_base(s) };
         let resolved = crate::safety::resolve_path_str(s);
         // The shell's own audit log may be verified wherever the operator put it.
@@ -1116,7 +1139,13 @@ pub fn outside_path_literal(
     judged_path_literals(builtin, literals, piped)
         .into_iter()
         .find(|s| {
-            let exists = !crate::safety::names_a_remote_share(s) && Path::new(s.as_str()).exists();
+            // The whole name is judged first, on its text, whether or not
+            // anything exists there (round 100a S-M3), as the run judges it.
+            if outside_read_jail_as_agent(&crate::safety::resolve_path_str(s)) {
+                return true;
+            }
+            let exists = !crate::safety::names_a_remote_share(s)
+                && Path::new(&crate::safety::resolve_path_str(s)).exists();
             let judged = if exists { s.as_str() } else { glob_base(s) };
             outside_read_jail_as_agent(judged)
         })
@@ -1363,9 +1392,12 @@ const EXTRA_PATH_PARAMS: &[(&str, &str)] = &[
 /// Builtins whose subject (direct first argument or piped input) is always a path.
 const PATH_SUBJECT: &[&str] = &["file_exists", "file_backup", "gzip_read", "plugin_load"];
 
-/// Whether `name`, a parameter of `builtin`, takes a file-system path.
-fn is_path_param(builtin: &str, name: &str) -> bool {
-    if NOT_A_PATH.contains(&(builtin, name)) {
+/// Whether `name`, a parameter of `builtin`, takes a file-system path. The
+/// one rule of the dispatcher's read jail and of `--explain`; an alias is
+/// judged as the builtin it names.
+pub(crate) fn is_path_param(builtin: &str, name: &str) -> bool {
+    let canonical = crate::signature::signature_of(builtin).map_or(builtin, |s| s.name);
+    if NOT_A_PATH.contains(&(builtin, name)) || NOT_A_PATH.contains(&(canonical, name)) {
         return false;
     }
     if names_a_path_param(name) {
@@ -1387,6 +1419,10 @@ const NOT_A_PATH: &[(&str, &str)] = &[
     ("docker_build", "tag"),
     ("podman_build", "tag"),
     ("buildah_build", "tag"),
+    // Round 100a D-L2: a label for a document or the id of an entity of the
+    // process-local stores, never read from disk.
+    ("rag_index", "source"),
+    ("kg_relate", "source"),
 ];
 
 /// Builtins whose path parameters also take a remote location.
@@ -1447,10 +1483,12 @@ pub(crate) const GLOB_EXPANDING: &[&str] = &["cat", "grep", "ls", "glob", "fs_gl
 /// Whether `s` is written as a glob: a `*` or `?`, or a `[` closed by a `]`,
 /// past any Windows verbatim or device prefix.
 pub(crate) fn written_as_glob(s: &str) -> bool {
-    let body = ["\\\\?\\", "\\\\.\\", "//?/", "//./"]
-        .iter()
-        .find(|p| s.starts_with(**p))
-        .map_or(s, |p| &s[p.len()..]);
+    // Round 100a: every prefix `canonical_local_path` peels, `\??\` included.
+    let peeled = match crate::safety::windows_path_spelling(s) {
+        crate::safety::PathSpelling::Local(p) => p,
+        _ => s.to_string(),
+    };
+    let body = peeled.as_str();
     body.contains(['*', '?']) || body.find('[').is_some_and(|i| body[i + 1..].contains(']'))
 }
 
@@ -1467,16 +1505,29 @@ pub(crate) fn unexpanded_glob_refusal(builtin: &str, s: &str) -> Option<anyhow::
         || s.contains(['\0', '\n'])
         || crate::safety::names_a_remote_share(s)
         || !written_as_glob(s)
-        || Path::new(s).exists()
     {
         return None;
     }
+    // The jail decides first (round 100a S-M3): a name outside the workspace
+    // is the jail's to refuse, before anything is asked of the file system, so
+    // whether it exists cannot change the answer. Existence is then asked of
+    // the path the builtin will open, not of the text against the process's
+    // working directory.
+    let resolved = crate::safety::resolve_path_str(s);
+    if outside_read_jail(&resolved) {
+        return None;
+    }
+    if Path::new(&resolved).exists() {
+        return None;
+    }
+    // A name with `[` in it may be a misspelt file name, not a glob (round
+    // 100a D-L3): the message names both readings.
     Some(crate::safety::bad_arg_with_hint(
         builtin,
         "the path of an existing file (this builtin does not expand globs)",
-        &format!("the glob '{s}'"),
+        &format!("'{s}', which names no file and is written as a glob"),
         &format!(
-            "{builtin} does not expand glob characters; list the files with glob(\"{s}\") and pass each (cat, grep and ls expand a glob themselves)"
+            "no file is named '{s}'; if it is a file name, check its spelling, and if it is a glob, {builtin} does not expand one: list the files with glob(\"{s}\") and pass each (cat, grep and ls expand a glob themselves)"
         ),
     ))
 }
@@ -1512,6 +1563,16 @@ fn as_given_if_extraction(builtin: &str, given: &str, e: anyhow::Error) -> anyho
 /// refused by [`outside_read_jail`]. It runs before any existence check, so a
 /// missing path outside the workspace and an existing one answer alike.
 pub fn check_read_jail(builtin: &str, path: &str) -> Result<()> {
+    // A share or device is refused on its text in agent mode, before the jail
+    // walk could open it (round 100a S-M1).
+    if let Some(e) = crate::safety::share_or_device_refusal(
+        builtin,
+        path,
+        crate::safety::current_mode() == crate::safety::Mode::Agent,
+    ) {
+        audit_read_refusal(builtin, path);
+        return Err(e.into());
+    }
     if outside_read_jail(path) {
         audit_read_refusal(builtin, path);
         return Err(crate::safety::outside_workspace_shown(
@@ -1644,8 +1705,12 @@ fn key_marker_at(
     // `-----BEGIN ` then upper-case/digit/hyphen words (`ED25519`, `X25519`,
     // `SSH2`, `PKCS8`, `PGP`), then `PRIVATE KEY-----` or `PRIVATE KEY BLOCK-----`.
     let tail = &rest[BEGIN.len()..];
+    // At most 128 bytes: the words of a marker are short, and a run of them
+    // read to the end of the text made a line of markers quadratic (round
+    // 100a S-H3).
     let raw_words = tail
         .iter()
+        .take(128)
         .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(**c, b' ' | b'-'))
         .count();
     if raw_words == tail.len() && !at_end && raw_words < 64 {
@@ -2942,7 +3007,8 @@ fn decode_literal_escapes(buf: &[u8]) -> Option<MappedView> {
 /// optional string prefix (`b`, `r`, `f`, `u`, `L`, `@`, `u8`) and an opening
 /// quote vanish, so the pieces of a key written as Java `"..." +`, Python's
 /// implicit concatenation or a list, adjacent C literals, PHP `.`, SQL `||` or
-/// one quoted string per line read as one base64 run. Literals more than
+/// one quoted string per line read as one base64 run; a line may open with a
+/// row index (`1,"..."`, round 100a). Literals more than
 /// [`JOIN_GAP_MAX`] bytes of white space apart are not joined. `None` when
 /// nothing was joined.
 fn join_literals_mapped(buf: &[u8]) -> Option<MappedView> {
@@ -2962,6 +3028,22 @@ fn join_literals_mapped(buf: &[u8]) -> Option<MappedView> {
         if quote(c) {
             let mut j = i + 1;
             skip_ws(&mut j);
+            // A row of a table that numbers its pieces (round 100a D-L4:
+            // `part,blob` then `0,"MIIE..."` and `1,"..."`): at the start of
+            // a line, an index of up to 10 digits and its field separator.
+            if buf[i + 1..j].contains(&b'\n') {
+                let digits = buf[j..]
+                    .iter()
+                    .take(11)
+                    .take_while(|d| d.is_ascii_digit())
+                    .count();
+                if (1..=10).contains(&digits)
+                    && matches!(buf.get(j + digits), Some(b',' | b';' | b'\t' | b'|'))
+                {
+                    j += digits + 1;
+                    skip_ws(&mut j);
+                }
+            }
             let mut joiners = 0usize;
             while joiners < 2
                 && j < buf.len()
@@ -4887,6 +4969,10 @@ static OTHER_KEY_FORMATS: std::sync::LazyLock<regex::bytes::Regex> =
 /// body, the normalized view (escapes, markup, joined literals), base64 of a
 /// PEM, and a JWK private member.
 fn views_hold_key(buf: &[u8], file_start: bool, at_end: bool) -> bool {
+    // Each view below is linear in `buf`; between them the run's deadline is
+    // read, and a scan it stops counts as a hit (round 100a S-H3: fail closed,
+    // so the caller refuses the read rather than print what it never judged).
+    let cut = scan_deadline_passed;
     [
         b"-----BEGIN ".as_slice(),
         b"PuTTY-User-Key-File-".as_slice(),
@@ -4897,10 +4983,23 @@ fn views_hold_key(buf: &[u8], file_start: bool, at_end: bool) -> bool {
             .any(|at| key_marker_at(buf, at, file_start, at_end, false) == Some(true))
     }) || AGE_IDENTITY_BYTES.is_match(buf)
         || OTHER_KEY_FORMATS.is_match(buf)
+        || cut()
         || normalized_view_holds_key(buf, at_end)
+        || cut()
         || buffer_holds_base64_pem(buf)
+        || cut()
         || buffer_holds_base64_der(buf)
+        || cut()
         || buffer_holds_private_jwk(buf)
+        || cut()
+}
+
+/// Whether the run's deadline has passed, for the key scan's loops: a scan
+/// that stops there counts as having found a key (round 100a S-H3), and the
+/// read it was judging is refused with E_BUDGET_EXCEEDED (see
+/// [`refuse_private_key_read`]).
+fn scan_deadline_passed() -> bool {
+    crate::safety::deadline_passed()
 }
 
 /// [`views_hold_key`] on the buffer, and on its UTF-16 view when it is UTF-16.
@@ -4946,9 +5045,36 @@ pub enum ProtectedContent {
     /// A KeePass password database (`.kdbx` / `.kdb`), which holds encrypted
     /// credentials and keys.
     KeePassVault,
+    /// A tar or zip archive or a gzip stream whose members could not all be
+    /// judged within the bounds of the scan (round 100a S-H2: 64 MiB read and
+    /// expanded, 10,000 members, 4 levels, the run's deadline, or a member in
+    /// a compression method the shell cannot read), so a private key inside it
+    /// cannot be ruled out. It fails closed: its bytes are not returned or
+    /// transformed, while listing, hashing and extracting it stay allowed
+    /// (see [`protected_content_for`]).
+    UnjudgedContainer,
 }
 
 impl ProtectedContent {
+    /// The code a refusal for this content carries: `E_BUDGET_EXCEEDED` for a
+    /// container the scan could not finish (it was not found to hold a key;
+    /// its bounds were reached), as the upload scan reports the same bounds,
+    /// and `E_POLICY_DENY` for content judged protected.
+    pub fn error_code(self) -> crate::safety::ErrorCode {
+        match self {
+            ProtectedContent::UnjudgedContainer => crate::safety::ErrorCode::BudgetExceeded,
+            _ => crate::safety::ErrorCode::PolicyDeny,
+        }
+    }
+
+    /// [`Self::error_code`] as its name, for `--explain`.
+    pub fn code_name(self) -> &'static str {
+        match self {
+            ProtectedContent::UnjudgedContainer => "E_BUDGET_EXCEEDED",
+            _ => "E_POLICY_DENY",
+        }
+    }
+
     /// How a refusal says what the file is.
     pub fn phrase(self) -> &'static str {
         match self {
@@ -4966,6 +5092,9 @@ impl ProtectedContent {
             }
             ProtectedContent::KeePassVault => {
                 "is a KeePass password database (judged by its structure, not its name), which holds stored credentials"
+            }
+            ProtectedContent::UnjudgedContainer => {
+                "is an archive or compressed stream that could not be judged for a private key within the scan's bounds (64 MiB read and expanded, 10,000 members, 4 levels, the run's deadline, or a member compressed with a method the shell cannot read), so a key inside it cannot be ruled out; list, hash or extract it instead (tar_extract and zip_extract judge each file they write when it is read)"
             }
         }
     }
@@ -5209,10 +5338,22 @@ fn der_private_key_content(content: &[u8]) -> bool {
     if version(0) && el.len() == 6 && all_ints(1, 6) {
         return true;
     }
-    // SEC1 EC.
+    // SEC1 EC, exactly (round 100a D-M1: an SNMPv2c GetRequest,
+    // `{ INTEGER 1, OCTET STRING community, [0] { INTEGER ... } }`, has the
+    // same outline): the private key is an OCTET STRING of a curve's size
+    // (14 to 72 bytes, secp112 to sect571), `[0]` holds the curve's OBJECT
+    // IDENTIFIER or its ECParameters SEQUENCE, and `[1]` a BIT STRING.
+    let curve_key = el
+        .get(1)
+        .is_some_and(|(t, b)| ber_octets_len(*t, b, 0).is_some_and(|n| (14..=72).contains(&n)));
+    let sec1_tail_ok = (2..el.len()).all(|i| match el[i].0 {
+        0xa0 => matches!(el[i].1.first(), Some(0x06 | 0x30)),
+        0xa1 => el[i].1.first() == Some(&0x03),
+        _ => false,
+    });
     if version(1)
-        && octets(1)
-        && (2..el.len()).all(|i| matches!(el[i].0, 0xa0 | 0xa1))
+        && curve_key
+        && sec1_tail_ok
         && el.len() <= 4
         && el[2..].windows(2).all(|w| w[0].0 < w[1].0)
     {
@@ -5251,6 +5392,17 @@ fn password_encryption_alg(alg: &[u8]) -> bool {
         return true;
     }
     oid.len() == 10 && oid.starts_with(&PKCS12_PBE)
+}
+
+/// [`protected_content`] as `builtin` is judged on it: an archive that could
+/// not be judged ([`ProtectedContent::UnjudgedContainer`]) may still be
+/// extracted, since each file written is judged on its own when it is read;
+/// every other use of its bytes is refused.
+pub(crate) fn protected_content_for(builtin: &str, path: &str) -> Option<ProtectedContent> {
+    protected_content(path).filter(|kind| {
+        *kind != ProtectedContent::UnjudgedContainer
+            || !matches!(builtin, "tar_extract" | "zip_extract" | "unzip")
+    })
 }
 
 /// What the file at `path` holds that is protected: a private key by its text
@@ -5358,7 +5510,217 @@ fn protected_content_single(path: &str, meta: &fs::Metadata) -> Option<Protected
     if sqlite_file_header(&head) && sqlite_holds_der_key(path) {
         return Some(ProtectedContent::PrivateKey);
     }
+    if let Some(kind) = container_protected_content(path, &head, file_len) {
+        return Some(kind);
+    }
     text_holds_private_key(path, meta).then_some(ProtectedContent::PrivateKey)
+}
+
+/// The most bytes a container is read and expanded to when it is judged for
+/// what it holds (round 100a S-H2): the file itself and everything decompressed
+/// from it, across every level.
+const CONTAINER_SCAN_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// The most members of all levels of one container that are judged.
+const CONTAINER_SCAN_MAX_ENTRIES: usize = 10_000;
+/// The most container levels opened (`.tar.gz` inside a `.zip` is three).
+const CONTAINER_SCAN_MAX_DEPTH: usize = 4;
+
+/// What a container file holds that is protected (round 100a S-H2): a tar
+/// archive, a zip archive (stored and deflated members) or a gzip stream, and
+/// any of them inside another, judged member by member by the rules a file is
+/// judged by ([`bytes_protected_content`]), so a DER key in `d.tar`, a stored
+/// `d.zip` or `k.der.gz` makes the container a protected file, read, edited and
+/// transformed as the key itself would be. The work is bounded: at most
+/// [`CONTAINER_SCAN_MAX_BYTES`] read and expanded, [`CONTAINER_SCAN_MAX_ENTRIES`]
+/// members and [`CONTAINER_SCAN_MAX_DEPTH`] levels; what lies past a bound is
+/// not judged, and a member that cannot be read (encrypted, another method) is
+/// passed over, so an ordinary archive stays readable. `None` for a file that
+/// is no such container.
+fn container_protected_content(path: &str, head: &[u8], file_len: u64) -> Option<ProtectedContent> {
+    use std::io::Read;
+    let gzip = head.starts_with(&[0x1f, 0x8b]);
+    let zip = head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06");
+    let tar = has_valid_tar_header(head);
+    if !(gzip || zip || tar) {
+        return None;
+    }
+    // Past the bounds the container is not judged, and fails closed (the
+    // coordinator's rule for round 100a: a key inside a 65 MiB tar).
+    if file_len > CONTAINER_SCAN_MAX_BYTES {
+        return Some(ProtectedContent::UnjudgedContainer);
+    }
+    let mut data = Vec::with_capacity(file_len as usize);
+    fs::File::open(path)
+        .ok()?
+        .take(CONTAINER_SCAN_MAX_BYTES)
+        .read_to_end(&mut data)
+        .ok()?;
+    if (data.len() as u64) < file_len {
+        // It grew while it was read: judged on what was read, as any file.
+        return Some(ProtectedContent::UnjudgedContainer);
+    }
+    let mut budget = ContainerBudget {
+        bytes: CONTAINER_SCAN_MAX_BYTES.saturating_sub(data.len() as u64),
+        entries: CONTAINER_SCAN_MAX_ENTRIES,
+    };
+    container_bytes_protected(&data, 0, &mut budget, true)
+}
+
+/// What is left of the bounds of one [`container_protected_content`] call.
+struct ContainerBudget {
+    bytes: u64,
+    entries: usize,
+}
+
+/// [`container_protected_content`] over bytes in memory: `buf` itself when it
+/// is a member (not `top`), then what it holds when it is a container. A
+/// container whose members cannot all be judged within `budget`, the depth
+/// bound or the run's deadline, or that cannot be read to its end, is
+/// [`ProtectedContent::UnjudgedContainer`]: the scan fails closed.
+fn container_bytes_protected(
+    buf: &[u8],
+    depth: usize,
+    budget: &mut ContainerBudget,
+    top: bool,
+) -> Option<ProtectedContent> {
+    use std::io::Read;
+    const UNJUDGED: Option<ProtectedContent> = Some(ProtectedContent::UnjudgedContainer);
+    if !top {
+        if let Some(kind) = bytes_protected_content(buf) {
+            return Some(kind);
+        }
+    }
+    let gzip = buf.starts_with(&[0x1f, 0x8b]);
+    let zip = buf.starts_with(b"PK\x03\x04") || buf.starts_with(b"PK\x05\x06");
+    let tar = has_valid_tar_header(buf);
+    if !(gzip || zip || tar) {
+        return None;
+    }
+    if depth >= CONTAINER_SCAN_MAX_DEPTH || crate::safety::deadline_passed() {
+        return UNJUDGED;
+    }
+    // Reads `reader` whole within the byte budget; `None` past it.
+    fn read_within(reader: &mut dyn Read, budget: &mut ContainerBudget) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        let _ = reader
+            .take(budget.bytes.saturating_add(1))
+            .read_to_end(&mut out);
+        if out.len() as u64 > budget.bytes {
+            return None;
+        }
+        budget.bytes -= out.len() as u64;
+        Some(out)
+    }
+    if gzip {
+        let mut decoder = flate2::read::MultiGzDecoder::new(buf);
+        let Some(out) = read_within(&mut decoder, budget) else {
+            return UNJUDGED;
+        };
+        return container_bytes_protected(&out, depth + 1, budget, false);
+    }
+    if zip {
+        let Ok(mut zip) = zip::ZipArchive::new(std::io::Cursor::new(buf)) else {
+            return UNJUDGED;
+        };
+        for i in 0..zip.len() {
+            if budget.entries == 0 {
+                return UNJUDGED;
+            }
+            budget.entries -= 1;
+            let (is_dir, encrypted) = match zip.by_index_raw(i) {
+                Ok(raw) => (raw.is_dir(), raw.encrypted()),
+                Err(_) => return UNJUDGED,
+            };
+            if is_dir {
+                continue;
+            }
+            let mut entry = match zip.by_index(i) {
+                Ok(entry) => entry,
+                // An encrypted member says nothing without its password.
+                Err(_) if encrypted => continue,
+                Err(_) => return UNJUDGED,
+            };
+            let Some(member) = read_within(&mut entry, budget) else {
+                return UNJUDGED;
+            };
+            if let Some(kind) = container_bytes_protected(&member, depth + 1, budget, false) {
+                return Some(kind);
+            }
+        }
+        return None;
+    }
+    let mut archive = tar::Archive::new(buf);
+    let Ok(entries) = archive.entries() else {
+        return UNJUDGED;
+    };
+    for entry in entries {
+        if budget.entries == 0 || crate::safety::deadline_passed() {
+            return UNJUDGED;
+        }
+        budget.entries -= 1;
+        let Ok(mut entry) = entry else {
+            return UNJUDGED;
+        };
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        // The member's bytes lie in `buf` already: they count once, and are
+        // read whole.
+        let mut member = Vec::with_capacity((entry.size() as usize).min(buf.len()));
+        if entry.read_to_end(&mut member).is_err() {
+            return UNJUDGED;
+        }
+        if let Some(kind) = container_bytes_protected(&member, depth + 1, budget, false) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+/// The compressed format of a file whose content cannot be judged in-process
+/// (round 100a S-H2): xz, bzip2, zstd, lzip, lzop, lz4, 7z, RAR and Unix
+/// `compress`. In agent mode its bytes are not printed, since a private key
+/// inside them could not be seen; it can still be listed, hashed, copied as a
+/// whole name, and decompressed (`xz_decompress`), after which what it held is
+/// judged as any file is. `None` for any other file.
+pub(crate) fn opaque_compressed_format(path: &str) -> Option<&'static str> {
+    use std::io::Read;
+    let mut head = [0u8; 16];
+    let n = fs::File::open(path).ok()?.read(&mut head).ok()?;
+    let head = &head[..n];
+    if head.len() >= 10
+        && head.starts_with(b"BZh")
+        && (b'1'..=b'9').contains(&head[3])
+        && (head[4..10] == [0x31, 0x41, 0x59, 0x26, 0x53, 0x59]
+            || head[4..10] == [0x17, 0x72, 0x45, 0x38, 0x50, 0x90])
+    {
+        return Some("bzip2");
+    }
+    if head.starts_with(b"\xfd7zXZ\x00") {
+        return Some("xz");
+    }
+    if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        return Some("zstd");
+    }
+    if head.starts_with(&[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) {
+        return Some("7z");
+    }
+    if head.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
+        return Some("lz4");
+    }
+    if head.starts_with(b"Rar!\x1a\x07") {
+        return Some("RAR");
+    }
+    if head.starts_with(b"LZIP") {
+        return Some("lzip");
+    }
+    if head.starts_with(b"\x89LZO\x00") {
+        return Some("lzop");
+    }
+    if head.starts_with(&[0x1f, 0x9d]) {
+        return Some("compress (.Z)");
+    }
+    None
 }
 
 /// Whether `head` opens a SQLite database, its write-ahead log or its rollback
@@ -5506,7 +5868,7 @@ fn text_holds_private_key(path: &str, meta: &fs::Metadata) -> bool {
         let at_end = n == 0;
         buf.extend_from_slice(&chunk[..n]);
         read += n as u64;
-        if buffer_holds_key(&buf, file_start, at_end) {
+        if scan_deadline_passed() || buffer_holds_key(&buf, file_start, at_end) {
             return true;
         }
         let base = read - buf.len() as u64;
@@ -5618,6 +5980,10 @@ struct JwkAround {
     braces: Vec<usize>,
     memo: JMemo,
     covered_to: u64,
+    /// The file range of a line found to be no block (see [`jwk_block_around`]):
+    /// a later marker on that line is not looked at again (round 100a S-H3: a
+    /// line of thousands of markers was walked back to its start for each).
+    no_block_line: (u64, u64),
     work: usize,
     budget: usize,
 }
@@ -5632,6 +5998,7 @@ impl JwkAround {
             braces: Vec::new(),
             memo: JMemo::default(),
             covered_to: 0,
+            no_block_line: (0, 0),
             work: 0,
             budget: (len as usize).saturating_mul(32).saturating_add(64 << 20),
         }
@@ -5642,6 +6009,9 @@ impl JwkAround {
         use std::io::{Read, Seek, SeekFrom};
         if h < self.covered_to {
             return false;
+        }
+        if scan_deadline_passed() {
+            return true;
         }
         let need_from = h.saturating_sub(JWK_OBJECT_MAX as u64);
         let need_to = (h + JWK_OBJECT_MAX as u64).min(self.len);
@@ -5705,7 +6075,19 @@ impl JwkAround {
             }
         }
         self.work += work;
-        if let Some((bs, be, cut)) = jwk_block_around(reg, rel, at_file_start) {
+        let (nl_from, nl_to) = self.no_block_line;
+        let block = if nl_from <= h && h < nl_to {
+            None
+        } else {
+            let found = jwk_block_around(reg, rel, at_file_start);
+            if found.is_none() {
+                let ls = memchr::memrchr(b'\n', &reg[..rel]).map_or(0, |p| p + 1);
+                let le = memchr::memchr(b'\n', &reg[rel..]).map_or(reg.len(), |o| rel + o);
+                self.no_block_line = (self.start + ls as u64, self.start + le as u64);
+            }
+            found
+        };
+        if let Some((bs, be, cut)) = block {
             let block = &reg[bs..be];
             self.work += 4 * block.len();
             if buffer_holds_private_jwk(block) || parsed_holds_private_jwk(block) {
@@ -5882,6 +6264,14 @@ fn jwk_enclosing(
     while k > 0 && braces[k - 1] >= lo {
         k -= 1;
         let s = braces[k];
+        // Each brace passed over is work too (round 100a S-H3): a line of
+        // `{{{{"d"` passed every brace before each marker, all in the memo, and
+        // was quadratic with none of it counted.
+        *work += 8;
+        mine += 8;
+        if mine > JWK_MARKER_WORK {
+            return Around::Unjudged;
+        }
         if memo.failed.contains(&s) {
             failed = true;
             continue;
@@ -6032,6 +6422,9 @@ fn jwk_markers_hold(buf: &[u8]) -> bool {
         if judged.0 < h && h < judged.1 {
             continue;
         }
+        if scan_deadline_passed() {
+            return true;
+        }
         if work > budget {
             if private_member_at(buf, h, true) {
                 return true;
@@ -6058,8 +6451,11 @@ fn jwk_markers_hold(buf: &[u8]) -> bool {
 /// ([`jwk_markers_hold`]), and the same on the UTF-16 view.
 fn bytes_hold_private_jwk(buf: &[u8]) -> bool {
     buffer_holds_private_jwk(buf)
+        || scan_deadline_passed()
         || parsed_holds_private_jwk(buf)
+        || scan_deadline_passed()
         || jwk_markers_hold(buf)
+        || scan_deadline_passed()
         || utf16_ascii_view(buf)
             .is_some_and(|v| buffer_holds_private_jwk(&v) || jwk_markers_hold(&v))
 }
@@ -6106,14 +6502,54 @@ pub fn refuse_private_key_read(builtin: &str, path: &str) -> Result<()> {
     if !key_rules_apply() {
         return Ok(());
     }
-    if let Some(kind) = protected_content(path) {
-        return Err(crate::safety::policy_deny(
+    let path = &crate::safety::resolve_path_str(path);
+    let found = protected_content(path);
+    // A scan the deadline stopped could not say the file holds no key: the
+    // read is refused, never printed (round 100a S-H3, fail closed).
+    if crate::safety::deadline_passed() {
+        return Err(crate::safety::budget_exceeded(
             builtin,
-            format!("access denied: {} {}", shown_for_refusal(path), kind.phrase()),
-            "this is a security policy, not a malformed call; no other spelling of the same path will pass",
+            format!(
+                "{} could not be scanned for private keys before the run's deadline, so it is not read",
+                shown_for_refusal(path)
+            ),
+            "give the run a longer --timeout SECONDS, or read a smaller file",
         ));
     }
+    if let Some(kind) = found {
+        let mut e = crate::safety::SafetyError {
+            code: kind.error_code(),
+            message: format!("access denied: {} {}", shown_for_refusal(path), kind.phrase()),
+            builtin: builtin.to_string(),
+            hint: "this is a security policy, not a malformed call; no other spelling of the same path will pass".to_string(),
+            approval: None,
+            did_you_mean: Vec::new(),
+            expected: String::new(),
+            got: String::new(),
+            extra: serde_json::Map::new(),
+        };
+        if kind == ProtectedContent::UnjudgedContainer {
+            e.hint = "list, hash or extract it (tar_extract, zip_extract) and read what it holds; the bounds are not lifted by another spelling".to_string();
+        }
+        return Err(anyhow::Error::new(e));
+    }
+    if let Some(format) = opaque_compressed_format(path) {
+        return Err(opaque_compressed_refusal(builtin, path, format));
+    }
     Ok(())
+}
+
+/// The refusal of a read of a compressed stream that cannot be judged for a
+/// private key in-process (see [`opaque_compressed_format`]).
+fn opaque_compressed_refusal(builtin: &str, path: &str, format: &str) -> anyhow::Error {
+    crate::safety::policy_deny(
+        builtin,
+        format!(
+            "access denied: {} is {format} compressed data, which cannot be inspected for private keys in agent mode, so its bytes are not printed",
+            shown_for_refusal(path)
+        ),
+        "decompress it first (xz_decompress, bzip2_decompress, or the tool for its format) and read what it holds; listing, hashing and decompressing it are allowed",
+    )
 }
 
 /// Whether in-memory bytes hold a protected secret (binary container / DER key,
@@ -7211,9 +7647,9 @@ pub fn refuse_key_edit(builtin: &str, path: &str) -> Result<()> {
 /// The structured refusal [`refuse_key_edit`] returns, whatever the mode:
 /// `None` when the file holds nothing protected.
 fn key_edit_refusal(builtin: &str, path: &str) -> Option<crate::safety::SafetyError> {
-    let kind = protected_content(path)?;
+    let kind = protected_content_for(builtin, path)?;
     Some(crate::safety::SafetyError {
-        code: crate::safety::ErrorCode::PolicyDeny,
+        code: kind.error_code(),
         message: format!(
             "access denied: {} {}; it is not edited, appended to, copied or transformed",
             shown_for_refusal(path),
@@ -7269,14 +7705,19 @@ pub fn key_edit_refusal_at(builtin: &str, target: &str) -> Option<crate::safety:
 /// on the path it resolved. Agent mode only, and only for an existing regular
 /// file.
 pub fn refuse_key_source(builtin: &str, resolved: &str) -> Result<()> {
-    if !key_rules_apply()
-        || resolved.is_empty()
-        || crate::safety::names_a_remote_share(resolved)
-        || !Path::new(resolved).is_file()
-    {
+    if !key_rules_apply() || resolved.is_empty() {
         return Ok(());
     }
-    refuse_key_edit(builtin, resolved)
+    // A share or device is refused on its text (round 100a S-H1: a device
+    // spelling of a drive path was taken for a share and skipped).
+    if let Some(e) = crate::safety::share_or_device_refusal(builtin, resolved, true) {
+        return Err(e.into());
+    }
+    let resolved = crate::safety::resolve_path_str(resolved);
+    if !Path::new(&resolved).is_file() {
+        return Ok(());
+    }
+    refuse_key_edit(builtin, &resolved)
 }
 
 /// What `--explain` says the run would answer for a file a call names (round
@@ -7461,11 +7902,12 @@ pub fn explain_key_refusal_excluding(
                             }
                         }
                         Ok(meta) if meta.is_file() => {
-                            if let Some(kind) = protected_content(&s) {
+                            if let Some(kind) = protected_content_for(builtin, &s) {
                                 return Some(format!(
-                                    "{} {}, so the run refuses it with E_POLICY_DENY",
+                                    "{} {}, so the run refuses it with {}",
                                     shown_for_refusal(&s),
-                                    kind.phrase()
+                                    kind.phrase(),
+                                    kind.code_name()
                                 ));
                             }
                             if uploads {
@@ -7479,11 +7921,12 @@ pub fn explain_key_refusal_excluding(
                     }
                 } else if ft.is_file() {
                     let s = ep.to_string_lossy();
-                    if let Some(kind) = protected_content(&s) {
+                    if let Some(kind) = protected_content_for(builtin, &s) {
                         return Some(format!(
-                            "{} {}, so the run refuses it with E_POLICY_DENY",
+                            "{} {}, so the run refuses it with {}",
                             shown_for_refusal(&s),
-                            kind.phrase()
+                            kind.phrase(),
+                            kind.code_name()
                         ));
                     }
                     if uploads {
@@ -7499,12 +7942,21 @@ pub fn explain_key_refusal_excluding(
     if !p.is_file() {
         return None;
     }
-    if let Some(kind) = protected_content(&resolved) {
+    if let Some(kind) = protected_content_for(builtin, &resolved) {
         return Some(format!(
-            "{} {}, so the run refuses it with E_POLICY_DENY",
+            "{} {}, so the run refuses it with {}",
             shown_for_refusal(&resolved),
-            kind.phrase()
+            kind.phrase(),
+            kind.code_name()
         ));
+    }
+    if reads {
+        if let Some(format) = opaque_compressed_format(&resolved) {
+            return Some(format!(
+                "{} is {format} compressed data, which cannot be inspected for private keys, so the run refuses to print it with E_POLICY_DENY",
+                shown_for_refusal(&resolved)
+            ));
+        }
     }
     if uploads {
         if let Err(err) = refuse_private_key_in_archive_always(builtin, &resolved) {

@@ -4348,24 +4348,21 @@ fn is_url_scheme(prefix: &str) -> bool {
 /// `//?/`, `\\.\`, `//./`, in any mix of separators), or `None` when it has none.
 /// `\\?\UNC\host\share` is a network path, not a local one: it gives `None`, so
 /// it is never turned into a name that could be probed.
-fn strip_device_prefix(s: &str) -> Option<&str> {
+///
+/// Round 100a: read by [`windows_path_spelling`], so the NT prefix `\??\` is
+/// peeled too, and a share or device (`\??\UNC\h\s`, `\\?\GLOBALROOT\...`)
+/// gives `None`. Applied on every platform: a word is judged in the spellings
+/// a Windows program may resolve wherever the approval is made.
+fn strip_device_prefix(s: &str) -> Option<String> {
     let b = s.as_bytes();
-    if b.len() < 4
-        || !matches!(b[0], b'/' | b'\\')
-        || !matches!(b[1], b'/' | b'\\')
-        || !matches!(b[2], b'?' | b'.')
-        || !matches!(b[3], b'/' | b'\\')
-    {
+    let sep = |c: u8| c == b'/' || c == b'\\';
+    if b.len() < 4 || !sep(b[0]) || !sep(b[3]) {
         return None;
     }
-    let rest = &s[4..];
-    let head = rest.get(..3).unwrap_or(rest);
-    if head.eq_ignore_ascii_case("unc")
-        && (rest.len() == 3 || matches!(rest.as_bytes()[3], b'/' | b'\\'))
-    {
-        return None;
+    match windows_path_spelling(s) {
+        PathSpelling::Local(p) if p != s => Some(p),
+        _ => None,
     }
-    Some(rest)
 }
 
 /// Decode the `%XX` escapes of `s`; a malformed escape stays as written.
@@ -5740,6 +5737,21 @@ pub fn write_jail_refusal_as_agent(path: &str) -> Option<String> {
 /// human mode the path is left as-is, so the OS resolves it against the current
 /// directory like any normal shell.
 pub fn resolve_path_str(path: &str) -> String {
+    // A verbatim, device or NT spelling of a drive path (`//?/C:/x`, `\??\C:\x`)
+    // is the drive path it names (round 100a S-H1): the jail, the key checks and
+    // the write all see one spelling. A share or device stays as written; every
+    // caller refuses or skips it unprobed (see `names_a_remote_share`).
+    let peeled = if cfg!(windows) {
+        if !matches!(canonical_local_path(path), PathSpelling::Local(_)) {
+            // `\??\UNC\host\s` is not root-relative: joined to the drive, it
+            // read as a local path outside the workspace, not as a share.
+            return path.to_string();
+        }
+        strip_device_prefix(path)
+    } else {
+        None
+    };
+    let path = peeled.as_deref().unwrap_or(path);
     let p = std::path::Path::new(path);
     // A Windows drive-relative path (`C:foo`, `C:..`) is the drive's current
     // directory plus the rest, whatever the mode: the OS reads it that way, so
@@ -6018,6 +6030,14 @@ pub fn with_link_hint(builtin: &str, path: &str, e: anyhow::Error) -> anyhow::Er
 
 /// [`within_workspace`] for an arbitrary root: whether `path` resolves inside it.
 pub fn within_root(path: &str, base: &Path) -> bool {
+    // A share or device is outside every root, decided on the text alone: the
+    // walk below canonicalizes each ancestor, which for `//host/share/x` would
+    // open an SMB session before the answer (round 100a S-M1).
+    let peeled = match canonical_local_path(path) {
+        PathSpelling::Local(_) => strip_device_prefix(path).filter(|_| cfg!(windows)),
+        _ => return false,
+    };
+    let path = peeled.as_deref().unwrap_or(path);
     let root = match base.canonicalize() {
         Ok(r) => r,
         Err(_) => return false,
@@ -6190,7 +6210,7 @@ fn physical_path(path: &str) -> Option<PathBuf> {
                         if matches!(
                             e.kind(),
                             std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) =>
+                        ) || invalid_name_error(&e) =>
                     {
                         out = next
                     }
@@ -6200,6 +6220,14 @@ fn physical_path(path: &str) -> Option<PathBuf> {
         }
     }
     Some(out)
+}
+
+/// Whether `e` says a name cannot exist at all (Windows `ERROR_INVALID_NAME`,
+/// 123: a `?`, `*` or `<` in a component). Such a component is no link and no
+/// file, so the walk appends it as it appends a missing one (round 100a S-L3:
+/// `gzip_compress("kk.de?")` was called outside the workspace).
+fn invalid_name_error(e: &std::io::Error) -> bool {
+    cfg!(windows) && e.raw_os_error() == Some(123)
 }
 
 /// Resolve a path for jail comparison: walk it with [`physical_path`], then
@@ -10252,6 +10280,9 @@ pub fn check_write_jail_target(
     if !jail_enforced(mode) {
         return Ok(());
     }
+    if let Some(e) = share_or_device_refusal(builtin, target, mode == Mode::Agent) {
+        return Err(e);
+    }
     let resource = target.to_string();
     if !within_workspace(target) {
         let _ = audit(
@@ -10990,10 +11021,173 @@ pub fn existing_paths(args: &[String]) -> Vec<String> {
 /// handshake offered to whoever runs `attacker`, before any policy decision.
 /// Such a string is not evidence of a local path, so it is never probed; the
 /// call sites that know an argument is a path still jail it.
+///
+/// Round 100a: decided by [`canonical_local_path`], so a device spelling of a
+/// drive path (`//?/C:/x`, `\\.\C:\x`, `\??\C:\x`) is local, and judged as the
+/// file it names, while `\??\UNC\host\x` and `\\?\GLOBALROOT\...` are not.
 pub fn names_a_remote_share(s: &str) -> bool {
-    let b = s.as_bytes();
-    cfg!(windows) && b.len() >= 2 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\')
+    !matches!(canonical_local_path(s), PathSpelling::Local(_))
 }
+
+/// The refusal of a path that names a network share or a device (see
+/// [`canonical_local_path`]) when `agent` is set: E_POLICY_DENY, decided on the
+/// text before anything is opened or looked up (round 100a S-M1). `None` for a
+/// local path, and outside agent mode (where the jail calls such a path outside
+/// the workspace, also without probing it).
+pub fn share_or_device_refusal(builtin: &str, path: &str, agent: bool) -> Option<SafetyError> {
+    if !agent {
+        return None;
+    }
+    let what = match canonical_local_path(path) {
+        PathSpelling::Local(_) => return None,
+        PathSpelling::Remote => {
+            "a network share (two leading separators, or a UNC prefix, reach another machine)"
+        }
+        PathSpelling::Device => "a device of the Windows object namespace, not a file of a drive",
+    };
+    let shown: String = path.chars().take(120).collect();
+    Some(SafetyError {
+        code: ErrorCode::PolicyDeny,
+        message: format!(
+            "{builtin}: access denied: '{shown}' names {what}, which agent mode does not reach"
+        ),
+        builtin: builtin.to_string(),
+        hint: "this is a security policy, not a malformed call; name a file in the workspace"
+            .to_string(),
+        approval: None,
+        did_you_mean: Vec::new(),
+        expected: String::new(),
+        got: String::new(),
+        extra: serde_json::Map::new(),
+    })
+}
+
+/// `path` with a verbatim, device or NT prefix that names a drive peeled (see
+/// [`canonical_local_path`]), or as written: on Windows only.
+pub fn peel_device_prefix(path: &str) -> std::borrow::Cow<'_, str> {
+    if !cfg!(windows) {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    match strip_device_prefix(path) {
+        Some(p) => std::borrow::Cow::Owned(p),
+        None => std::borrow::Cow::Borrowed(path),
+    }
+}
+
+/// What a path names, as the platform reads it (round 100a S-H1, S-M1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathSpelling {
+    /// A path on this machine, in its plain spelling: a verbatim, device or NT
+    /// prefix that names a drive is peeled, and `::$DATA` (the file's own
+    /// stream) is dropped.
+    Local(String),
+    /// A network share: `\\host\share`, `//host/share`, `\\?\UNC\host\share`,
+    /// `\??\UNC\host\share`. Opening one reaches another machine.
+    Remote,
+    /// A device of the object namespace that is no file of a drive:
+    /// `\\.\pipe\x`, `\\.\C:` (the raw volume), `\\?\GLOBALROOT\Device\...`,
+    /// `\\?\Volume{...}\`, `\\.\PhysicalDrive0`.
+    Device,
+}
+
+/// The one reading of a Windows path spelling that every judging site uses
+/// (round 100a S-H1, S-M1): the read and write jails ([`within_root`],
+/// [`resolve_path_str`]), the key-file refusals, the approval file binding,
+/// `--explain` and the program words of `ish -b`.
+///
+/// It is pure text: nothing is opened, looked up or resolved, so a share is
+/// classified before any SMB session could start. Peeled, repeatedly: `\\?\`,
+/// `\\.\`, `//?/`, `//./` and the NT prefix `\??\` (in any mix of separators).
+/// What follows decides: a drive with a separator (`C:\x`) is local; `UNC\` is
+/// a share; anything else (`GLOBALROOT`, `Volume{...}`, `pipe`, a bare `C:`,
+/// which opens the raw volume) is a device. Without a prefix, two leading
+/// separators are a share (`//host/x`, `\\host\x`, and `///x`, which Win32
+/// reads as a share with an empty host). Off Windows every path is local and
+/// returned as written.
+pub fn canonical_local_path(s: &str) -> PathSpelling {
+    if !cfg!(windows) {
+        return PathSpelling::Local(s.to_string());
+    }
+    windows_path_spelling(s)
+}
+
+/// [`canonical_local_path`] on Windows rules, whatever the platform (so its
+/// table can be tested everywhere).
+pub fn windows_path_spelling(s: &str) -> PathSpelling {
+    let sep = |c: u8| c == b'/' || c == b'\\';
+    let prefix_len = |t: &str| -> usize {
+        let b = t.as_bytes();
+        if b.len() >= 4 && sep(b[0]) && sep(b[1]) && matches!(b[2], b'?' | b'.') && sep(b[3]) {
+            return 4;
+        }
+        if b.len() >= 4 && sep(b[0]) && b[1] == b'?' && b[2] == b'?' && sep(b[3]) {
+            return 4;
+        }
+        0
+    };
+    let mut cur = s;
+    let mut peeled = false;
+    let mut verbatim = false;
+    for _ in 0..16 {
+        let n = prefix_len(cur);
+        if n == 0 {
+            break;
+        }
+        // `\\.\` is normalized by Win32 (`..`, trailing dots); `\\?\` and `\??\`
+        // are passed to the object manager as written.
+        verbatim |= cur.as_bytes()[2] == b'?';
+        peeled = true;
+        cur = &cur[n..];
+    }
+    if peeled {
+        let b = cur.as_bytes();
+        if b.len() >= 3 && b[..3].eq_ignore_ascii_case(b"UNC") && (b.len() == 3 || sep(b[3])) {
+            return PathSpelling::Remote;
+        }
+        let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(b[2]);
+        if !drive {
+            return PathSpelling::Device;
+        }
+        return PathSpelling::Local(plain_local_spelling(cur, !verbatim));
+    }
+    let b = s.as_bytes();
+    if b.len() >= 2 && sep(b[0]) && sep(b[1]) {
+        return PathSpelling::Remote;
+    }
+    PathSpelling::Local(plain_local_spelling(s, false))
+}
+
+/// `path` without a trailing `::$DATA` (the unnamed stream, which is the file),
+/// and, when `win32` (a `\\.\` path, which Win32 normalizes), without the
+/// trailing dots and spaces Win32 drops from each component.
+fn plain_local_spelling(path: &str, win32: bool) -> String {
+    let mut out = path.to_string();
+    let lower = out.to_ascii_lowercase();
+    if lower.ends_with("::$data") {
+        out.truncate(out.len() - "::$data".len());
+    }
+    if !win32 {
+        return out;
+    }
+    // Separators are kept as written unless a component changes.
+    if !out
+        .split(['/', '\\'])
+        .any(|c| c.ends_with(['.', ' ']) && !c.trim_end_matches(['.', ' ']).is_empty())
+    {
+        return out;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for comp in out.split(['/', '\\']) {
+        let trimmed = comp.trim_end_matches(['.', ' ']);
+        if comp.is_empty() || trimmed.is_empty() {
+            parts.push(comp.to_string());
+        } else {
+            parts.push(trimmed.to_string());
+        }
+    }
+    parts.join("\\")
+}
+
 /// Declared parameter names whose argument is a credential.
 const CREDENTIAL_PARAMS: &[&str] = &["password", "private_key", "token"];
 
@@ -12097,7 +12291,13 @@ lazy_static! {
         // Round 98a D-M1: the gap after the separator stays on its line, so an
         // empty value (`SMTP_PASSWORD=`) does not take the next line as its
         // value; a YAML value on the next line is judged by the YAML rules.
-        r#"(?i)(([\p{L}\p{N}_.\-@$]+)["']?\s*(?:=>|:=|[:=])[ \t]*(?:[!&][A-Za-z0-9!:/._-]*[ \t]+){0,2}(?:[rbfu]{1,2}["']|["']?))((?:[^\s"',}\\]|\\[^nrtbfu"\\/\s]){4,})"#
+        // Round 100a D-H1: the gap may cross one line break, after an optional
+        // `\` (a `.properties` continuation) or `(` (a parenthesised value);
+        // `redact_assignments` keeps such a match only when the next line
+        // continues the value (see `next_line_continues_value`). D-M2: a value
+        // does not start with `;` or `&`, the separators of the fields of a
+        // connection string or a query.
+        r#"(?i)(([\p{L}\p{N}_.\-@$]+)["']?\s*(?:=>|:=|[:=])(?:[ \t]*[\\(]?[ \t]*\r?\n)?[ \t]*(?:[!&][A-Za-z0-9!:/._-]*[ \t]+){0,2}(?:[rbfu]{1,2}["']|["']?))((?:[^\s"',}\\;&]|\\[^nrtbfu"\\/\s])(?:[^\s"',}\\]|\\[^nrtbfu"\\/\s]){3,})"#
     ).unwrap();
 
     /// A JSON object whose `name` (or `key`, `variable`, `var`, `env`) member
@@ -13284,6 +13484,24 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "MOZ_CRASHREPORTER",
         "PINENTRY_USER_DATA",
         "GPG_TTY",
+        // Round 100a S-L1: library roots, link and loader commands, toolchain
+        // and SDK selection, installer roots whose shims run, where a tool
+        // publishes or connects, and bash's idle timeout.
+        "RAKULIB",
+        "LDSHARED",
+        "WINEPATH",
+        "DEVELOPER_DIR",
+        "SDKROOT",
+        "GRADLE_HOME",
+        "RYE_HOME",
+        "PIXI_HOME",
+        "SCOOP",
+        "CHOCOLATEYINSTALL",
+        "NIMBLE_DIR",
+        "OPAMSWITCH",
+        "GEMRC_PATH",
+        "DATABASE_URL",
+        "TMOUT",
     ];
     const PREFIXES: &[&str] = &[
         "IRONSHELL_",
@@ -13500,6 +13718,19 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "_DIST_PATH",
         "_PACKAGE_PATH",
         "_LIBS",
+        // Round 100a S-L1, generic rules: a module search path
+        // (`GUILE_LOAD_PATH`), a local library root (`PERL_LOCAL_LIB_ROOT`),
+        // option strings (`JAVA_OPTIONS`, `CPANM_OPT`), an install or loader
+        // prefix (`QEMU_LD_PREFIX`, `GCOV_PREFIX`, `MAMBA_ROOT_PREFIX`,
+        // `GHCUP_INSTALL_BASE_PREFIX`) and a repository a tool publishes to
+        // (`TWINE_REPOSITORY_URL`).
+        "_LOAD_PATH",
+        "_LIB_ROOT",
+        "_OPTIONS",
+        "_OPT",
+        "_PREFIX",
+        "_REPOSITORY_URL",
+        "_INDEX_URL",
     ];
     // Round 90a: a name that is not plain ASCII is refused whatever it spells.
     // Python on Windows builds `os.environ` with `str.upper()`, which folds
@@ -16231,6 +16462,61 @@ fn html_value_span(text: &str, at: usize, value: &str) -> Option<Option<(usize, 
     Some(Some((0, b)))
 }
 
+/// Whether the line after an assignment whose value starts on the next line
+/// continues that value (round 100a D-H1): `head` is the match up to the
+/// value (name, separator and gap, with the line break). A `\` before the
+/// break is a continuation; otherwise the next line must not be a new
+/// `key=`/`key:` line, a `[section]`, an `export`, or a comment, and must
+/// open with a quote, be indented deeper than the line of the name, or be
+/// one word with a secret's shape.
+fn next_line_continues_value(text: &str, start: usize, head: &str) -> bool {
+    let Some(nl) = head.rfind('\n') else {
+        return true;
+    };
+    let before_break = head[..nl].trim_end_matches(['\r', ' ', '\t']);
+    if before_break.ends_with('\\') {
+        return true;
+    }
+    let line_start = text[..start + nl].rfind('\n').map_or(0, |i| i + 1);
+    let indent = |s: &str| s.len() - s.trim_start_matches([' ', '\t']).len();
+    let name_indent = indent(&text[line_start..]);
+    let next_at = start + nl + 1;
+    let next_end = text[next_at..]
+        .find('\n')
+        .map_or(text.len(), |i| next_at + i);
+    let next = &text[next_at..next_end];
+    let body = next.trim_start_matches([' ', '\t']);
+    if body.is_empty()
+        || body.starts_with(['[', '#', ';'])
+        || body.starts_with("//")
+        || body.to_ascii_lowercase().starts_with("export ")
+        || NEXT_KEY_LINE_RE.is_match(body)
+    {
+        return false;
+    }
+    // A lone word at the name's own indent that has a secret's shape
+    // (`API_TOKEN =` then `Zk3p9Qw2...`): no entry of the file's syntax, so
+    // the value carried down; an ordinary word there (`END`) is not.
+    let lone_word = !body.trim_end().contains([' ', '\t']) && literal_looks_secret(body.trim_end());
+    body.starts_with(['"', '\'', '`']) || indent(next) > name_indent || lone_word
+}
+
+/// Whether an unquoted value is itself a field (`role=admin`, `--user=x`,
+/// `status=200`): the next field of a line whose own value was empty.
+fn value_is_next_field(value: &str) -> bool {
+    NEXT_FIELD_RE.is_match(value)
+}
+
+lazy_static::lazy_static! {
+    /// A line that opens with a key and its separator (`key=`, `key:`,
+    /// `"key":`, `key =>`): the next entry, never a value.
+    static ref NEXT_KEY_LINE_RE: regex::Regex =
+        regex::Regex::new(r#"^(?:"[^"\n]*"|'[^'\n]*'|[\p{L}\p{N}_.\-@$]+)[ \t]*(?:=>|:=|[:=])"#).unwrap();
+    /// A field written `name=...`, with up to two leading dashes.
+    static ref NEXT_FIELD_RE: regex::Regex =
+        regex::Regex::new(r#"^-{0,2}[\p{L}\p{N}_.\-@$]+="#).unwrap();
+}
+
 fn redact_assignments(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut last = 0usize;
@@ -16301,6 +16587,25 @@ fn redact_assignments(text: &str) -> (String, usize) {
         // line break is the next key, not the value of `session` (a key name is
         // never redacted).
         if !quoted && caps[1].contains('\n') && value.ends_with(':') {
+            pos = val.start();
+            continue;
+        }
+        // Round 100a D-H1: a value on the line after an empty `NAME =` is taken
+        // only when that line continues it (a quoted literal, a line indented
+        // deeper, a `\` continuation), never a new `key=` line, a section, an
+        // `export`, a comment or a blank line (round 98a D-M1).
+        if caps[1].contains('\n') && !next_line_continues_value(text, whole.start(), &caps[1]) {
+            pos = val.start();
+            continue;
+        }
+        // Round 100a D-M2: an empty value never takes the next field of its
+        // line: after a gap, `role=admin` (or `--user=x`) is that field.
+        if !quoted
+            && !caps[1].contains('\n')
+            && caps[1].ends_with([' ', '\t'])
+            && caps[1].trim_end().ends_with('=')
+            && value_is_next_field(value)
+        {
             pos = val.start();
             continue;
         }
@@ -16587,6 +16892,18 @@ fn setting_value_is_no_secret(value: &str) -> bool {
         || crate::signature::Ty::is_type_name(v)
 }
 
+/// Whether the value of an explicit setting (`$env:TOKEN_TTL = 3600`,
+/// `Set-Item env:API_KEY_COUNT 3`) is shown by the rule `key = value` text and
+/// `--flag value` share (round 100a D-L1): a number under a name whose numbers
+/// are no secret, or, under a name that describes a setting about a secret,
+/// a string that does not look like one.
+fn setting_value_is_shown(name: &str, value: &str) -> bool {
+    let v = value.trim_end_matches([';', ',', ')']);
+    let number = !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.');
+    (number && !secret_name_hides_number(name))
+        || (names_a_secret_setting(name) && !setting_string_looks_secret(v))
+}
+
 /// Flag names that say where a secret comes from, not the secret
 /// (`--password-stdin`, `--token-from-env`). Round 75: a setting word
 /// (`length`, `ttl`, `count`, `file`, `header`, ...) no longer exempts a flag
@@ -16611,7 +16928,10 @@ fn redact_env_and_flags(text: &str) -> (String, usize) {
         cur = ENV_SET_RE
             .replace_all(&cur, |caps: &regex::Captures| {
                 let value = caps[3].trim_end();
-                if !is_secret_name(&caps[2]) || setting_value_is_no_secret(value) {
+                if !is_secret_name(&caps[2])
+                    || setting_value_is_no_secret(value)
+                    || setting_value_is_shown(&caps[2], value)
+                {
                     return caps[0].to_string();
                 }
                 count += 1;
@@ -16695,6 +17015,7 @@ fn redact_cli_passwords(text: &str) -> (String, usize) {
                 if value.is_empty()
                     || !is_secret_name(&caps[2])
                     || setting_value_is_no_secret(value)
+                    || setting_value_is_shown(&caps[2], value)
                 {
                     return caps[0].to_string();
                 }
@@ -16731,7 +17052,10 @@ fn redact_cli_passwords(text: &str) -> (String, usize) {
     if SET_ITEM_ENV_RE.is_match(&cur) {
         cur = SET_ITEM_ENV_RE
             .replace_all(&cur, |caps: &regex::Captures| {
-                if !is_secret_name(&caps[2]) || setting_value_is_no_secret(&caps[3]) {
+                if !is_secret_name(&caps[2])
+                    || setting_value_is_no_secret(&caps[3])
+                    || setting_value_is_shown(&caps[2], &caps[3])
+                {
                     return caps[0].to_string();
                 }
                 count += 1;

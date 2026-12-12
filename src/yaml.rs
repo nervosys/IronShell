@@ -1721,19 +1721,28 @@ fn parse_nested(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Value>
 fn split_key(line: &str) -> Option<(String, String)> {
     let bytes: Vec<char> = line.chars().collect();
     let mut quote: Option<char> = None;
+    // What decides whether a quote opens a scalar, of the text before `i`,
+    // kept as the scan goes (round 100a S-H3: it was rebuilt from the whole
+    // prefix at each quote, quadratic on a long line of quoted words).
+    let mut prefix = QuotePrefix::default();
     let mut i = 0usize;
     while i < bytes.len() {
         let c = bytes[i];
         match quote {
             Some(q) => {
                 if c == '\\' {
-                    i += 1;
+                    prefix.push(c);
+                    if let Some(&n) = bytes.get(i + 1) {
+                        prefix.push(n);
+                    }
+                    i += 2;
+                    continue;
                 } else if c == q {
                     quote = None;
                 }
             }
             None => {
-                if (c == '"' || c == '\'') && quote_opens_here(&bytes[..i]) {
+                if (c == '"' || c == '\'') && prefix.opens_quote() {
                     quote = Some(c);
                 } else if c == ':' {
                     // A `:` only separates when followed by space or EOL —
@@ -1747,23 +1756,43 @@ fn split_key(line: &str) -> Option<(String, String)> {
                 }
             }
         }
+        prefix.push(c);
         i += 1;
     }
     None
 }
 
-/// Whether a quote after `before` (the text of the line before it) opens a
-/// quoted scalar: only at the start of the key, after a flow indicator (`[`,
-/// `{`, `,`), or after the key's properties (a tag `!!str` or an anchor `&a`).
-/// Inside a plain scalar a quote is an ordinary character, so `it's: x` and
-/// `O'Reilly: y` are keys, as YAML (and PyYAML) read them.
-fn quote_opens_here(before: &[char]) -> bool {
-    let text: String = before.iter().collect();
-    let t = text.trim_end();
-    t.is_empty()
-        || t.ends_with(['[', '{', ','])
-        || t.split_whitespace()
-            .all(|w| w.starts_with('!') || w.starts_with('&'))
+/// The text before a position of a line, kept one character at a time: its
+/// last character that is not white space, and whether every word of it starts
+/// with `!` or `&`. A quote opens a quoted scalar only at the start of the key,
+/// after a flow indicator (`[`, `{`, `,`), or after the key's properties (a
+/// tag `!!str` or an anchor `&a`). Inside a plain scalar a quote is an ordinary
+/// character, so `it's: x` and `O'Reilly: y` are keys, as YAML (and PyYAML)
+/// read them.
+#[derive(Default)]
+struct QuotePrefix {
+    last: Option<char>,
+    other_word: bool,
+    in_word: bool,
+}
+
+impl QuotePrefix {
+    fn push(&mut self, c: char) {
+        if c.is_whitespace() {
+            self.in_word = false;
+            return;
+        }
+        if !self.in_word && c != '!' && c != '&' {
+            self.other_word = true;
+        }
+        self.in_word = true;
+        self.last = Some(c);
+    }
+
+    /// Whether a quote after the text pushed so far opens a quoted scalar.
+    fn opens_quote(&self) -> bool {
+        self.last.is_none() || matches!(self.last, Some('[' | '{' | ',')) || !self.other_word
+    }
 }
 
 /// Byte offset of the `n`th character.

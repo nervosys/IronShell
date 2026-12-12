@@ -1202,6 +1202,11 @@ fn unexpanded_glob(
         if writes.contains(&s) {
             continue;
         }
+        // The jail is the run's first answer for a name outside the workspace
+        // (round 100a S-M3), whether or not anything exists there.
+        if crate::security::outside_read_jail_as_agent(&crate::safety::resolve_path_str(&s)) {
+            continue;
+        }
         if let Some(e) = crate::security::unexpanded_glob_refusal(builtin, &s) {
             let hint = e
                 .downcast_ref::<crate::safety::SafetyError>()
@@ -1345,7 +1350,7 @@ fn name_refusal(
     for (i, literal) in positional?.iter().enumerate() {
         let Some(s) = literal else { continue };
         let Some(param) = sig.param_at(i) else { break };
-        if !crate::security::names_a_path_param(param.name)
+        if !crate::security::is_path_param(builtin, param.name)
             || s.is_empty()
             || s.len() > 4096
             || s.contains('\n')

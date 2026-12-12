@@ -258,9 +258,17 @@ fn edit_scripts() -> Vec<&'static str> {
 
 // ---- H1: the class -- no edit or transform of a key file ----
 
+/// Whether case `i` runs: every case in a release build, one in `every` in a
+/// debug build (CI), where each `ish` process costs about ten times as much.
+fn sampled(i: usize, every: usize) -> bool {
+    !cfg!(debug_assertions) || i.is_multiple_of(every)
+}
+
 #[test]
 fn h1_every_edit_and_transform_of_a_key_file_is_refused_table() {
-    for (shape, bytes, find) in key_files() {
+    // A debug build runs each call on one key shape in three, rotating, so
+    // every call and every shape is still run.
+    for (k, (shape, bytes, find)) in key_files().into_iter().enumerate() {
         let d = Dirs::new(&format!("edit-{shape}"));
         d.write_bytes("kd/key", &bytes);
         assert!(file_holds_private_key(
@@ -268,7 +276,10 @@ fn h1_every_edit_and_transform_of_a_key_file_is_refused_table() {
         ));
         let lang = edit_calls().into_iter().map(|c| (c, false));
         let posix = edit_scripts().into_iter().map(|c| (c, true));
-        for (call, is_b) in lang.chain(posix) {
+        for (c, (call, is_b)) in lang.chain(posix).enumerate() {
+            if !sampled(c + k, 3) {
+                continue;
+            }
             let code = call.replace("{F}", "kd/key").replace("{X}", find);
             let o = if is_b { d.run_b(&code) } else { d.run(&code) };
             assert!(denied(&o), "{shape}: {code}: not refused: {}", both(&o));

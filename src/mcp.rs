@@ -862,11 +862,26 @@ impl McpServer {
 
     /// Convert an OSTool to MCP tool format
     fn tool_to_mcp_tool(&self, tool: &OSTool) -> McpTool {
+        // A name that a builtin of its own serves runs that builtin (see
+        // `handle_call_tool`), so the schema is the builtin's: the OS tool's
+        // parameter names (`file` for `wc`, `sort`, `strings`, `bat`) were
+        // refused by it as unknown arguments (round 100a S-L2).
+        let input_schema = match Self::served_builtin_signature(&tool.name) {
+            Some(sig) => crate::agent_api::signature_json_schema(sig),
+            None => tool.to_openai_function_schema()["function"]["parameters"].clone(),
+        };
         McpTool {
             name: tool.name.clone(),
             description: tool.description.clone(),
-            input_schema: tool.to_openai_function_schema()["function"]["parameters"].clone(),
+            input_schema,
         }
+    }
+
+    /// The signature of the builtin that a call of the tool `name` runs in
+    /// place of the OS tool, when there is one.
+    fn served_builtin_signature(name: &str) -> Option<&'static crate::signature::Signature> {
+        crate::signature::signature_of(name)
+            .filter(|sig| sig.name == name && crate::builtins::is_served(name))
     }
 
     /// Handle MCP initialize request
@@ -2473,7 +2488,7 @@ pub mod server {
         println!("Endpoints:");
         println!("  POST /mcp/v1/initialize     - Initialize MCP session");
         println!("  GET  /mcp/v1/tools          - List available tools");
-        println!("  POST /mcp/v1/tools/:name    - Execute a tool");
+        println!("  POST /mcp/v1/tools/:name/execute - Execute a tool");
         println!("  GET  /mcp/v1/resources      - List resources");
         println!("  GET  /mcp/v1/prompts        - List prompts");
         println!("  GET  /health                - Health check");

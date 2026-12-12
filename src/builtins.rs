@@ -13302,8 +13302,10 @@ fn csv_bool(field: &str) -> Option<bool> {
 /// column text. Its cells are then Int when all of them are integers, else
 /// Float, and an empty cell is Null, so a sum or a count over it does not meet a
 /// blank String. Every other column is all Strings, a blank being `""`: one
-/// cell such as "007" or "NA" makes the whole column text. A column with no
-/// non-empty cell is text too, since nothing in it says what type it is.
+/// cell such as "007" or "NA" makes the whole column text. A column whose
+/// every cell is empty holds no value, so each of its cells is Null (round
+/// 100a D-L5: it was text `""`, so `sum` refused it and `count` counted the
+/// blanks), as an empty cell of a numeric column is.
 pub(crate) fn csv_rows(
     headers: &[String],
     records: &[csv::StringRecord],
@@ -13327,7 +13329,8 @@ pub(crate) fn csv_rows(
                 }
             }
             match (numbers, flags) {
-                (0, 0) => None,
+                (0, 0) if records.is_empty() => None,
+                (0, 0) => Some(Some(true)),
                 (_, 0) => Some(Some(all_int)),
                 (0, _) => Some(None),
                 _ => None,
@@ -39477,6 +39480,15 @@ fn expand_glob_one(builtin: &str, pattern: &str) -> Result<Vec<String>> {
 /// is no glob or names an existing file, which the run reads as itself; `None`
 /// when the expansion is over the run's cap, which the run refuses.
 pub(crate) fn explain_glob_matches(pattern: &str) -> Option<Vec<String>> {
+    // A share or device (`\\?\UNC\host\s`, whose `?` reads as a glob) is
+    // judged by its text alone: probing it opened an SMB session and took the
+    // name lookup's half minute (round 100a S-H1).
+    if !matches!(
+        crate::safety::canonical_local_path(pattern),
+        crate::safety::PathSpelling::Local(_)
+    ) {
+        return Some(Vec::new());
+    }
     if !has_glob_syntax(pattern) || std::path::Path::new(pattern).exists() {
         return Some(Vec::new());
     }
