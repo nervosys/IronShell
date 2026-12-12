@@ -7,6 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (round 90a)
+
+- **Fixed (`--explain` allowed reads and calls the run refuses, S-H1):** the
+  subject of `head`, `tail`, `wc` (not a flag) and `csv_columns` (not text with
+  a line break) is judged as the path those builtins read, so
+  `head("../outside/x")`, a junction out of the workspace and `tail("k.der")`
+  are `deny` (a computed subject is `unknown`; piped text stays `allow`).
+  `approve(...)` is `deny`, as the run refuses it. A `Destructive` builtin the
+  dispatcher guards is `deny` when a String argument names an existing file
+  outside the workspace (`git_reset("../x")`).
+- **Fixed (`--explain` allowed a computed variable name, S-H2):** `set_env`,
+  `env_set` and `env_unset` with a name the explanation cannot fold
+  (`set_env(lower("PATH"), "x")`, `env_unset(xs[0])`, a lambda parameter) are
+  `unknown` with a hint, never `allow`.
+- **Fixed (non-ASCII variable names reached Python as steering names,
+  S-H3):** `env_name_steers_children` refuses any name that is not all ASCII.
+  Python on Windows builds `os.environ` with `str.upper()`, which folds `ı`
+  (U+0131) to `I` and `ſ` (U+017F) to `S`, so `PıP_INDEX_URL` and
+  `ſSL_CERT_FILE` arrived as `PIP_INDEX_URL` and `SSL_CERT_FILE`. The rule is
+  the one `set_env`, `env_set`, `env_unset` and `ish -b` (`export`, prefixes,
+  `env NAME=v`) share.
+- **Fixed (curl read and wrote files and followed redirects, S-M1):**
+  `tool_exec("curl")` refuses `-L`/`--location`/`--location-trusted`, a URL
+  that starts with `@` (`--url @file`), a `-w`/`--write-out` format that is
+  `@file` or holds `%output{` (curl 8.3+ writes the file it names), and judges
+  every `;headers=@file`/`<file` part of `-F` as a file read. curl runs with
+  `-q -g --proto =http,https --max-redirs 0`, and the MCP client's curl does too.
+- **Fixed (network tokens did not bind what is sent, S-M3):** a network
+  approval binds the body hash of `web_post`, `web_json_post`,
+  `web_form_submit` and `web_graphql`, the method, headers and body of
+  `web_rest_api`, the file of `web_upload_file`, the path of `web_download`,
+  and (`safety::bind_network_context`) the content of every argument that names
+  an existing file (`gh.pr("create", "--body-file", f)`, `scp_upload`, the
+  images of `ai`), without splitting long prompts into words. The `ish -b`
+  side (S-M3 item 4) belongs to `src/posix.rs` and is not changed here.
+- **Fixed (keys the content rule missed, S-M4):** an SSH.com (SECSH) private
+  key with a body, a minisign secret key (`RWRTY0Iy`/`RWQAAEIy` and 100+ base64
+  characters), and a SQLite database, WAL or journal file holding a DER private
+  key as a blob (a scan for a DER SEQUENCE that `binary_protected_kind` judges a
+  private key, in 64 KiB-overlapping chunks) are protected: `cat`, `sql`,
+  `sql_value`, `db_sqlite_dump` and `ish -b cat` fail with `E_POLICY_DENY`. The
+  SECSH and minisign text is redacted in agent output.
+- **Fixed (approval errors showed an outside file's size and time, S-M5):** a
+  file outside the workspace is still bound into the token by its size and
+  modification time, but `hide_outside_stamps` removes the `stamp:` entries from
+  the approval record shown, so the error no longer says whether the file
+  exists or how large it is. The token itself still changes with the file.
+- **Fixed (steering names, S-L1):** `CONDARC`, `MAMBARC`, `R_ENVIRON`,
+  `RUBYGEMS_GEMDEPS`, `IPYTHONDIR`, `MPLCONFIGDIR`, `NMAPDIR`, `JUSTFILE`,
+  `MSYSTEM`, `CHERE_INVOKING`, `EMACS`, `LESSSECURE`, `AS`, `NM`, `RANLIB`,
+  `OBJCOPY`, `OBJDUMP`, `READELF`, `STRIP`, the families `NVCC_*`,
+  `JUPYTER_*`, `IPYTHON*`, `PULUMI_*`, `VALGRIND_*`, `MSYS2_*`, and the
+  suffixes `_EDITOR` and `_LIBRARY_PATH`. The `...RC` rule exempts `SRC`, `ARC`
+  and `ORC` only alone or after `_`, so `CONDARC` is no longer exempt.
+- **Fixed (explanation and `curl()` disagreed with the run, S-L2):** the central
+  guard's literal internal-URL refusal covers every name of the `web_get` code
+  (`builtins::same_implementation`), so `curl("http://169.254.169.254/")` is
+  `E_POLICY_DENY` with no token. `--explain` says `deny` for a loopback or
+  metadata URL given to `web_get`, `http_get`, `curl`, `fetch` and `scrape`
+  (judged as agent mode judges it), for `net_connect` to a metadata host, for
+  `rmdir` of the workspace root, and for a `tool_exec("curl", [...])` the
+  option check refuses (`builtins::explain_tool_exec_refusal`). `env -C` is
+  `src/posix.rs` and is not changed here.
+- **Fixed (redaction gaps, S-L3):** XML element text under a secret element
+  name or a secret `key`/`name`/`id` attribute, the `value` attribute of a tag
+  whose `key`/`name` is secret, JSON and TOML keys written with `\uXXXX` or
+  `\xHH` escapes, npm tokens (`npm_`), SendGrid keys (`SG.`), SECSH and minisign
+  key text. Error previews (`short_value`, the pretty-printer's `truncate`) are
+  redacted before they are cut (`safety::redact_before_cut`), so the prefix of
+  a cut secret no longer shows; `requires` and `needs` are placeholder words,
+  so `input_read_password: requires approval` is shown as written.
+- **Known limits (S-L4, notes only):** the `npm.run` and `make.run` tokens do
+  not bind `package.json` or the `Makefile` (the documented limit for files a
+  program reads unasked); a host name such as `nip.io` or `localtest.me` that
+  resolves to loopback reaches the approval step, and is judged after
+  resolution, past the gate. The `--url @file` write it noted is gone with the
+  S-M1 refusal.
+
 ### Security (round 88a)
 
 - **Fixed (CLI error JSON leaked secrets, S-H1):** `SafetyError::to_json` now
