@@ -660,6 +660,9 @@ pub mod pretty {
     /// characters also makes the limit mean what it says: 80 bytes of CJK is
     /// 26 glyphs, not 80.
     fn truncate(s: &str, n: usize) -> String {
+        // Redacted whole, before the cut: a secret cut short is not recognised.
+        let s = crate::safety::redact_before_cut(s);
+        let s = s.as_ref();
         if s.chars().count() <= n {
             s.to_string()
         } else {

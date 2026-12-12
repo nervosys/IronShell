@@ -98,6 +98,9 @@ struct Walk<'a> {
     elems: Option<Vec<String>>,
     /// Modules already folded in, by canonical path (cycles end here).
     visited: HashSet<PathBuf>,
+    /// For `tool_exec(tool, [args...])` with every word known: the tool and its
+    /// words, by index into `calls`, so the run's preflight can judge them.
+    tool_argv: HashMap<usize, (String, Vec<String>)>,
 }
 
 /// The names a program may rebind: every `mut` binding, every name bound by
@@ -870,6 +873,16 @@ impl Walk<'_> {
                     self.calls.len() - 1,
                     positional_literals(&self.consts, args),
                 );
+                if target.as_deref() == Some("tool_exec") && !piped {
+                    let tool = args.first().and_then(|a| const_str(&self.consts, a));
+                    let words = match args.get(1) {
+                        Some(a) => const_array(&self.consts, a),
+                        None => Some(Vec::new()),
+                    };
+                    if let (Some(tool), Some(words)) = (tool, words) {
+                        self.tool_argv.insert(self.calls.len() - 1, (tool, words));
+                    }
+                }
                 self.literals.push((
                     piped,
                     literal_args_for(target.as_deref(), &self.consts, args, named),
@@ -1009,6 +1022,15 @@ fn agent_decision(effect: Effect) -> &'static str {
 /// not the `approve` its effect would get. `None` for any other builtin, and
 /// for `sh` once the opt-in is set.
 fn refused_outright(builtin: &str) -> Option<String> {
+    // `approve` is refused in agent mode whatever the token: an agent may not
+    // spend the token it was refused with (round 90a S-H1).
+    if builtin == "approve" {
+        return Some(
+            "approve: an agent may not approve its own call; the run refuses it with \
+             E_POLICY_DENY. The operator approves out of band with IRONSHELL_APPROVE=<token>"
+                .to_string(),
+        );
+    }
     if !matches!(builtin, "sh" | "shell") {
         return None;
     }
@@ -1049,11 +1071,29 @@ fn jail_refusal(
     // `Exec` is judged too: `read_jail_dispatch` judges the path parameters of
     // an Exec builtin (`db_sqlite_exec`'s `db`), so the run refuses an outside
     // path there as well.
-    crate::security::outside_path_literal(builtin, literals, piped).map(|s| {
-        format!(
-            "'{s}' is outside the workspace root, so the run refuses it with E_OUTSIDE_WORKSPACE"
-        )
-    })
+    crate::security::outside_path_literal(builtin, literals, piped)
+        .or_else(|| {
+            // A `Destructive` builtin the dispatcher guards judges every String
+            // argument that names an existing path by the jail, whatever its
+            // parameter is called (`git_reset("../x")`): so does this.
+            if effect != Effect::Destructive || crate::safety::SELF_GUARDED.contains(&builtin) {
+                return None;
+            }
+            literals
+                .iter()
+                .map(|(_, s)| s)
+                .filter(|s| !crate::safety::names_a_remote_share(s))
+                .find(|s| {
+                    !crate::safety::existing_paths(&[s.to_string()]).is_empty()
+                        && crate::security::outside_read_jail_as_agent(s)
+                })
+                .cloned()
+        })
+        .map(|s| {
+            format!(
+                "'{s}' is outside the workspace root, so the run refuses it with E_OUTSIDE_WORKSPACE"
+            )
+        })
 }
 
 /// The refusal of a call that writes or deletes a protected workspace path
@@ -1267,6 +1307,11 @@ fn ssrf_refusal(builtin: &str, literals: &[(LiteralSlot, String)]) -> Option<Str
             | "web_browser_open"
             | "http_get"
             | "wget_download"
+            // `curl`, `fetch` and `scrape` are the `web_get`, `web_fetch` and
+            // `web_scrape` builtins under other names.
+            | "curl"
+            | "fetch"
+            | "scrape"
     );
     if is_http_builtin {
         if let Some((_, first)) = literals
@@ -1280,7 +1325,10 @@ fn ssrf_refusal(builtin: &str, literals: &[(LiteralSlot, String)]) -> Option<Str
             } else {
                 first.clone()
             };
-            if let Err(e) = crate::security::refuse_literal_internal_url(builtin, &as_http) {
+            // Judged as agent mode judges it: a loopback or private address is
+            // refused there unless the operator lists it (round 90a S-L2).
+            if let Err(e) = crate::security::refuse_literal_internal_url_as_agent(builtin, &as_http)
+            {
                 return Some(format!("{e}"));
             }
         }
@@ -1298,6 +1346,7 @@ fn ssrf_refusal(builtin: &str, literals: &[(LiteralSlot, String)]) -> Option<Str
             | "skopeo_copy"
             | "skopeo_inspect"
             | "iperf3_client"
+            | "net_connect"
             | "trivy_image"
             | "git_fetch"
             | "git_pull"
@@ -1329,6 +1378,25 @@ fn ssrf_refusal(builtin: &str, literals: &[(LiteralSlot, String)]) -> Option<Str
         }
     }
     None
+}
+
+/// The run's refusal of `rmdir` of the workspace root: agent mode never deletes
+/// it, with or without an approval (round 90a S-L2: the explanation said
+/// `approve`).
+fn rmdir_root_refusal(builtin: &str, positional: Option<&Vec<Option<String>>>) -> Option<String> {
+    if builtin != "rmdir" {
+        return None;
+    }
+    let path = positional?.first()?.as_deref()?;
+    if path.is_empty() || crate::safety::names_a_remote_share(path) {
+        return None;
+    }
+    crate::safety::names_workspace_root(path).then(|| {
+        format!(
+            "rmdir: `{path}` is the workspace root, which agent mode does not delete; the run \
+             refuses it with E_POLICY_DENY"
+        )
+    })
 }
 
 /// The run's refusal of an `ish -b` utility reading a file operand that holds a
@@ -1393,9 +1461,8 @@ fn git_dir_refusal(builtin: &str) -> Option<String> {
 /// `env_unset("IRONSHELL_MODE")`), or a `TZ`/`TERM`/`LANG` value that names a
 /// file. The run refuses it with E_POLICY_DENY through
 /// `safety::env_set_refusal`; this asks the same rule, as agent mode applies it.
-/// A name that is not written out is not predicted here (the call keeps its
-/// effect's decision), and a value that is not written out is judged by the
-/// name alone.
+/// A name that is not written out is `unknown` (see [`env_name_unknown`]),
+/// and a value that is not written out is judged by the name alone.
 fn env_refusal(builtin: &str, positional: Option<&Vec<Option<String>>>) -> Option<String> {
     let takes_value = match builtin {
         "set_env" | "env_set" => true,
@@ -1410,6 +1477,15 @@ fn env_refusal(builtin: &str, positional: Option<&Vec<Option<String>>>) -> Optio
         None
     };
     env_change_refusal(builtin, name, value)
+}
+
+/// Whether a call that sets or removes an environment variable names it with
+/// a value not known here (`set_env(lower("PATH"), v)`, `set_env(p[0], v)`, or
+/// the builtin passed as a value): the run refuses a steering name with
+/// E_POLICY_DENY, so the call is `unknown`, never `allow` (round 90a S-H2).
+fn env_name_unknown(builtin: &str, positional: Option<&Vec<Option<String>>>) -> bool {
+    matches!(builtin, "set_env" | "env_set" | "env_unset")
+        && !matches!(positional.and_then(|p| p.first()), Some(Some(_)))
 }
 
 /// The reason agent mode refuses setting (or, with no value, removing) the
@@ -1526,6 +1602,7 @@ pub fn explain(code: &str) -> Result<Value> {
         depth: 0,
         elems: None,
         visited: HashSet::new(),
+        tool_argv: HashMap::new(),
     };
     for s in &stmts {
         w.stmt(s);
@@ -1557,9 +1634,24 @@ pub fn explain(code: &str) -> Result<Value> {
                     .or_else(|| key_refusal(b, effect, literals, piped, w.positional.get(&i)))
                     .or_else(|| ssrf_refusal(b, literals))
                     .or_else(|| env_refusal(b, w.positional.get(&i)))
-                    .or_else(|| git_dir_refusal(b));
+                    .or_else(|| git_dir_refusal(b))
+                    .or_else(|| rmdir_root_refusal(b, w.positional.get(&i)))
+                    .or_else(|| {
+                        w.tool_argv
+                            .get(&i)
+                            .and_then(|(t, a)| crate::builtins::explain_tool_exec_refusal(t, a))
+                    });
                 let decision = if refused.is_some() {
                     "deny"
+                } else if env_name_unknown(b, w.positional.get(&i)) {
+                    // The run judges the name; here it is not known, so the
+                    // call may be refused and is not `allow`.
+                    let d = agent_decision(effect);
+                    if rank(d) > rank("unknown") {
+                        d
+                    } else {
+                        "unknown"
+                    }
                 } else {
                     agent_decision(effect)
                 };
@@ -1588,6 +1680,15 @@ pub fn explain(code: &str) -> Result<Value> {
                 r.insert("decision".to_string(), Value::Str(decision.to_string()));
                 if let Some(hint) = refused {
                     r.insert("hint".to_string(), Value::Str(hint));
+                } else if env_name_unknown(b, w.positional.get(&i)) {
+                    let hint = format!(
+                        "{b}: the variable name is computed at run time, and the run refuses \
+                         a name that steers a child program with E_POLICY_DENY"
+                    );
+                    r.insert("hint".to_string(), Value::Str(hint.clone()));
+                    if !unresolved.contains(&hint) {
+                        unresolved.push(hint);
+                    }
                 }
             }
             None => {

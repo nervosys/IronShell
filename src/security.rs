@@ -1125,13 +1125,16 @@ pub fn judged_path_literals(
             let offset = usize::from(sig.subject.is_some() && !piped);
             literals
                 .iter()
-                .filter(|(slot, _)| {
+                .filter(|(slot, s)| {
                     if sql_source && matches!(slot, LiteralSlot::Position(0)) {
                         return true;
                     }
                     let name = match slot {
                         LiteralSlot::Position(n) => {
                             if *n == 0 && offset == 1 && PATH_SUBJECT.contains(&sig.name) {
+                                return true;
+                            }
+                            if *n == 0 && offset == 1 && direct_subject_is_path(sig.name, s) {
                                 return true;
                             }
                             let Some(i) = n.checked_sub(offset) else {
@@ -1259,6 +1262,11 @@ pub fn is_path_slot(builtin: &str, slot: &LiteralSlot, piped: bool, has_source: 
             if *n == 0 && offset == 1 && PATH_SUBJECT.contains(&sig.name) {
                 return true;
             }
+            // A computed subject of `head`, `tail`, `wc` or `csv_columns` may be
+            // a path: its value is not known here, so it is judged as one.
+            if *n == 0 && offset == 1 && DIRECT_PATH_SUBJECT.contains(&sig.name) {
+                return true;
+            }
             let Some(i) = n.checked_sub(offset) else {
                 return false;
             };
@@ -1270,6 +1278,26 @@ pub fn is_path_slot(builtin: &str, slot: &LiteralSlot, piped: bool, has_source: 
         LiteralSlot::Named(n) => n.as_str(),
     };
     is_path_param(builtin, name)
+}
+
+/// Builtins whose subject, passed directly as the first argument, is read as a
+/// file: `head(path)`, `tail(path, 2)`, `wc(path)` and `csv_columns(path)`.
+/// Piped, the same String is the text itself. The run judges such a path in the
+/// builtin's body (and `wc` at the dispatcher); `--explain` judged only the
+/// declared parameters, so it said `allow` for a call the run refused (round 90a
+/// S-H1).
+const DIRECT_PATH_SUBJECT: &[&str] = &["head", "tail", "wc", "csv_columns"];
+
+/// Whether the String `s`, passed directly as the first argument of `builtin`,
+/// is read as a path: a `wc` flag (`-l`) is not, and CSV text (it holds a line
+/// break) given to `csv_columns` is not.
+fn direct_subject_is_path(builtin: &str, s: &str) -> bool {
+    match builtin {
+        "head" | "tail" => true,
+        "wc" => !s.starts_with('-'),
+        "csv_columns" => !s.contains(['\n', '\r']),
+        _ => false,
+    }
 }
 
 /// Parameters that are paths though their names do not say so: both files of
@@ -4408,6 +4436,26 @@ pub(crate) fn age_identity_bytes_regex() -> &'static regex::bytes::Regex {
     &AGE_IDENTITY_BYTES
 }
 
+/// Private keys in the SSH.com (SECSH, RFC 4716 style) format and minisign
+/// secret keys (round 89 S-M4: both were printed in full).
+///
+/// A SECSH key is a `---- BEGIN SSH2 [ENCRYPTED ]PRIVATE KEY ----` line (four
+/// dashes) at the start of a line, then any `Name: value` header lines (a value
+/// may run on with a trailing backslash), then a body line of 16 or more base64
+/// characters: a marker over prose, as in a runbook, is not a key. A minisign
+/// secret key is a base64 run of 100 or more characters that starts with the
+/// encoding of `Ed` and the scrypt (`RWRTY0Iy`) or no (`RWQAAEIy`) key
+/// derivation: a minisign public key (`RWQ...`, 56 characters) is not one.
+pub(crate) const OTHER_KEY_FORMATS_PATTERN: &str = concat!(
+    r"(?m-u:^[ \t]*---- BEGIN SSH2 (?:ENCRYPTED )?PRIVATE KEY ----[ \t]*\r?\n",
+    r"(?:[ \t]*[A-Za-z][A-Za-z0-9-]*:[^\r\n]*\r?\n|[^\r\n]*\\\r?\n){0,16}",
+    r"[ \t]*[A-Za-z0-9+/]{16,})",
+    r"|(?-u:(?:^|[^A-Za-z0-9+/])(?:RWRTY0Iy|RWQAAEIy)[A-Za-z0-9+/]{92,})",
+);
+
+static OTHER_KEY_FORMATS: std::sync::LazyLock<regex::bytes::Regex> =
+    std::sync::LazyLock::new(|| regex::bytes::Regex::new(OTHER_KEY_FORMATS_PATTERN).unwrap());
+
 /// Every private-key rule on one buffer: the marker at a line start or before a
 /// body, the normalized view (escapes, markup, joined literals), base64 of a
 /// PEM, and a JWK private member.
@@ -4421,6 +4469,7 @@ fn views_hold_key(buf: &[u8], file_start: bool, at_end: bool) -> bool {
         memchr::memmem::find_iter(buf, marker)
             .any(|at| key_marker_at(buf, at, file_start, at_end, false) == Some(true))
     }) || AGE_IDENTITY_BYTES.is_match(buf)
+        || OTHER_KEY_FORMATS.is_match(buf)
         || normalized_view_holds_key(buf, at_end)
         || buffer_holds_base64_pem(buf)
         || buffer_holds_base64_der(buf)
@@ -4709,7 +4758,105 @@ fn protected_content_single(path: &str, meta: &fs::Metadata) -> Option<Protected
     if let Some(kind) = binary_protected_kind(&head, file_len, tail_is_padding) {
         return Some(kind);
     }
+    if sqlite_file_header(&head) && sqlite_holds_der_key(path) {
+        return Some(ProtectedContent::PrivateKey);
+    }
     text_holds_private_key(path, meta).then_some(ProtectedContent::PrivateKey)
+}
+
+/// Whether `head` opens a SQLite database, its write-ahead log or its rollback
+/// journal.
+fn sqlite_file_header(head: &[u8]) -> bool {
+    head.starts_with(b"SQLite format 3\0")
+        || head.starts_with(&[0x37, 0x7f, 0x06, 0x82])
+        || head.starts_with(&[0x37, 0x7f, 0x06, 0x83])
+        || head.starts_with(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7])
+}
+
+/// The most bytes of a DER key held in one SQLite cell that the scan below can
+/// see whole: a page is at most 64 KiB, and a blob larger than its page goes on
+/// overflow pages, split by their page links.
+const SQLITE_DER_OVERLAP: usize = 64 * 1024;
+
+/// Whether a SQLite database (or its WAL or journal) holds a DER private key
+/// stored as a blob (round 89 S-M4: `db_sqlite_dump` printed it as hex, and
+/// `sql` printed `hex(b)`, while a PEM or base64 text cell was refused). Every
+/// DER SEQUENCE in the file is tried as a key by the rule a whole DER file is
+/// judged by ([`binary_protected_kind`]). A key split across overflow pages is
+/// not seen.
+fn sqlite_holds_der_key(path: &str) -> bool {
+    use std::io::Read;
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut file = file.take(KEY_SCAN_MAX);
+    let mut buf: Vec<u8> = Vec::with_capacity(KEY_SCAN_CHUNK + SQLITE_DER_OVERLAP);
+    let mut chunk = vec![0u8; KEY_SCAN_CHUNK];
+    loop {
+        let n = match file.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if bytes_hold_embedded_der_key(&buf) {
+            return true;
+        }
+        if n == 0 {
+            return false;
+        }
+        if buf.len() > SQLITE_DER_OVERLAP {
+            buf.drain(..buf.len() - SQLITE_DER_OVERLAP);
+        }
+    }
+}
+
+/// Whether `buf` holds, anywhere, a DER private key (PKCS#1, SEC1, PKCS#8 or
+/// encrypted PKCS#8) that ends inside it. A SEQUENCE with a long-form length
+/// (RSA, DSA, EC P-384 and P-521, and every PKCS#8 wrap of them) is judged by
+/// [`binary_protected_kind`]; a short one only in the exact forms of the keys
+/// that are that short (Ed25519, X25519, Ed448 and X448 PKCS#8, EC P-256 SEC1),
+/// so a stray `0x30` in a page is not read as one.
+fn bytes_hold_embedded_der_key(buf: &[u8]) -> bool {
+    const SHORT: &[&[u8]] = &[
+        &[
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ],
+        &[
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22,
+            0x04, 0x20,
+        ],
+        &[
+            0x30, 0x47, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x71, 0x04, 0x3b,
+            0x04, 0x39,
+        ],
+        &[
+            0x30, 0x46, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6f, 0x04, 0x3a,
+            0x04, 0x38,
+        ],
+        &[0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20],
+    ];
+    for at in memchr::memchr_iter(0x30, buf) {
+        let rest = &buf[at..];
+        let long = matches!(rest.get(1), Some(0x81..=0x83));
+        if !long && !SHORT.iter().any(|p| rest.starts_with(p)) {
+            continue;
+        }
+        let Some((_, hdr, Some(len))) = der_header(rest) else {
+            continue;
+        };
+        let whole = hdr + len;
+        if whole < 48 || whole > rest.len() {
+            continue;
+        }
+        if binary_protected_kind(&rest[..whole], whole as u64, |_| true)
+            == Some(ProtectedContent::PrivateKey)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// The text rules of [`file_holds_private_key`].
@@ -7498,6 +7645,29 @@ thread_local! {
     /// server makes for a remote client, so no mode or operator list admits
     /// an internal destination.
     static PUBLIC_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while `--explain` judges a URL as agent mode would, from a session
+    /// that is not in agent mode (round 90a S-L2).
+    static JUDGE_AS_AGENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`refuse_literal_internal_url`] as agent mode decides it, whatever the
+/// current mode: `--explain` predicts agent mode's refusal of a loopback or
+/// private address from a human session.
+pub fn refuse_literal_internal_url_as_agent(builtin: &str, url_str: &str) -> Result<()> {
+    with_judge_as_agent(|| refuse_literal_internal_url(builtin, url_str))
+}
+
+/// Whether the current thread is inside [`with_judge_as_agent`].
+pub fn judging_as_agent() -> bool {
+    JUDGE_AS_AGENT.with(|c| c.get())
+}
+
+/// Run `f` with the internal-address rule applied as agent mode applies it.
+pub fn with_judge_as_agent<R>(f: impl FnOnce() -> R) -> R {
+    let before = JUDGE_AS_AGENT.with(|c| c.replace(true));
+    let r = f();
+    JUDGE_AS_AGENT.with(|c| c.set(before));
+    r
 }
 
 /// [`validate_http_url`] for a request a server makes on behalf of a remote
@@ -7692,9 +7862,9 @@ fn internal_allowed(host: &str, port: u16, loopback: bool) -> bool {
     if PUBLIC_ONLY.with(|p| p.get()) {
         return loopback && loopback_allowed_for_tests();
     }
-    if crate::safety::current_mode() != crate::safety::Mode::Agent
-        || crate::safety::policy_permissive()
-    {
+    let as_agent = crate::safety::current_mode() == crate::safety::Mode::Agent
+        || JUDGE_AS_AGENT.with(|c| c.get());
+    if !as_agent || crate::safety::policy_permissive() {
         return true;
     }
     (loopback && loopback_allowed_for_tests()) || operator_lists_exact(host, port)

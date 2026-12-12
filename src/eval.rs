@@ -1358,6 +1358,8 @@ fn short_value(value: &Value) -> String {
         other => other.to_display_string(),
     };
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Redacted whole, before the cut: a secret cut short is not recognised.
+    let flat = crate::safety::redact_before_cut(&flat).into_owned();
     if flat.chars().count() <= 40 {
         flat
     } else {

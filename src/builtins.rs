@@ -4698,6 +4698,16 @@ pub fn is_served(name: &str) -> bool {
 /// This is what lets `safety` close that gap without a second hand-written list.
 ///
 /// Groups of one are omitted: they cannot disagree with anything.
+/// Whether `a` and `b` are names of one builtin implementation (`curl` and
+/// `web_get`).
+pub fn same_implementation(a: &str, b: &str) -> bool {
+    a == b
+        || matches!(
+            (BUILTIN_LOOKUP.get(a), BUILTIN_LOOKUP.get(b)),
+            (Some(x), Some(y)) if x == y
+        )
+}
+
 pub fn alias_groups() -> Vec<Vec<&'static str>> {
     let mut by_impl: HashMap<String, Vec<&'static str>> = HashMap::new();
     for (name, idx) in BUILTIN_LOOKUP.iter() {
@@ -5102,6 +5112,16 @@ fn ssrf_checked_after_gate(builtin: &str) -> bool {
 /// `E_POLICY_DENY`, and in agent mode with no allowlist a request needs
 /// approval.
 pub(crate) fn guard_network(builtin: &str, url: &str) -> Result<()> {
+    guard_network_bound(builtin, url, serde_json::Value::Null)
+}
+
+/// [`guard_network`] for a request that sends data: `sent` (a JSON object)
+/// joins the URL in the blast radius, so the approval token binds it (round 89
+/// S-M3: `web_post` of one body was approved for any other, and
+/// `web_upload_file` of one file for any other). A body goes in as a hash
+/// ([`crate::safety::text_hash16`]); a local file goes in by its path, and the
+/// gate binds the file by its content as it binds the files of a command.
+pub(crate) fn guard_network_bound(builtin: &str, url: &str, sent: serde_json::Value) -> Result<()> {
     // Every one of these builtins hands the URL to `curl` or `wget` in a
     // positional slot, so a leading `-` is read as an option rather than an
     // address — and `curl -K<file>` reads a config file that can set `output`
@@ -5122,12 +5142,18 @@ pub(crate) fn guard_network(builtin: &str, url: &str) -> Result<()> {
         crate::security::refuse_literal_internal_url(builtin, url)?;
     }
 
+    let mut blast_radius = serde_json::json!({ "url": url });
+    if let (Some(radius), serde_json::Value::Object(extra)) = (blast_radius.as_object_mut(), sent) {
+        for (k, v) in extra {
+            radius.entry(k).or_insert(v);
+        }
+    }
     crate::safety::guard(crate::safety::GuardCtx {
         builtin,
         effect: crate::safety::Effect::Network,
         what: "request",
         targets: vec![url.to_string()],
-        blast_radius: serde_json::json!({ "url": url }),
+        blast_radius,
         reversible: true,
         fs_paths: false,
     })?;
@@ -25870,8 +25896,16 @@ enum CurlOpt {
     Data,
     /// `-F`: `name=@file` or `name=<file` reads the file.
     Form,
-    /// `-H`, `-w`: `@file` reads the file.
+    /// `-H`: `@file` reads the file.
     AtFile,
+    /// `-w`: a write-out format. `@file` reads the format from a file whose text
+    /// is not judged, and `%output{FILE}` makes curl write FILE, so both are
+    /// refused (round 90a S-M1).
+    WriteOut,
+    /// `-L`, `--location`, `--location-trusted`: curl follows a redirect to a
+    /// host the preflight never judged, so these are refused; `web_get` follows
+    /// redirects hop by hop under the egress rules (round 90a S-M1).
+    Redirect,
     /// `--data-urlencode`, `--url-query`: `@file` or `name@file` reads the file.
     NameAtFile,
     /// `-O`, `-J`: curl names the output file from the URL or a header.
@@ -25886,15 +25920,16 @@ fn curl_short_opt(c: char) -> Option<CurlOpt> {
     use CurlOpt::*;
     Some(match c {
         '0' | '1' | '2' | '3' | '4' | '6' | 'a' | 'B' | 'f' | 'g' | 'G' | 'h' | 'I' | 'i' | 'j'
-        | 'k' | 'l' | 'L' | 'M' | 'N' | 'p' | 'q' | 'R' | 's' | 'S' | 'v' | 'V' | 'Z' | '#'
-        | ':' => Flag,
+        | 'k' | 'l' | 'M' | 'N' | 'p' | 'q' | 'R' | 's' | 'S' | 'v' | 'V' | 'Z' | '#' | ':' => Flag,
+        'L' => Redirect,
         'A' | 'C' | 'e' | 'm' | 'r' | 'u' | 'U' | 'X' | 'y' | 'Y' | 'z' => Value,
         'b' => Cookie,
         'c' | 'D' | 'o' => OutFile,
         'd' => Data,
         'E' | 'T' => InFile,
         'F' => Form,
-        'H' | 'w' => AtFile,
+        'H' => AtFile,
+        'w' => WriteOut,
         'J' | 'O' => RemoteName,
         'K' | 'n' | 'P' | 'Q' | 't' | 'x' => Forbidden,
         _ => return None,
@@ -25926,13 +25961,12 @@ fn curl_long_opt(name: &str) -> Option<CurlOpt> {
         "config" | "resolve" | "connect-to" | "oauth2-bearer" | "interface" | "variable"
         | "engine" | "quote" | "telnet-option" | "krb" | "sasl-ir" | "sasl-authzid" => Forbidden,
         "remote-name" | "remote-name-all" | "remote-header-name" => RemoteName,
+        "location" | "location-trusted" => Redirect,
         "silent"
         | "show-error"
         | "verbose"
         | "include"
         | "head"
-        | "location"
-        | "location-trusted"
         | "fail"
         | "fail-with-body"
         | "fail-early"
@@ -26066,7 +26100,8 @@ fn curl_long_opt(name: &str) -> Option<CurlOpt> {
         "cookie" => Cookie,
         "data" | "data-ascii" | "data-binary" | "json" => Data,
         "form" => Form,
-        "header" | "write-out" => AtFile,
+        "header" => AtFile,
+        "write-out" => WriteOut,
         "data-urlencode" | "url-query" => NameAtFile,
         _ => return None,
     })
@@ -26081,11 +26116,24 @@ fn curl_option_value(
     resolve_dns: bool,
 ) -> Result<()> {
     const B: &str = "tool_exec";
+    // `--explain` judges the words from a session that is not in agent mode,
+    // where the jail checks below pass: judge the workspace as agent mode does.
+    let outside_as_agent = |resolved: &str| -> Result<()> {
+        if crate::security::judging_as_agent()
+            && crate::security::outside_read_jail_as_agent(resolved)
+        {
+            return Err(crate::safety::outside_workspace_shown(
+                B, resolved, resolved,
+            ));
+        }
+        Ok(())
+    };
     let read = |f: &str| -> Result<()> {
         if !jailed || f.is_empty() || f == "-" {
             return Ok(());
         }
         let resolved = crate::safety::resolve_path_str(f);
+        outside_as_agent(&resolved)?;
         crate::security::check_read_jail(B, &resolved)?;
         crate::security::refuse_private_key_in_path_or_dir(B, &resolved)?;
         Ok(())
@@ -26095,12 +26143,37 @@ fn curl_option_value(
             return Ok(());
         }
         let resolved = crate::safety::resolve_path_str(f);
+        outside_as_agent(&resolved)?;
         crate::safety::check_write_jail_target(B, crate::safety::Effect::Exec, &resolved)?;
         Ok(())
     };
     match kind {
         CurlOpt::Flag | CurlOpt::Value => Ok(()),
+        // `--url @file` reads the URLs from a file the preflight never sees
+        // (curl 8.x); `curl_url` refuses a leading `@`.
         CurlOpt::Url => curl_url(value, resolve_dns),
+        CurlOpt::Redirect => Err(crate::safety::policy_deny(
+            B,
+            format!("{B}(curl): '{shown}' follows redirects to hosts the egress rules never judged"),
+            "drop -L and request the final URL, or use web_get, which follows each redirect under the same rules as the first request",
+        )),
+        CurlOpt::WriteOut => {
+            if value.starts_with('@') {
+                return Err(crate::safety::policy_deny(
+                    B,
+                    format!("{B}(curl): '{shown} @FILE' reads a write-out format from a file, which is not judged"),
+                    "pass the format itself, such as -w '%{http_code}'",
+                ));
+            }
+            if value.to_ascii_lowercase().contains("%output{") {
+                return Err(crate::safety::policy_deny(
+                    B,
+                    format!("{B}(curl): '{shown}' with %output{{...}} makes curl write a file the jail never judged"),
+                    "drop %output{...}; the write-out is returned as the tool's output",
+                ));
+            }
+            Ok(())
+        }
         CurlOpt::OutFile => write(value),
         CurlOpt::InFile => {
             if shown.contains("pinnedpubkey") && value.starts_with("sha256//") {
@@ -26140,11 +26213,31 @@ fn curl_option_value(
                 return Ok(());
             };
             // `name=@a,b;type=x`, `name=<file`: each file before `;`.
-            if let Some(files) = rhs.strip_prefix('@').or_else(|| rhs.strip_prefix('<')) {
-                let files = files.split(';').next().unwrap_or("");
+            let mut parts = rhs.split(';');
+            let first = parts.next().unwrap_or("");
+            if let Some(files) = first.strip_prefix('@').or_else(|| first.strip_prefix('<')) {
                 for f in files.split(',') {
                     let f = f.trim().trim_matches('"').trim_start_matches('@');
                     read(f)?;
+                }
+            }
+            // Every later `;key=value` part: `headers=@FILE` and `headers=<FILE`
+            // read a file of headers, whatever the content before it was
+            // (`a=b;headers=@../x`, round 90a S-M1); `type=`, `filename=` and
+            // `encoder=` name no file. A file named in any other part, or an `@`
+            // or `<` after a key curl may read, is judged as a read too.
+            for part in parts {
+                let part = part.trim();
+                let (key, val) = part.split_once('=').unwrap_or((part, ""));
+                let key = key.trim().to_ascii_lowercase();
+                let val = val.trim().trim_matches('"');
+                match key.as_str() {
+                    "type" | "filename" | "encoder" => {}
+                    _ => {
+                        if let Some(f) = val.strip_prefix('@').or_else(|| val.strip_prefix('<')) {
+                            read(f)?;
+                        }
+                    }
                 }
             }
             Ok(())
@@ -26177,6 +26270,15 @@ fn curl_flag_refusal(shown: &str) -> anyhow::Error {
 /// and the egress allowlist (and, before the spawn, the resolved address).
 fn curl_url(arg: &str, resolve_dns: bool) -> Result<()> {
     const B: &str = "tool_exec";
+    // `--url @FILE` makes curl 8.x read its URLs from FILE, which no check sees;
+    // a URL never starts with `@` (round 90a S-M1).
+    if arg.trim_start().starts_with('@') {
+        return Err(crate::safety::policy_deny(
+            B,
+            format!("{B}(curl): URL '{arg}' starts with '@', which makes curl read its URLs from a file"),
+            "pass each http(s) URL as an argument",
+        ));
+    }
     let candidate = match arg.split_once("://") {
         Some((scheme, _)) => {
             if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
@@ -26239,13 +26341,16 @@ fn preflight_curl(tool_args: &[String], jailed: bool, resolve_dns: bool) -> Resu
                 return Err(crate::safety::policy_deny(
                     B,
                     format!("{B}(curl): option '--{name}' is not one tool_exec runs"),
-                    "use the options tool_exec lists (-s, -S, -L, -X, -H, -d, -o FILE, ...) or web_get / web_post",
+                    "use the options tool_exec lists (-s, -S, -X, -H, -d, -o FILE, ...) or web_get / web_post",
                 ));
             };
             if kind == CurlOpt::Forbidden {
                 return Err(curl_flag_refusal(arg));
             }
-            if matches!(kind, CurlOpt::Flag | CurlOpt::RemoteName) {
+            if matches!(
+                kind,
+                CurlOpt::Flag | CurlOpt::RemoteName | CurlOpt::Redirect
+            ) {
                 curl_option_value(kind, arg, "", jailed, resolve_dns)?;
                 continue;
             }
@@ -26270,13 +26375,13 @@ fn preflight_curl(tool_args: &[String], jailed: bool, resolve_dns: bool) -> Resu
                 return Err(crate::safety::policy_deny(
                     B,
                     format!("{B}(curl): option '-{c}' (in '{arg}') is not one tool_exec runs"),
-                    "use the options tool_exec lists (-s, -S, -L, -X, -H, -d, -o FILE, ...) or web_get / web_post",
+                    "use the options tool_exec lists (-s, -S, -X, -H, -d, -o FILE, ...) or web_get / web_post",
                 ));
             };
             let shown = format!("-{c}");
             match kind {
                 CurlOpt::Forbidden => return Err(curl_flag_refusal(&shown)),
-                CurlOpt::Flag | CurlOpt::RemoteName => {
+                CurlOpt::Flag | CurlOpt::RemoteName | CurlOpt::Redirect => {
                     curl_option_value(kind, &shown, "", jailed, resolve_dns)?;
                 }
                 _ => {
@@ -26295,6 +26400,19 @@ fn preflight_curl(tool_args: &[String], jailed: bool, resolve_dns: bool) -> Resu
         }
     }
     Ok(())
+}
+
+/// The refusal the run gives `tool_exec("curl", args)` before the approval
+/// gate in agent mode, for `--explain`: an option, URL or file the preflight
+/// refuses (round 90a S-L2: the explanation said `approve`). `None` for another
+/// tool, or when the preflight passes.
+pub(crate) fn explain_tool_exec_refusal(tool: &str, args: &[String]) -> Option<String> {
+    if !tool.eq_ignore_ascii_case("curl") {
+        return None;
+    }
+    crate::security::with_judge_as_agent(|| preflight_curl(args, true, false))
+        .err()
+        .map(|e| format!("{e}; the run refuses it before any approval"))
 }
 
 /// Pre-approval (and pre-spawn when `resolve_dns` is true) validation for
@@ -26582,7 +26700,7 @@ fn bi_tool_exec(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
         && (crate::safety::current_mode() == crate::safety::Mode::Agent
             || crate::safety::jail_enforced(crate::safety::current_mode()))
     {
-        ["-q", "-g", "--proto", "=http,https"]
+        ["-q", "-g", "--proto", "=http,https", "--max-redirs", "0"]
             .iter()
             .map(|s| s.to_string())
             .chain(tool_args.iter().cloned())
@@ -54178,7 +54296,11 @@ fn bi_web_post(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         Some(v) => web_request_body("web_post", v)?,
         None => String::new(),
     };
-    guard_network("web_post", &url)?;
+    guard_network_bound(
+        "web_post",
+        &url,
+        serde_json::json!({ "body_sha256": crate::safety::text_hash16(&data) }),
+    )?;
     // `--data-raw`, not `-d`: curl's `-d` reads a value beginning with `@` as a
     // file name and sends that file's contents, which would be a local-file
     // read leaving the machine.
@@ -54216,7 +54338,11 @@ fn bi_web_json_post(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         })?,
         None => "{}".to_string(),
     };
-    guard_network("web_json_post", &url)?;
+    guard_network_bound(
+        "web_json_post",
+        &url,
+        serde_json::json!({ "body_sha256": crate::safety::text_hash16(&data) }),
+    )?;
     let run = web_curl(
         "web_json_post",
         &[
@@ -54390,7 +54516,7 @@ fn bi_web_download(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     // A download writes a local file as well as fetching, so the path goes
     // through the same write jail `file_write` uses.
     let path = guard_local_write("web_download", &path)?;
-    guard_network("web_download", &url)?;
+    guard_network_bound("web_download", &url, serde_json::json!({ "path": path }))?;
     // curl wrote straight into the destination, so a dropped connection left a
     // truncated file where the old one had been, and a transaction could not
     // restore it. The download now lands in a temporary file beside the
@@ -54734,7 +54860,11 @@ fn bi_web_form_submit(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             ))
         }
     };
-    guard_network("web_form_submit", &url)?;
+    guard_network_bound(
+        "web_form_submit",
+        &url,
+        serde_json::json!({ "body_sha256": crate::safety::text_hash16(&body) }),
+    )?;
     let run = web_curl(
         "web_form_submit",
         &["-X", "POST", "--data-raw", &body, &url],
@@ -54790,7 +54920,11 @@ fn bi_web_upload_file(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let local = guard_local_read("web_upload_file", path)?;
     crate::security::refuse_private_key_read("web_upload_file", &local)?;
     crate::security::refuse_private_key_in_archive("web_upload_file", &local)?;
-    guard_network("web_upload_file", &url)?;
+    guard_network_bound(
+        "web_upload_file",
+        &url,
+        serde_json::json!({ "file": local, "field": field }),
+    )?;
     let form = format!("{field}=@{local}");
     let run = web_curl(
         "web_upload_file",
@@ -54893,7 +55027,16 @@ fn bi_web_rest_api(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         }
     }
 
-    guard_network("web_rest_api", &url)?;
+    let sent = format!(
+        "{method}\n{}\n{}",
+        headers.join("\n"),
+        body.as_deref().unwrap_or("")
+    );
+    guard_network_bound(
+        "web_rest_api",
+        &url,
+        serde_json::json!({ "request_sha256": crate::safety::text_hash16(&sent) }),
+    )?;
     let mut argv: Vec<&str> = vec!["-X", method.as_str()];
     for header in &headers {
         argv.push("-H");
@@ -55256,7 +55399,11 @@ fn bi_web_graphql(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         .map(|v| value_to_json(v.clone()))
         .unwrap_or(serde_json::Value::Null);
     let body = serde_json::json!({ "query": query, "variables": variables }).to_string();
-    guard_network("web_graphql", &url)?;
+    guard_network_bound(
+        "web_graphql",
+        &url,
+        serde_json::json!({ "body_sha256": crate::safety::text_hash16(&body) }),
+    )?;
     let run = web_curl(
         "web_graphql",
         &[
