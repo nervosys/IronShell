@@ -648,11 +648,11 @@ fn low_assignment_only_command_glob_slashes_and_timeout_verbose() {
         // B-L3: `timeout -v` names the signal it sends.
         list.push((
             "timeout -v 0.2 sleep 3 2>&1; echo $?",
-            "timeout: sending signal TERM to command 'sleep'\n124\n",
+            "timeout: sending signal TERM to command ‘sleep’\n124\n",
         ));
         list.push((
             "timeout -v -s KILL 0.2 sleep 3 2>&1; echo $?",
-            "timeout: sending signal KILL to command 'sleep'\n137\n",
+            "timeout: sending signal KILL to command ‘sleep’\n137\n",
         ));
     }
     check("low", &list);
