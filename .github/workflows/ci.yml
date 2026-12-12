@@ -20,7 +20,9 @@ jobs:
         name: Test (${{ matrix.os }})
         # Windows takes 27 to 38 minutes on master (November 2026), so 40 cut off
         # a branch that only added code, mid doc-tests, with every test passed.
-        timeout-minutes: 60
+        # By December 2026 the suite had grown to 53-59 minutes on Windows and a
+        # branch whose tests all passed on Linux and macOS was cut off at 60.
+        timeout-minutes: 90
         runs-on: ${{ matrix.os }}
         # Over 300 test binaries each link the whole library. With full debug
         # info they fill the runner's disk, and ld then dies with a bus error
