@@ -462,8 +462,12 @@ fn m4_names_do_not_refuse_and_metadata_works() {
 fn m4_pkcs12_and_hives_are_judged_by_structure() {
     let d = Dirs::new("m4bin");
     // PFX: SEQUENCE { INTEGER 3, SEQUENCE ... }, under a name that says nothing.
-    let mut pfx = vec![0x30, 0x82, 0x01, 0x00, 0x02, 0x01, 0x03, 0x30, 0x81, 0xF9];
-    pfx.extend_from_slice(&[0x41u8; 249]);
+    // Its authSafe is a ContentInfo of pkcs7-data (round 96a judges the OID).
+    let mut pfx = vec![
+        0x30, 0x82, 0x01, 0x00, 0x02, 0x01, 0x03, 0x30, 0x81, 0xF9, 0x06, 0x09, 0x2a, 0x86, 0x48,
+        0x86, 0xf7, 0x0d, 0x01, 0x07, 0x01, 0xa0, 0x81, 0xEB, 0x04, 0x81, 0xE8,
+    ];
+    pfx.extend_from_slice(&[0x41u8; 232]);
     d.write("bundle.bin", &pfx);
     let o = d.run(r#"cat("bundle.bin")"#);
     let t = both(&o);
@@ -491,9 +495,12 @@ fn m4_pkcs12_and_hives_are_judged_by_structure() {
     assert!(!ironshell::security::file_holds_private_key(
         &d.ws().join("cert.der").to_string_lossy()
     ));
-    // A DER PKCS#1 RSA key is: SEQUENCE { INTEGER 0, INTEGER ... }.
-    let mut rsa = vec![0x30, 0x0A, 0x02, 0x01, 0x00, 0x02, 0x05];
-    rsa.extend_from_slice(&[1, 2, 3, 4, 5]);
+    // A DER PKCS#1 RSA key is: SEQUENCE { INTEGER 0, eight INTEGERs } (round
+    // 96a judges the whole structure).
+    let mut rsa = vec![0x30, 0x1B, 0x02, 0x01, 0x00];
+    for n in 1..=8u8 {
+        rsa.extend_from_slice(&[0x02, 0x01, n]);
+    }
     d.write("k.der", &rsa);
     assert!(ironshell::security::file_holds_private_key(
         &d.ws().join("k.der").to_string_lossy()

@@ -172,8 +172,12 @@ fn fake_pem_key() -> String {
 }
 
 fn fake_der_rsa_key() -> Vec<u8> {
-    let mut der = vec![0x30, 0x0A, 0x02, 0x01, 0x00, 0x02, 0x05];
-    der.extend_from_slice(&[1, 2, 3, 4, 5]);
+    // An RSAPrivateKey: version 0 and eight INTEGERs (since round 96a a DER
+    // key is judged by the whole structure, so version and one INTEGER is no key).
+    let mut der = vec![0x30, 0x1B, 0x02, 0x01, 0x00];
+    for n in 1..=8u8 {
+        der.extend_from_slice(&[0x02, 0x01, n]);
+    }
     der
 }
 

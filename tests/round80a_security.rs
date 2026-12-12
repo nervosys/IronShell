@@ -616,8 +616,12 @@ fn h4_marketplace_publish_refuses_raw_and_archived_private_keys_in_agent_mode() 
     let d = Dirs::new("h4_publish_keys");
     let pem = fake_pem_key();
     d.write("raw_key.txt", pem.as_bytes());
-    let mut der_rsa = vec![0x30, 0x0A, 0x02, 0x01, 0x00, 0x02, 0x05];
-    der_rsa.extend_from_slice(&[1, 2, 3, 4, 5]);
+    // An RSAPrivateKey: version 0 and eight INTEGERs (since round 96a a DER
+    // key is judged by the whole structure, so version and one INTEGER is no key).
+    let mut der_rsa = vec![0x30, 0x1B, 0x02, 0x01, 0x00];
+    for n in 1..=8u8 {
+        der_rsa.extend_from_slice(&[0x02, 0x01, n]);
+    }
     d.write("der_key.bin", &der_rsa);
 
     // .tar.gz containing a PEM private key
@@ -946,8 +950,12 @@ fn m2_age_identities_and_padded_der_keys_are_detected_and_redacted() {
     assert!(!changed && red == recipient);
 
     // 2. Padded DER private keys (small and >1024 bytes)
-    let mut small_der = vec![0x30, 0x0A, 0x02, 0x01, 0x00, 0x02, 0x05];
-    small_der.extend_from_slice(&[1, 2, 3, 4, 5]);
+    // An RSAPrivateKey: version 0 and eight INTEGERs (since round 96a a DER
+    // key is judged by the whole structure, so version and one INTEGER is no key).
+    let mut small_der = vec![0x30, 0x1B, 0x02, 0x01, 0x00];
+    for n in 1..=8u8 {
+        small_der.extend_from_slice(&[0x02, 0x01, n]);
+    }
 
     for (tag, pad) in [
         ("crlf_lf", b"\r\n\n".as_slice()),
@@ -964,21 +972,25 @@ fn m2_age_identities_and_padded_der_keys_are_detected_and_redacted() {
 
     // Large (>1024 byte) DER RSA key padded with 3 trailing whitespace bytes
     // exercises seeking past the initial 1024-byte head buffer.
-    let body_len: usize = 1200;
-    let mut large_der = vec![
-        0x30,
-        0x82,
-        (body_len >> 8) as u8,
-        (body_len & 0xff) as u8,
+    // An RSAPrivateKey whose modulus is 1150 filler bytes, then seven small
+    // INTEGERs: version 0 and eight INTEGERs, as round 96a requires.
+    let modulus_len: usize = 1150;
+    let mut body = vec![
         0x02,
         0x01,
         0x00,
         0x02,
         0x82,
-        ((body_len - 7) >> 8) as u8,
-        ((body_len - 7) & 0xff) as u8,
+        (modulus_len >> 8) as u8,
+        (modulus_len & 0xff) as u8,
     ];
-    large_der.resize(4 + body_len, 0x42);
+    body.resize(body.len() + modulus_len, 0x42);
+    for n in 1..=7u8 {
+        body.extend_from_slice(&[0x02, 0x01, n]);
+    }
+    let body_len = body.len();
+    let mut large_der = vec![0x30, 0x82, (body_len >> 8) as u8, (body_len & 0xff) as u8];
+    large_der.extend_from_slice(&body);
     large_der.extend_from_slice(b"\r\n\n");
     let lp = d.write("large_padded.der", &large_der);
     assert!(
