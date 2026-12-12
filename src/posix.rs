@@ -2716,6 +2716,54 @@ struct Input {
     shared: bool,
 }
 
+/// What the shell's own standard input is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnStdin {
+    /// A terminal, the null device or another character device, or unknown.
+    Device,
+    Pipe,
+    File,
+}
+
+/// What the shell's own standard input is, asked once.
+fn own_stdin_kind() -> OwnStdin {
+    static KIND: std::sync::OnceLock<OwnStdin> = std::sync::OnceLock::new();
+    *KIND.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetFileType(handle: *mut std::ffi::c_void) -> u32;
+            }
+            // SAFETY: the standard input handle of this process, only asked
+            // for its type.
+            match unsafe { GetFileType(std::io::stdin().as_raw_handle()) } {
+                1 => OwnStdin::File,
+                3 => OwnStdin::Pipe,
+                _ => OwnStdin::Device,
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsFd;
+            use std::os::unix::fs::FileTypeExt;
+            let Ok(fd) = std::io::stdin().as_fd().try_clone_to_owned() else {
+                return OwnStdin::Device;
+            };
+            match std::fs::File::from(fd).metadata().map(|m| m.file_type()) {
+                Ok(t) if t.is_file() => OwnStdin::File,
+                Ok(t) if t.is_fifo() || t.is_socket() => OwnStdin::Pipe,
+                _ => OwnStdin::Device,
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            OwnStdin::Device
+        }
+    })
+}
+
 /// A pipe a streaming pipeline stage reads (see [`Input::live`]).
 struct Live {
     pipe: std::io::PipeReader,
@@ -3057,6 +3105,56 @@ impl Input {
     }
     fn is_buffered(&self) -> bool {
         !self.real && self.live.is_none()
+    }
+    /// Read the rest of the shell's own standard input (a pipe or a file)
+    /// and hold it as a buffer that the commands after share, so a program
+    /// is given exactly those bytes and its approval binds them (agent mode,
+    /// see `Shell::external`). Past the cap of a pipeline stage's input the
+    /// run ends with E_BUDGET_EXCEEDED: `Err` holds its status.
+    fn buffer_real(&mut self, sink: &mut Sink) -> Result<(), i32> {
+        if !self.real {
+            return Ok(());
+        }
+        let cap = program_output_cap();
+        if !self.eof {
+            let mut chunk = vec![0u8; 64 * 1024];
+            let mut stdin = std::io::stdin().lock();
+            loop {
+                match stdin.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        self.data.extend_from_slice(&chunk[..n]);
+                        if self.data.len().saturating_sub(self.pos) > cap
+                            || crate::memory::check().is_err()
+                        {
+                            let refusal = crate::safety::budget_exceeded(
+                                "posix",
+                                format!(
+                                    "the shell's standard input passed {} MB; in agent mode ish -b reads it whole before a program is given it, so that the program's approval binds those bytes, and stopped so that memory does not grow without bound (the limit is a quarter of the memory budget)",
+                                    cap / (1024 * 1024)
+                                ),
+                                "give the script less input, or raise --memory-limit MB",
+                            );
+                            sink.eline(&refusal.to_string());
+                            self.data.clear();
+                            self.pos = 0;
+                            self.real = false;
+                            self.eof = true;
+                            return Err(stop_run(&refusal));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        self.real = false;
+        self.eof = true;
+        // Shared, as a loop's input is: what the program does not read is
+        // the next command's (`env head -c 2; read rest`).
+        self.shared = true;
+        self.file = own_stdin_kind() == OwnStdin::File;
+        Ok(())
     }
     /// Read a live pipe to its end (or to the run's deadline or budget) and
     /// hold what it gave as a buffer, which a program is then given whole
@@ -9993,6 +10091,32 @@ impl Shell {
                         };
                     }
                 }
+            }
+        }
+        // The shell's own standard input, when it is a pipe or a file (the
+        // input of `ish -b` itself, or of a script run as `sh FILE` or
+        // `./FILE` by a parent that pipes into it): the program would read
+        // it directly, so its approval would bind nothing of what it sends
+        // (`echo ok | sh send.sh` approved, then `cat s.env | sh send.sh`).
+        // In agent mode it is read here first and bound as a pipeline's
+        // bytes are; what the program does not read is the next command's
+        // (round 96c). A terminal or the null device is inherited as before.
+        if stdin.real
+            && !stdin.shared
+            && crate::safety::current_mode() == crate::safety::Mode::Agent
+            && own_stdin_kind() != OwnStdin::Device
+        {
+            if let Err(code) = stdin.buffer_real(sink) {
+                return code;
+            }
+            // A file given as the shell's input is bound by its bytes too:
+            // no `<` names it (below, a `<` file is bound by its path).
+            if stdin.file {
+                stdin.file = false;
+                if let Some(digest) = piped_stdin_digest(stdin) {
+                    redirs.push(format!("|stdin sha256:{digest}"));
+                }
+                stdin.file = true;
             }
         }
         // What a pipeline gives the program on its standard input is part of

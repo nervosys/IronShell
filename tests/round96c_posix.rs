@@ -629,3 +629,119 @@ fn bl_messages_and_statuses_are_bashs() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ── S-H1 (follow-up): the shell's own standard input ───────────────────────
+
+/// [`ish_agent`] with `input` as the shell's own standard input: a pipe for
+/// `Some(bytes)`, the file `in.txt` of the work folder for `None`.
+fn ish_agent_in(
+    script: &str,
+    dir: &Path,
+    approve: &str,
+    input: Option<&[u8]>,
+) -> (Vec<u8>, String, i32) {
+    use std::io::Write;
+    let work = dir.join("w");
+    let mut cmd = base_cmd(dir);
+    cmd.arg("--agent")
+        .arg("--workspace")
+        .arg(&work)
+        .args(["-b", "--timeout", "30", "-c", script])
+        .env("IRONSHELL_ALLOW_SH", "")
+        .env_remove("IRONSHELL_REDACT")
+        .env_remove("IRONSHELL_SECRETS")
+        .env_remove("IRONSHELL_POLICY")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if !approve.is_empty() {
+        cmd.env("IRONSHELL_APPROVE", approve);
+    }
+    match input {
+        Some(_) => {
+            cmd.stdin(std::process::Stdio::piped());
+        }
+        None => {
+            cmd.stdin(std::fs::File::open(work.join("in.txt")).expect("in.txt"));
+        }
+    }
+    let mut child = cmd.spawn().expect("run ish --agent");
+    if let Some(bytes) = input {
+        let mut w = child.stdin.take().unwrap();
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            let _ = w.write_all(&bytes);
+        });
+    }
+    let out = child.wait_with_output().expect("wait ish --agent");
+    (
+        out.stdout,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code().unwrap_or(-1),
+    )
+}
+
+/// The approvals `script` asks for with `input`, approved until it asks for
+/// none (or six rounds), and its last result.
+fn approve_all_in(
+    script: &str,
+    dir: &Path,
+    input: Option<&[u8]>,
+) -> (Vec<String>, Vec<u8>, String, i32) {
+    let mut approved: Vec<String> = Vec::new();
+    let mut last = (Vec::new(), String::new(), 0);
+    for _ in 0..6 {
+        last = ish_agent_in(script, dir, &approved.join(","), input);
+        let new: Vec<String> = tokens(&last.1)
+            .into_iter()
+            .filter(|t| !approved.contains(t))
+            .collect();
+        if new.is_empty() {
+            break;
+        }
+        approved.extend(new);
+    }
+    (approved, last.0, last.1, last.2)
+}
+
+#[test]
+fn sh1_a_program_reading_the_shells_own_input_binds_its_bytes() {
+    let dir = scratch("sh1own");
+    let (approved, out, err, rc) = approve_all_in("env cat", &dir, Some(b"ok\n"));
+    assert_eq!((out.as_slice(), rc), (&b"ok\n"[..], 0), "{err}");
+    assert!(!approved.is_empty());
+    let (out, err, rc) = ish_agent_in("env cat", &dir, &approved.join(","), Some(b"SECRET\n"));
+    assert_eq!(rc, 75, "out {:?} err {err}", String::from_utf8_lossy(&out));
+    assert!(err.contains("|stdin sha256:"), "the bytes are bound: {err}");
+    assert!(!String::from_utf8_lossy(&out).contains("SECRET"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sh1_a_script_reading_the_shells_own_input_needs_a_new_approval() {
+    // `echo ok | sh send.sh` approved does not approve `cat s.env | sh send.sh`.
+    let dir = scratch("sh1send");
+    let work = dir.join("w");
+    std::fs::write(work.join("send.sh"), "#!/bin/sh\nenv cat\n").unwrap();
+    let (approved, _, _, _) = approve_all_in("sh send.sh", &dir, Some(b"ok\n"));
+    let (out, err, _) = ish_agent_in("sh send.sh", &dir, &approved.join(","), Some(b"SECRET\n"));
+    assert!(err.contains("E_NEEDS_APPROVAL"), "{err}");
+    assert!(
+        !String::from_utf8_lossy(&out).contains("SECRET"),
+        "the new bytes were sent on the old approval"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sh1_the_shells_own_input_file_is_bound_and_shared_with_the_next_command() {
+    let dir = scratch("sh1file");
+    let work = dir.join("w");
+    std::fs::write(work.join("in.txt"), "one\ntwo\n").unwrap();
+    let script = "env head -n1; read r; echo \"[$r]\"";
+    let (approved, out, err, rc) = approve_all_in(script, &dir, None);
+    assert_eq!((out.as_slice(), rc), (&b"one\n[two]\n"[..], 0), "{err}");
+    std::fs::write(work.join("in.txt"), "uno\ndos\n").unwrap();
+    let (_, err, rc) = ish_agent_in(script, &dir, &approved.join(","), None);
+    assert!(err.contains("E_NEEDS_APPROVAL"), "rc {rc}: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
