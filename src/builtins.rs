@@ -44919,28 +44919,65 @@ fn bi_startup_list(_args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
 // 330-349: Archive & Compression
 // ============================================================================
 
-/// The file operands of a zip call: every argument after the archive, each of
-/// which must be a string. At least one is required.
-/// The refusal of an archive member that is not a String. An Array of names is
-/// the likely slip, so its hint shows the call with the names as separate
-/// arguments.
+/// The refusal of an archive member that is neither a path String, an Array
+/// of them, nor a row with a `path` or `name` (as `ls()` gives). The hint
+/// shows each accepted form.
 fn member_arg_error(builtin: &str, expected: &str, v: &Value) -> anyhow::Error {
-    if matches!(v, Value::Array(_)) {
-        let archive = if builtin == "tar_create" {
-            "a.tar"
-        } else {
-            "a.zip"
-        };
-        return crate::safety::bad_arg_with_hint(
-            builtin,
-            expected,
-            "Array",
-            &format!(
-                "pass the names as separate arguments, not an Array: {builtin}(\"{archive}\", \"src\", \"b.txt\")"
-            ),
-        );
+    let archive = if builtin == "tar_create" {
+        "a.tar"
+    } else {
+        "a.zip"
+    };
+    crate::safety::bad_arg_with_hint(
+        builtin,
+        expected,
+        v.type_name(),
+        &format!(
+            "pass member paths as Strings, or an Array of them (a computed list, or ls() rows, whose `path` is used): \
+             {builtin}(\"{archive}\", \"src\", \"b.txt\") or {builtin}(\"{archive}\", ls(\"logs\") | where(.size > 0))"
+        ),
+    )
+}
+
+/// The member paths of an archive call: every argument after the archive. An
+/// argument is a path String, or an Array (flattened, at any depth) of path
+/// Strings and of rows with a `path` (else `name`) String field, as `ls()`,
+/// `glob()` and `where` give them, so a computed list can be archived (round
+/// 92b). Every path then goes through the same checks as a named one.
+fn archive_member_args(builtin: &str, args: &[Value]) -> Result<Vec<String>> {
+    fn walk(builtin: &str, at: &str, v: &Value, out: &mut Vec<String>) -> Result<()> {
+        match v {
+            Value::Str(s) => out.push(s.clone()),
+            Value::Array(items) => {
+                for (j, item) in items.iter().enumerate() {
+                    walk(builtin, &format!("{at}[{j}]"), item, out)?;
+                }
+            }
+            Value::Record(r) => match r.get("path").or_else(|| r.get("name")) {
+                Some(Value::Str(s)) => out.push(s.clone()),
+                _ => {
+                    return Err(member_arg_error(
+                        builtin,
+                        &format!("{at}: a row with a `path` or `name` String"),
+                        v,
+                    ))
+                }
+            },
+            other => {
+                return Err(member_arg_error(
+                    builtin,
+                    &format!("{at}: a member path String, or an Array of them"),
+                    other,
+                ))
+            }
+        }
+        Ok(())
     }
-    crate::safety::bad_arg(builtin, expected, v.type_name())
+    let mut out = Vec::new();
+    for (i, v) in args.iter().enumerate().skip(1) {
+        walk(builtin, &format!("args[{i}]"), v, &mut out)?;
+    }
+    Ok(out)
 }
 
 /// The `{exclude: [...]}` option of `zip_create`, `zip_add` and `tar_create`
@@ -45037,14 +45074,7 @@ fn archive_keys_refused(builtin: &str, keys: &[String]) -> anyhow::Error {
 }
 
 fn zip_file_args(builtin: &str, args: &[Value]) -> Result<Vec<String>> {
-    let files = args
-        .iter()
-        .skip(1)
-        .map(|v| match v {
-            Value::Str(s) => Ok(s.clone()),
-            other => Err(member_arg_error(builtin, "a file name: String", other)),
-        })
-        .collect::<Result<Vec<String>>>()?;
+    let files = archive_member_args(builtin, args)?;
     if files.is_empty() {
         return Err(crate::safety::bad_arg(
             builtin,
@@ -47083,18 +47113,14 @@ fn bi_tar_create(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             &format!("the archive comes first, then what goes in it: tar_create(\"{}.tar.gz\", \"{archive}\")", archive.trim_end_matches(['/', '\\'])),
         ));
     }
-    let mut files: Vec<String> = Vec::with_capacity(args.len() - 1);
-    for (i, v) in args.iter().enumerate().skip(1) {
-        match v {
-            Value::Str(s) => files.push(s.clone()),
-            other => {
-                return Err(member_arg_error(
-                    "tar_create",
-                    &format!("args[{i}]: a member path string"),
-                    other,
-                ))
-            }
-        }
+    // A String, or an Array (a computed list, ls() rows) flattened into members.
+    let files = archive_member_args("tar_create", &args)?;
+    if files.is_empty() {
+        return Err(crate::safety::bad_arg(
+            "tar_create",
+            "an archive path, then at least one member path",
+            "an empty list of members",
+        ));
     }
 
     // Every name goes to tar positionally, so a leading `-` is an option.

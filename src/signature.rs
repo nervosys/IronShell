@@ -12503,7 +12503,7 @@ added.path == "sample" && file_exists(directory + "/notes.md").exists"#, "true")
                 required: true,
                 range: None,
                 variadic: true,
-                doc: "one or more paths to archive; they are not followed as links, and under an enforced workspace each must lie inside it In agent mode a file that holds a private key (judged by its content; a PKCS#12 container and a registry hive too) is not archived: the call is E_POLICY_DENY naming every such member, and nothing is written; leave them out with {exclude: [...]}.",
+                doc: "one or more paths to archive, each a String or an Array of them (flattened; a row with a `path`, else `name`, as ls() gives, counts as its path), so a computed list can be archived; they are not followed as links, and under an enforced workspace each must lie inside it. In agent mode a file that holds a private key (judged by its content; a PKCS#12 container and a registry hive too) is not archived: the call is E_POLICY_DENY naming every such member, and nothing is written; leave them out with {exclude: [...]}.",
             },
             opt("options", Ty::Record, "Record {exclude: String or [String]}, given as the last argument: names or globs (`*`, `?`, `[...]`) of entries to leave out, matched against each entry's stored name (`bundle/server.key`) and its last component (`server.key`); a folder that matches is left out with what it holds; any other key is E_BAD_ARG"),
         ],
@@ -13376,7 +13376,7 @@ from_json(gh_repo_cmd("view", "octo/example", "--json", "name,description").stdo
         subject: None,
         params: &[
             req("archive", Ty::Str, "the .zip file to create; must not exist"),
-            rest("files", Ty::Str, "one or more files to add"),
+            rest("files", Ty::Str, "one or more files to add, each a String or an Array of them (flattened; a row with a `path`, else `name`, as ls() gives, counts as its path)"),
             opt("options", Ty::Record, "Record {exclude: String or [String]}, given as the last argument: names or globs (`*`, `?`, `[...]`) of entries to leave out, matched against each entry's stored name (`bundle/server.key`) and its last component (`server.key`); a folder that matches is left out with what it holds; any other key is E_BAD_ARG"),
         ],
         returns: "Bool",
@@ -13419,7 +13419,7 @@ rmdir(work_dir)
         subject: None,
         params: &[
             req("archive", Ty::Str, "an existing .zip file"),
-            rest("files", Ty::Str, "one or more files to add or refresh"),
+            rest("files", Ty::Str, "one or more files to add or refresh, each a String or an Array of them (flattened; a row with a `path`, else `name`, counts as its path)"),
             opt("options", Ty::Record, "Record {exclude: String or [String]}, given as the last argument: names or globs (`*`, `?`, `[...]`) of entries to leave out, matched against each entry's stored name (`bundle/server.key`) and its last component (`server.key`); a folder that matches is left out with what it holds; any other key is E_BAD_ARG"),
         ],
         returns: "Bool",
@@ -17438,8 +17438,8 @@ pub fn validate(name: &str, args: &[Value], input: Option<&Value>) -> anyhow::Re
     if sig.name == "crypto_hash" && input.is_none() && args.len() == 2 {
         return Ok(());
     }
-    // An Array of member names: the archive builtin's body says to pass them
-    // as separate arguments, which a bare type mismatch would not.
+    // An Array of member names (a computed list, or ls() rows): the archive
+    // builtin's body flattens it into members (round 92b).
     if matches!(sig.name, "zip_create" | "zip_add" | "tar_create")
         && args.iter().any(|a| matches!(a, Value::Array(_)))
     {
