@@ -39477,6 +39477,15 @@ fn expand_glob_one(builtin: &str, pattern: &str) -> Result<Vec<String>> {
 /// is no glob or names an existing file, which the run reads as itself; `None`
 /// when the expansion is over the run's cap, which the run refuses.
 pub(crate) fn explain_glob_matches(pattern: &str) -> Option<Vec<String>> {
+    // A share or device (`\\?\UNC\host\s`, whose `?` reads as a glob) is
+    // judged by its text alone: probing it opened an SMB session and took the
+    // name lookup's half minute (round 100a S-H1).
+    if !matches!(
+        crate::safety::canonical_local_path(pattern),
+        crate::safety::PathSpelling::Local(_)
+    ) {
+        return Some(Vec::new());
+    }
     if !has_glob_syntax(pattern) || std::path::Path::new(pattern).exists() {
         return Some(Vec::new());
     }

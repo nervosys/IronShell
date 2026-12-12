@@ -403,7 +403,18 @@ pub fn validate_safe_path(path: &str) -> Result<PathBuf> {
         ));
     }
 
+    if let Some(e) = crate::safety::share_or_device_refusal(
+        "",
+        path,
+        crate::safety::current_mode() == crate::safety::Mode::Agent,
+    ) {
+        return Err(e.into());
+    }
     check_share_egress("path", path)?;
+    // A verbatim, device or NT spelling of a drive path is judged, and opened,
+    // as the drive path (round 100a S-H1).
+    let peeled = crate::safety::peel_device_prefix(path);
+    let path: &str = peeled.as_ref();
 
     let config = PATH_CONFIG
         .lock()
@@ -586,7 +597,10 @@ fn outside_jail(path: &str, as_agent: bool) -> bool {
     {
         return false;
     }
-    let given = Path::new(path);
+    // `\??\C:\x` is the drive path it names, not a path rooted on the
+    // current drive (round 100a S-M1).
+    let peeled = crate::safety::peel_device_prefix(path);
+    let given = Path::new(peeled.as_ref());
     let absolute = if given.is_absolute() {
         given.to_path_buf()
     } else {
@@ -747,7 +761,16 @@ pub fn read_jail_dispatch(
         // A name that exists is judged whole, even with `[` or `?` in it. A
         // `\\host\share` name is not probed: that opens an SMB connection.
         let given = s;
-        let exists = !crate::safety::names_a_remote_share(s) && Path::new(s).exists();
+        // The jail decides first, on the whole name as written and lexically
+        // placed, identically whether or not anything exists there (round 100a
+        // S-M3: `../outside/f/[x]/..` was judged by whether `f` existed).
+        let whole = crate::safety::resolve_path_str(given);
+        if outside_read_jail(&whole) {
+            check_read_jail(builtin, &whole)
+                .map_err(|e| crate::safety::with_link_hint(builtin, &whole, e))
+                .map_err(|e| as_given_if_extraction(builtin, given, e))?;
+        }
+        let exists = !crate::safety::names_a_remote_share(s) && Path::new(&whole).exists();
         let s = if exists { s } else { glob_base(s) };
         let resolved = crate::safety::resolve_path_str(s);
         // The shell's own audit log may be verified wherever the operator put it.
@@ -1116,7 +1139,13 @@ pub fn outside_path_literal(
     judged_path_literals(builtin, literals, piped)
         .into_iter()
         .find(|s| {
-            let exists = !crate::safety::names_a_remote_share(s) && Path::new(s.as_str()).exists();
+            // The whole name is judged first, on its text, whether or not
+            // anything exists there (round 100a S-M3), as the run judges it.
+            if outside_read_jail_as_agent(&crate::safety::resolve_path_str(s)) {
+                return true;
+            }
+            let exists = !crate::safety::names_a_remote_share(s)
+                && Path::new(&crate::safety::resolve_path_str(s)).exists();
             let judged = if exists { s.as_str() } else { glob_base(s) };
             outside_read_jail_as_agent(judged)
         })
@@ -1447,10 +1476,12 @@ pub(crate) const GLOB_EXPANDING: &[&str] = &["cat", "grep", "ls", "glob", "fs_gl
 /// Whether `s` is written as a glob: a `*` or `?`, or a `[` closed by a `]`,
 /// past any Windows verbatim or device prefix.
 pub(crate) fn written_as_glob(s: &str) -> bool {
-    let body = ["\\\\?\\", "\\\\.\\", "//?/", "//./"]
-        .iter()
-        .find(|p| s.starts_with(**p))
-        .map_or(s, |p| &s[p.len()..]);
+    // Round 100a: every prefix `canonical_local_path` peels, `\??\` included.
+    let peeled = match crate::safety::windows_path_spelling(s) {
+        crate::safety::PathSpelling::Local(p) => p,
+        _ => s.to_string(),
+    };
+    let body = peeled.as_str();
     body.contains(['*', '?']) || body.find('[').is_some_and(|i| body[i + 1..].contains(']'))
 }
 
@@ -1467,16 +1498,29 @@ pub(crate) fn unexpanded_glob_refusal(builtin: &str, s: &str) -> Option<anyhow::
         || s.contains(['\0', '\n'])
         || crate::safety::names_a_remote_share(s)
         || !written_as_glob(s)
-        || Path::new(s).exists()
     {
         return None;
     }
+    // The jail decides first (round 100a S-M3): a name outside the workspace
+    // is the jail's to refuse, before anything is asked of the file system, so
+    // whether it exists cannot change the answer. Existence is then asked of
+    // the path the builtin will open, not of the text against the process's
+    // working directory.
+    let resolved = crate::safety::resolve_path_str(s);
+    if outside_read_jail(&resolved) {
+        return None;
+    }
+    if Path::new(&resolved).exists() {
+        return None;
+    }
+    // A name with `[` in it may be a misspelt file name, not a glob (round
+    // 100a D-L3): the message names both readings.
     Some(crate::safety::bad_arg_with_hint(
         builtin,
         "the path of an existing file (this builtin does not expand globs)",
-        &format!("the glob '{s}'"),
+        &format!("'{s}', which names no file and is written as a glob"),
         &format!(
-            "{builtin} does not expand glob characters; list the files with glob(\"{s}\") and pass each (cat, grep and ls expand a glob themselves)"
+            "no file is named '{s}'; if it is a file name, check its spelling, and if it is a glob, {builtin} does not expand one: list the files with glob(\"{s}\") and pass each (cat, grep and ls expand a glob themselves)"
         ),
     ))
 }
@@ -1512,6 +1556,16 @@ fn as_given_if_extraction(builtin: &str, given: &str, e: anyhow::Error) -> anyho
 /// refused by [`outside_read_jail`]. It runs before any existence check, so a
 /// missing path outside the workspace and an existing one answer alike.
 pub fn check_read_jail(builtin: &str, path: &str) -> Result<()> {
+    // A share or device is refused on its text in agent mode, before the jail
+    // walk could open it (round 100a S-M1).
+    if let Some(e) = crate::safety::share_or_device_refusal(
+        builtin,
+        path,
+        crate::safety::current_mode() == crate::safety::Mode::Agent,
+    ) {
+        audit_read_refusal(builtin, path);
+        return Err(e.into());
+    }
     if outside_read_jail(path) {
         audit_read_refusal(builtin, path);
         return Err(crate::safety::outside_workspace_shown(
@@ -7269,14 +7323,19 @@ pub fn key_edit_refusal_at(builtin: &str, target: &str) -> Option<crate::safety:
 /// on the path it resolved. Agent mode only, and only for an existing regular
 /// file.
 pub fn refuse_key_source(builtin: &str, resolved: &str) -> Result<()> {
-    if !key_rules_apply()
-        || resolved.is_empty()
-        || crate::safety::names_a_remote_share(resolved)
-        || !Path::new(resolved).is_file()
-    {
+    if !key_rules_apply() || resolved.is_empty() {
         return Ok(());
     }
-    refuse_key_edit(builtin, resolved)
+    // A share or device is refused on its text (round 100a S-H1: a device
+    // spelling of a drive path was taken for a share and skipped).
+    if let Some(e) = crate::safety::share_or_device_refusal(builtin, resolved, true) {
+        return Err(e.into());
+    }
+    let resolved = crate::safety::resolve_path_str(resolved);
+    if !Path::new(&resolved).is_file() {
+        return Ok(());
+    }
+    refuse_key_edit(builtin, &resolved)
 }
 
 /// What `--explain` says the run would answer for a file a call names (round

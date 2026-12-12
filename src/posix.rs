@@ -4776,12 +4776,12 @@ pub(crate) fn native_operand(p: &str) -> String {
     }
     let collapsed = collapse_leading_slashes(p);
     let p = collapsed.as_str();
-    for prefix in ["\\\\?\\", "\\\\.\\", "//?/", "//./"] {
-        if let Some(rest) = p.strip_prefix(prefix) {
-            let b = rest.as_bytes();
-            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-                return rest.to_string();
-            }
+    // Round 100a: the one reading of a verbatim, device or NT prefix
+    // (`\\?\`, `\\.\`, `//?/`, `\??\`, any mix of separators) that every
+    // judging site uses.
+    if let crate::safety::PathSpelling::Local(local) = crate::safety::canonical_local_path(p) {
+        if local != p {
+            return local;
         }
     }
     let rest = p.strip_prefix("/cygdrive").unwrap_or(p);
@@ -4827,21 +4827,35 @@ fn unc_operand_refusal(program: &str, args: &[String]) -> Option<String> {
         for piece in operand_pieces(w) {
             let b = piece.as_bytes();
             let sep = |c: u8| c == b'/' || c == b'\\';
-            if b.len() < 3 || !sep(b[0]) || !sep(b[1]) || sep(b[2]) {
-                continue;
-            }
-            let host: String = piece[2..]
-                .chars()
-                .take_while(|c| !matches!(c, '/' | '\\'))
-                .collect();
-            let hostlike = !host.is_empty()
-                && host != "?"
-                && host != "."
-                && host
+            // Round 100a S-M1: a verbatim, device or NT prefix (`\\?\UNC\h`,
+            // `\??\UNC\h`, `\\?\GLOBALROOT\...`) is read by the one classifier
+            // the jails use; a prefix that names a drive is a local path.
+            let prefixed = b.len() >= 4 && sep(b[0]) && sep(b[3]) && {
+                let pre = &b[1..3];
+                pre == b"??" || (sep(pre[0]) && matches!(pre[1], b'?' | b'.'))
+            };
+            if prefixed {
+                if matches!(
+                    crate::safety::canonical_local_path(&piece),
+                    crate::safety::PathSpelling::Local(_)
+                ) {
+                    continue;
+                }
+            } else {
+                if b.len() < 3 || !sep(b[0]) || !sep(b[1]) || sep(b[2]) {
+                    continue;
+                }
+                let host: String = piece[2..]
                     .chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '$' | '@'));
-            if !hostlike {
-                continue;
+                    .take_while(|c| !matches!(c, '/' | '\\'))
+                    .collect();
+                let hostlike = !host.is_empty()
+                    && host
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '$' | '@'));
+                if !hostlike {
+                    continue;
+                }
             }
             let e = crate::safety::policy_deny(
                 name,
