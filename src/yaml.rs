@@ -1426,6 +1426,9 @@ fn join_flow_lines(
     // Only the flow part of the line is scanned; `key: ` before it is not.
     let start = flow_offset(first).unwrap_or(0);
     let mut joined = format!("{}{}", &first[..start], scan.line(&first[start..]));
+    // Empty lines met while a quoted scalar is open: each is a line break of
+    // the scalar, folded as in block context (see `join_quoted_lines`).
+    let mut breaks = 0usize;
     while scan.depth > 0 || scan.quote.is_some() {
         let Some((_, next)) = rows.next() else {
             return Err(anyhow!(
@@ -1438,10 +1441,34 @@ fn join_flow_lines(
             ));
         }
         let t = next.trim();
-        if t.is_empty() || (scan.quote.is_none() && t.starts_with('#')) {
+        if t.is_empty() {
+            if scan.quote.is_some() {
+                breaks += 1;
+            }
             continue;
         }
-        joined.push(' ');
+        if scan.quote.is_none() && t.starts_with('#') {
+            continue;
+        }
+        match scan.quote {
+            // A line break inside a quoted scalar folds as YAML folds a flow
+            // scalar: one break is a space, each empty line a line break, and
+            // in double quotes a `\` at the end of a line joins the lines with
+            // nothing between them.
+            Some(q) => {
+                let trailing = joined.len() - joined.trim_end_matches('\\').len();
+                if q == '"' && trailing % 2 == 1 {
+                    joined.pop();
+                } else if breaks > 0 {
+                    let brk = if q == '"' { "\\n" } else { "\n" };
+                    joined.push_str(&brk.repeat(breaks));
+                } else {
+                    joined.push(' ');
+                }
+            }
+            None => joined.push(' '),
+        }
+        breaks = 0;
         joined.push_str(scan.line(t).trim_end());
     }
     Ok(joined.trim_end().to_string())
