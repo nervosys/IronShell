@@ -20319,24 +20319,106 @@ fn parse_with_layout(builtin: &str, text: &str, layout: &str) -> Result<Value> {
 const CLF_LAYOUT: &str = "%d/%b/%Y:%H:%M:%S %z";
 
 /// An RFC 2822 stamp, as mail and HTTP headers write it (`Thu, 29 Feb 2024
-/// 10:00:00 GMT`), with or without the weekday and the seconds, the zone an
-/// offset (`+0530`) or `GMT`, `UT`, `UTC` or `Z`. A weekday that is not the
-/// date's is no match. `None` for any other text.
+/// 10:00:00 GMT`), read as Python's `email.utils` reads it: with or without
+/// the weekday (and the comma or space after it) and the seconds, month and
+/// zone names in any case, the zone an offset (`+0530`; `+0099` is 99
+/// minutes) or `GMT`, `UT`, `UTC`, `Z` or an obsolete US zone (`EST`, `EDT`,
+/// `CST`, `CDT`, `MST`, `MDT`, `PST`, `PDT`), and comments in parentheses
+/// after it dropped. A two-digit year is 2000 + yy under 50 and 1900 + yy
+/// from 50, and a three-digit year 1900 + yyy, as RFC 2822 §4.3 says. A
+/// weekday that is not the date's is no match. `None` for any other text.
 fn parse_rfc2822_stamp(text: &str) -> Option<crate::clock::Naive> {
-    let t = text.trim();
-    let zoned = ["GMT", "UT", "UTC", "Z"]
-        .iter()
-        .find_map(|z| t.strip_suffix(z).filter(|r| r.ends_with(' ')))
-        .map(|r| format!("{r}+0000"));
-    let t = zoned.as_deref().unwrap_or(t);
-    [
-        "%a, %d %b %Y %H:%M:%S %z",
-        "%d %b %Y %H:%M:%S %z",
-        "%a, %d %b %Y %H:%M %z",
-        "%d %b %Y %H:%M %z",
-    ]
-    .iter()
-    .find_map(|layout| crate::clock::parse_with_offset(t, layout))
+    const DAYS: [&str; 7] = [
+        "sunday",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let mut t = text.trim();
+    // Comments after the zone: `+0000 (UTC)`, `-0800 (PST) (x)`.
+    while let Some(rest) = t.strip_suffix(')') {
+        let open = rest.rfind('(')?;
+        t = rest[..open].trim_end();
+    }
+    let mut words: Vec<&str> = t.split_whitespace().collect();
+    let day_of = |w: &str| {
+        let w = w.to_ascii_lowercase();
+        DAYS.iter()
+            .position(|d| w == *d || (w.len() == 3 && d.starts_with(&w)))
+    };
+    let mut weekday = None;
+    let first = *words.first()?;
+    if let Some((name, rest)) = first.split_once(',') {
+        weekday = Some(day_of(name)?);
+        if rest.is_empty() {
+            words.remove(0);
+        } else {
+            words[0] = rest;
+        }
+    } else if let Some(d) = day_of(first) {
+        weekday = Some(d);
+        words.remove(0);
+    }
+    let [day, month, year, time, zone] = words.as_slice() else {
+        return None;
+    };
+    let number = |s: &str, lens: std::ops::RangeInclusive<usize>| {
+        if lens.contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse::<u32>().ok()
+        } else {
+            None
+        }
+    };
+    let day = number(day, 1..=2)?;
+    let month = MONTHS.iter().position(|m| month.eq_ignore_ascii_case(m))? as u32 + 1;
+    let year = match (year.len(), number(year, 2..=4)?) {
+        (2, y) if y < 50 => 2000 + y,
+        (2 | 3, y) => 1900 + y,
+        (_, y) => y,
+    };
+    let mut hms = time.split(':');
+    let hour = number(hms.next()?, 1..=2)?;
+    let minute = number(hms.next()?, 2..=2)?;
+    let second = match hms.next() {
+        Some(s) => number(s, 2..=2)?,
+        None => 0,
+    };
+    if hms.next().is_some() {
+        return None;
+    }
+    let offset: i64 = match zone.to_ascii_uppercase().as_str() {
+        "GMT" | "UT" | "UTC" | "Z" => 0,
+        "EDT" => -4 * 3600,
+        "EST" | "CDT" => -5 * 3600,
+        "CST" | "MDT" => -6 * 3600,
+        "MST" | "PDT" => -7 * 3600,
+        "PST" => -8 * 3600,
+        z => {
+            let sign = match z.as_bytes().first()? {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            let n = number(&z[1..], 4..=4)?;
+            let secs = i64::from(n / 100) * 3600 + i64::from(n % 100) * 60;
+            // An offset of a day or more is none (Python's timezone refuses it).
+            if secs >= 86_400 {
+                return None;
+            }
+            sign * secs
+        }
+    };
+    let local = crate::clock::Naive::new(year as i32, month, day, hour, minute, second, 0)?;
+    if weekday.is_some_and(|w| w as u32 != local.weekday_from_sun()) {
+        return None;
+    }
+    local.add_secs(-offset)
 }
 
 /// An ISO datetime with a space before its offset (`2024-02-29T10:00:00
