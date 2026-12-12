@@ -71,7 +71,7 @@ fn mkdir_without_p_refuses_an_existing_directory() {
     let out = d.bash("mkdir there\necho $?\n");
     assert_eq!(stdout(&out), "1\n", "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("mkdir: cannot create directory 'there': File exists"),
+        stderr(&out).contains("mkdir: cannot create directory ‘there’: File exists"),
         "{}",
         stderr(&out)
     );

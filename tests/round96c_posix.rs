@@ -316,8 +316,11 @@ fn bh2_device_seq_and_timeout_sources_stream_into_a_program() {
             "cat /dev/urandom | \"$ISH\" -b -c 'head -c 4' | wc -c",
             "4\n",
         ),
+        // Zero bytes, not random ones: 100,000 random bytes can hold a run
+        // that redaction reads as a secret, which changes the count (round
+        // 100c: 99,998 on macOS CI).
         (
-            "head -c 100000 /dev/urandom | \"$ISH\" -b -c cat | wc -c",
+            "head -c 100000 /dev/zero | \"$ISH\" -b -c cat | wc -c",
             "100000\n",
         ),
         ("cat /dev/zero | \"$ISH\" -b -c 'head -c 3' | wc -c", "3\n"),

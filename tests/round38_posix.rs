@@ -105,7 +105,7 @@ fn tr_with_one_operand_asks_for_two_strings() {
     assert_eq!(code, 1, "{err}");
     assert_eq!(
         err,
-        "tr: missing operand after 'a'\nTwo strings must be given when translating.\nTry 'tr --help' for more information.\n"
+        "tr: missing operand after ‘a’\nTwo strings must be given when translating.\nTry 'tr --help' for more information.\n"
     );
 }
 

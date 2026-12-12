@@ -904,7 +904,7 @@ fn bash_m6_mkdir_empty_operand_fails() {
         assert_eq!(rc, 0);
         assert_eq!(out, b"rc=1\n", "`{script}`: err={err}");
         assert!(
-            err.contains("mkdir: cannot create directory '': No such file or directory"),
+            err.contains("mkdir: cannot create directory ‘’: No such file or directory"),
             "`{script}`: err={err}"
         );
     }

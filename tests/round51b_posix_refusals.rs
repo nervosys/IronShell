@@ -113,7 +113,7 @@ fn rm_outside_the_workspace_names_the_operand_as_written() {
 fn mkdir_touch_and_tee_outside_the_workspace_are_text_too() {
     let s = Scratch::new("b1write");
     for (script, lead) in [
-        ("mkdir ../d", "mkdir: cannot create directory '../d': "),
+        ("mkdir ../d", "mkdir: cannot create directory ‘../d’: "),
         ("touch ../f", "touch: cannot touch '../f': "),
         ("echo x | tee ../g", "tee: ../g: "),
     ] {

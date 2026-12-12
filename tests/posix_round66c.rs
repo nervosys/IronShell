@@ -238,7 +238,7 @@ fn timeout_refuses_a_signal_gnu_does_not_know() {
     let (out, err, code) = ish_raw("timeout -s FOO 1 echo ran", &dir);
     assert_eq!((out.as_slice(), code), (&b""[..], 125), "stderr {err}");
     assert!(
-        err.contains("timeout: 'FOO': invalid signal"),
+        err.contains("timeout: ‘FOO’: invalid signal"),
         "stderr {err}"
     );
     let _ = std::fs::remove_dir_all(&dir);
