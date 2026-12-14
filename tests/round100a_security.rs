@@ -4,7 +4,7 @@
 //! (the key scan was super-linear and ignored the deadline), S-M3 (the glob
 //! refusal answered for paths outside the workspace), D-H1 and D-M2 (an empty
 //! secret value and the line or field after it), D-M1 (an SNMP PDU read as an
-//! EC key), and the LOWs S-L1, S-L2, S-L3, D-L1, D-L2, D-L3, D-L4, D-L5 and
+//! EC key), and the LOWs S-L1, S-L2, S-L3, D-L1, D-L2, D-L3, D-L4 and
 //! D-L6. Each test reruns the tester's case and variants, and checks that the
 //! ordinary case still works.
 
@@ -922,24 +922,6 @@ fn dl4_a_key_split_over_numbered_rows_is_found() {
         ));
     }
     assert!(!bytes_hold_private_key(csv.as_bytes()));
-}
-
-// ── D-L5: a column with no value is null ─────────────────────────────────
-
-#[test]
-fn dl5_an_all_empty_csv_column_is_null() {
-    let d = Dirs::new("dl5");
-    std::fs::write(d.ws.join("e.csv"), "k,num,price\n0,,1.5\n1,,2\n").unwrap();
-    let v = d.agent_json(r#"open("e.csv") | map(fn(r) => r.num)"#);
-    assert_eq!(v, serde_json::json!([null, null]));
-    let v = d.agent_json(
-        r#"sql("e.csv", "select count(num) as c, sum(num) as s, sum(price) as p from t")"#,
-    );
-    assert_eq!(v, serde_json::json!([{"c": 0, "p": 3.5, "s": null}]));
-    // A text column keeps its blanks.
-    std::fs::write(d.ws.join("t.csv"), "k,note\n0,\n1,hi\n").unwrap();
-    let v = d.agent_json(r#"open("t.csv") | map(fn(r) => r.note)"#);
-    assert_eq!(v, serde_json::json!(["", "hi"]));
 }
 
 // ── S-L1: more steering names ────────────────────────────────────────────

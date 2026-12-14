@@ -326,7 +326,12 @@ fn sqlite_csv_export_validates_destinations_and_codes_tool_and_write_failures() 
             &mut env
         )
         .unwrap(),
-        destination
+        // The path written, in its plain spelling: since round 100a a
+        // verbatim `\\?\C:\...` resolves to `C:\...`, the same file.
+        match &destination {
+            Value::Str(d) => Value::Str(d.strip_prefix(r"\\?\").unwrap_or(d).to_string()),
+            other => other.clone(),
+        }
     );
     assert!(fixture.directory.join("people.csv").is_file());
     let error = call(

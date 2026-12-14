@@ -765,6 +765,12 @@ pub fn read_jail_dispatch(
         // placed, identically whether or not anything exists there (round 100a
         // S-M3: `../outside/f/[x]/..` was judged by whether `f` existed).
         let whole = crate::safety::resolve_path_str(given);
+        // The shell's own audit log may be verified wherever the operator put
+        // it: that exception is the operator's, so it comes before the jail
+        // (it names one configured file, so it tells nothing about others).
+        if builtin == "audit_verify" && is_the_audit_log(&whole) {
+            return Ok(());
+        }
         if outside_read_jail(&whole) {
             check_read_jail(builtin, &whole)
                 .map_err(|e| crate::safety::with_link_hint(builtin, &whole, e))

@@ -108,7 +108,9 @@ fn check(tag: &str, cases: &[(String, Vec<u8>)]) {
         let start = Instant::now();
         let (out, err, rc) = ish(script, &dir);
         let took = start.elapsed();
-        if &out != want || rc != 0 || took > Duration::from_secs(20) {
+        // 45 s: an endless `cmd /c` loop through `awk` takes 20 to 30 s on a
+        // loaded Windows machine; a reader that never stops it runs to --timeout.
+        if &out != want || rc != 0 || took > Duration::from_secs(45) {
             bad.push(format!(
                 "case {n}: {script}\n  want: {:?}\n  got : {:?} rc={rc} in {took:?}\n  err : {err}",
                 String::from_utf8_lossy(want),
@@ -237,8 +239,10 @@ fn bh1_a_large_program_to_program_pipe_is_fast() {
         &dir,
     );
     assert_eq!((out.as_slice(), rc), (&b"2000000\n"[..], 0), "{err}");
+    // 45 s: a loaded Windows CI runner took 20.5 s (2 to 8 s locally);
+    // buffering the whole pipe, which this guards against, takes minutes.
     assert!(
-        start.elapsed() < Duration::from_secs(20),
+        start.elapsed() < Duration::from_secs(45),
         "took {:?}",
         start.elapsed()
     );

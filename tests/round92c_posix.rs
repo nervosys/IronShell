@@ -88,7 +88,10 @@ fn check(tag: &str, cases: &[(String, Vec<u8>)]) {
         let start = Instant::now();
         let (out, err, rc) = ish(script, &dir);
         let took = start.elapsed();
-        if &out != want || rc != 0 || took > Duration::from_secs(20) {
+        // 45 s: a Windows CI runner takes 20 to 23 s for the slowest case
+        // (an endless `cmd /c` loop through a filter); a hang runs to the
+        // script's own --timeout, and the streaming this guards cut minutes.
+        if &out != want || rc != 0 || took > Duration::from_secs(45) {
             bad.push(format!(
                 "case {n}: {script}\n  want: {:?}\n  got : {:?} rc={rc} in {took:?}\n  err : {err}",
                 String::from_utf8_lossy(want),

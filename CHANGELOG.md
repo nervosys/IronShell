@@ -94,8 +94,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`TOKEN_TTL 3600`), as `key = value` does; D-L2, the `source` of
   `rag_index` and `kg_relate` is a label, not a path; D-L3, a missing name
   written with brackets gets a message that names both readings; D-L4, base64
-  of a key split over numbered CSV rows (`0,"MII..."`) is found; D-L5, a CSV
-  column whose every cell is empty is null, so `count` is 0 and `sum` null.
+  of a key split over numbered CSV rows (`0,"MII..."`) is found. D-L5 (an
+  all-empty CSV column read as text `""`) is not changed: round 20 keeps such
+  a column text, since nothing in it says what type it is.
 
 ### Shell language (round 98c)
 
