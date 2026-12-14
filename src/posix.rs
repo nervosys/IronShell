@@ -5061,12 +5061,12 @@ fn unc_operand_refusal(program: &str, args: &[String]) -> Option<String> {
                 let pre = &b[1..3];
                 pre == b"??" || (sep(pre[0]) && matches!(pre[1], b'?' | b'.'))
             };
+            let mut device = false;
             if prefixed {
-                if matches!(
-                    crate::safety::canonical_local_path(&piece),
-                    crate::safety::PathSpelling::Local(_)
-                ) {
-                    continue;
+                match crate::safety::canonical_local_path(&piece) {
+                    crate::safety::PathSpelling::Local(_) => continue,
+                    crate::safety::PathSpelling::Device => device = true,
+                    crate::safety::PathSpelling::Remote => {}
                 }
             } else {
                 if b.len() < 3 || !sep(b[0]) || !sep(b[1]) || sep(b[2]) {
@@ -5086,9 +5086,15 @@ fn unc_operand_refusal(program: &str, args: &[String]) -> Option<String> {
             }
             let e = crate::safety::policy_deny(
                 name,
-                format!(
-                    "access denied: '{piece}' names a network share (two leading slashes are a UNC path to Windows and to the MSYS runtime), which agent mode does not reach"
-                ),
+                if device {
+                    format!(
+                        "access denied: '{piece}' is a device-namespace path, which agent mode does not pass to a program: it names a file by no path the workspace and private-key checks can judge"
+                    )
+                } else {
+                    format!(
+                        "access denied: '{piece}' names a network share (two leading slashes are a UNC path to Windows and to the MSYS runtime), which agent mode does not reach"
+                    )
+                },
                 "this is a security policy, not a malformed call; name a file in the workspace (three or more leading slashes are one)",
             );
             return Some(e.to_string());

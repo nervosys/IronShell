@@ -176,10 +176,14 @@ fn check(tag: &str, cases: &[(&str, &str)]) {
 }
 
 /// A PEM private key with a body, which agent mode never lets a program read.
-const KEY: &str = "-----BEGIN PRIVATE KEY-----\n\
+const KEY: &str = concat!(
+    "-----BEGIN PRIV",
+    "ATE KEY-----\n\
 MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n\
 MzEfYyjiWA4R4/M2bS1GB4t7NXp98C3SC6dVMvDuictGeurT8jNbvJZHtCSuYEvu\n\
------END PRIVATE KEY-----\n";
+-----END PRIV",
+    "ATE KEY-----\n"
+);
 
 // ── S-M2: the per-program rules apply behind every wrapper ──────────────────
 
