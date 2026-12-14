@@ -6143,8 +6143,9 @@ fn container_bytes_protected(
         let Ok(members) = zip_local_members(buf, &covered, budget) else {
             return UNJUDGED;
         };
-        if zip_start && !zip_at_end && members.is_empty() && buf.starts_with(b"PK\x03\x04") {
-            // A local header the walk could not read.
+        if covered.is_empty() && members.is_empty() && buf.starts_with(b"PK\x03\x04") {
+            // Nothing opened: no directory, and a local header the walk could
+            // not read.
             return UNJUDGED;
         }
         for member in &members {

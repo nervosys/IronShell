@@ -400,6 +400,10 @@ fn containers(member: &[u8]) -> Vec<(String, Vec<u8>)> {
         .position(|w| w == b"PK\x01\x02")
         .unwrap_or(full.len());
     v.push(("zip-no-directory".into(), full[..cd].to_vec()));
+    // A zip with text after its end record (a signature or a log appended).
+    let mut trailing = full.clone();
+    trailing.extend_from_slice(b"\nappended by a release script\n");
+    v.push(("zip-then-text".into(), trailing));
     v.push(("gzip".into(), gzip_of(member)));
     v.push(("cpio-newc".into(), cpio_newc("m.bin", member)));
     v.push(("cpio-odc".into(), cpio_odc("m.bin", member)));
