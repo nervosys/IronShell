@@ -4005,71 +4005,217 @@ fn program_words_refusal(argv: &[String], depth: usize) -> Option<String> {
     None
 }
 
-/// The words of the `xargs` that `argv` runs, itself or through any chain
-/// of wrappers (`nice xargs prog`, `env A=1 xargs prog`, `nice env -- xargs
-/// prog`), from `xargs` on; see [`wrapper_chain`].
-fn xargs_words(argv: &[String]) -> Option<Vec<String>> {
-    wrapper_chain(argv)
-        .into_iter()
-        .find(|c| c.first().is_some_and(|p| program_base(p) == "xargs"))
-}
-
-/// The commands a command line runs through its wrappers (round 100c):
-/// `argv` itself, then the command `env` runs past its options and
-/// `NAME=value` words (`env -S STRING` split as env splits it; both readings
-/// of a long option env does not know), the command a wrapper of
-/// [`COMMAND_WRAPPERS`] runs past its options and leading operands (also a
-/// shell script on PATH that is one, as Git's `start` is), the commands
-/// `start "title" ...`, `flock f -c "..."` and `parallel ::: "..."` may run,
-/// and so on, nested (`nice env A=1 timeout 5 xargs python` gives five
-/// commands). Each per-program rule of the run (the `xargs` input binding,
-/// the key check of the words, the walk of a directory given to a program
-/// that reads it whole) is applied to every one, so a wrapper in front of a
-/// program changes nothing. At most 64 commands.
+/// The commands a command line runs through its wrappers (round 100c), as
+/// [`composed_commands`] finds them, without what the run knows: `argv`
+/// itself, then the command `env` runs past its options and `NAME=value`
+/// words, the command a wrapper of [`COMMAND_WRAPPERS`] runs, the commands
+/// of a `sh -c` string, and so on, nested. Each per-program rule of the run
+/// is applied to every one, so a wrapper in front of a program changes
+/// nothing.
 pub(crate) fn wrapper_chain(argv: &[String]) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = Vec::new();
-    let mut todo: Vec<Vec<String>> = vec![argv.to_vec()];
-    while let Some(cmd) = todo.pop() {
-        if cmd.is_empty() || out.contains(&cmd) {
-            continue;
+    for c in composed_commands(argv, &ComposeCtx::default()).cmds {
+        if !out.contains(&c.argv) {
+            out.push(c.argv);
         }
-        if out.len() >= 64 {
-            break;
-        }
-        let mut next = next_commands(&cmd);
-        // Visited in order: the reading a wrapper normally has first.
-        next.reverse();
-        todo.extend(next);
-        out.push(cmd);
     }
     out
 }
 
-/// The commands `argv` runs directly, one step of [`wrapper_chain`].
-fn next_commands(argv: &[String]) -> Vec<Vec<String>> {
+/// One command that a command line runs (round 102c): its words as the
+/// program receives them, and the directory it runs in.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Composed {
+    /// The directory the program runs in, as a path from the shell's own
+    /// (`env -C sub`, `git -C sub`, `cd sub &&` in a `sh -c` string, `tar
+    /// -C sub`); `None` for the shell's own.
+    pub(crate) cwd: Option<String>,
+    /// Its words, the program first.
+    pub(crate) argv: Vec<String>,
+}
+
+/// The commands a command line runs, and whether there were more than
+/// [`COMPOSED_MAX`] (then not all are judged, so agent mode refuses it).
+pub(crate) struct Composition {
+    pub(crate) cmds: Vec<Composed>,
+    pub(crate) truncated: bool,
+}
+
+/// What [`composed_commands`] knows of the run.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ComposeCtx<'a> {
+    /// The value of a variable in the environment the command gets (a prefix
+    /// assignment, an export, the shell's own environment); `None` when it is
+    /// unset or not known.
+    pub(crate) var: Option<&'a dyn Fn(&str) -> Option<String>>,
+    /// What the command reads on its standard input, when that is known.
+    pub(crate) stdin: Option<&'a [u8]>,
+}
+
+/// The most commands one command line is judged as.
+const COMPOSED_MAX: usize = 128;
+
+/// The most names read from a list (`tar -T`, `xargs`' input) or bytes of
+/// such a list.
+const LIST_NAMES_MAX: usize = 4096;
+const LIST_BYTES_MAX: u64 = 1 << 20;
+
+/// A command on the walk of [`composed_commands`].
+struct ComposeItem {
+    cwd: Option<String>,
+    argv: Vec<String>,
+    /// The variables its environment holds beyond the run's (`env A=1`, an
+    /// assignment in a `sh -c` string).
+    vars: Vec<(String, String)>,
+    /// Whether it reads the standard input of the command line.
+    reads_stdin: bool,
+    /// Its own directory options and name lists are applied already.
+    applied: bool,
+    depth: usize,
+}
+
+/// Every command a command line runs, each with the directory it runs in and
+/// its words as the program gets them (round 102c, from the walk of round
+/// 100c): `argv` itself; the command `env` runs past its options (with the
+/// directory of `-C`/`--chdir`) and `NAME=value` words (`env -S STRING`
+/// split as env splits it; both readings of a long option env does not
+/// know); the command a wrapper of [`COMMAND_WRAPPERS`] runs (`sudo -D DIR`
+/// its directory); what `xargs` runs, composed from the input it reads when
+/// that is known (`-I`/`-i`/`--replace` filled in each word, the names
+/// otherwise added, `-a FILE` read); the commands of a `sh -c` string, with
+/// the variables, arguments and `cd` it holds expanded; a program that
+/// changes its own directory (`git -C`, `make -C`, `tar -C`) run there; and
+/// the names a program reads from a list (`tar -T`, `rsync --files-from`,
+/// `7z @list`, `zip -@` and `cpio -o` from standard input) as its words. The
+/// key check, the walk of a directory given to a program that reads it
+/// whole and the approval's binding judge every word of every one, relative
+/// to its directory, so a name the command composes is judged as a name it
+/// was given.
+pub(crate) fn composed_commands(argv: &[String], ctx: &ComposeCtx) -> Composition {
+    let mut out: Vec<Composed> = Vec::new();
+    let mut truncated = false;
+    let mut todo = vec![ComposeItem {
+        cwd: None,
+        argv: argv.to_vec(),
+        vars: Vec::new(),
+        reads_stdin: true,
+        applied: false,
+        depth: 0,
+    }];
+    while let Some(item) = todo.pop() {
+        if item.argv.is_empty() {
+            continue;
+        }
+        let c = Composed {
+            cwd: item.cwd.clone(),
+            argv: item.argv.clone(),
+        };
+        if out.contains(&c) {
+            continue;
+        }
+        if out.len() >= COMPOSED_MAX {
+            truncated = true;
+            break;
+        }
+        let mut next = compose_step(&item, ctx);
+        // Visited in order: the reading a wrapper normally has first.
+        next.reverse();
+        todo.extend(next);
+        out.push(c);
+    }
+    Composition {
+        cmds: out,
+        truncated,
+    }
+}
+
+/// `dir` joined to `add`, the directory a command in `dir` reaches with
+/// `cd add`: `add` itself when it is absolute or there is no `dir`.
+fn join_dir(dir: Option<&str>, add: &str) -> String {
+    match dir {
+        Some(d) if !absolute_word(add) && !d.is_empty() => {
+            format!("{}/{add}", d.trim_end_matches(['/', '\\']))
+        }
+        _ => add.to_string(),
+    }
+}
+
+/// Whether a word names a path from a root: `/x`, `\x`, `C:...`, `~`.
+fn absolute_word(w: &str) -> bool {
+    let b = w.as_bytes();
+    w.starts_with(['/', '\\', '~']) || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
+/// The commands `it` runs directly, one step of [`composed_commands`].
+fn compose_step(it: &ComposeItem, ctx: &ComposeCtx) -> Vec<ComposeItem> {
     let mut next = Vec::new();
-    let Some(first) = argv.first() else {
+    if it.depth > 16 {
         return next;
+    }
+    let child = |argv: Vec<String>,
+                 chdir: Option<&str>,
+                 vars: &[(String, String)],
+                 reads_stdin: bool,
+                 applied: bool| {
+        let mut all = it.vars.clone();
+        all.extend(vars.iter().cloned());
+        ComposeItem {
+            cwd: match chdir {
+                Some(d) => Some(join_dir(it.cwd.as_deref(), d)),
+                None => it.cwd.clone(),
+            },
+            argv,
+            vars: all,
+            reads_stdin,
+            applied,
+            depth: it.depth + 1,
+        }
     };
+    let argv = &it.argv;
+    let first = &argv[0];
     // A command written as one word (`flock f -c "env ..."`): its words.
     if first.chars().any(char::is_whitespace) {
         let mut words = env_split_string(first);
         if words.len() > 1 {
             words.extend(argv[1..].iter().cloned());
-            next.push(words);
+            next.push(child(words, None, &[], it.reads_stdin, false));
         }
         return next;
     }
     // A shell script on PATH that is a wrapper (`sh .../usr/bin/start ...`).
     if let Some(rest) = script_wrapper(argv) {
-        next.push(rest.to_vec());
+        next.push(child(rest.to_vec(), None, &[], it.reads_stdin, false));
         return next;
     }
     let program = program_base(first);
     if program == "env" {
-        next.extend(env_commands(&argv[1..], 0));
+        for r in env_runs(&argv[1..], 0, None, Vec::new()) {
+            next.push(child(
+                r.argv,
+                r.chdir.as_deref(),
+                &r.assigns,
+                it.reads_stdin,
+                false,
+            ));
+        }
+    } else if program == "xargs" {
+        // What xargs runs reads no standard input of the command line's.
+        for run in xargs_runs(it, ctx) {
+            next.push(child(run, None, &[], false, false));
+        }
     } else if let Some(i) = wrapped_command_index(argv) {
-        next.push(argv[i..].to_vec());
+        let chdir = if matches!(program.as_str(), "sudo") {
+            option_value(&argv[1..i], 'D', "chdir")
+        } else {
+            None
+        };
+        next.push(child(
+            argv[i..].to_vec(),
+            chdir.as_deref(),
+            &[],
+            it.reads_stdin,
+            false,
+        ));
     }
     // `start "" env ...`, `start "t" /b xargs ...`, `flock f -c "..."`,
     // `parallel ::: "..."`: each later word from which `env`, a wrapper or
@@ -4086,30 +4232,97 @@ fn next_commands(argv: &[String]) -> Vec<Vec<String>> {
                 || COMMAND_WRAPPERS.iter().any(|(n, _, _)| *n == name)
                 || RECURSIVE_READERS.contains(&name.as_str())
             {
-                next.push(argv[i..].to_vec());
+                next.push(child(argv[i..].to_vec(), None, &[], it.reads_stdin, false));
             }
             if w.chars().any(char::is_whitespace) {
-                next.push(vec![w.clone()]);
+                next.push(child(vec![w.clone()], None, &[], it.reads_stdin, false));
             }
+        }
+    }
+    // The commands of a `sh -c` string, with what it expands.
+    if let Some((script, positional)) = shell_c_script(argv) {
+        let lookup = |n: &str| -> Option<String> {
+            it.vars
+                .iter()
+                .rev()
+                .find(|(k, _)| k == n)
+                .map(|(_, v)| v.clone())
+                .or_else(|| ctx.var.and_then(|f| f(n)))
+        };
+        for (cd, words, vars) in script_commands(&script, &positional, &lookup) {
+            next.push(child(words, cd.as_deref(), &vars, it.reads_stdin, false));
+        }
+    }
+    if !it.applied {
+        let stdin = if it.reads_stdin { ctx.stdin } else { None };
+        let names = list_names(&program, argv, it.cwd.as_deref(), stdin);
+        let listed = !names.is_empty();
+        let mut base = argv.clone();
+        base.extend(names);
+        for d in program_dirs(&program, argv) {
+            next.push(child(base.clone(), Some(&d), &[], it.reads_stdin, true));
+        }
+        if listed {
+            next.push(child(base, None, &[], it.reads_stdin, true));
         }
     }
     next
 }
 
-/// The command `env ARGS` runs, past its options (`-i`, `-u NAME`, `-C DIR`,
+/// The value of a short option `-X VALUE`/`-XVALUE` or a long one
+/// `--name=VALUE`/`--name VALUE` among `words`, the last given.
+fn option_value(words: &[String], short: char, long: &str) -> Option<String> {
+    let mut found = None;
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i].as_str();
+        if let Some(l) = w.strip_prefix("--") {
+            match l.split_once('=') {
+                Some((n, v)) if n == long => found = Some(v.to_string()),
+                None if l == long => {
+                    found = words.get(i + 1).cloned();
+                    i += 1;
+                }
+                _ => {}
+            }
+        } else if let Some(cluster) = w.strip_prefix('-') {
+            if let Some(at) = cluster.find(short) {
+                let rest = &cluster[at + short.len_utf8()..];
+                if rest.is_empty() {
+                    found = words.get(i + 1).cloned();
+                    i += 1;
+                } else {
+                    found = Some(rest.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// One reading of what `env ARGS` runs: the command, the directory of `-C`
+/// and the `NAME=value` words it sets.
+struct EnvRun {
+    argv: Vec<String>,
+    chdir: Option<String>,
+    assigns: Vec<(String, String)>,
+}
+
+/// What `env ARGS` runs, past its options (`-i`, `-u NAME`, `-C DIR`,
 /// `--argv0=X`, `-S STRING` with its words read in its place, `--`) and its
 /// `NAME=value` words; an option GNU env does not know is read both ways
 /// (taking no value and one), as [`env_words_refusal`] reads it. Empty when
 /// env runs nothing (it prints its environment).
-fn env_commands(args: &[String], depth: usize) -> Vec<Vec<String>> {
+fn env_runs(
+    args: &[String],
+    depth: usize,
+    mut chdir: Option<String>,
+    mut assigns: Vec<(String, String)>,
+) -> Vec<EnvRun> {
     if depth > 8 {
         return Vec::new();
     }
-    let split = |text: String, rest: usize| -> Vec<Vec<String>> {
-        let mut words = env_split_string(&text);
-        words.extend(args[rest.min(args.len())..].iter().cloned());
-        env_commands(&words, depth + 1)
-    };
     let mut opts_ended = false;
     let mut i = 0usize;
     'outer: while i < args.len() {
@@ -4131,12 +4344,24 @@ fn env_commands(args: &[String], depth: usize) -> Vec<Vec<String>> {
                 };
                 match env_long_option(body) {
                     Ok("split-string") => {
-                        return match value {
-                            Some(v) => split(v.to_string(), i + 1),
-                            None => split(args.get(i + 1).cloned().unwrap_or_default(), i + 2),
+                        let (text, rest) = match value {
+                            Some(v) => (v.to_string(), i + 1),
+                            None => (args.get(i + 1).cloned().unwrap_or_default(), i + 2),
                         };
+                        let mut words = env_split_string(&text);
+                        words.extend(args[rest.min(args.len())..].iter().cloned());
+                        return env_runs(&words, depth + 1, chdir, assigns);
                     }
-                    Ok("unset" | "argv0" | "chdir") => {
+                    Ok("chdir") => {
+                        let dir = match value {
+                            Some(v) => Some(v.to_string()),
+                            None => args.get(i + 1).cloned(),
+                        };
+                        chdir = dir.or(chdir);
+                        i += if value.is_some() { 1 } else { 2 };
+                        continue;
+                    }
+                    Ok("unset" | "argv0") => {
                         i += if value.is_some() { 1 } else { 2 };
                         continue;
                     }
@@ -4145,9 +4370,10 @@ fn env_commands(args: &[String], depth: usize) -> Vec<Vec<String>> {
                         continue;
                     }
                     Err(_) => {
-                        let mut both = env_commands(&args[i + 1..], depth + 1);
+                        let mut both =
+                            env_runs(&args[i + 1..], depth + 1, chdir.clone(), assigns.clone());
                         if let Some(rest) = args.get(i + 2..) {
-                            both.extend(env_commands(rest, depth + 1));
+                            both.extend(env_runs(rest, depth + 1, chdir, assigns));
                         }
                         return both;
                     }
@@ -4159,13 +4385,26 @@ fn env_commands(args: &[String], depth: usize) -> Vec<Vec<String>> {
                     let rest = &flags[k + ch.len_utf8()..];
                     match ch {
                         'S' => {
-                            return if rest.is_empty() {
-                                split(args.get(i + 1).cloned().unwrap_or_default(), i + 2)
+                            let (text, from) = if rest.is_empty() {
+                                (args.get(i + 1).cloned().unwrap_or_default(), i + 2)
                             } else {
-                                split(rest.to_string(), i + 1)
+                                (rest.to_string(), i + 1)
                             };
+                            let mut words = env_split_string(&text);
+                            words.extend(args[from.min(args.len())..].iter().cloned());
+                            return env_runs(&words, depth + 1, chdir, assigns);
                         }
-                        'u' | 'C' | 'a' | 'P' => {
+                        'C' => {
+                            let dir = if rest.is_empty() {
+                                args.get(i + 1).cloned()
+                            } else {
+                                Some(rest.to_string())
+                            };
+                            chdir = dir.or(chdir);
+                            i += if rest.is_empty() { 2 } else { 1 };
+                            continue 'outer;
+                        }
+                        'u' | 'a' | 'P' => {
                             i += if rest.is_empty() { 2 } else { 1 };
                             continue 'outer;
                         }
@@ -4176,15 +4415,884 @@ fn env_commands(args: &[String], depth: usize) -> Vec<Vec<String>> {
                 continue;
             }
         }
-        if a.contains('=') {
+        if let Some((name, value)) = a.split_once('=') {
             // GNU env takes options only before its first operand.
             opts_ended = true;
+            assigns.push((name.to_string(), value.to_string()));
             i += 1;
             continue;
         }
-        return vec![args[i..].to_vec()];
+        return vec![EnvRun {
+            argv: args[i..].to_vec(),
+            chdir,
+            assigns,
+        }];
     }
     Vec::new()
+}
+
+/// Up to [`LIST_BYTES_MAX`] bytes of the file `path`.
+fn read_list_file(path: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    if !has_file(path) {
+        return None;
+    }
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(LIST_BYTES_MAX)
+        .read_to_end(&mut data)
+        .ok()?;
+    Some(data)
+}
+
+/// What `xargs` (the words of `it`) runs, composed from the names it reads
+/// when they are known (round 102c): with `-I R` (`-i`, `--replace`) one
+/// command per name, each `R` in a word replaced by it, all judged as one
+/// command's words; otherwise the command with every name added (the
+/// batches of `-n` and `-L` hold the same words). `-a FILE` is read from the
+/// command's directory; standard input only when the command line's is
+/// known. With no names known, the command as written.
+fn xargs_runs(it: &ComposeItem, ctx: &ComposeCtx) -> Vec<Vec<String>> {
+    let argv = &it.argv;
+    let Some(k) = wrapped_command_index(argv) else {
+        return Vec::new();
+    };
+    let template = argv[k..].to_vec();
+    let how = xargs_input(argv);
+    let data: Option<Vec<u8>> = match how.file.as_deref() {
+        Some(f) => read_list_file(&join_dir(it.cwd.as_deref(), f)),
+        None if it.reads_stdin => ctx.stdin.map(<[u8]>::to_vec),
+        None => None,
+    };
+    let Some(data) = data else {
+        return vec![template];
+    };
+    let items = xargs_items(&how, &data);
+    match how.replace.as_deref().filter(|r| !r.is_empty()) {
+        Some(r) => {
+            let mut run = vec![template[0].clone()];
+            for item in &items {
+                run.extend(template[1..].iter().map(|w| w.replace(r, item)));
+            }
+            // A program word built from the input (`xargs -I@ @`): each.
+            let mut out = vec![run];
+            if template[0].contains(r) {
+                for item in items.iter().take(16) {
+                    out.push(template.iter().map(|w| w.replace(r, item)).collect());
+                }
+            }
+            out
+        }
+        None => {
+            let mut run = template;
+            run.extend(items);
+            vec![run]
+        }
+    }
+}
+
+/// The script and its arguments (`$0` first) of `sh -c SCRIPT [NAME [ARG]...]`
+/// (also `bash -lc`, `dash -e -c`, `zsh -c`, ...); `None` for any other
+/// command.
+fn shell_c_script(argv: &[String]) -> Option<(String, Vec<String>)> {
+    let program = program_base(argv.first()?);
+    if !matches!(
+        program.as_str(),
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" | "mksh" | "yash" | "posh"
+    ) {
+        return None;
+    }
+    let mut i = 1;
+    let mut c = false;
+    while let Some(a) = argv.get(i) {
+        if a == "--" || a == "-" {
+            i += 1;
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            i += if matches!(long, "rcfile" | "init-file") {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
+            let flags = &a[1..];
+            if a.starts_with('-') && flags.contains('c') {
+                c = true;
+            }
+            i += if flags.contains(['o', 'O']) { 2 } else { 1 };
+            continue;
+        }
+        break;
+    }
+    if !c {
+        return None;
+    }
+    let script = argv.get(i)?.clone();
+    Some((script, argv[i + 1..].to_vec()))
+}
+
+/// A piece of a word of a `sh -c` string, as [`script_commands`] reads it.
+enum ScriptSeg {
+    Lit(String),
+    Var(String),
+}
+
+/// The simple commands of a shell string, as `(words, words that follow a
+/// redirection to a file)`, for [`script_commands`]: split at `;`, `&`, `|`,
+/// newlines and parentheses, with quotes taken off, `$NAME`, `${NAME...}` and
+/// `$1` kept as variables, a `$( )` or backquoted command read as commands of
+/// its own, comments dropped, and the word after `>` left out (the file it
+/// writes is not read).
+fn lex_script(s: &str, depth: usize, out: &mut Vec<Vec<Vec<ScriptSeg>>>) {
+    let chars: Vec<char> = s.chars().collect();
+    let mut cmd: Vec<Vec<ScriptSeg>> = Vec::new();
+    let mut word: Vec<ScriptSeg> = Vec::new();
+    let mut lit = String::new();
+    let mut in_word = false;
+    let mut skip_next = false;
+    let mut nested: Vec<String> = Vec::new();
+    let flush_lit = |lit: &mut String, word: &mut Vec<ScriptSeg>| {
+        if !lit.is_empty() {
+            word.push(ScriptSeg::Lit(std::mem::take(lit)));
+        }
+    };
+    let end_word = |lit: &mut String,
+                    word: &mut Vec<ScriptSeg>,
+                    in_word: &mut bool,
+                    skip: &mut bool,
+                    cmd: &mut Vec<Vec<ScriptSeg>>| {
+        flush_lit(lit, word);
+        if *in_word {
+            if *skip {
+                *skip = false;
+                word.clear();
+            } else {
+                cmd.push(std::mem::take(word));
+            }
+        }
+        *in_word = false;
+    };
+    // `$...` at `chars[i]` (the `$`): the segment and where it ends.
+    let dollar = |i: usize, nested: &mut Vec<String>| -> (Option<ScriptSeg>, usize) {
+        let n = chars.get(i + 1).copied();
+        match n {
+            Some('{') => {
+                let mut j = i + 2;
+                let mut body = String::new();
+                while j < chars.len() && chars[j] != '}' {
+                    body.push(chars[j]);
+                    j += 1;
+                }
+                let name: String = body
+                    .trim_start_matches('#')
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | '*'))
+                    .collect();
+                (Some(ScriptSeg::Var(name)), j + 1)
+            }
+            Some('(') => {
+                let mut j = i + 2;
+                let mut level = 1;
+                let mut body = String::new();
+                while j < chars.len() {
+                    match chars[j] {
+                        '(' => level += 1,
+                        ')' => {
+                            level -= 1;
+                            if level == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    body.push(chars[j]);
+                    j += 1;
+                }
+                nested.push(body);
+                (None, j + 1)
+            }
+            Some(c)
+                if c.is_ascii_digit() || matches!(c, '@' | '*' | '#' | '?' | '$' | '!' | '-') =>
+            {
+                (Some(ScriptSeg::Var(c.to_string())), i + 2)
+            }
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                let mut j = i + 1;
+                let mut name = String::new();
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    name.push(chars[j]);
+                    j += 1;
+                }
+                (Some(ScriptSeg::Var(name)), j)
+            }
+            _ => (Some(ScriptSeg::Lit("$".to_string())), i + 1),
+        }
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            ' ' | '\t' => {
+                end_word(&mut lit, &mut word, &mut in_word, &mut skip_next, &mut cmd);
+                i += 1;
+            }
+            '\n' | ';' | '&' | '|' | '(' | ')' => {
+                end_word(&mut lit, &mut word, &mut in_word, &mut skip_next, &mut cmd);
+                if !cmd.is_empty() {
+                    out.push(std::mem::take(&mut cmd));
+                }
+                skip_next = false;
+                i += 1;
+            }
+            '<' => {
+                end_word(&mut lit, &mut word, &mut in_word, &mut skip_next, &mut cmd);
+                i += 1;
+            }
+            '>' => {
+                // `2>f`: the descriptor's number is not a word.
+                let digits = !in_word
+                    || (word.is_empty()
+                        && !lit.is_empty()
+                        && lit.chars().all(|d| d.is_ascii_digit()));
+                if digits {
+                    lit.clear();
+                    word.clear();
+                    in_word = false;
+                } else {
+                    end_word(&mut lit, &mut word, &mut in_word, &mut skip_next, &mut cmd);
+                }
+                while chars.get(i + 1).is_some_and(|n| matches!(n, '>' | '|')) {
+                    i += 1;
+                }
+                // `>&2` names a descriptor, not a file.
+                if chars.get(i + 1) != Some(&'&') {
+                    skip_next = true;
+                }
+                i += 1;
+            }
+            '#' if !in_word => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    lit.push(chars[i]);
+                    i += 1;
+                }
+                i += 1;
+            }
+            '"' => {
+                in_word = true;
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    match chars[i] {
+                        '\\' if chars
+                            .get(i + 1)
+                            .is_some_and(|n| matches!(n, '$' | '"' | '\\' | '`')) =>
+                        {
+                            lit.push(chars[i + 1]);
+                            i += 2;
+                        }
+                        '$' => {
+                            let (seg, end) = dollar(i, &mut nested);
+                            if let Some(seg) = seg {
+                                flush_lit(&mut lit, &mut word);
+                                word.push(seg);
+                            }
+                            i = end;
+                        }
+                        '`' => {
+                            let mut j = i + 1;
+                            let mut body = String::new();
+                            while j < chars.len() && chars[j] != '`' {
+                                body.push(chars[j]);
+                                j += 1;
+                            }
+                            nested.push(body);
+                            i = j + 1;
+                        }
+                        ch => {
+                            lit.push(ch);
+                            i += 1;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(n) = chars.get(i + 1) {
+                    if *n != '\n' {
+                        lit.push(*n);
+                    }
+                }
+                i += 2;
+            }
+            '$' => {
+                in_word = true;
+                let (seg, end) = dollar(i, &mut nested);
+                if let Some(seg) = seg {
+                    flush_lit(&mut lit, &mut word);
+                    word.push(seg);
+                }
+                i = end;
+            }
+            '`' => {
+                in_word = true;
+                let mut j = i + 1;
+                let mut body = String::new();
+                while j < chars.len() && chars[j] != '`' {
+                    body.push(chars[j]);
+                    j += 1;
+                }
+                nested.push(body);
+                i = j + 1;
+            }
+            _ => {
+                in_word = true;
+                lit.push(c);
+                i += 1;
+            }
+        }
+    }
+    end_word(&mut lit, &mut word, &mut in_word, &mut skip_next, &mut cmd);
+    if !cmd.is_empty() {
+        out.push(cmd);
+    }
+    if depth < 4 {
+        for n in nested {
+            lex_script(&n, depth + 1, out);
+        }
+    }
+}
+
+/// The commands of the shell string `script` run with the arguments
+/// `positional` (`$0` first), as `(directory, words, variables)`: each word
+/// with its variables expanded from the string's own assignments (`X=k;`,
+/// `export X=k`), its arguments and `lookup` (the environment it gets), a
+/// word that expands to several words also split into them, and the
+/// directory each `cd` in it reaches (round 102c). The reading need not be
+/// exact: it names the words a real shell may give a program, so each can be
+/// judged; a variable it cannot know expands to nothing.
+fn script_commands(
+    script: &str,
+    positional: &[String],
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(Option<String>, Vec<String>, Vec<(String, String)>)> {
+    let mut out = Vec::new();
+    if script.len() > 64 * 1024 {
+        return out;
+    }
+    let mut cmds = Vec::new();
+    lex_script(script, 0, &mut cmds);
+    let mut vars: Vec<(String, String)> = Vec::new();
+    let mut cwd: Option<String> = None;
+    for cmd in cmds.into_iter().take(64) {
+        let expand = |seg: &ScriptSeg, vars: &[(String, String)]| -> String {
+            match seg {
+                ScriptSeg::Lit(t) => t.clone(),
+                ScriptSeg::Var(n) => {
+                    if let Some((_, v)) = vars.iter().rev().find(|(k, _)| k == n) {
+                        return v.clone();
+                    }
+                    match n.as_str() {
+                        "@" | "*" => positional.get(1..).unwrap_or_default().join(" "),
+                        "#" => positional.len().saturating_sub(1).to_string(),
+                        d if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) => d
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|k| positional.get(k))
+                            .cloned()
+                            .unwrap_or_default(),
+                        _ => lookup(n).unwrap_or_default(),
+                    }
+                }
+            }
+        };
+        let words: Vec<String> = cmd
+            .iter()
+            .map(|w| w.iter().map(|s| expand(s, &vars)).collect())
+            .collect();
+        let mut k = 0;
+        let mut prefix: Vec<(String, String)> = Vec::new();
+        while let Some((n, v)) = words.get(k).and_then(|w| w.split_once('=')) {
+            if n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                break;
+            }
+            prefix.push((n.to_string(), v.to_string()));
+            k += 1;
+        }
+        let words = &words[k..];
+        if words.is_empty() {
+            vars.extend(prefix);
+            continue;
+        }
+        if matches!(
+            words[0].as_str(),
+            "export" | "local" | "readonly" | "declare"
+        ) {
+            for w in &words[1..] {
+                if let Some((n, v)) = w.split_once('=') {
+                    vars.push((n.to_string(), v.to_string()));
+                }
+            }
+        }
+        if words[0] == "cd" {
+            if let Some(d) = words[1..].iter().find(|w| !w.starts_with('-')) {
+                cwd = Some(join_dir(cwd.as_deref(), d));
+            }
+            continue;
+        }
+        let mut all: Vec<String> = words.to_vec();
+        for w in words {
+            if w.chars().any(char::is_whitespace) {
+                all.extend(w.split_whitespace().map(str::to_string));
+            }
+        }
+        let mut env = vars.clone();
+        env.extend(prefix);
+        out.push((cwd.clone(), all, env));
+    }
+    out
+}
+
+/// The names `program` reads from a list it is given (round 102c): `tar -T
+/// FILE` (`--files-from`), `rsync --files-from=FILE`, `7z ... @FILE`, and
+/// from standard input `zip -@`, `cpio -o` and a list named `-`. Each list
+/// file is read from the command's directory `cwd`; standard input only when
+/// `stdin` holds it. At most [`LIST_NAMES_MAX`] names.
+fn list_names(
+    program: &str,
+    argv: &[String],
+    cwd: Option<&str>,
+    stdin: Option<&[u8]>,
+) -> Vec<String> {
+    // Each list: `None` for standard input.
+    let mut lists: Vec<Option<String>> = Vec::new();
+    let mut nul = false;
+    let words = &argv[1.min(argv.len())..];
+    match program {
+        "tar" | "bsdtar" | "gtar" => {
+            nul = words.iter().any(|w| w == "--null");
+            let mut i = 0;
+            while i < words.len() {
+                let w = words[i].as_str();
+                if w == "--" {
+                    break;
+                }
+                if let Some(l) = w.strip_prefix("--") {
+                    match l.split_once('=') {
+                        Some(("files-from", v)) => lists.push(Some(v.to_string())),
+                        None if l == "files-from" => {
+                            lists.push(words.get(i + 1).cloned());
+                            i += 1;
+                        }
+                        _ => {}
+                    }
+                } else if let Some(cluster) = w.strip_prefix('-') {
+                    if let Some(at) = cluster.find('T') {
+                        let rest = &cluster[at + 1..];
+                        if rest.is_empty() {
+                            lists.push(words.get(i + 1).cloned());
+                            i += 1;
+                        } else {
+                            lists.push(Some(rest.to_string()));
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        "rsync" => {
+            nul = words.iter().any(|w| w == "--from0" || w == "-0");
+            if let Some(v) = option_value(words, '\u{0}', "files-from") {
+                lists.push(Some(v));
+            }
+        }
+        "7z" | "7za" | "7zr" => {
+            for w in words {
+                let at = w.strip_prefix('@').or_else(|| {
+                    w.strip_prefix('-')
+                        .and_then(|r| r.split_once('@').map(|x| x.1))
+                });
+                if let Some(f) = at.filter(|f| !f.is_empty()) {
+                    // `-x@list` excludes: its names are not read.
+                    if !w.starts_with("-x") {
+                        lists.push(Some(f.to_string()));
+                    }
+                }
+            }
+        }
+        "zip" => {
+            if words
+                .iter()
+                .any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('@'))
+            {
+                lists.push(None);
+            }
+        }
+        "cpio" => {
+            nul = words.iter().any(|w| w == "--null" || w == "-0");
+            let create = words.iter().any(|w| {
+                w == "--create" || (w.starts_with('-') && !w.starts_with("--") && w.contains('o'))
+            });
+            if create {
+                lists.push(None);
+            }
+        }
+        _ => {}
+    }
+    let mut names = Vec::new();
+    for list in lists {
+        let data = match list.as_deref() {
+            None | Some("-") => stdin.map(<[u8]>::to_vec),
+            Some(f) => read_list_file(&join_dir(cwd, f)),
+        };
+        let Some(data) = data else { continue };
+        let sep = if nul { 0u8 } else { b'\n' };
+        for line in data.split(|&b| b == sep) {
+            let line = String::from_utf8_lossy(line);
+            let line = line.trim_end_matches('\r');
+            if !line.is_empty() {
+                names.push(line.to_string());
+            }
+            if names.len() >= LIST_NAMES_MAX {
+                return names;
+            }
+        }
+    }
+    names
+}
+
+/// The directories a program that changes its own directory works in, each
+/// as a path from where it starts (round 102c): `git -C DIR` (each `-C`
+/// from the one before), `make -C DIR` and `ninja -C DIR`
+/// (`--directory=DIR`), and every directory `tar -C DIR` changes to, in
+/// which the names after it are read.
+fn program_dirs(program: &str, argv: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur: Option<String> = None;
+    let words = &argv[1.min(argv.len())..];
+    let mut i = 0;
+    fn set(cur: &mut Option<String>, d: &str, out: &mut Vec<String>) {
+        *cur = Some(join_dir(cur.as_deref(), d));
+        if let Some(c) = cur.clone() {
+            out.push(c);
+        }
+    }
+    match program {
+        "git" => {
+            while i < words.len() {
+                let w = words[i].as_str();
+                if w == "-C" {
+                    if let Some(d) = words.get(i + 1) {
+                        set(&mut cur, d, &mut out);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(d) = w.strip_prefix("-C").filter(|d| !d.is_empty()) {
+                    set(&mut cur, d, &mut out);
+                } else if matches!(
+                    w,
+                    "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+                ) {
+                    i += 1;
+                } else if !w.starts_with('-') {
+                    break;
+                }
+                i += 1;
+            }
+            // Only the last is where git works.
+            if let Some(last) = out.pop() {
+                out = vec![last];
+            }
+        }
+        "make" | "gmake" | "bmake" | "mingw32-make" | "ninja" | "tar" | "bsdtar" | "gtar" => {
+            while i < words.len() {
+                let w = words[i].as_str();
+                if w == "--" {
+                    break;
+                }
+                if let Some(l) = w.strip_prefix("--") {
+                    match l.split_once('=') {
+                        Some(("directory", v)) => set(&mut cur, v, &mut out),
+                        None if l == "directory" => {
+                            if let Some(d) = words.get(i + 1) {
+                                set(&mut cur, d, &mut out);
+                            }
+                            i += 1;
+                        }
+                        _ => {}
+                    }
+                } else if let Some(cluster) = w.strip_prefix('-') {
+                    if let Some(at) = cluster.find('C') {
+                        let rest = &cluster[at + 1..];
+                        if rest.is_empty() {
+                            if let Some(d) = words.get(i + 1) {
+                                set(&mut cur, d, &mut out);
+                            }
+                            i += 1;
+                        } else {
+                            set(&mut cur, rest, &mut out);
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// The words of a composed command to judge as the names it may read: each
+/// word (and the words of one written with white space in it), and, for a
+/// command that runs in another directory, each piece of a word that names a
+/// path from there (see [`operand_pieces`]) joined to that directory.
+pub(crate) fn composed_words(c: &Composed) -> Vec<String> {
+    let mut words: Vec<String> = c.argv.get(1..).unwrap_or_default().to_vec();
+    for w in c.argv.get(1..).unwrap_or_default() {
+        if w.chars().any(char::is_whitespace) {
+            let pieces = env_split_string(w);
+            if pieces.len() > 1 {
+                words.extend(pieces);
+            }
+        }
+    }
+    let Some(dir) = c.cwd.as_deref() else {
+        return words;
+    };
+    let mut joined = Vec::new();
+    for w in &words {
+        for p in operand_pieces(w) {
+            if !p.is_empty() && !p.starts_with('-') && !absolute_word(&p) {
+                let j = join_dir(Some(dir), &p);
+                if !joined.contains(&j) {
+                    joined.push(j);
+                }
+            }
+        }
+    }
+    words.extend(joined);
+    words
+}
+
+/// The refusal of a command line, in agent mode, when a command it runs (see
+/// [`composed_commands`]) is given a file that holds a private key, a
+/// PKCS#12 container or a registry hive (`refuse` judges each), in any
+/// spelling and from the directory it runs in, or a directory that holds one
+/// and that it reads whole; or when it runs more commands than can be judged.
+fn composition_key_refusal(
+    comp: &Composition,
+    refuse: &dyn Fn(&str) -> Option<String>,
+    proc_check: bool,
+) -> Option<String> {
+    if comp.truncated {
+        let name = comp
+            .cmds
+            .first()
+            .map(|c| program_base(&c.argv[0]))
+            .unwrap_or_default();
+        return Some(
+            crate::safety::policy_deny(
+                &name,
+                format!(
+                    "{name}: this command line runs more than {COMPOSED_MAX} commands through its wrappers, too many to judge the files each is given"
+                ),
+                "this is a security policy, not a malformed call; run the commands one at a time",
+            )
+            .to_string(),
+        );
+    }
+    for c in &comp.cmds {
+        let words = composed_words(c);
+        if let Some(r) = exec_operand_candidates(&words)
+            .iter()
+            .find_map(|f| refuse(f))
+        {
+            return Some(r);
+        }
+        if proc_check {
+            if let Some(r) = unresolved_proc_refusal(&c.argv[0], &words) {
+                return Some(r);
+            }
+        }
+        if let Some(r) = key_dir_refusal_one(&c.argv[0], &words, refuse) {
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// The files the commands of a command line read that its words do not name
+/// as written (round 102c): a name from another directory, filled in by
+/// `xargs`, expanded in a `sh -c` string, read from a list or written as a
+/// `file:` URL. Each is bound by its content, as a named file is.
+fn composition_bindings(comp: &Composition, argv: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let given = argv.get(1..).unwrap_or_default();
+    for c in &comp.cmds {
+        let words = composed_words(c);
+        let mut found: Vec<String> = Vec::new();
+        for w in &words {
+            for p in operand_pieces(w) {
+                if has_file(&p) {
+                    found.push(native_operand(&p));
+                }
+            }
+        }
+        found.extend(resolved_operand_spellings(&words));
+        for f in found {
+            if !given.contains(&f) && !out.contains(&f) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
+/// The paths a `file:` URL in a word names (round 102c): `file:///x`,
+/// `FILE://localhost/x`, `file:x`, percent-decoded, as written and without
+/// the slash before a relative or drive path (`/./k`, `/C:/k`), which curl
+/// and other programs open as a local file. A host other than `localhost`
+/// is a network share (`//host/x`). Empty for any other word.
+fn file_url_paths(w: &str) -> Vec<String> {
+    let Some(head) = w.get(..5) else {
+        return Vec::new();
+    };
+    if !head.eq_ignore_ascii_case("file:") {
+        return Vec::new();
+    }
+    let rest = percent_decode_text(&w[5..]);
+    let rest = rest.split(['?', '#']).next().unwrap_or("").to_string();
+    let path = match rest.strip_prefix("//") {
+        Some(r) => match r.find(['/', '\\']) {
+            Some(at) => {
+                let host = &r[..at];
+                if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+                    r[at..].to_string()
+                } else {
+                    format!("//{r}")
+                }
+            }
+            None if r.is_empty() => return Vec::new(),
+            None => format!("//{r}"),
+        },
+        None => rest,
+    };
+    let mut out = vec![path.clone()];
+    if !path.starts_with("//") {
+        // `file:///C:/x` names the drive path `C:/x`, and `/./k` may be read
+        // as `./k`.
+        if let Some(stripped) = path.strip_prefix(['/', '\\']).filter(|s| {
+            let b = s.as_bytes();
+            (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+                || s.starts_with("./")
+                || s.starts_with("../")
+        }) {
+            out.push(stripped.to_string());
+        }
+    }
+    out
+}
+
+/// `%HH` escapes decoded, as a URL's path is read.
+fn percent_decode_text(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// What `--explain -b` composes for a command (round 102c): the commands it
+/// runs as the run composes them, from the literal prefix assignments of the
+/// command, the output of a literal stage before it (`echo k | xargs ...`)
+/// and its `<` files.
+fn explain_composition(head: &str, run_args: &[String], cmd: &ExplainCommand) -> Composition {
+    let vars: Vec<(String, String)> = cmd
+        .assigns
+        .iter()
+        .filter_map(|(n, v)| v.clone().map(|v| (n.clone(), v)))
+        .collect();
+    let lookup = move |n: &str| -> Option<String> {
+        vars.iter()
+            .rev()
+            .find(|(k, _)| k == n)
+            .map(|(_, v)| v.clone())
+            .or_else(|| explain_var(n))
+    };
+    let mut data: Option<Vec<u8>> = cmd.stdin.clone();
+    for r in &cmd.reads {
+        if let Some(more) = read_list_file(r) {
+            data.get_or_insert_with(Vec::new).extend(more);
+        }
+    }
+    let mut argv = Vec::with_capacity(run_args.len() + 1);
+    argv.push(head.to_string());
+    argv.extend(run_args.iter().cloned());
+    composed_commands(
+        &argv,
+        &ComposeCtx {
+            var: Some(&lookup),
+            stdin: data.as_deref(),
+        },
+    )
+}
+
+/// The files the commands of a program's command line may read, for
+/// `--explain -b` to judge with the key check (see [`explain_composition`]).
+pub(crate) fn explain_exec_candidates(
+    head: &str,
+    run_args: &[String],
+    cmd: &ExplainCommand,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in explain_composition(head, run_args, cmd).cmds {
+        for f in exec_operand_candidates(&composed_words(&c)) {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
+/// [`key_dir_refusal_one`] for `--explain -b`, over the commands the run
+/// composes (see [`explain_composition`]); also the refusal of a command line
+/// that runs too many commands to judge.
+pub(crate) fn explain_key_dir_refusal(
+    head: &str,
+    run_args: &[String],
+    cmd: &ExplainCommand,
+    refuse: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let comp = explain_composition(head, run_args, cmd);
+    if comp.truncated {
+        return composition_key_refusal(&comp, refuse, false);
+    }
+    comp.cmds
+        .iter()
+        .find_map(|c| key_dir_refusal_one(&c.argv[0], &composed_words(c), refuse))
 }
 
 /// How GNU `xargs` reads its input, from its options: the file of `-a`,
@@ -4193,6 +5301,8 @@ struct XargsInput {
     file: Option<String>,
     split: XargsSplit,
     eof: Option<String>,
+    /// The text `-I R` (`-i`, `--replace`) replaces with each name.
+    replace: Option<String>,
 }
 
 enum XargsSplit {
@@ -4210,6 +5320,7 @@ fn xargs_input(words: &[String]) -> XargsInput {
         file: None,
         split: XargsSplit::Quoted,
         eof: None,
+        replace: None,
     };
     let mut lines = false;
     let mut i = 1;
@@ -4247,7 +5358,10 @@ fn xargs_input(words: &[String]) -> XargsInput {
                 }
                 "arg-file" => x.file = takes(&mut i),
                 "eof" => x.eof = inline.map(str::to_string),
-                "replace" => lines = true,
+                "replace" => {
+                    lines = true;
+                    x.replace = Some(inline.unwrap_or("{}").to_string());
+                }
                 "max-args" | "max-lines" | "max-procs" | "max-chars" | "process-slot-var" => {
                     if inline.is_none() && !matches!(name, "max-lines") {
                         i += 1;
@@ -4281,12 +5395,13 @@ fn xargs_input(words: &[String]) -> XargsInput {
                 }
                 'I' => {
                     lines = true;
-                    let _ = value(&mut i, inline);
+                    x.replace = value(&mut i, inline);
                     break;
                 }
                 // Optional values, only when attached.
                 'i' => {
                     lines = true;
+                    x.replace = Some(if inline.is_empty() { "{}" } else { inline }.to_string());
                     break;
                 }
                 'e' | 'l' => {
@@ -4938,17 +6053,10 @@ pub(crate) fn exec_operand_candidates(args: &[String]) -> Vec<String> {
                 }
             }
         };
-        push(w);
-        if let Some((_, v)) = w.split_once('=') {
-            push(v);
-        }
-        if let Some(rest) = w.strip_prefix('-').filter(|r| !r.starts_with('-')) {
-            if rest.len() > 1 {
-                push(&rest[1..]);
-            }
-        }
-        if let Some(rest) = w.strip_prefix('@') {
-            push(rest);
+        // The word, the value after `=`, after a short option letter and
+        // after `@`, and the path of a `file:` URL (round 102c).
+        for piece in operand_pieces(w) {
+            push(&piece);
         }
     }
     out.retain(|c| has_file(c));
@@ -5052,6 +6160,7 @@ fn unc_operand_refusal(program: &str, args: &[String]) -> Option<String> {
     let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
     for w in args {
         for piece in operand_pieces(w) {
+            let piece = piece.as_str();
             let b = piece.as_bytes();
             let sep = |c: u8| c == b'/' || c == b'\\';
             // Round 100a S-M1: a verbatim, device or NT prefix (`\\?\UNC\h`,
@@ -5063,7 +6172,7 @@ fn unc_operand_refusal(program: &str, args: &[String]) -> Option<String> {
             };
             let mut device = false;
             if prefixed {
-                match crate::safety::canonical_local_path(&piece) {
+                match crate::safety::canonical_local_path(piece) {
                     crate::safety::PathSpelling::Local(_) => continue,
                     crate::safety::PathSpelling::Device => device = true,
                     crate::safety::PathSpelling::Remote => {}
@@ -5443,6 +6552,7 @@ fn resolved_operand_spellings(args: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in args {
         for piece in operand_pieces(w) {
+            let piece = piece.as_str();
             let mut found = msys_spellings(piece);
             // `///c/x` and `////tmp/x` are `/c/x` and `/tmp/x` (round 98c).
             let collapsed = collapse_leading_slashes(piece);
@@ -5467,18 +6577,26 @@ fn resolved_operand_spellings(args: &[String]) -> Vec<String> {
 /// The parts of a program's word that may name a file: the word, the value
 /// after its first `=`, the text after a short option letter (`-fk`) and
 /// after a `@` (`@k`).
-fn operand_pieces(w: &str) -> Vec<&str> {
-    let mut out = vec![w];
+fn operand_pieces(w: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![w.to_string()];
     if let Some((_, v)) = w.split_once('=') {
-        out.push(v);
+        out.push(v.to_string());
     }
     if let Some(rest) = w.strip_prefix('-').filter(|r| !r.starts_with('-')) {
         if rest.len() > 1 && rest.is_char_boundary(1) {
-            out.push(&rest[1..]);
+            out.push(rest[1..].to_string());
         }
     }
     if let Some(rest) = w.strip_prefix('@') {
-        out.push(rest);
+        out.push(rest.to_string());
+    }
+    // A `file:` URL names a local file as its path does (round 102c: `curl
+    // file:///./k.der`, `--url=FILE://localhost/k.der`).
+    let urls: Vec<String> = out.iter().flat_map(|p| file_url_paths(p)).collect();
+    for u in urls {
+        if !out.contains(&u) {
+            out.push(u);
+        }
     }
     out
 }
@@ -5496,6 +6614,7 @@ fn unresolved_proc_refusal(program: &str, args: &[String]) -> Option<String> {
     }
     for w in args {
         for piece in operand_pieces(w) {
+            let piece = piece.as_str();
             // Each reading of the word as the runtime may walk it (round
             // 96c: `/PROC/12/cwd`, `/proc/self/root/proc/12/cwd`).
             for reading in proc_readings(piece) {
@@ -5588,45 +6707,39 @@ fn protected_in_dir(
 /// and a directory given to a program that reads all of it (`tar cf - kd`,
 /// see [`RECURSIVE_READERS`]) is refused when it holds such a file.
 fn exec_key_operand_refusal(program: &str, args: &[String]) -> Option<String> {
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push(program.to_string());
+    argv.extend(args.iter().cloned());
+    composed_key_refusal(&composed_commands(&argv, &ComposeCtx::default()))
+}
+
+/// [`exec_key_operand_refusal`] for each command of a composition (see
+/// [`composed_commands`]): every word of every command the line runs is
+/// judged, from the directory that command runs in (round 102c).
+fn composed_key_refusal(comp: &Composition) -> Option<String> {
     if crate::safety::current_mode() != crate::safety::Mode::Agent {
         return None;
     }
-    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let program = comp
+        .cmds
+        .first()
+        .map(|c| c.argv[0].clone())
+        .unwrap_or_default();
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(&program);
     let refuse = |f: &str| {
         crate::security::refuse_private_key_read(name, f)
             .err()
             .map(|e| e.to_string())
     };
-    if let Some(r) = exec_operand_candidates(args).iter().find_map(|f| refuse(f)) {
-        return Some(r);
-    }
-    if let Some(r) = unresolved_proc_refusal(program, args) {
-        return Some(r);
-    }
-    key_dir_operand_refusal(name, args, &refuse)
+    composition_key_refusal(comp, &refuse, true)
 }
 
 /// The refusal of a program that reads all of a directory it is given
 /// ([`RECURSIVE_READERS`]) when a directory among its words holds a file
 /// `refuse` refuses, or is too large to judge: `None` when there is none.
 /// The run judges with the read check and `--explain -b` with its own, so the
-/// prediction is the run's (round 90 merge).
-pub(crate) fn key_dir_operand_refusal(
-    program: &str,
-    args: &[String],
-    refuse: &dyn Fn(&str) -> Option<String>,
-) -> Option<String> {
-    // The program a wrapper runs is judged as itself (round 100c: `env tar
-    // cf - kd`, `nice env -- zip -r o kd`), by the walk the run uses.
-    let mut argv = Vec::with_capacity(args.len() + 1);
-    argv.push(program.to_string());
-    argv.extend(args.iter().cloned());
-    wrapper_chain(&argv)
-        .iter()
-        .find_map(|c| key_dir_refusal_one(&c[0], &c[1..], refuse))
-}
-
-/// [`key_dir_operand_refusal`] for one command, its program not peeled.
+/// prediction is the run's (round 90 merge). One command, its program not
+/// peeled: each command a line runs is judged (see [`composed_commands`]).
 fn key_dir_refusal_one(
     program: &str,
     args: &[String],
@@ -6614,6 +7727,13 @@ impl Shell {
         // wrong place.
         if name == "PWD" {
             return Some(logical_pwd());
+        }
+        // The operator's approvals are not the script's to read (round 102c):
+        // in agent mode `$IRONSHELL_APPROVE` is unset, as it is for a child.
+        if crate::safety::current_mode() == crate::safety::Mode::Agent
+            && name.to_ascii_uppercase().starts_with("IRONSHELL_APPROVE")
+        {
+            return None;
         }
         match std::env::var(name).ok().filter(|_| !was_unset_env) {
             // In agent mode, inherited secret-named env vars are gated the same
@@ -11155,61 +12275,55 @@ impl Shell {
         if let Some(digest) = piped_stdin_digest(stdin) {
             redirs.push(format!("|stdin sha256:{digest}"));
         }
-        // `xargs PROG` runs PROG on the names it reads: each that names a
-        // file is bound by its content, as a file named in the words is
-        // (round 96c: `echo p.py | xargs python` approved did not approve
-        // `p.py` rewritten).
-        if let Some(xw) = xargs_words(argv)
-            .filter(|_| crate::safety::current_mode() == crate::safety::Mode::Agent)
-        {
-            // Split as `xargs` splits it (round 98c: `-0`, `-d`, quotes and
-            // backslashes, `-a FILE`, `-I`), so `printf 'p.py\0' | xargs -0
-            // python` and `echo 'p\.py' | xargs python` bind `p.py`.
+        // Every command the line runs (round 102c; see `composed_commands`):
+        // the program a chain of wrappers runs, what `xargs` composes from
+        // the input it reads (split as `xargs` splits it: `-0`, `-d`, quotes,
+        // `-a FILE`, `-I` filled in each word), the commands of a `sh -c`
+        // string with the variables the child gets, from the directory each
+        // runs in (`env -C`, `git -C`, `tar -C`, `cd` in the string), and the
+        // names read from a list (`tar -T`). Each word of each is judged by
+        // the key check below, and each file one names that the words do not
+        // name as written is bound by its content, so `echo p | xargs -I@
+        // python @.py` approved does not run `p.py` rewritten.
+        let mut composition: Option<Composition> = None;
+        if crate::safety::current_mode() == crate::safety::Mode::Agent {
             use std::io::Read;
-            let how = xargs_input(&xw);
-            let mut rest: Vec<u8> = Vec::new();
-            match how.file.as_deref() {
-                // `-a FILE` reads the file, not standard input.
-                Some(f) => {
-                    if let Ok(file) = std::fs::File::open(f) {
-                        let _ = file.take(1 << 20).read_to_end(&mut rest);
-                    }
-                }
-                None => {
-                    if stdin.is_buffered() {
-                        rest = stdin.data.get(stdin.pos..).unwrap_or_default().to_vec();
-                    }
-                    // A `<` file it reads (`xargs prog < list`).
-                    for r in redirs.iter().filter_map(|r| r.strip_prefix('<')) {
-                        if let Ok(f) = std::fs::File::open(r) {
-                            let mut more = Vec::new();
-                            let _ = f.take(1 << 20).read_to_end(&mut more);
-                            rest.extend_from_slice(&more);
-                        }
-                    }
+            let mut known: Option<Vec<u8>> = None;
+            if stdin.is_buffered() {
+                known = Some(stdin.data.get(stdin.pos..).unwrap_or_default().to_vec());
+            }
+            // A `<` file it reads (`xargs prog < list`).
+            for r in redirs.iter().filter_map(|r| r.strip_prefix('<')) {
+                if let Ok(f) = std::fs::File::open(r) {
+                    let mut more = Vec::new();
+                    let _ = f.take(LIST_BYTES_MAX).read_to_end(&mut more);
+                    known.get_or_insert_with(Vec::new).extend_from_slice(&more);
                 }
             }
-            let mut names = xargs_items(&how, &rest);
-            // The program xargs runs gets the names as its words: the key
-            // check of a program's words, and the walk of a directory given
-            // to one that reads it whole, judge them too (round 100c), so
-            // `echo k.der | env xargs od` is refused as `od k.der` is.
-            if let Some(k) = wrapped_command_index(&xw) {
-                let mut run: Vec<String> = xw[k..].to_vec();
-                run.extend(names.iter().cloned());
-                if let Some(refusal) = exec_key_operand_refusal(&run[0], &run[1..]) {
-                    sink.refusal_line(&refusal);
-                    return POLICY_DENY_STATUS;
+            let lookup = |n: &str| -> Option<String> {
+                let folded = crate::safety::fold_env_name(n);
+                if let Some((_, v)) = child_env.iter().find(|(k, _)| *k == folded) {
+                    return Some(v.clone());
                 }
-            }
-            let resolved = resolved_operand_spellings(&names);
-            names.extend(resolved);
-            for w in names {
-                if has_file(&w) {
-                    let n = native_operand(&w);
-                    redirs.push(format!("<{n}"));
+                if removed
+                    .iter()
+                    .any(|r| crate::safety::fold_env_name(r) == folded)
+                {
+                    return None;
                 }
+                std::env::var(n).ok()
+            };
+            let comp = composed_commands(
+                argv,
+                &ComposeCtx {
+                    var: Some(&lookup),
+                    stdin: known.as_deref(),
+                },
+            );
+            for f in composition_bindings(&comp, argv) {
+                redirs.push(format!("<{f}"));
             }
+            composition = Some(comp);
         }
         // A file a word names only as an MSYS program or a link-following
         // `..` reads it (`/tmp/x`, `/proc/self/cwd/x`, `jo/../x`) is bound
@@ -11232,7 +12346,11 @@ impl Shell {
         // `od -c id_ed25519`) is refused before the approval gate, as `cat`
         // and the OS tools of `mcp_call` are: an approved dump of the key
         // would reach the output, which redaction does not recognise.
-        if let Some(refusal) = exec_key_operand_refusal(&argv[0], &argv[1..]) {
+        let key_refusal = match composition.as_ref() {
+            Some(comp) => composed_key_refusal(comp),
+            None => exec_key_operand_refusal(&argv[0], &argv[1..]),
+        };
+        if let Some(refusal) = key_refusal {
             sink.refusal_line(&refusal);
             return POLICY_DENY_STATUS;
         }
@@ -11420,8 +12538,12 @@ impl Shell {
         // program in it asked for the same token again and again). Each
         // token still binds the program's own words, files and input. The
         // value is this process's, which an agent cannot set.
-        if let Some(approved) = std::env::var_os("IRONSHELL_APPROVE") {
-            cmd.env("IRONSHELL_APPROVE", approved);
+        // Round 102c: under a name of its own, which the child takes out of
+        // its environment before anything runs (see
+        // `adopt_script_approvals`), so the script cannot expand the list,
+        // and no program the child starts inherits it.
+        if let Some(approved) = script_approvals_to_pass() {
+            cmd.env(SCRIPT_APPROVALS_ENV, approved);
         }
         // In agent mode what this shell pipes into the script is given to it
         // as a regular file (see `child_stdin_file`): the child binds a
@@ -27298,7 +28420,48 @@ fn string_cap_refusal(what: &str, len: usize) -> Option<anyhow::Error> {
     })
 }
 
+/// The variable through which a shell gives the operator's approvals to the
+/// child shell that runs a script as a command (round 102c).
+const SCRIPT_APPROVALS_ENV: &str = "IRONSHELL_SCRIPT_APPROVALS";
+
+/// The approvals this shell was given by its parent shell (see
+/// [`adopt_script_approvals`]), passed on to a script child of its own.
+static INHERITED_APPROVALS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Take the approvals a parent shell passed (see [`SCRIPT_APPROVALS_ENV`]) out
+/// of this process's environment, before anything runs, and grant each in
+/// this process: the script cannot expand them (`$IRONSHELL_SCRIPT_APPROVALS`
+/// is unset) and no program it runs inherits them.
+fn adopt_script_approvals() {
+    let Some(list) = std::env::var_os(SCRIPT_APPROVALS_ENV) else {
+        return;
+    };
+    std::env::remove_var(SCRIPT_APPROVALS_ENV);
+    let list = list.to_string_lossy().into_owned();
+    for t in list.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        crate::safety::grant_approval(t);
+    }
+    if let Ok(mut g) = INHERITED_APPROVALS.lock() {
+        *g = Some(list);
+    }
+}
+
+/// The approvals a script child of this shell is given: the operator's
+/// `IRONSHELL_APPROVE` and those this shell was given by its own parent.
+fn script_approvals_to_pass() -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(v) = std::env::var("IRONSHELL_APPROVE") {
+        parts.push(v);
+    }
+    if let Some(v) = INHERITED_APPROVALS.lock().ok().and_then(|g| g.clone()) {
+        parts.push(v);
+    }
+    let joined = parts.join(",");
+    (!joined.trim_matches(',').trim().is_empty()).then_some(joined)
+}
+
 fn run_named(src: &str, script_name: &str, args: &[String]) -> Option<i32> {
+    adopt_script_approvals();
     let list = parse(src).ok()?;
     SHELL_START.get_or_init(std::time::Instant::now);
     RUN_TIMEOUT_STATUS.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -27654,6 +28817,129 @@ pub struct ExplainCommand {
     /// value is `None` when it is not literal text (`X=$y cmd`), so the
     /// steering-variable rule can be applied to each as the run applies it.
     pub(crate) assigns: Vec<(String, Option<String>)>,
+    /// What the stage before it in a pipeline writes, when that is known
+    /// (a literal `echo`, `printf` or `cat FILE`; round 102c), so the names
+    /// `xargs` composes from it are judged as the run judges them.
+    pub(crate) stdin: Option<Vec<u8>>,
+}
+
+thread_local! {
+    /// The variables a script has set to literal text so far, as
+    /// [`explain_commands`] walks it (round 102c); `None` for a value it
+    /// cannot know.
+    static EXPLAIN_VARS: std::cell::RefCell<Vec<(String, Option<String>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The value `--explain` gives `$name` where the script set it to literal
+/// text before (`x=k.der; od $x`), and `$PWD`; `None` when it is not known.
+fn explain_var(name: &str) -> Option<String> {
+    if let Some(v) = EXPLAIN_VARS.with(|v| {
+        v.borrow()
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    }) {
+        return v;
+    }
+    (name == "PWD").then(logical_pwd)
+}
+
+/// The text of a word whose parts are literal or variables `--explain`
+/// knows the value of (see [`explain_var`]), or empty when any part is
+/// computed.
+fn known_text(word: &Word) -> String {
+    word.iter()
+        .map(|part| match part {
+            Part::Lit(s, _) => Some(s.clone()),
+            Part::Var(n, None, _) => explain_var(n),
+            _ => None,
+        })
+        .collect::<Option<String>>()
+        .unwrap_or_default()
+}
+
+/// What a literal stage writes, for the stage after it: `echo WORDS`
+/// (`-n`, `-e`, `-E`), `printf FORMAT ARGS` with only `%s` and the
+/// escapes `\n`, `\t`, `\0`, `\\`, and `cat FILE`. `None` for any other.
+fn explain_stage_output(head: &str, args: &[String]) -> Option<Vec<u8>> {
+    match head {
+        "echo" => {
+            let mut a = args;
+            let mut newline = true;
+            while let Some(f) = a.first() {
+                match f.as_str() {
+                    "-n" => newline = false,
+                    "-e" | "-E" => {}
+                    _ => break,
+                }
+                a = &a[1..];
+            }
+            let mut text = a.join(" ");
+            if newline {
+                text.push('\n');
+            }
+            Some(text.into_bytes())
+        }
+        "printf" => {
+            let (fmt, rest) = args.split_first()?;
+            let mut pieces: Vec<Vec<u8>> = vec![Vec::new()];
+            let b = fmt.as_bytes();
+            let mut i = 0;
+            let mut convs = 0;
+            while i < b.len() {
+                match (b[i], b.get(i + 1)) {
+                    (b'\\', Some(n)) => {
+                        let c = match n {
+                            b'n' => b'\n',
+                            b't' => b'\t',
+                            b'0' => 0,
+                            b'\\' => b'\\',
+                            _ => return None,
+                        };
+                        pieces.last_mut()?.push(c);
+                        i += 2;
+                    }
+                    (b'%', Some(b'%')) => {
+                        pieces.last_mut()?.push(b'%');
+                        i += 2;
+                    }
+                    (b'%', Some(b's')) => {
+                        pieces.push(Vec::new());
+                        convs += 1;
+                        i += 2;
+                    }
+                    (b'%', _) => return None,
+                    (c, _) => {
+                        pieces.last_mut()?.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            if convs == 0 {
+                return Some(pieces.concat());
+            }
+            let mut k = 0;
+            loop {
+                out.extend_from_slice(&pieces[0]);
+                for p in &pieces[1..] {
+                    if let Some(a) = rest.get(k) {
+                        out.extend_from_slice(a.as_bytes());
+                    }
+                    k += 1;
+                    out.extend_from_slice(p);
+                }
+                if k >= rest.len() {
+                    break;
+                }
+            }
+            Some(out)
+        }
+        "cat" if args.len() == 1 && !args[0].starts_with('-') => read_list_file(&args[0]),
+        _ => None,
+    }
 }
 
 /// Every command in `src` in source order, including those inside `if`, loops
@@ -27661,9 +28947,11 @@ pub struct ExplainCommand {
 /// outside the subset has none.
 pub fn explain_commands(src: &str) -> Vec<ExplainCommand> {
     let mut out = Vec::new();
+    EXPLAIN_VARS.with(|v| v.borrow_mut().clear());
     if let Ok(list) = parse(src) {
         walk_list(&list, &mut out);
     }
+    EXPLAIN_VARS.with(|v| v.borrow_mut().clear());
     out
 }
 
@@ -28035,6 +29323,7 @@ fn walk_substitutions(cmd: &Cmd, out: &mut Vec<ExplainCommand>) {
                 reads: Vec::new(),
                 env: false,
                 assigns: Vec::new(),
+                stdin: None,
             }),
         }
     }
@@ -28075,7 +29364,10 @@ fn timeout_inner(args: &[String]) -> Option<&[String]> {
 
 fn walk_pipeline(p: &Pipeline, out: &mut Vec<ExplainCommand>) {
     let no_words: &[Word] = &[];
+    // What the stage before writes, when it is a literal one.
+    let mut before: Option<Vec<u8>> = None;
     for cmd in &p.cmds {
+        let stdin = before.take();
         walk_substitutions(cmd, out);
         let (redirs, words, env): (&[Redir], &[Word], bool) = match cmd {
             Cmd::Simple {
@@ -28102,11 +29394,11 @@ fn walk_pipeline(p: &Pipeline, out: &mut Vec<ExplainCommand>) {
                     for part in value {
                         let piece = match part {
                             Part::Lit(t, _) => Some(t.clone()),
-                            Part::Var(n, None, _) => known
-                                .iter()
-                                .rev()
-                                .find(|(k, _)| k == n)
-                                .and_then(|(_, v)| v.clone()),
+                            Part::Var(n, None, _) => match known.iter().rev().find(|(k, _)| k == n)
+                            {
+                                Some((_, v)) => v.clone(),
+                                None => explain_var(n),
+                            },
                             _ => None,
                         };
                         text = text.zip(piece).map(|(a, b)| a + &b);
@@ -28121,16 +29413,42 @@ fn walk_pipeline(p: &Pipeline, out: &mut Vec<ExplainCommand>) {
             }
             _ => Vec::new(),
         };
-        let head = words.first().map(literal_text);
+        let head = words.first().map(known_text);
         let writes: Vec<(String, String)> = redirs.iter().filter_map(write_of).collect();
         let reads: Vec<String> = redirs
             .iter()
             .filter_map(|r| match r {
-                Redir::In(target) => Some(literal_text(target)),
+                Redir::In(target) => Some(known_text(target)),
                 _ => None,
             })
             .collect();
-        let mut args: Vec<String> = words.iter().skip(1).map(literal_text).collect();
+        let mut args: Vec<String> = words.iter().skip(1).map(known_text).collect();
+        // A literal stage's output is the next stage's input; a variable set
+        // by a command with no words (`x=k.der`) or by `export` is known
+        // from here on (round 102c).
+        if let Cmd::Simple { .. } = cmd {
+            if let Some(h) = head.as_deref() {
+                before = explain_stage_output(h, &args);
+            }
+            if words.is_empty() {
+                EXPLAIN_VARS.with(|v| v.borrow_mut().extend(prefix.iter().cloned()));
+            } else if head.as_deref() == Some("export") {
+                for w in words.iter().skip(1) {
+                    let text = known_text(w);
+                    if let Some((n, v)) = text.split_once('=') {
+                        EXPLAIN_VARS
+                            .with(|x| x.borrow_mut().push((n.to_string(), Some(v.to_string()))));
+                    }
+                }
+            } else if matches!(head.as_deref(), Some("read" | "unset")) {
+                // A value read at run time, or none: not known.
+                for a in &args {
+                    if !a.starts_with('-') && !a.is_empty() {
+                        EXPLAIN_VARS.with(|x| x.borrow_mut().push((a.clone(), None)));
+                    }
+                }
+            }
+        }
         let mut head = head;
         // `timeout N cmd ...` runs `cmd`: it is that command that is judged.
         if head.as_deref() == Some("timeout") {
@@ -28147,6 +29465,7 @@ fn walk_pipeline(p: &Pipeline, out: &mut Vec<ExplainCommand>) {
                 reads,
                 env,
                 assigns: prefix,
+                stdin,
             });
         }
         match cmd {
@@ -28189,7 +29508,7 @@ fn write_of(r: &Redir) -> Option<(String, String)> {
         Redir::Both(target) => ("&>", target),
         Redir::In(_) | Redir::Str(_) | Redir::Dup { .. } => return None,
     };
-    let text = literal_text(target);
+    let text = known_text(target);
     if text == "/dev/null" {
         return None;
     }
