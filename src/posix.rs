@@ -3567,6 +3567,10 @@ thread_local! {
     /// (`>` or `>>`), so `cat` can refuse to read its own output as GNU does.
     static STDOUT_FILE: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    /// Whether the command now running sends its standard output to
+    /// `/dev/null` by a redirection of its own (`grep -m5 x >/dev/null`):
+    /// GNU `grep` then stops at its first match, as `-q` does (round 102c).
+    static STDOUT_NULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The files the stages of the streaming pipelines now running have opened
@@ -10399,11 +10403,13 @@ impl Shell {
             _ => None,
         };
         STDOUT_FILE.with(|s| *s.borrow_mut() = own_file);
+        let outer_null = STDOUT_NULL.with(|s| s.replace(d1 == Dest::Null));
         self.body_entered = true;
         let flow = match local_in.as_mut() {
             Some(i) => self.run_cmd_inner(cmd, i, &mut local),
             None => self.run_cmd_inner(cmd, stdin, &mut local),
         };
+        STDOUT_NULL.with(|s| s.set(outer_null));
         STDOUT_FILE.with(|s| *s.borrow_mut() = outer_file);
         local.flush_stream();
         if local.pipe.is_some() {
@@ -12662,6 +12668,23 @@ impl Shell {
         if !ordered {
             return self.run_piped_inner(cmd, name, stdin, sink);
         }
+        // A program of the MSYS runtime with a `>>` among the two (`prog >f
+        // 2>>f`): the runtime's own `sh` opens the appended file for it and
+        // `exec`s it, so it writes through a descriptor its runtime opened
+        // with O_APPEND and through the handle of the other, as a forked
+        // program writes through bash's two descriptors. Two pipes read by
+        // two threads cannot keep the order of writes across the streams,
+        // which lost or moved a line now and then (round 102c, B-M2).
+        #[cfg(windows)]
+        if is_msys_program(&program) {
+            if let Some(wrapped) = sink
+                .dual
+                .as_ref()
+                .and_then(|d| msys_append_wrapper(&cmd, d))
+            {
+                return self.run_piped_inner(wrapped, name, stdin, sink);
+            }
+        }
         sink.flush_dual();
         let (Ok((ro, wo)), Ok((re, we))) = (std::io::pipe(), std::io::pipe()) else {
             return self.run_piped_inner(cmd, name, stdin, sink);
@@ -12814,9 +12837,14 @@ impl Shell {
         // program such as GNU `head` sets back to just after what it used;
         // a pipe as a pipe, from which a program takes what it reads (`head`
         // a whole block), the rest read back here when it is done.
+        // A regular file given with `<` to one command (`sh -c 'head -n1;
+        // cat' < f`) is given as a file too, in both modes (round 102c: it
+        // came as a pipe in human mode, so a reader in the child that stops
+        // early took a whole block and the rest was lost); in agent mode its
+        // bytes are those the approval bound.
         let mut shared_file: Option<(TempFile, std::fs::File)> = None;
         let mut shared_pipe: Option<SharedPipe> = None;
-        if feed && stdin.shared && _stdin_file.is_none() {
+        if feed && (stdin.shared || stdin.file) && _stdin_file.is_none() {
             let rest = stdin.data.get(stdin.pos..).unwrap_or_default().to_vec();
             if stdin.file {
                 if let Some((tmp, file)) = TempFile::with(&rest) {
@@ -16643,6 +16671,77 @@ fn is_msys_program(program: &str) -> bool {
     launched.is_some_and(|p| p != path && imports_msys_runtime(&p))
 }
 
+/// The `sh` of the MSYS runtime on PATH (Git's `usr\bin\sh.exe`, also when
+/// PATH names the launcher in `Git\bin`), if there is one.
+#[cfg(windows)]
+fn msys_sh() -> Option<std::path::PathBuf> {
+    path_candidates("sh").find_map(|p| {
+        if imports_msys_runtime(&p) {
+            return Some(p);
+        }
+        let real = p.parent()?.parent()?.join("usr").join("bin").join("sh.exe");
+        imports_msys_runtime(&real).then_some(real)
+    })
+}
+
+/// `cmd`, a program of the MSYS runtime, run by that runtime's `sh`, which
+/// opens each file of `d` that is appended to (`>>`) itself and then `exec`s
+/// the program with the same arguments, environment and directory: the
+/// runtime cannot write to an inherited handle opened only for appending,
+/// and its own O_APPEND descriptor writes at the end of the file each time,
+/// as bash's does. The other stream keeps the handle it is given. `None`
+/// when there is no such `sh`.
+#[cfg(windows)]
+fn msys_append_wrapper(cmd: &std::process::Command, d: &Dual) -> Option<std::process::Command> {
+    use std::os::windows::process::CommandExt;
+    let sh = msys_sh()?;
+    let mut script = String::from("o=$1 e=$2; shift 2; exec \"$@\"");
+    if d.out.1 {
+        script.push_str(" >>\"$o\"");
+    }
+    if d.err.1 {
+        script.push_str(" 2>>\"$e\"");
+    }
+    let slash = |p: &str| p.replace('\\', "/");
+    let mut w = crate::safety::child_command(sh);
+    let program = slash(&cmd.get_program().to_string_lossy());
+    for a in [
+        "-c".to_string(),
+        script,
+        "ish-dual".to_string(),
+        slash(&d.out.0),
+        slash(&d.err.0),
+        program,
+    ] {
+        w.raw_arg(msys_noglob_quote(&a));
+    }
+    // The arguments as `add_program_args` gave them: written already for
+    // the runtime's reader when any of them holds a quote or a backslash,
+    // else plain words.
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let written = args.iter().any(|a| a.contains(['"', '\'', '\\']));
+    for a in &args {
+        if written {
+            w.raw_arg(a);
+        } else {
+            w.raw_arg(msys_noglob_quote(a));
+        }
+    }
+    for (k, v) in cmd.get_envs() {
+        match v {
+            Some(v) => w.env(k, v),
+            None => w.env_remove(k),
+        };
+    }
+    if let Some(dir) = cmd.get_current_dir() {
+        w.current_dir(dir);
+    }
+    Some(w)
+}
+
 /// Whether the executable at `path` imports the MSYS or Cygwin runtime.
 #[cfg(windows)]
 fn imports_msys_runtime(path: &std::path::Path) -> bool {
@@ -16955,21 +17054,78 @@ fn write_file_unrecorded(path: &str, data: &[u8], append: bool) -> Result<(), St
         })
 }
 
-/// The message GNU tools print for an I/O error.
-/// A file name as GNU tools print it in a diagnostic: bare, unless it holds a
-/// character the shell would treat specially (a glob that matched nothing, a
-/// space), when it is in single quotes (`wc: '*.rs': No such file ...`).
+/// A file name as GNU coreutils print it in most diagnostics (`quotef`,
+/// gnulib's shell-escape quoting with `:` quoted too): bare, unless it holds
+/// a character the shell would read specially (a space, a glob, `=`, `:`, a
+/// leading `#` or `~`, a control character), when it is quoted for the shell
+/// (round 102c): `wc: '*.rs': ...`, `cat: "it's": ...`, `'a'$'\n''b'`.
 fn gnu_quote(name: &str) -> String {
-    const SPECIAL: &str = "*?[]{}$&;|<>()\"\\!#~^`";
-    let special = name
-        .chars()
-        .any(|c| c.is_whitespace() || SPECIAL.contains(c));
-    if special && !name.contains('\'') {
-        format!("'{name}'")
-    } else {
-        name.to_string()
-    }
+    gnu_shell_quote(name, false)
 }
+
+/// A file name as GNU coreutils print it where they always quote it
+/// (`quoteaf`: `head: cannot open 'f' for reading`, `ls: cannot access`,
+/// `rm: cannot remove`, `touch: cannot touch`), in the same shell-escape
+/// form as [`gnu_quote`].
+fn gnu_quote_always(name: &str) -> String {
+    gnu_shell_quote(name, true)
+}
+
+/// gnulib's `shell_escape_quoting_style` (`always`: its `_always` form): a
+/// name with a single quote and nothing else a double-quoted C string would
+/// read differently is written `"it's"`; any other in single quotes, with
+/// `'\''` for a single quote and `$'\n'` (or `$'\NNN'`) for a control
+/// character.
+fn gnu_shell_quote(name: &str, always: bool) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut needs = always || name.is_empty();
+    let mut compat = true;
+    for (i, &c) in chars.iter().enumerate() {
+        let special = match c {
+            ' ' | '!' | '"' | '$' | '&' | '\'' | '(' | ')' | '*' | ';' | '<' | '=' | '>' | '?'
+            | '[' | '\\' | '^' | '`' | '|' | ':' => true,
+            '#' | '~' => i == 0,
+            '{' | '}' => chars.len() == 1,
+            c => c.is_control(),
+        };
+        needs |= special;
+        let ok = c.is_ascii_alphanumeric()
+            || "%+,-./:]_@ '".contains(c)
+            || (i == 0 && matches!(c, '#' | '~'))
+            || (!c.is_ascii() && !c.is_control());
+        compat &= ok;
+    }
+    if !needs {
+        return name.to_string();
+    }
+    if compat && name.contains('\'') {
+        return format!("\"{name}\"");
+    }
+    let mut out = String::from("'");
+    for c in chars {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else if c.is_control() {
+            let esc = match c {
+                '\u{7}' => "\\a".to_string(),
+                '\u{8}' => "\\b".to_string(),
+                '\u{c}' => "\\f".to_string(),
+                '\n' => "\\n".to_string(),
+                '\r' => "\\r".to_string(),
+                '\t' => "\\t".to_string(),
+                '\u{b}' => "\\v".to_string(),
+                c => format!("\\{:03o}", c as u32 & 0xff),
+            };
+            out.push_str(&format!("'$'{esc}''"));
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// The message GNU tools print for an I/O error.
 
 fn io_reason(e: &std::io::Error) -> String {
     use std::io::ErrorKind::*;
@@ -17818,10 +17974,15 @@ fn read_inputs(
                 let dir =
                     e.kind() == std::io::ErrorKind::IsADirectory || e.raw_os_error() == Some(21);
                 if dir && matches!(tool, "head" | "tail" | "uniq") {
-                    sink.eline(&format!("{tool}: error reading '{f}': {}", io_reason(&e)));
+                    sink.eline(&format!(
+                        "{tool}: error reading {}: {}",
+                        gnu_quote_always(f),
+                        io_reason(&e)
+                    ));
                 } else if matches!(tool, "head" | "tail") {
                     sink.eline(&format!(
-                        "{tool}: cannot open '{f}' for reading: {}",
+                        "{tool}: cannot open {} for reading: {}",
+                        gnu_quote_always(f),
                         io_reason(&e)
                     ));
                 } else if tool == "sed" && dir {
@@ -19270,9 +19431,12 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
     let fmt: Vec<char> = fmt.chars().collect();
     let mut rest = args[1..].iter();
     let mut out: Vec<u8> = Vec::new();
-    // bash's complaints about integer arguments; they go to stderr only once the
-    // whole format is done, so a declined format is not reported twice.
-    let mut complaints: Vec<(String, bool)> = Vec::new();
+    // bash's complaints about integer arguments, each with the length of the
+    // output before it; they go to stderr only once the whole format is done,
+    // so a declined format is not reported twice, and each where bash writes
+    // it, after the output before it (round 102c: bash flushes its output
+    // before a complaint, so under `2>&1` the two interleave).
+    let mut complaints: Vec<(String, bool, usize)> = Vec::new();
     'format: loop {
         let mut consumed = false;
         let mut i = 0;
@@ -19315,7 +19479,11 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                 // `\x` with no hex digit is written as it is, with bash's
                 // complaint (the status stays 0).
                 if fmt.get(i + 1) == Some(&'x') && end == i + 2 {
-                    complaints.push(("printf: missing hex digit for \\x".to_string(), false));
+                    complaints.push((
+                        "printf: missing hex digit for \\x".to_string(),
+                        false,
+                        out.len(),
+                    ));
                 }
                 let (e, stop) = unescape_echo(&fmt[i..end].iter().collect::<String>());
                 // Only a `%b` argument takes `\c` as the end of the output; in
@@ -19365,9 +19533,11 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                 } else if f == '*' {
                     let star = rest.next();
                     consumed |= star.is_some();
-                    let n = star.map_or(0, |a| {
+                    // An empty argument is 0, with no complaint, as for `%d`
+                    // (round 102c: `printf '%*d' '' 5` is `5`, status 0).
+                    let n = star.filter(|a| !a.is_empty()).map_or(0, |a| {
                         let (n, complaint) = printf_int_arg(a);
-                        note_int_complaint(&mut complaints, a, complaint);
+                        note_int_complaint(&mut complaints, a, complaint, out.len());
                         n
                     });
                     if spec.contains('.') {
@@ -19418,6 +19588,7 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                         complaints.push((
                             "printf: warning: `\0': invalid time format specification".to_string(),
                             false,
+                            out.len(),
                         ));
                         let written: String = fmt[pct..=i].iter().collect();
                         out.extend_from_slice(written.as_bytes());
@@ -19506,11 +19677,11 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                         (false, 0)
                     } else if signed {
                         let (n, complaint) = printf_int_arg(&arg);
-                        note_int_complaint(&mut complaints, &arg, complaint);
+                        note_int_complaint(&mut complaints, &arg, complaint, out.len());
                         (n < 0, n.unsigned_abs())
                     } else {
                         let (u, complaint) = printf_uint_arg(&arg);
-                        note_int_complaint(&mut complaints, &arg, complaint);
+                        note_int_complaint(&mut complaints, &arg, complaint, out.len());
                         (false, u)
                     };
                     numeric = true;
@@ -19661,7 +19832,7 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                         0
                     } else {
                         let (n, complaint) = printf_int_arg(&arg);
-                        note_int_complaint(&mut complaints, &arg, complaint);
+                        note_int_complaint(&mut complaints, &arg, complaint, out.len());
                         match n {
                             -1 => now,
                             -2 => {
@@ -19691,10 +19862,7 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
                 // it is written, then bash's complaint, and the status is 1
                 // (`%a` and `%A` are left to a GNU printf).
                 other if !matches!(other, 'a' | 'A' | 'n') => {
-                    for (c, _) in &complaints {
-                        sink.eline(c);
-                    }
-                    sink.out.extend_from_slice(&shell_bytes(&out));
+                    printf_write(sink, &out, &complaints);
                     sink.eline(&format!(
                         "{SHELL_NAME}: printf: `{other}': invalid format character"
                     ));
@@ -19736,12 +19904,8 @@ fn printf(args: &[String], sink: &mut Sink) -> Util {
             break;
         }
     }
-    // bash writes a complaint as it reads the argument, before the output.
-    for (c, _) in &complaints {
-        sink.eline(c);
-    }
-    sink.out.extend_from_slice(&shell_bytes(&out));
-    Util::Done(if complaints.iter().any(|(_, fatal)| *fatal) {
+    printf_write(sink, &out, &complaints);
+    Util::Done(if complaints.iter().any(|(_, fatal, _)| *fatal) {
         1
     } else {
         0
@@ -20074,15 +20238,37 @@ fn shell_quote_q(s: &str) -> String {
 /// `printf` exit 1: a value out of range is only a warning.
 const PRINTF_RANGE: &str = "Numerical result out of range";
 
-fn note_int_complaint(complaints: &mut Vec<(String, bool)>, arg: &str, c: Option<&'static str>) {
+fn note_int_complaint(
+    complaints: &mut Vec<(String, bool, usize)>,
+    arg: &str,
+    c: Option<&'static str>,
+    at: usize,
+) {
     match c {
         Some(PRINTF_RANGE) => complaints.push((
             format!("printf: warning: {arg}: {c}", c = PRINTF_RANGE),
             false,
+            at,
         )),
-        Some(c) => complaints.push((format!("printf: {arg}: {c}"), true)),
+        Some(c) => complaints.push((format!("printf: {arg}: {c}"), true, at)),
         None => {}
     }
+}
+
+/// `printf`'s output and its complaints, each complaint after the output
+/// that came before it (bash writes a complaint as it reads the argument,
+/// having flushed what it formatted so far).
+fn printf_write(sink: &mut Sink, out: &[u8], complaints: &[(String, bool, usize)]) {
+    let mut at = 0;
+    for (c, _, pos) in complaints {
+        let pos = (*pos).clamp(at, out.len());
+        if pos > at {
+            sink.out.extend_from_slice(&shell_bytes(&out[at..pos]));
+        }
+        at = pos;
+        sink.eline(c);
+    }
+    sink.out.extend_from_slice(&shell_bytes(&out[at..]));
 }
 
 /// How bash reads an integer argument of `printf`. A leading quote gives the
@@ -21281,12 +21467,17 @@ fn tee(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 Ok(p) => match open_target(&p, append) {
                     Ok(()) => targets.push(Target::File(p)),
                     Err(msg) => {
-                        sink.eline(&msg.replacen(&format!("{SHELL_NAME}: "), "tee: ", 1));
+                        let msg = msg.replacen(&format!("{SHELL_NAME}: "), "tee: ", 1);
+                        let msg = match msg.strip_prefix(&format!("tee: {p}: ")) {
+                            Some(why) => format!("tee: {}: {why}", gnu_quote(f)),
+                            None => msg,
+                        };
+                        sink.eline(&msg);
                         status = 1;
                     }
                 },
                 Err(msg) => {
-                    sink.eline(&gnu_refusal(&format!("tee: {f}"), &msg));
+                    sink.eline(&gnu_refusal(&format!("tee: {}", gnu_quote(f)), &msg));
                     status = 1;
                 }
             },
@@ -21964,7 +22155,10 @@ fn touch(args: &[String], sink: &mut Sink) -> Util {
         let resolved = match check_write_in_place(f) {
             Ok(p) => p,
             Err(msg) => {
-                sink.eline(&gnu_refusal(&format!("touch: cannot touch '{f}'"), &msg));
+                sink.eline(&gnu_refusal(
+                    &format!("touch: cannot touch {}", gnu_quote_always(f)),
+                    &msg,
+                ));
                 status = 1;
                 continue;
             }
@@ -21976,7 +22170,11 @@ fn touch(args: &[String], sink: &mut Sink) -> Util {
                         .map_err(Into::into)
                 })
                 .map_err(|e| match e.downcast_ref::<std::io::Error>() {
-                    Some(io) => format!("touch: cannot touch '{f}': {}", io_reason(io)),
+                    Some(io) => format!(
+                        "touch: cannot touch {}: {}",
+                        gnu_quote_always(f),
+                        io_reason(io)
+                    ),
                     None => e.to_string(),
                 })
         } else {
@@ -21986,7 +22184,10 @@ fn touch(args: &[String], sink: &mut Sink) -> Util {
                 if msg.contains("E_BUDGET_EXCEEDED") {
                     msg
                 } else {
-                    format!("touch: cannot touch '{f}': No such file or directory")
+                    format!(
+                        "touch: cannot touch {}: No such file or directory",
+                        gnu_quote_always(f)
+                    )
                 }
             })
         };
@@ -22044,7 +22245,7 @@ fn rm_failure(name: &str, operand: &str, e: &anyhow::Error) -> (i32, String) {
     } else {
         "cannot remove"
     };
-    let lead = format!("{name}: {verb} '{operand}'");
+    let lead = format!("{name}: {verb} {}", gnu_quote_always(operand));
     let Some(se) = e.downcast_ref::<crate::safety::SafetyError>() else {
         return (1, format!("{lead}: {e}"));
     };
@@ -22175,9 +22376,10 @@ fn rm_operand(
     } else {
         "cannot remove"
     };
+    let shown = gnu_quote_always(operand);
     if operand.ends_with(['/', '\\']) || crate::safety::path_ends_in_dot_component(operand) {
         return Err((1, format!(
-            "{name}: {verb} '{operand}': a trailing separator, `.` or `..` is refused, because it names what a link points at; name it without"
+            "{name}: {verb} {shown}: a trailing separator, `.` or `..` is refused, because it names what a link points at; name it without"
         )));
     }
     let remote = crate::safety::names_a_remote_share(operand);
@@ -22187,10 +22389,7 @@ fn rm_operand(
         let _link_scope = crate::safety::link_leaf_scope();
         let resolved = crate::safety::resolve_path_str(operand);
         if remote || !crate::safety::within_workspace(&resolved) {
-            return Err((
-                1,
-                format!("{name}: {verb} '{operand}': outside the workspace"),
-            ));
+            return Err((1, format!("{name}: {verb} {shown}: outside the workspace")));
         }
     }
     let meta = if remote {
@@ -22205,13 +22404,13 @@ fn rm_operand(
             }
             return Err((
                 1,
-                format!("{name}: {verb} '{operand}': No such file or directory"),
+                format!("{name}: {verb} {shown}: No such file or directory"),
             ));
         }
     }
     let is_link = !remote && crate::safety::is_link(operand);
     let is_dir = matches!(&meta, Some(Ok(m)) if m.is_dir());
-    let fail = |why: &str| (1, format!("{name}: {verb} '{operand}': {why}"));
+    let fail = |why: &str| (1, format!("{name}: {verb} {shown}: {why}"));
     let failed = |e: anyhow::Error| rm_failure(name, operand, &e);
     if name == "rmdir" {
         if is_link || !is_dir {
@@ -22675,7 +22874,10 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
                     sink.out
                         .extend_from_slice(format!("==> {f} <==\n").as_bytes());
                 }
-                sink.eline(&format!("{tool}: error reading '{f}': Is a directory"));
+                sink.eline(&format!(
+                    "{tool}: error reading {}: Is a directory",
+                    gnu_quote_always(f)
+                ));
                 status = 1;
                 continue;
             }
@@ -24497,7 +24699,8 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             } else if p.exists() || op == "/dev/null" {
                 targets.push((op.clone(), Some(op.clone())));
             } else {
-                let line = format!("grep: {}: No such file or directory", gnu_quote(op));
+                // GNU `grep` names a file as it is, unquoted (round 102c).
+                let line = format!("grep: {op}: No such file or directory");
                 notes.push((targets.len(), GrepNote::Line(line, f('s'))));
             }
         }
@@ -24749,7 +24952,19 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         if count > 0 {
             any = true;
         }
-        if path.is_none() && context.max.is_some_and(|m| count >= m) {
+        // Output to `/dev/null` makes GNU `grep` stop at its first match, as
+        // `-q` does (its `dev_null_output`), and with `-m N` past 1 it does
+        // not seek back: it leaves its input after the blocks it read, as
+        // `-q` does below (round 102c: `{ grep -m5 7 >/dev/null; wc -l; } <
+        // f` is 0 for a short file).
+        let null_stop =
+            path.is_none() && context.max.is_some_and(|m| m >= 2) && STDOUT_NULL.with(|s| s.get());
+        if null_stop {
+            if let Some(n) = first_selected {
+                let used: usize = all_lines.iter().take(n + 1).map(|l| l.len() + 1).sum();
+                stdin.unread_gnu(data.len().saturating_sub(used), 65536, false);
+            }
+        } else if path.is_none() && context.max.is_some_and(|m| count >= m) {
             if let Some(n) = last_selected {
                 let used: usize = all_lines.iter().take(n + 1).map(|l| l.len() + 1).sum();
                 // GNU `grep` reads a pipe in large blocks (64 KiB as a
@@ -25578,7 +25793,11 @@ fn sort(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 dir_error.get_or_insert(format!("sort: read failed: {f}: {}", io_reason(&e)));
             }
             Err(e) => {
-                sink.eline(&format!("sort: cannot read: {f}: {}", io_reason(&e)));
+                sink.eline(&format!(
+                    "sort: cannot read: {}: {}",
+                    gnu_quote(f),
+                    io_reason(&e)
+                ));
                 return Util::Done(2);
             }
         }
@@ -27914,7 +28133,10 @@ fn ls(args: &[String], sink: &mut Sink) -> Util {
                     } else {
                         io_reason(&e)
                     };
-                sink.eline(&format!("ls: cannot access '{op}': {reason}"));
+                sink.eline(&format!(
+                    "ls: cannot access {}: {reason}",
+                    gnu_quote_always(op)
+                ));
                 status = 2;
             }
         }
