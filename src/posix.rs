@@ -4932,7 +4932,10 @@ pub(crate) fn exec_operand_candidates(args: &[String]) -> Vec<String> {
         // Each spelling as the program will resolve it: an MSYS `/c/x` and a
         // `\\?\C:\x` are the native `C:/x` and `C:\x` too (round 90c).
         let mut push = |c: &str| {
-            for c in [c.to_string(), native_operand(c)] {
+            // Round 102a S-M5: and its ANSI best-fit reading (`kk．der` is
+            // `kk.der` to an ANSI program such as Git's `bzip2`).
+            let ansi = crate::safety::ansi_reading(c).unwrap_or_default();
+            for c in [c.to_string(), native_operand(c), ansi] {
                 if !c.is_empty() && !out.contains(&c) {
                     out.push(c);
                 }
@@ -5598,6 +5601,13 @@ fn exec_key_operand_refusal(program: &str, args: &[String]) -> Option<String> {
             .map(|e| e.to_string())
     };
     if let Some(r) = exec_operand_candidates(args).iter().find_map(|f| refuse(f)) {
+        return Some(r);
+    }
+    // Round 102a S-M5: a word an ANSI program reads as another existing file.
+    if let Some(r) = args
+        .iter()
+        .find_map(|w| crate::security::ansi_spelling_refusal(name, w))
+    {
         return Some(r);
     }
     if let Some(r) = unresolved_proc_refusal(program, args) {
