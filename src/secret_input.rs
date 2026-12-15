@@ -73,6 +73,10 @@ struct Registered {
     forms: Vec<Zeroizing<String>>,
     /// Where in text it is replaced.
     reach: Reach,
+    /// Registered by the shell from a credential file it read (round 106a,
+    /// [`register_pinned`]): `secret_forget` and `secret_clear` do not remove
+    /// it, since the code that asks for that is the code it is hidden from.
+    pinned: bool,
 }
 
 /// Where in a text a registered secret is replaced (see [`WORD_MIN_CHARS`]).
@@ -146,11 +150,23 @@ fn forms_of(value: &str) -> Vec<Zeroizing<String>> {
 /// it was not kept: empty, the marker itself, or the registry is full. A value
 /// already registered answers true.
 pub fn register(value: &str) -> bool {
+    register_entry(value, false)
+}
+
+/// [`register`] a secret the shell found itself, in a credential file read in
+/// agent mode (round 106a B-H4: the passwords of a `.netrc` or `.pgpass`, the
+/// hashes of an `.htpasswd`). `secret_forget` and `secret_clear` leave it.
+pub fn register_pinned(value: &str) -> bool {
+    register_entry(value, true)
+}
+
+fn register_entry(value: &str, pinned: bool) -> bool {
     if value.is_empty() || value == MARKER || value.len() > MAX_SECRET_BYTES {
         return false;
     }
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
-    if reg.iter().any(|r| r.value() == value) {
+    if let Some(r) = reg.iter_mut().find(|r| r.value() == value) {
+        r.pinned |= pinned;
         return true;
     }
     if reg.len() >= MAX_SECRETS {
@@ -159,6 +175,7 @@ pub fn register(value: &str) -> bool {
     let entry = Registered {
         forms: forms_of(value),
         reach: Reach::of(value),
+        pinned,
     };
     let at = reg
         .iter()
@@ -174,18 +191,19 @@ pub fn register(value: &str) -> bool {
 pub fn forget(value: &str) -> usize {
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     let before = reg.len();
-    reg.retain(|r| r.value() != value);
+    reg.retain(|r| r.pinned || r.value() != value);
     COUNT.store(reg.len(), Ordering::Release);
     before - reg.len()
 }
 
-/// Remove every registered secret; their memory is zeroed. Answers how many.
+/// Remove every registered secret but the pinned ones ([`register_pinned`]);
+/// their memory is zeroed. Answers how many were removed.
 pub fn clear() -> usize {
     let mut reg = REGISTRY.write().unwrap_or_else(|e| e.into_inner());
     let n = reg.len();
-    reg.clear();
-    COUNT.store(0, Ordering::Release);
-    n
+    reg.retain(|r| r.pinned);
+    COUNT.store(reg.len(), Ordering::Release);
+    n - reg.len()
 }
 
 /// Whether `value` is exactly a registered secret.

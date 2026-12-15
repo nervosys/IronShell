@@ -5601,9 +5601,10 @@ pub fn protected_content(path: &str) -> Option<ProtectedContent> {
     if !meta.is_file() {
         return None;
     }
-    if let Some(found) = cached_verdict(path, &meta) {
-        return found;
-    }
+    // Round 106a S-H1: the verdict is never kept. Round 104a kept it for ten
+    // seconds keyed by path, length and modification time, and a key renamed
+    // over a judged file of the same length and time was read under the
+    // other file's verdict. Every gate judges the bytes that are there now.
     let found = protected_content_scan(path, &meta);
     // Round 102a D-M1: a scan the run's deadline stopped counted as a key
     // (fail closed) and every caller said the file "holds a private key". It
@@ -5613,76 +5614,7 @@ pub fn protected_content(path: &str) -> Option<ProtectedContent> {
     if crate::safety::deadline_passed() {
         return Some(ProtectedContent::ScanDeadline);
     }
-    // The time is read after the scan: a file written during it is judged
-    // again next time.
-    if let Ok(after) = fs::metadata(path) {
-        if after.len() == meta.len() && after.modified().ok() == meta.modified().ok() {
-            keep_verdict(path, &meta, found);
-        }
-    }
     found
-}
-
-/// Files at least this large keep their verdict for [`VERDICT_TTL`] (round
-/// 104a D-L4): one read in agent mode passes several gates, and each judged a
-/// 24 MiB log again (12 s where the scan takes 1 s).
-const VERDICT_CACHE_MIN: u64 = 1024 * 1024;
-
-/// How long a kept verdict holds.
-const VERDICT_TTL: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// A kept verdict: the file's length and modification time when it was
-/// judged, when it was judged, and the verdict.
-type KeptVerdict = (
-    u64,
-    Option<std::time::SystemTime>,
-    std::time::Instant,
-    Option<ProtectedContent>,
-);
-
-lazy_static::lazy_static! {
-    static ref VERDICT_CACHE: std::sync::Mutex<std::collections::HashMap<String, KeptVerdict>> =
-        std::sync::Mutex::new(std::collections::HashMap::new());
-}
-
-/// The verdict kept for `path`, when it was judged less than [`VERDICT_TTL`]
-/// ago and its length and modification time are the same. A file changed in
-/// between is judged again. (Writing a key into a judged file in the same
-/// second, at the same length and time, needs the key's bytes, which the gate
-/// exists to keep from the agent; and the verdict lasts seconds.)
-fn cached_verdict(path: &str, meta: &fs::Metadata) -> Option<Option<ProtectedContent>> {
-    if meta.len() < VERDICT_CACHE_MIN {
-        return None;
-    }
-    let cache = VERDICT_CACHE.lock().ok()?;
-    let (len, modified, at, verdict) = cache.get(path)?;
-    (*len == meta.len() && *modified == meta.modified().ok() && at.elapsed() < VERDICT_TTL)
-        .then_some(*verdict)
-}
-
-/// Keep the verdict on `path` (see [`cached_verdict`]); a scan the deadline
-/// stopped is not kept.
-fn keep_verdict(path: &str, meta: &fs::Metadata, verdict: Option<ProtectedContent>) {
-    if meta.len() < VERDICT_CACHE_MIN || verdict == Some(ProtectedContent::ScanDeadline) {
-        return;
-    }
-    if let Ok(mut cache) = VERDICT_CACHE.lock() {
-        if cache.len() >= 64 {
-            cache.retain(|_, v| v.2.elapsed() < VERDICT_TTL);
-            if cache.len() >= 64 {
-                cache.clear();
-            }
-        }
-        cache.insert(
-            path.to_string(),
-            (
-                meta.len(),
-                meta.modified().ok(),
-                std::time::Instant::now(),
-                verdict,
-            ),
-        );
-    }
 }
 
 /// [`protected_content`] of a regular file, the deadline not yet judged.
@@ -5782,8 +5714,13 @@ fn protected_content_single(path: &str, meta: &fs::Metadata) -> Option<Protected
     }
     // Round 102a S-H1: compressed data the shell cannot decode is not judged,
     // and is refused for every use of its bytes, wherever the scan meets it.
-    if opaque_compressed_format_of(&head).is_some() {
+    if opaque_compressed_format_of(&head, Some(file_len)).is_some() {
         return Some(ProtectedContent::OpaqueCompressed);
+    }
+    // Round 106a S-H2: LZMA_Alone has no magic number, so it is recognised by
+    // decoding it, and what decodes is judged.
+    if let Some(kind) = lzma_alone_file_verdict(path, &head) {
+        return Some(kind);
     }
     if let Some(kind) = container_protected_content(path, &head, file_len) {
         return Some(kind);
@@ -5954,7 +5891,7 @@ fn plain_stream_verdict(path: &str, kind: StreamKind) -> Option<Option<Protected
     }
     if opens_container(&first)
         || zlib_header(&first)
-        || opaque_compressed_format_of(&first).is_some()
+        || opaque_compressed_format_of(&first, whole_len(&first)).is_some()
     {
         if kind == StreamKind::Gzip {
             return None;
@@ -5985,6 +5922,15 @@ fn plain_stream_verdict(path: &str, kind: StreamKind) -> Option<Option<Protected
         if let Some(kind) = bytes_protected_content(&first) {
             return Some(Some(kind));
         }
+        // Round 106a S-H2: an LZMA_Alone stream inside it is decoded and
+        // judged as a member is.
+        let mut lzma_budget = ContainerBudget {
+            bytes: CONTAINER_SCAN_MAX_BYTES.saturating_sub(first.len() as u64),
+            entries: CONTAINER_SCAN_MAX_ENTRIES,
+        };
+        if let Some(kind) = lzma_alone_prefix_verdict(&first, true, 1, &mut lzma_budget) {
+            return Some(Some(kind));
+        }
         if kind != StreamKind::RawDeflate {
             let mut budget = ContainerBudget {
                 bytes: CONTAINER_SCAN_MAX_BYTES.saturating_sub(first.len() as u64),
@@ -5993,6 +5939,15 @@ fn plain_stream_verdict(path: &str, kind: StreamKind) -> Option<Option<Protected
             return Some(raw_deflate_member_verdict(&first, 1, &mut budget));
         }
         return Some(None);
+    }
+    // A larger stream that opens an LZMA_Alone stream (round 106a S-H2): its
+    // first part is decoded, and a stream that goes on past it is not judged.
+    let mut lzma_budget = ContainerBudget {
+        bytes: CONTAINER_SCAN_MAX_BYTES,
+        entries: CONTAINER_SCAN_MAX_ENTRIES,
+    };
+    if let Some(kind) = lzma_alone_prefix_verdict(&first, false, 1, &mut lzma_budget) {
+        return Some(Some(kind));
     }
     // A larger stream: spilled to a temporary file, bounded by KEY_SCAN_MAX.
     let tmp = std::env::temp_dir().join(format!(".ish-gzscan-{}", uuid::Uuid::new_v4()));
@@ -6248,8 +6203,12 @@ fn container_bytes_protected(
         }
         // A member in a format the shell cannot decode (round 102a S-H1: an
         // xz or bzip2 key in a tar or zip was printed).
-        if opaque_compressed_format_of(buf).is_some() {
+        if opaque_compressed_format_of(buf, Some(buf.len() as u64)).is_some() {
             return OPAQUE;
+        }
+        // Round 106a S-H2: an LZMA_Alone member is decoded and judged.
+        if let Some(kind) = lzma_alone_prefix_verdict(buf, true, depth, budget) {
+            return Some(kind);
         }
     }
     let zip_at_end =
@@ -6504,12 +6463,97 @@ fn raw_deflate_member_verdict(
 pub(crate) fn opaque_compressed_format(path: &str) -> Option<&'static str> {
     use std::io::Read;
     let mut head = Vec::with_capacity(64);
-    fs::File::open(path)
-        .ok()?
-        .take(64)
-        .read_to_end(&mut head)
-        .ok()?;
-    opaque_compressed_format_of(&head)
+    let file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.take(64).read_to_end(&mut head).ok()?;
+    if let Some(format) = opaque_compressed_format_of(&head, Some(len)) {
+        return Some(format);
+    }
+    // Round 106a S-H2: an LZMA_Alone stream is opaque only when it decodes
+    // past what the scan judges (a shorter one is judged by what it holds).
+    if crate::lzma_trial::header_candidate(&head) {
+        let decoded = lzma_alone_decode_file(path)?;
+        if decoded.end == crate::lzma_trial::End::Limit {
+            return Some("lzma");
+        }
+    }
+    None
+}
+
+/// The expanded bytes an LZMA_Alone stream is decoded to and judged within
+/// (round 106a S-H2): a stream that runs past them is refused as compressed
+/// data the shell cannot judge.
+const LZMA_TRIAL_MAX: usize = CONTAINER_SCAN_MAX_BYTES as usize;
+
+/// The LZMA_Alone decode of the file at `path`, up to [`LZMA_TRIAL_MAX`].
+fn lzma_alone_decode_file(path: &str) -> Option<crate::lzma_trial::Decoded> {
+    let file = fs::File::open(path).ok()?;
+    Some(crate::lzma_trial::decode(file, LZMA_TRIAL_MAX + 1))
+}
+
+/// The verdict on a file that may be an LZMA_Alone stream (round 106a S-H2;
+/// round 104a judged its header's shape, so a size field of 2^38 passed and
+/// a MATLAB v4 `.mat` file was refused). The file is decoded: a file that is
+/// no LZMA stream stops within a few bytes, and what decoded before the stop
+/// is judged as an archive member is (`xz -dc` prints it before it fails); a
+/// stream that decodes past [`LZMA_TRIAL_MAX`] cannot be judged and is
+/// opaque. `None` when it is not LZMA or holds nothing protected.
+fn lzma_alone_file_verdict(path: &str, head: &[u8]) -> Option<ProtectedContent> {
+    use crate::lzma_trial::End;
+    if !crate::lzma_trial::header_candidate(head) {
+        return None;
+    }
+    let decoded = lzma_alone_decode_file(path)?;
+    match decoded.end {
+        End::Deadline => return Some(ProtectedContent::ScanDeadline),
+        End::Limit => return Some(ProtectedContent::OpaqueCompressed),
+        End::Clean | End::DataError | End::Truncated => {}
+    }
+    if decoded.out.len() < RAW_DEFLATE_TRIAL_MIN {
+        return None;
+    }
+    let mut budget = ContainerBudget {
+        bytes: CONTAINER_SCAN_MAX_BYTES.saturating_sub(decoded.out.len() as u64),
+        entries: CONTAINER_SCAN_MAX_ENTRIES,
+    };
+    container_bytes_protected(&decoded.out, 1, &mut budget, false)
+}
+
+/// [`lzma_alone_file_verdict`] of bytes in memory: an archive member
+/// (`whole`), or the first part of a decoded stream, for which a decode that
+/// runs to the end of the bytes given means the stream goes on past what is
+/// judged.
+fn lzma_alone_prefix_verdict(
+    buf: &[u8],
+    whole: bool,
+    depth: usize,
+    budget: &mut ContainerBudget,
+) -> Option<ProtectedContent> {
+    use crate::lzma_trial::End;
+    if !crate::lzma_trial::header_candidate(buf) || depth >= CONTAINER_SCAN_MAX_DEPTH {
+        return None;
+    }
+    let max = (budget.bytes.min(CONTAINER_SCAN_MAX_BYTES) as usize).saturating_add(1);
+    let decoded = crate::lzma_trial::decode(buf, max);
+    match decoded.end {
+        End::Deadline => return Some(ProtectedContent::ScanDeadline),
+        End::Limit => return Some(ProtectedContent::UnjudgedContainer),
+        End::Truncated if !whole => return Some(ProtectedContent::UnjudgedContainer),
+        End::Clean | End::DataError | End::Truncated => {}
+    }
+    if decoded.out.len() < RAW_DEFLATE_TRIAL_MIN {
+        return None;
+    }
+    if decoded.end == End::Clean {
+        budget.bytes = budget.bytes.saturating_sub(decoded.out.len() as u64);
+    }
+    container_bytes_protected(&decoded.out, depth + 1, budget, false)
+}
+
+/// The length of a decoded stream's first part when it is the whole stream
+/// (it was read short of [`JWK_WHOLE_MAX`]).
+fn whole_len(first: &[u8]) -> Option<u64> {
+    ((first.len() as u64) <= JWK_WHOLE_MAX).then_some(first.len() as u64)
 }
 
 /// What kind of container the file at `path` is, and the route that unpacks
@@ -6560,8 +6604,10 @@ fn container_kind(path: &str) -> (&'static str, &'static str) {
 
 /// [`opaque_compressed_format`] of bytes held in memory (round 102a S-H1: the
 /// same rule for a file, an archive member and a decompressed stream; CAB and
-/// RPM payloads and zstd's skippable frames added).
-pub(crate) fn opaque_compressed_format_of(head: &[u8]) -> Option<&'static str> {
+/// RPM payloads and zstd's skippable frames added). `total` is the length of
+/// the whole file or member `head` opens, when it is known: a format whose
+/// header states sizes is named only when they fit in it (round 106a D-M2).
+pub(crate) fn opaque_compressed_format_of(head: &[u8], total: Option<u64>) -> Option<&'static str> {
     if head.len() >= 10
         && head.starts_with(b"BZh")
         && (b'1'..=b'9').contains(&head[3])
@@ -6588,7 +6634,7 @@ pub(crate) fn opaque_compressed_format_of(head: &[u8]) -> Option<&'static str> {
     if head.starts_with(b"Rar!\x1a\x07") {
         return Some("RAR");
     }
-    if head.starts_with(b"LZIP") {
+    if lzip_header(head) {
         return Some("lzip");
     }
     if head.starts_with(b"\x89LZO\x00") {
@@ -6626,7 +6672,7 @@ pub(crate) fn opaque_compressed_format_of(head: &[u8]) -> Option<&'static str> {
         return Some("SZDD");
     }
     // Apple's LZFSE and LZVN blocks.
-    if head.starts_with(b"bvx2") || head.starts_with(b"bvx1") || head.starts_with(b"bvxn") {
+    if lzfse_block_header(head, total) {
         return Some("LZFSE");
     }
     // Windows imaging (LZX, XPRESS), SquashFS (gzip, xz, lzo, lz4 or zstd
@@ -6634,10 +6680,10 @@ pub(crate) fn opaque_compressed_format_of(head: &[u8]) -> Option<&'static str> {
     if head.starts_with(b"MSWIM\x00\x00\x00") {
         return Some("WIM");
     }
-    if head.starts_with(b"hsqs") || head.starts_with(b"sqsh") {
+    if squashfs_superblock(head, total) {
         return Some("SquashFS");
     }
-    if head.starts_with(b"xar!") {
+    if xar_header(head, total) {
         return Some("XAR");
     }
     // ARJ, and LHA, whose method tag stands at offset 2 (`-lh5-`; `-lh0-`
@@ -6661,34 +6707,148 @@ pub(crate) fn opaque_compressed_format_of(head: &[u8]) -> Option<&'static str> {
     {
         return Some("LHA");
     }
-    if lzma_alone_header(head) {
-        return Some("lzma");
-    }
+    // Round 106a S-H2: LZMA_Alone has no magic number and is not named here;
+    // it is recognised by decoding it (`lzma_alone_file_verdict`).
     None
 }
 
-/// Whether `head` opens an LZMA_Alone stream (`.lzma`, `xz --format=lzma`,
-/// Python's `FORMAT_ALONE`, the LZMA SDK's `lzma e`), which has no magic
-/// number (round 104a S-H1: a `.lzma` key passed every gate). Its 13-byte
-/// header is judged by its shape, as `xz`'s own format detection judges it:
-/// the properties byte (`(pb * 5 + lp) * 9 + lc`) below 225, a dictionary
-/// size of `2^n` or `2^n + 2^(n-1)` of at least 4 KiB (or `0xFFFFFFFF`), the
-/// size every encoder writes (liblzma and the LZMA SDK both round to it), an
-/// uncompressed size that is unknown (`FF` x 8) or below 2^38, then the range
-/// coder's first byte, which is always 0, and its next, which must let the
-/// first symbol be a literal. A stream crafted with a dictionary size no
-/// encoder writes is not recognised (no tool makes one; see AGENTS.md).
-fn lzma_alone_header(head: &[u8]) -> bool {
-    if head.len() < 18 || head[0] >= 225 || head[13] != 0 || head[14] > 0x7f {
+/// Round 106a D-M2: the formats below were named by four bytes, so text that
+/// opens with `sqsh` (a script that runs the SQL client), `hsqs`, `xar!`,
+/// `bvx2` or `LZIP` was refused as compressed data. Each is now named only
+/// when the fields its own reader requires before it reads anything else
+/// hold: a version, sizes that are powers of two or within its limits, and,
+/// when the length is known, sizes that fit in the bytes there are. Text
+/// cannot hold them (a version is a small binary number).
+///
+/// lzip: version 0 or 1, and a coded dictionary size of 2^12 to 2^29.
+fn lzip_header(head: &[u8]) -> bool {
+    head.len() >= 6
+        && head.starts_with(b"LZIP")
+        && head[4] <= 1
+        && (12..=29).contains(&(head[5] & 0x1f))
+}
+
+/// SquashFS (`hsqs` little-endian, `sqsh` big-endian): the major version at
+/// offset 28, 1 to 4; for version 4 the block size (a power of two from
+/// 4 KiB to 1 MiB) must match its log at offset 22, the compressor id must
+/// be one `unsquashfs` knows (1 to 6), the minor version 0 and the bytes used
+/// no more than the file; for versions 1 to 3 the minor version is 0 or 1
+/// and the block log at offset 34 is 12 to 20.
+fn squashfs_superblock(head: &[u8], total: Option<u64>) -> bool {
+    if head.len() < 48 {
         return false;
     }
-    let dict = u32::from_le_bytes([head[1], head[2], head[3], head[4]]);
-    let dict_ok =
-        dict == u32::MAX || (dict >= 4096 && matches!(dict >> dict.trailing_zeros(), 1 | 3));
-    let size = u64::from_le_bytes([
-        head[5], head[6], head[7], head[8], head[9], head[10], head[11], head[12],
-    ]);
-    dict_ok && (size == u64::MAX || size < 1 << 38)
+    let be = head.starts_with(b"sqsh");
+    if !be && !head.starts_with(b"hsqs") {
+        return false;
+    }
+    let u16_at = |o: usize| {
+        let b = [head[o], head[o + 1]];
+        if be {
+            u16::from_be_bytes(b)
+        } else {
+            u16::from_le_bytes(b)
+        }
+    };
+    let u32_at = |o: usize| {
+        let b = [head[o], head[o + 1], head[o + 2], head[o + 3]];
+        if be {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        }
+    };
+    let u64_at = |o: usize| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&head[o..o + 8]);
+        if be {
+            u64::from_be_bytes(b)
+        } else {
+            u64::from_le_bytes(b)
+        }
+    };
+    let (major, minor) = (u16_at(28), u16_at(30));
+    match major {
+        4 => {
+            let block = u32_at(12);
+            let log = u16_at(22);
+            minor == 0
+                && block.is_power_of_two()
+                && (4096..=1 << 20).contains(&block)
+                && u32::from(log) == block.trailing_zeros()
+                && (1..=6).contains(&u16_at(20))
+                && total.is_none_or(|t| u64_at(40) <= t)
+        }
+        1..=3 => minor <= 1 && (12..=20).contains(&u16_at(34)),
+        _ => false,
+    }
+}
+
+/// XAR: a header of at least 28 bytes (its size at offset 4), version 1, a
+/// checksum algorithm `xar` knows (0 to 4), and, when the length is known, a
+/// table of contents that fits in the file.
+fn xar_header(head: &[u8], total: Option<u64>) -> bool {
+    if head.len() < 28 || !head.starts_with(b"xar!") {
+        return false;
+    }
+    let size = u16::from_be_bytes([head[4], head[5]]);
+    let version = u16::from_be_bytes([head[6], head[7]]);
+    let mut toc = [0u8; 8];
+    toc.copy_from_slice(&head[8..16]);
+    let toc = u64::from_be_bytes(toc);
+    let cksum = u32::from_be_bytes([head[24], head[25], head[26], head[27]]);
+    (28..=4096).contains(&size)
+        && version == 1
+        && cksum <= 4
+        && total.is_none_or(|t| u64::from(size).saturating_add(toc) <= t)
+}
+
+/// LZFSE and LZVN blocks (`bvx2`, `bvx1`, `bvxn`), by the header fields the
+/// reference decoder checks: at most 40,000 literals and 10,000 matches in a
+/// block, a v2 header of at least 32 bytes, and payloads that fit in the
+/// file when its length is known (an LZVN block states nothing else, so
+/// without the length its payload must be under 256 MiB).
+fn lzfse_block_header(head: &[u8], total: Option<u64>) -> bool {
+    const LITERALS: u64 = 40_000;
+    const MATCHES: u64 = 10_000;
+    let u32_at = |o: usize| {
+        u64::from(u32::from_le_bytes([
+            head[o],
+            head[o + 1],
+            head[o + 2],
+            head[o + 3],
+        ]))
+    };
+    let u64_at = |o: usize| {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&head[o..o + 8]);
+        u64::from_le_bytes(b)
+    };
+    let fits = |need: u64| total.is_none_or(|t| need <= t);
+    if head.starts_with(b"bvx2") && head.len() >= 32 {
+        let (v0, v1, v2) = (u64_at(8), u64_at(16), u64_at(24));
+        let literals = v0 & 0xF_FFFF;
+        let literal_payload = (v0 >> 20) & 0xF_FFFF;
+        let matches = (v0 >> 40) & 0xF_FFFF;
+        let lmd_payload = (v1 >> 40) & 0xF_FFFF;
+        let header_size = v2 & 0xFFFF_FFFF;
+        return literals <= LITERALS
+            && matches <= MATCHES
+            && (32..=0x1_0000).contains(&header_size)
+            && fits(header_size + literal_payload + lmd_payload);
+    }
+    if head.starts_with(b"bvx1") && head.len() >= 28 {
+        let payload = u32_at(8);
+        return u32_at(12) <= LITERALS && u32_at(16) <= MATCHES && fits(28 + payload);
+    }
+    if head.starts_with(b"bvxn") && head.len() >= 12 {
+        let payload = u32_at(8);
+        return match total {
+            Some(t) => 12 + payload <= t,
+            None => payload < 1 << 28,
+        };
+    }
+    false
 }
 
 /// The most bytes of one DER key the scan below can see whole: the largest key
@@ -7514,7 +7674,179 @@ pub fn refuse_private_key_read(builtin: &str, path: &str) -> Result<()> {
         }
         return Err(anyhow::Error::new(e));
     }
+    register_credential_file_secrets(path);
     Ok(())
+}
+
+/// The credential files read by their format (round 106a B-H4): `.netrc`
+/// (`_netrc` on Windows), `.pgpass` (`pgpass.conf` on Windows), and
+/// `.htpasswd`/`.htdigest` files, also the files `NETRC` and `PGPASSFILE`
+/// name.
+fn credential_file_format(path: &str) -> Option<CredentialFormat> {
+    let name = Path::new(path)
+        .file_name()?
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let by_name = match name.as_str() {
+        ".netrc" | "_netrc" | "netrc" => Some(CredentialFormat::Netrc),
+        ".pgpass" | "pgpass.conf" => Some(CredentialFormat::Pgpass),
+        n if n == "htpasswd" || n.ends_with(".htpasswd") => Some(CredentialFormat::Htpasswd),
+        n if n == "htdigest" || n.ends_with(".htdigest") => Some(CredentialFormat::Htpasswd),
+        _ => None,
+    };
+    if by_name.is_some() {
+        return by_name;
+    }
+    let same = |var: &str| {
+        std::env::var_os(var).is_some_and(|v| {
+            let (a, b) = (fs::canonicalize(&v), fs::canonicalize(path));
+            matches!((a, b), (Ok(a), Ok(b)) if a == b)
+        })
+    };
+    if same("PGPASSFILE") {
+        return Some(CredentialFormat::Pgpass);
+    }
+    if same("NETRC") {
+        return Some(CredentialFormat::Netrc);
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CredentialFormat {
+    Netrc,
+    Pgpass,
+    Htpasswd,
+}
+
+/// The largest credential file read for its secrets.
+const CREDENTIAL_FILE_MAX: u64 = 1024 * 1024;
+
+/// The secrets a credential file holds, by its format: the `password`,
+/// `passwd` and `account` values of a `.netrc` (outside `macdef` bodies), the
+/// last field of each `.pgpass` line (as written, and with its `\:` and `\\`
+/// escapes read), and the hash after the user (and realm) of each
+/// `.htpasswd`/`.htdigest` line.
+fn credential_secrets(text: &str, format: CredentialFormat) -> Vec<String> {
+    let mut out = Vec::new();
+    match format {
+        CredentialFormat::Netrc => {
+            // A `macdef` body runs to the next empty line and is no entry.
+            let mut kept = String::with_capacity(text.len());
+            let mut in_macdef = false;
+            for line in text.lines() {
+                if in_macdef {
+                    in_macdef = !line.trim().is_empty();
+                    continue;
+                }
+                match line.find("macdef") {
+                    Some(at) if line.split_ascii_whitespace().any(|w| w == "macdef") => {
+                        kept.push_str(&line[..at]);
+                        in_macdef = true;
+                    }
+                    _ => kept.push_str(line),
+                }
+                kept.push('\n');
+            }
+            let words: Vec<&str> = kept.split_ascii_whitespace().collect();
+            let mut k = 0;
+            while k < words.len() {
+                if matches!(words[k], "password" | "passwd" | "account") {
+                    if let Some(v) = words.get(k + 1) {
+                        out.push(v.to_string());
+                        let unq = v.trim_matches('"');
+                        if unq != *v {
+                            out.push(unq.to_string());
+                        }
+                    }
+                    k += 2;
+                    continue;
+                }
+                k += 1;
+            }
+        }
+        CredentialFormat::Pgpass => {
+            for line in text.lines() {
+                let line = line.trim_end_matches('\r');
+                if line.trim_start().starts_with('#') || line.trim().is_empty() {
+                    continue;
+                }
+                // The fifth field is the rest of the line after four colons
+                // that no backslash escapes.
+                let b = line.as_bytes();
+                let (mut fields, mut i) = (0, 0);
+                while i < b.len() && fields < 4 {
+                    match b[i] {
+                        b'\\' => i += 2,
+                        b':' => {
+                            fields += 1;
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if fields == 4 && i <= b.len() {
+                    let raw = &line[i.min(line.len())..];
+                    if !raw.is_empty() {
+                        out.push(raw.to_string());
+                        let mut plain = String::with_capacity(raw.len());
+                        let mut chars = raw.chars();
+                        while let Some(c) = chars.next() {
+                            if c == '\\' {
+                                if let Some(n) = chars.next() {
+                                    plain.push(n);
+                                }
+                            } else {
+                                plain.push(c);
+                            }
+                        }
+                        out.push(plain);
+                    }
+                }
+            }
+        }
+        CredentialFormat::Htpasswd => {
+            for line in text.lines() {
+                let line = line.trim_end_matches('\r');
+                if line.trim_start().starts_with('#') {
+                    continue;
+                }
+                if let Some((_, hash)) = line.rsplit_once(':') {
+                    if line.contains(':') && !hash.trim().is_empty() {
+                        out.push(hash.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    out.retain(|v| !v.is_empty());
+    out
+}
+
+/// Round 106a B-H4: in agent mode a credential file that is read (`cat`,
+/// `file.read`, `open`, `head`, `grep`, the `ish -b` tools and a program
+/// whose words name it) has its secrets registered for the process, so every
+/// later output, in any form, shows `[REDACTED]` for them, as for a secret
+/// entered with `secret_read`. Its text is judged by the format its name
+/// says it is (round 104a judged the shape of every line of every output,
+/// which hid `f.txt:match` grep lines and `nginx:1.25-alpine`).
+pub(crate) fn register_credential_file_secrets(path: &str) {
+    let Some(format) = credential_file_format(path) else {
+        return;
+    };
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if !meta.is_file() || meta.len() > CREDENTIAL_FILE_MAX {
+        return;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    for secret in credential_secrets(&text, format) {
+        crate::secret_input::register_pinned(&secret);
+    }
 }
 
 /// The refusal, in agent mode, of a program word that an ANSI program reads
@@ -7719,7 +8051,7 @@ fn file_has_zip_eocd(file: &mut fs::File) -> bool {
 fn unsupported_archive_format(buf: &[u8]) -> Option<&'static str> {
     // Round 104a S-H1: one table of opaque compressed formats, the one every
     // other gate judges by; the containers below are the upload scan's own.
-    if let Some(format) = opaque_compressed_format_of(buf) {
+    if let Some(format) = opaque_compressed_format_of(buf, None) {
         return Some(format);
     }
     if buf.len() >= 4 && &buf[..3] == b"BZh" && (b'1'..=b'9').contains(&buf[3]) {
@@ -7755,20 +8087,11 @@ fn unsupported_archive_format(buf: &[u8]) -> Option<&'static str> {
     if buf.len() >= 4 && buf[..4] == [0xed, 0xab, 0xee, 0xdb] {
         return Some("RPM (.rpm)");
     }
-    if buf.len() >= 4 && &buf[..4] == b"LZIP" {
-        return Some("lzip (.lz)");
-    }
     if buf.len() >= 4 && &buf[..4] == b"\x89LZO" {
         return Some("lzop (.lzo)");
     }
     if buf.len() >= 2 && buf[..2] == [0x1f, 0x9d] {
         return Some("compress (.Z)");
-    }
-    if buf.len() >= 4 && (&buf[..4] == b"hsqs" || &buf[..4] == b"sqsh") {
-        return Some("SquashFS (.squashfs)");
-    }
-    if buf.len() >= 4 && &buf[..4] == b"xar!" {
-        return Some("XAR (.xar)");
     }
     None
 }
@@ -8261,6 +8584,23 @@ fn scan_bytes_for_keys(
     }
     if let Some(fmt) = unsupported_archive_format(buf) {
         return Err(deny_unsupported_archive(builtin, root_shown, label, fmt));
+    }
+    // Round 106a S-H2: an LZMA_Alone member is decoded, and what decodes is
+    // scanned; one that decodes past the scan's bound is not scanned.
+    if crate::lzma_trial::header_candidate(buf) {
+        use crate::lzma_trial::End;
+        let decoded = crate::lzma_trial::decode(buf, LZMA_TRIAL_MAX + 1);
+        if matches!(decoded.end, End::Limit | End::Deadline) {
+            return Err(deny_unsupported_archive(
+                builtin,
+                root_shown,
+                label,
+                "lzma (.lzma)",
+            ));
+        }
+        if decoded.out.len() >= RAW_DEFLATE_TRIAL_MIN && depth < ARCHIVE_SCAN_MAX_DEPTH {
+            scan_bytes_for_keys(builtin, root_shown, label, &decoded.out, depth + 1, budget)?;
+        }
     }
     if !looks_like_archive_bytes(buf) {
         if let Some(fmt) = embedded_unsupported_archive_magic(buf) {
