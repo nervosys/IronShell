@@ -30193,13 +30193,82 @@ pub fn est_token_count(s: &str) -> usize {
     toks
 }
 
+/// The column directives of an AECON table, each of which changes what the
+/// cells under the header mean.
+const AECON_DIRECTIVES: &[&str] = &[
+    "@const ", "@dict ", "@prefix ", "@suffix ", "@same ", "@nest ", "@delta: ", "@type ",
+];
+
+/// Output redaction of AECON table text (round 110b S-H5): a header line, then
+/// one or more column directives (`@nest`, `@same`, `@const`, ...), then the
+/// rows. The directives move a cell away from its column (`@const`), leave it
+/// empty (`@same`) or make the column name a path (`cfg.password` under
+/// `@nest cfg`), so the text is read with [`aecon_decode`], the reader the
+/// shell itself uses, and the rows it gives are redacted as values are, by
+/// each field's full path. When anything was hidden the rows are written
+/// again, each in full (as a page that is part of a table is written), with
+/// the count of secrets hidden; otherwise `None` and the text is left as it
+/// is. The count of [`redact_value`] is the caller's to add, so it is taken
+/// back here.
+pub(crate) fn redact_aecon_text(text: &str) -> Option<(String, usize)> {
+    let mut lines = text.split('\n');
+    let header = lines.next()?;
+    let second = lines.next()?;
+    if header.is_empty()
+        || header.starts_with(['{', '[', '@', '"'])
+        || !AECON_DIRECTIVES.iter().any(|d| second.starts_with(d))
+    {
+        return None;
+    }
+    let rows = aecon_decode(text).ok()?;
+    let before = crate::safety::take_redaction_count();
+    let redacted = redact_value(&rows);
+    let hidden = crate::safety::take_redaction_count();
+    crate::safety::add_redactions(before);
+    if hidden == 0 {
+        return None;
+    }
+    let mut out = aecon_render_partial(&redacted);
+    if text.ends_with('\n') && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Some((out, hidden))
+}
+
 /// aecon(value?) - Render a value (argument or piped input) as compact AECON
 /// text. Saves output tokens on homogeneous record arrays by emitting keys once.
+/// In agent mode the value is redacted before it is written (round 110b
+/// S-H5): AECON is the agent's display form, and a directive such as `@nest`
+/// or `@same` moves a secret away from the name that marks it.
 fn bi_aecon(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let v = args.into_iter().next().or(input).ok_or_else(|| {
         crate::safety::bad_arg("aecon", "a value (argument or piped input)", "nothing")
     })?;
-    Ok(Value::Str(aecon_render(&v)))
+    Ok(Value::Str(aecon_render(&redact_for_display(&v, true))))
+}
+
+/// `v` as a display encoding (`aecon`, a `budget` page) may write it: in agent
+/// mode, with redaction on, redacted by each field's full path before it is
+/// encoded (round 110b S-H5); otherwise `v` itself.
+///
+/// With `count`, what was hidden is counted for the note on stderr (the output
+/// path finds only markers in the text written from this value); a `budget`
+/// page counts only the rows it shows.
+fn redact_for_display(v: &Value, count: bool) -> std::borrow::Cow<'_, Value> {
+    if crate::safety::current_mode() == crate::safety::Mode::Agent
+        && crate::safety::redaction_enabled()
+    {
+        let before = crate::safety::take_redaction_count();
+        let redacted = redact_value(v);
+        let hidden = crate::safety::take_redaction_count();
+        if count {
+            crate::safety::add_display_redactions(hidden);
+        }
+        crate::safety::add_redactions(before);
+        std::borrow::Cow::Owned(redacted)
+    } else {
+        std::borrow::Cow::Borrowed(v)
+    }
 }
 
 /// aecon_decode(text?) - Parse tabular AECON text (argument or piped input) back
@@ -30600,10 +30669,21 @@ pub fn budget_value(value: &Value, max: usize, cursor: usize) -> Value {
     // value tree before it is rendered, never from the rendered page.
     let scrubbed = crate::secret_input::scrub_value(value);
     let value = scrubbed.as_ref().unwrap_or(value);
+    // In agent mode the rows are redacted by each field's full path before
+    // the page is rendered (round 110b S-H5): `@nest`, `@same` and `@const`
+    // write a cell away from its name, so the rendered page could not be
+    // redacted as text. The `| budget(N, K)` that `--budget`'s hint names
+    // printed `cfg.password` cells as they were.
+    let original = value;
+    let displayed = redact_for_display(value, false);
+    let value: &Value = &displayed;
     let total = match value {
         Value::Table(t) => t.rows.len(),
         Value::Array(a) => a.len(),
-        other => return budget_string_record(&aecon_render(other), max),
+        other => {
+            let _ = redact_for_display(original, true);
+            return budget_string_record(&aecon_render(other), max);
+        }
     };
     let start = cursor.min(total);
     let mut end = start;
@@ -30627,6 +30707,19 @@ pub fn budget_value(value: &Value, max: usize, cursor: usize) -> Value {
         end = start + 1; // always make progress, even on a single oversized row
     }
 
+    // The secrets the page shows hidden, counted for the note on stderr.
+    if matches!(displayed, std::borrow::Cow::Owned(_)) {
+        let shown_rows = Value::Array(match original {
+            Value::Table(t) => t.rows[start..end]
+                .iter()
+                .cloned()
+                .map(Value::Record)
+                .collect(),
+            Value::Array(a) => a[start..end].to_vec(),
+            _ => Vec::new(),
+        });
+        let _ = redact_for_display(&shown_rows, true);
+    }
     let page_slice = Value::Array(match value {
         Value::Table(t) => t.rows[start..end]
             .iter()
@@ -31769,6 +31862,8 @@ fn redactable_by_name(name: &str, v: &Value) -> bool {
         // look set.
         Value::Str(s) | Value::Uri(s) => {
             !s.is_empty()
+                // A value redacted once already is not counted again.
+                && s != crate::safety::REDACTION_MARKER
                 && !crate::safety::is_capability_token(s)
                 && !crate::safety::value_is_no_secret_reference(name, s)
                 // `token_ttl: "1h"`: a short word under a setting name.
@@ -31791,6 +31886,9 @@ fn redactable_by_name(name: &str, v: &Value) -> bool {
 fn redact_under_secret(name: &str, v: &Value) -> Value {
     let marker = || Value::Str(crate::safety::REDACTION_MARKER.to_string());
     match v {
+        // The marker itself (a value redacted once already) is not counted
+        // again.
+        Value::Str(s) | Value::Uri(s) if s == crate::safety::REDACTION_MARKER => v.clone(),
         Value::Str(s) | Value::Uri(s)
             if !s.is_empty() && !crate::safety::is_capability_token(s) =>
         {
@@ -92777,18 +92875,13 @@ fn pkg_install(
 }
 
 /// `program verb <script>` for a script runner: one checked name, nothing else.
-fn pkg_named(
-    builtin: &str,
-    program: &str,
-    verb: &str,
-    args: &[Value],
-    input: &Option<Value>,
-) -> Result<Value> {
-    pkg_shape(builtin, args, input, 2)?;
-    let script = k8s_need(builtin, "a script name", args, 0, pkg_name)?;
-    // The program runs in the shell's current directory unless `{cwd: "dir"}`
-    // names a directory inside the workspace (where package.json is).
-    let cwd = match args.get(1) {
+/// The directory `npm.run`, `pnpm.run`, `yarn.run` and `bun.run` run in: the
+/// shell's current directory unless `{cwd: "dir"}` names a directory inside
+/// the workspace (where package.json is). Also called before the approval gate
+/// (round 110b S-L3), so a `cwd` outside the workspace, or one that is no
+/// directory, is refused before a token is asked for.
+pub(crate) fn pkg_cwd(builtin: &str, args: &[Value]) -> Result<Option<std::path::PathBuf>> {
+    Ok(match args.get(1) {
         None => None,
         Some(Value::Record(o)) => {
             if let Some(k) = o.keys().find(|k| k.as_str() != "cwd") {
@@ -92824,7 +92917,19 @@ fn pkg_named(
                 other.type_name(),
             ))
         }
-    };
+    })
+}
+
+fn pkg_named(
+    builtin: &str,
+    program: &str,
+    verb: &str,
+    args: &[Value],
+    input: &Option<Value>,
+) -> Result<Value> {
+    pkg_shape(builtin, args, input, 2)?;
+    let script = k8s_need(builtin, "a script name", args, 0, pkg_name)?;
+    let cwd = pkg_cwd(builtin, args)?;
     let run = tool_run(
         builtin,
         program,

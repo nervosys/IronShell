@@ -106,6 +106,10 @@ struct Walk<'a> {
     /// run leaves out (round 98a S-H4). An exclude computed at run time makes
     /// the call unresolved instead.
     archive_exclude: HashMap<usize, Option<Vec<String>>>,
+    /// For `npm.run`, `pnpm.run`, `yarn.run` and `bun.run` given `{cwd: "dir"}`
+    /// with a known String: the directory, by index into `calls`, so the run's
+    /// check before the gate is made here too (round 110b S-L3).
+    pkg_cwd: HashMap<usize, String>,
 }
 
 /// The names a program may rebind: every `mut` binding, every name bound by
@@ -929,6 +933,20 @@ impl Walk<'_> {
                 ));
                 if matches!(
                     target.as_deref(),
+                    Some("npm_run" | "pnpm_run" | "yarn_run" | "bun_run")
+                ) {
+                    if let Some(Expr::Record(fields)) = args.get(1) {
+                        let cwd = fields
+                            .iter()
+                            .find(|(k, _)| k == "cwd")
+                            .and_then(|(_, v)| const_str(&self.consts, v));
+                        if let Some(cwd) = cwd {
+                            self.pkg_cwd.insert(self.literals.len() - 1, cwd);
+                        }
+                    }
+                }
+                if matches!(
+                    target.as_deref(),
                     Some("tar_create" | "zip_create" | "zip_add")
                 ) {
                     let at = self.literals.len() - 1;
@@ -1564,6 +1582,7 @@ fn ssrf_refusal(builtin: &str, literals: &[(LiteralSlot, String)]) -> Option<Str
             | "skopeo_inspect"
             | "iperf3_client"
             | "net_connect"
+            | "mcp_connect"
             | "trivy_image"
             | "git_fetch"
             | "git_pull"
@@ -1595,6 +1614,19 @@ fn ssrf_refusal(builtin: &str, literals: &[(LiteralSlot, String)]) -> Option<Str
         }
     }
     None
+}
+
+/// The run's refusal of a `cwd` that `npm.run` (and `pnpm`, `yarn`, `bun`)
+/// cannot run in, made before the gate (round 110b S-L3): outside the
+/// workspace, or no directory. The run's own check judges it.
+fn pkg_cwd_refusal(builtin: &str, cwd: Option<&String>) -> Option<String> {
+    let cwd = cwd?;
+    let mut opts = BTreeMap::new();
+    opts.insert("cwd".to_string(), Value::Str(cwd.clone()));
+    let args = [Value::Str("script".to_string()), Value::Record(opts)];
+    crate::builtins::pkg_cwd(builtin, &args)
+        .err()
+        .map(|e| format!("{e}"))
 }
 
 /// The run's refusal of `rmdir` of the workspace root: agent mode never deletes
@@ -1826,6 +1858,7 @@ pub fn explain(code: &str) -> Result<Value> {
         visited: HashSet::new(),
         tool_argv: HashMap::new(),
         archive_exclude: HashMap::new(),
+        pkg_cwd: HashMap::new(),
     };
     for s in &stmts {
         w.stmt(s);
@@ -1875,6 +1908,7 @@ pub fn explain(code: &str) -> Result<Value> {
                     .or_else(|| env_refusal(b, w.positional.get(&i)))
                     .or_else(|| git_dir_refusal(b))
                     .or_else(|| rmdir_root_refusal(b, w.positional.get(&i)))
+                    .or_else(|| pkg_cwd_refusal(b, w.pkg_cwd.get(&i)))
                     .or_else(|| {
                         w.tool_argv
                             .get(&i)

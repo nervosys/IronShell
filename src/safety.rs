@@ -11458,6 +11458,16 @@ pub fn guard_dispatch(builtin: &str, args: &[crate::value::Value]) -> Result<(),
             }
         }
     }
+    // Round 110b S-L3: `npm.run`, `pnpm.run`, `yarn.run` and `bun.run` refuse
+    // a `cwd` outside the workspace, or one that is no directory, before a
+    // token is asked for: the call could never run.
+    if matches!(builtin, "npm_run" | "pnpm_run" | "yarn_run" | "bun_run") {
+        if let Err(e) = crate::builtins::pkg_cwd(builtin, args) {
+            if let Ok(se) = e.downcast::<SafetyError>() {
+                return Err(se);
+            }
+        }
+    }
     // These web builtins are gated here, by name, and do not call
     // `guard_network` (which would charge them twice), so the literal internal
     // address check that `guard_network` runs before the gate runs here for
@@ -11894,7 +11904,10 @@ fn preflight_metadata_refusal(
     }
     let checks_args = matches!(
         builtin,
-        "skopeo_copy"
+        // Round 110b S-L3: `mcp_connect` never connects to an address the
+        // caller gives, and a metadata host is refused, not approved.
+        "mcp_connect"
+            | "skopeo_copy"
             | "skopeo_inspect"
             | "ssh_exec"
             | "ssh_tunnel"
@@ -13817,6 +13830,26 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "GEMRC_PATH",
         "DATABASE_URL",
         "TMOUT",
+        // Round 110b S-L2: autoconf sources `CONFIG_SITE` as a shell script and
+        // runs `CONFIG_SHELL`; the programs a configure script or Makefile
+        // runs by these names (`MAKEINFO`, the Fortran compilers, `WINDRES`,
+        // `DLLTOOL`, `LIPO`); lzop's default options; and the CUDA toolkit's
+        // root, whose `bin` a build runs.
+        "CONFIG_SITE",
+        "CONFIG_SHELL",
+        "MAKEINFO",
+        "TEXI2DVI",
+        "F77",
+        "F90",
+        "F95",
+        "GFORTRAN",
+        "WINDRES",
+        "DLLTOOL",
+        "LIPO",
+        "LZOP",
+        "CUDA_PATH",
+        "CUDA_HOME",
+        "CUDA_ROOT",
     ];
     const PREFIXES: &[&str] = &[
         "IRONSHELL_",
@@ -13992,6 +14025,21 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "TEXMF",
         "KPATHSEA_",
         "SELFAUTO",
+        // Round 110b S-L2: Ghostscript's init and font search paths and
+        // options (`GS_LIB`, `GS_OPTIONS`), Perl's I/O layers (`PERLIO` loads
+        // a `:via` module) and its `PERL5LIB`, `PERL5OPT` and `PERL5DB` (code
+        // run by the debugger), Emacs's paths (`EMACSPATH`, `EMACSLOADPATH`),
+        // Dart's and Flutter's package host and cache (`PUB_HOSTED_URL`, a
+        // sibling of `PIP_INDEX_URL`), and the Android NDK and SDK roots, whose
+        // tools a build runs.
+        "GS_",
+        "PERLIO",
+        "PERL5",
+        "EMACS",
+        "PUB_",
+        "FLUTTER_",
+        "NDK_",
+        "ANDROID_",
     ];
     const SUFFIXES: &[&str] = &[
         "_PROXY",
@@ -14245,6 +14293,23 @@ thread_local! {
     static REDACTION_TOTAL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// Secrets a display encoding (`aecon`, a `budget` page) hid in a value
+    /// before it wrote the value as text (round 110b S-H5). The output path
+    /// clears [`REDACTION_TOTAL`] before it redacts what it prints, and finds
+    /// only markers in such text, so these are kept apart and added to the
+    /// next note on stderr.
+    static SHOWN_REDACTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count `n` secrets a display encoding hid before it wrote its text, for the
+/// next note on stderr.
+pub fn add_display_redactions(n: usize) {
+    if n > 0 {
+        SHOWN_REDACTED.with(|c| c.set(c.get().saturating_add(n)));
+    }
+}
+
 /// Add `n` replaced secrets to this thread's count.
 pub fn add_redactions(n: usize) {
     if n > 0 {
@@ -14260,7 +14325,7 @@ pub fn take_redaction_count() -> usize {
 /// Say on stderr how many secrets were replaced since the count was last taken
 /// (nothing when none), so a `[REDACTED]` is not mistaken for the text's own.
 pub fn note_redactions_on_stderr() {
-    let n = take_redaction_count();
+    let n = take_redaction_count() + SHOWN_REDACTED.with(|c| c.replace(0));
     if n > 0 {
         crate::seprintln!(
             "ish: {n} secret{} redacted from the output as [REDACTED]; IRONSHELL_REDACT=off shows raw values",
@@ -16088,6 +16153,22 @@ fn redact_str_counted_plain(s: &str) -> (String, usize) {
             count += hits;
         }
     }
+    // AECON table text with column directives (round 110b S-H5): read with
+    // the shell's own AECON reader and redacted by each field's path.
+    if cur.contains("\n@") {
+        if let Some((text, n)) = crate::builtins::redact_aecon_text(&cur) {
+            cur = text;
+            count += n;
+        }
+    }
+    // JSON written inside a quoted CSV cell, its quotes doubled (round 110b
+    // S-H6: `to_csv` of a nested record).
+    if cur.contains("\"\"") && (cur.contains("\"{") || cur.contains("\"[")) {
+        if let Some((text, n)) = redact_json_cells(&cur) {
+            cur = text;
+            count += n;
+        }
+    }
     if let Some((text, n)) = redact_delimited(&cur) {
         cur = text;
         count += n;
@@ -16960,14 +17041,38 @@ fn secret_literals_in(rest: &str) -> Vec<std::ops::Range<usize>> {
 /// Whether `lead` (a name and the separator after it) and the `value` that
 /// follows read as the start of a grep line: a file name with an extension
 /// (`auth.py`), a colon, and a line number and colon (`12:`).
-fn is_grep_output_prefix(lead: &str, name: &str, value: &str) -> bool {
+/// Whether `line` (after `passwd:` and an optional `N:` line number) is a
+/// line of passwd(5) with no password in it: seven fields, the second `x`,
+/// `*`, `!`, `!!`, `!*` or empty, and numeric user and group ids.
+fn is_passwd_file_line(line: &str) -> bool {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    let line = if digits > 0 && line.as_bytes().get(digits) == Some(&b':') {
+        &line[digits + 1..]
+    } else {
+        line
+    };
+    let f: Vec<&str> = line.split(':').collect();
+    f.len() == 7
+        && !f[0].is_empty()
+        && !f[0].contains([' ', '\t', '='])
+        && matches!(f[1], "x" | "*" | "!" | "!!" | "!*" | "")
+        && [f[2], f[3]]
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+fn is_grep_output_prefix(lead: &str, name: &str, value: &str, in_path: bool) -> bool {
     let digits = value.bytes().take_while(u8::is_ascii_digit).count();
     let ext = name.rsplit_once('.').map(|(_, e)| e);
+    // Round 110b (R109 D-L5): the last component of a path (`etc/passwd`,
+    // as `grep -H` and `grep -r` write it) is a file name whatever its
+    // extension, or with none.
     let file_name = lead.len() == name.len() + 1
         && lead.ends_with(':')
-        && ext.is_some_and(|e| {
-            (1..=6).contains(&e.len()) && e.bytes().all(|c| c.is_ascii_alphanumeric())
-        });
+        && (in_path
+            || ext.is_some_and(|e| {
+                (1..=6).contains(&e.len()) && e.bytes().all(|c| c.is_ascii_alphanumeric())
+            }));
     if !file_name {
         return false;
     }
@@ -17537,14 +17642,18 @@ const POSITIONAL_FORMS: &[(&[&str], &str)] = &[
         // before it, and the value. Round 108 D-L1: a statement of code
         // (`psk = make([]byte, hashLen)` in Go) is none, and was cut at its
         // first space.
-        &["psk=", "wpa_passphrase=", "sae_password="],
-        r#"(?m)^[ \t]*(?P<kw>psk|wpa_passphrase|sae_password)=(?P<q>")"#,
+        //
+        // Round 110b (R109 D-L1, D-L2): hostapd's raw `wpa_psk=`, and white
+        // space around `=` as an INI file or a script writes it (`psk =
+        // "..."`); a statement of code is still none (`value_is_code`).
+        &["psk", "wpa_passphrase", "sae_password"],
+        r#"(?m)^[ \t]*(?P<kw>wpa_psk|psk|wpa_passphrase|sae_password)[ \t]*=[ \t]*(?P<q>["'])"#,
     ),
     (
         // A bare value is the rest of the line (a raw PSK is 64 hex digits;
         // a hostapd passphrase may hold spaces).
-        &["psk=", "wpa_passphrase=", "sae_password="],
-        r#"(?m)^[ \t]*(?P<kw>psk|wpa_passphrase|sae_password)=(?P<line>[^\s"][^\r\n]*?)[ \t]*\r?$"#,
+        &["psk", "wpa_passphrase", "sae_password"],
+        r#"(?m)^[ \t]*(?P<kw>wpa_psk|psk|wpa_passphrase|sae_password)[ \t]*=[ \t]*(?P<line>[^\s"'][^\r\n]*?)[ \t]*\r?$"#,
     ),
     (
         // R's right assignment: `"..." -> api_token`.
@@ -17592,8 +17701,13 @@ lazy_static::lazy_static! {
         r#"(?i)(?:(?-u:\b)(?:ENCRYPTED[ \t]+|UNENCRYPTED[ \t]+)?PASSWORD[ \t]*(?:=[ \t]*)?(?:PASSWORD[ \t]*)?(?:\([ \t]*)?|(?-u:\b)IDENTIFIED[ \t]+(?:WITH[ \t]+[A-Za-z0-9_]+[ \t]+)?(?:BY|AS)[ \t]+(?:PASSWORD[ \t]+)?)(')"#
     ).unwrap();
     /// The word `INSERT`, where [`sql_insert_spans`] reads a statement.
-    static ref SQL_INSERT_WORD_RE: regex::Regex =
-        regex::Regex::new(r#"(?i)(?-u:\b)INSERT(?-u:\b)"#).unwrap();
+    /// The words that open an SQL statement whose columns are named before
+    /// its values: `INSERT`, `REPLACE` (round 110b) and `COPY`.
+    static ref SQL_STATEMENT_WORD_RE: regex::Regex =
+        regex::Regex::new(r#"(?i)(?-u:\b)(?:INSERT|REPLACE|COPY)(?-u:\b)"#).unwrap();
+    /// `SELECT`, whose list may name a literal by its alias (round 110b).
+    static ref SQL_SELECT_WORD_RE: regex::Regex =
+        regex::Regex::new(r#"(?i)(?-u:\b)SELECT(?-u:\b)"#).unwrap();
     /// A password hash in the formats `crypt(3)`, `htpasswd` and LDAP write
     /// (round 106a B-H4: the marker names what it is; the `user:secret` line
     /// shape it replaces hid `f.txt:line` grep output and `img:tag` lists).
@@ -17700,8 +17814,22 @@ fn positional_spans(text: &str, spans: &mut Vec<std::ops::Range<usize>>) {
             // passes is (`#define FM_KEY_SBI "SBI\032"` and `#define
             // X_KEYGEN_ML_DSA "ML-DSA"` in system headers are constants, not
             // secrets); a value that looks like a secret is hidden.
+            //
+            // Round 110b S-L1: that looks-like rule is for a name that only
+            // might be a secret's (`KEY` in `FM_KEY_SBI`); under a name that
+            // is a secret's (`DB_PASSWORD`, `SECRET_KEY`, `AUTH_TOKEN`) the
+            // literal is judged as the value of an assignment to that name
+            // is, so `#define WIFI_PASSWORD "sunshine"` is hidden as
+            // `password = "sunshine"` is.
             let hides = if k == DEFINE_FORM {
-                code_literal_hides(name, body)
+                if strong_secret_name(name) {
+                    body != REDACTION_MARKER
+                        && !body.contains(REDACTION_MARKER)
+                        && !is_variable_reference(body)
+                        && assignment_value_hides(name, body)
+                } else {
+                    code_literal_hides(name, body)
+                }
             } else {
                 keyword_literal_hides(name, body)
             };
@@ -17714,6 +17842,57 @@ fn positional_spans(text: &str, spans: &mut Vec<std::ops::Range<usize>>) {
     sql_insert_spans(text, spans);
 }
 
+/// Whether `name` is a secret's name by the words it ends with, not only by a
+/// `KEY` in it (round 110b S-L1): a word `password`, `passwd`, `passphrase`,
+/// `pass`, `pwd`, `secret`, `token`, `apikey`, `credential`,
+/// `credentials` or `psk`, or a pair `api key`, `private key`, `secret key`, `access
+/// key`, `auth key` or `signing key`, last in a name [`is_secret_name`] takes
+/// (a number after it is passed over). `FM_KEY_SBI`, `X_KEYGEN_ML_DSA` and
+/// `TOKEN_KIND_IDENT` are not such names; `DB_PASSWORD`, `SECRET_KEY` and
+/// `AUTH_TOKEN` are.
+fn strong_secret_name(name: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "password",
+        "passwords",
+        "passwd",
+        "passphrase",
+        "pass",
+        "pwd",
+        "secret",
+        "secrets",
+        "token",
+        "apikey",
+        "credential",
+        "credentials",
+        "psk",
+    ];
+    const PAIRS: &[(&str, &str)] = &[
+        ("api", "key"),
+        ("private", "key"),
+        ("secret", "key"),
+        ("access", "key"),
+        ("auth", "key"),
+        ("signing", "key"),
+    ];
+    if !is_secret_name(name) {
+        return false;
+    }
+    let mut segs = name_segments(&fold_confusables(name));
+    // `PASSWORD_2` is the second password.
+    while segs.len() > 1
+        && segs
+            .last()
+            .is_some_and(|s| s.bytes().all(|c| c.is_ascii_digit()))
+    {
+        segs.pop();
+    }
+    // The word ends the name: after it, a word says what the constant is
+    // about the secret (`TOKEN_KIND_IDENT`, `PASSWORD_PROMPT`).
+    let n = segs.len();
+    segs.last().is_some_and(|s| WORDS.contains(&s.as_str()))
+        || (n >= 2 && PAIRS.contains(&(segs[n - 2].as_str(), segs[n - 1].as_str())))
+}
+
 /// The index of the C `#define` form in [`POSITIONAL_FORMS`].
 const DEFINE_FORM: usize = 0;
 
@@ -17724,13 +17903,48 @@ const DEFINE_FORM: usize = 0;
 /// a type (a word or `>`, then white space, `*` or `&`), and the literal is
 /// the first token inside the braces, after white space, line breaks,
 /// comments and an encoding prefix (`L`, `u8`, `u`, `U`, `@`).
+///
+/// Round 110b S-M2, the other ways C++ writes the same declaration: direct
+/// initialization, `std::string password("...")` and `QString
+/// password("...")`, whose literal is the only argument; an array, `const
+/// char password[] = {"..."}`; a comment between the name and the brace
+/// (`api_key /* prod */ { ... }`); braces or a constructor around the
+/// literal (`{{"..."}}`, `{ std::string("...") }`); a raw string
+/// (`R"(...)"`, `u8R"x(...)x"`); and adjacent literals, which the compiler
+/// joins (`{ "Zk3p" "9Qw2..." }`), judged joined and hidden whole. A brace
+/// list whose first literal is a secret's name (`{{"password", "..."}}`, a
+/// map's initializer) has the literal after it judged under that name.
 fn brace_init_spans(text: &str, spans: &mut Vec<std::ops::Range<usize>>) {
     let b = text.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    for open in memchr::memchr_iter(b'{', b) {
-        let mut i = open;
-        while i > 0 && matches!(b[i - 1], b' ' | b'\t') {
-            i -= 1;
+    for open in memchr::memchr2_iter(b'{', b'(', b) {
+        let paren = b[open] == b'(';
+        if !paren {
+            secret_pair_in_braces(text, open, spans);
+        }
+        // Back from the opener over white space and comments, then (for a
+        // brace) an `=` and an array's dimensions, to the name.
+        let mut i = skip_back_space_comments(b, open);
+        let mut assigned = false;
+        if !paren && i > 0 && b[i - 1] == b'=' {
+            if i >= 2 && matches!(b[i - 2], b'=' | b'!' | b'<' | b'>' | b'+' | b'-') {
+                continue;
+            }
+            assigned = true;
+            i = skip_back_space_comments(b, i - 1);
+        }
+        let mut dims = false;
+        if !paren {
+            while i > 0 && b[i - 1] == b']' {
+                let Some(o) = b[..i - 1].iter().rposition(|&c| c == b'[') else {
+                    break;
+                };
+                if i - 1 - o > 64 || b[o + 1..i - 1].contains(&b'\n') {
+                    break;
+                }
+                dims = true;
+                i = skip_back_space_comments(b, o);
+            }
         }
         let name_end = i;
         while i > 0 && word(b[i - 1]) {
@@ -17776,6 +17990,7 @@ fn brace_init_spans(text: &str, spans: &mut Vec<std::ops::Range<usize>>) {
                 | "sub"
                 | "fn"
                 | "func"
+                | "fun"
                 | "function"
                 | "def"
                 | "proc"
@@ -17789,6 +18004,33 @@ fn brace_init_spans(text: &str, spans: &mut Vec<std::ops::Range<usize>>) {
                 | "record"
                 | "extends"
                 | "implements"
+                // A statement or an expression, not a type (`if
+                // password("x")`, `print token("x")`).
+                | "if"
+                | "elif"
+                | "while"
+                | "for"
+                | "switch"
+                | "catch"
+                | "sizeof"
+                | "await"
+                | "yield"
+                | "assert"
+                | "print"
+                | "echo"
+                | "not"
+                | "and"
+                | "or"
+                | "in"
+                | "is"
+                | "when"
+                | "unless"
+                | "until"
+                | "call"
+                | "async"
+                | "static_assert"
+                | "decltype"
+                | "typeof"
         ) {
             continue;
         }
@@ -17796,44 +18038,216 @@ fn brace_init_spans(text: &str, spans: &mut Vec<std::ops::Range<usize>>) {
         if !is_secret_name(name) {
             continue;
         }
-        let Some(q) = next_code_token(b, open + 1) else {
+        let Some(lit) = first_initializer_literal(text, open + 1) else {
             continue;
         };
-        let mut q = q;
-        for prefix in ["u8", "L", "u", "U", "@"] {
-            if text[q..].starts_with(prefix) && b.get(q + prefix.len()) == Some(&b'"') {
-                q += prefix.len();
-                break;
+        // Direct initialization, an `=` and an array take the literal as the
+        // whole initializer: `password("x")` and `= {"x"}`, not a call's
+        // first argument or a list's first element of many.
+        let strict = paren || assigned || dims;
+        if strict {
+            let closes = next_code_token(b, lit.end).map(|k| b[k]);
+            let ok = if paren {
+                closes == Some(b')')
+            } else {
+                matches!(closes, Some(b'}' | b','))
+            };
+            if !ok {
+                continue;
             }
         }
-        if b.get(q) != Some(&b'"') {
-            continue;
+        if keyword_literal_hides(name, &lit.joined) {
+            spans.push(lit.span);
         }
-        let Some(r) = literal_body_at(text, q) else {
-            continue;
-        };
-        if keyword_literal_hides(name, &text[r.clone()]) {
-            spans.push(r);
+    }
+}
+
+/// The literal a declaration's initializer opens with, read from `from`
+/// (just after the opening brace or parenthesis): inner braces and
+/// parentheses and a constructor's name (`std::string(`, `QString{`) are
+/// passed over, then an encoding prefix, then a string literal, a raw string
+/// (`R"delim(...)delim"`) or adjacent literals the compiler joins. `span` is
+/// what is hidden (from the first body to the last), `joined` the text the
+/// literals spell, and `end` the byte after the last closing quote.
+struct InitLiteral {
+    span: std::ops::Range<usize>,
+    joined: String,
+    end: usize,
+}
+
+fn first_initializer_literal(text: &str, from: usize) -> Option<InitLiteral> {
+    let b = text.as_bytes();
+    let mut q = next_code_token(b, from)?;
+    for _ in 0..4 {
+        match b[q] {
+            b'{' | b'(' => {
+                q = next_code_token(b, q + 1)?;
+                continue;
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                // A constructor's name: a path of words joined by `::` or `.`,
+                // with template arguments, then `(` or `{`.
+                let mut k = q;
+                while k < b.len()
+                    && k - q < 128
+                    && (b[k].is_ascii_alphanumeric()
+                        || matches!(b[k], b'_' | b':' | b'.' | b'<' | b'>'))
+                {
+                    k += 1;
+                }
+                // An encoding or raw prefix is no constructor.
+                if b.get(k) == Some(&b'"') {
+                    break;
+                }
+                let after = next_code_token(b, k)?;
+                if matches!(b[after], b'(' | b'{') {
+                    q = next_code_token(b, after + 1)?;
+                    continue;
+                }
+                return None;
+            }
+            _ => break,
         }
+    }
+    let mut pieces: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut end = q;
+    let mut at = q;
+    while let Some((body, close)) = c_literal_at(text, at) {
+        pieces.push(body);
+        end = close + 1;
+        match next_code_token(b, end) {
+            Some(n) if c_literal_at(text, n).is_some() => at = n,
+            _ => break,
+        }
+    }
+    let first = pieces.first()?.start;
+    let last = pieces.last()?.end;
+    let joined: String = pieces.iter().map(|r| &text[r.clone()]).collect();
+    Some(InitLiteral {
+        span: first..last,
+        joined,
+        end,
+    })
+}
+
+/// A C or C++ string literal at `text[at..]`, with its encoding prefix (`L`,
+/// `u8`, `u`, `U`, `@`): the byte range of its body and the index of its
+/// closing quote. A raw string (`R"delim(body)delim"`, also after a prefix)
+/// may span lines; an ordinary literal ends on its line.
+fn c_literal_at(text: &str, at: usize) -> Option<(std::ops::Range<usize>, usize)> {
+    let b = text.as_bytes();
+    let mut q = at;
+    for prefix in ["u8", "L", "u", "U", "@"] {
+        if text[q..].starts_with(prefix)
+            && matches!(b.get(q + prefix.len()), Some(b'"') | Some(b'R'))
+        {
+            q += prefix.len();
+            break;
+        }
+    }
+    if b.get(q) == Some(&b'R') && b.get(q + 1) == Some(&b'"') {
+        let open = q + 2;
+        let paren = open
+            + b[open..b.len().min(open + 17)]
+                .iter()
+                .position(|&c| c == b'(')?;
+        let delim = &text[open..paren];
+        if delim.contains([' ', '\\', ')', '\t', '\n']) {
+            return None;
+        }
+        let closing = format!("){delim}\"");
+        let limit = b.len().min(paren + 1 + 4096);
+        let rel = memchr::memmem::find(&b[paren + 1..limit], closing.as_bytes())?;
+        let body = paren + 1..paren + 1 + rel;
+        return (!body.is_empty()).then(|| (body.clone(), body.end + closing.len() - 1));
+    }
+    if b.get(q) != Some(&b'"') {
+        return None;
+    }
+    let body = literal_body_at(text, q)?;
+    let close = body.end;
+    Some((body, close))
+}
+
+/// Back from `i` over white space, line breaks and `/* ... */` comments; the
+/// index just after the code before them.
+fn skip_back_space_comments(b: &[u8], mut i: usize) -> usize {
+    for _ in 0..16 {
+        while i > 0 && matches!(b[i - 1], b' ' | b'\t' | b'\r' | b'\n') {
+            i -= 1;
+        }
+        if i >= 2 && b[i - 2] == b'*' && b[i - 1] == b'/' {
+            let lo = i.saturating_sub(4096);
+            match memchr::memmem::rfind(&b[lo..i - 2], b"/*") {
+                Some(o) => i = lo + o,
+                None => return i,
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// A brace list whose first element is a literal naming a secret and whose
+/// second is a literal (`{"password", "..."}`, an entry of a map's
+/// initializer): the second is judged under that name.
+fn secret_pair_in_braces(text: &str, open: usize, spans: &mut Vec<std::ops::Range<usize>>) {
+    let b = text.as_bytes();
+    let Some(k) = next_code_token(b, open + 1) else {
+        return;
+    };
+    if b[k] != b'"' {
+        return;
+    }
+    let Some(key) = literal_body_at(text, k) else {
+        return;
+    };
+    let name = &text[key.clone()];
+    if name.len() > 64 || !is_secret_name(name) {
+        return;
+    }
+    let Some(comma) = next_code_token(b, key.end + 1) else {
+        return;
+    };
+    if b[comma] != b',' {
+        return;
+    }
+    let Some(v) = next_code_token(b, comma + 1) else {
+        return;
+    };
+    let Some(lit) = first_initializer_literal(text, v) else {
+        return;
+    };
+    // A label that spells the name (`{"password", "Password"}`) is no secret.
+    if next_code_token(b, lit.end).map(|e| b[e]) == Some(b'}')
+        && !lit.joined.eq_ignore_ascii_case(name)
+        && keyword_literal_hides(name, &lit.joined)
+    {
+        spans.push(lit.span);
     }
 }
 
 /// Where the next token of C-like or SQL code starts at or after `i`: white
 /// space, line breaks and comments (`/* */`, `//` and `--` to the end of the
-/// line) are passed over, for at most 4 KiB.
+/// line) are passed over, for at most 4 KiB. Every search stays inside those
+/// 4 KiB (round 110b, R109 D-L3: a `/*` never closed was searched to the end
+/// of the text from each declaration, which made a file of such lines
+/// quadratic).
 fn next_code_token(b: &[u8], mut i: usize) -> Option<usize> {
     let limit = i.saturating_add(4096).min(b.len());
     while i < limit {
         match b[i] {
             b' ' | b'\t' | b'\r' | b'\n' => i += 1,
             b'/' if b.get(i + 1) == Some(&b'*') => {
-                i = memchr::memmem::find(&b[i + 2..], b"*/").map(|e| i + 2 + e + 2)?;
+                let from = (i + 2).min(limit);
+                i = memchr::memmem::find(&b[from..limit], b"*/").map(|e| from + e + 2)?;
             }
             b'/' if b.get(i + 1) == Some(&b'/') => {
-                i = memchr::memchr(b'\n', &b[i..]).map_or(b.len(), |e| i + e);
+                i = memchr::memchr(b'\n', &b[i..limit]).map_or(limit, |e| i + e);
             }
             b'-' if b.get(i + 1) == Some(&b'-') => {
-                i = memchr::memchr(b'\n', &b[i..]).map_or(b.len(), |e| i + e);
+                i = memchr::memchr(b'\n', &b[i..limit]).map_or(limit, |e| i + e);
             }
             _ => return Some(i),
         }
@@ -17866,134 +18280,413 @@ fn sql_literal_at(b: &[u8], q: usize) -> Option<std::ops::Range<usize>> {
 /// between any two tokens, every row is read, and a value that is an
 /// expression (`crypt('...', gen_salt('bf'))`) has each of its literals
 /// judged under its column.
+///
+/// Round 110b S-M2, the statements beside it, read by the same tokeniser:
+/// `REPLACE INTO` and `INSERT OR REPLACE`/`INSERT IGNORE` (the same shape),
+/// `INSERT INTO t (cols) SELECT ...` (the select list paired with the
+/// columns), a literal named by its alias anywhere a select list is read
+/// (`SELECT '...' AS password`, as a `MERGE ... USING (SELECT ...)` source
+/// writes it), PostgreSQL's dollar-quoted literals (`$$...$$`,
+/// `$tag$...$tag$`), literals joined by `||` (judged joined, and hidden
+/// whole), and the rows of `COPY t (cols) FROM stdin`, paired with the
+/// columns by position up to `\.`.
 fn sql_insert_spans(text: &str, spans: &mut Vec<std::ops::Range<usize>>) {
-    if !(text.contains("NSERT") || text.contains("nsert")) {
+    let b = text.as_bytes();
+    let has = |w: &str| {
+        memchr::memmem::find(b, w.as_bytes()).is_some()
+            || memchr::memmem::find(b, w.to_ascii_lowercase().as_bytes()).is_some()
+    };
+    let (insert, select, copy) = (has("INSERT") || has("REPLACE"), has("SELECT"), has("COPY"));
+    if !(insert || select || copy) {
         return;
     }
-    let b = text.as_bytes();
-    let keyword_at = |i: usize, kw: &str| -> bool {
-        b.len() >= i + kw.len()
-            && b[i..i + kw.len()].eq_ignore_ascii_case(kw.as_bytes())
-            && !b
-                .get(i + kw.len())
-                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
-    };
-    for m in SQL_INSERT_WORD_RE.find_iter(text) {
-        let Some(mut i) = next_code_token(b, m.end()) else {
-            continue;
-        };
-        if !keyword_at(i, "into") {
-            continue;
-        }
-        let Some(t) = next_code_token(b, i + 4) else {
-            continue;
-        };
-        i = t;
-        let table = i;
-        while i < b.len()
-            && (b[i].is_ascii_alphanumeric()
-                || matches!(b[i], b'_' | b'.' | b'$' | b'"' | b'`' | b'[' | b']'))
-        {
-            i += 1;
-        }
-        if i == table {
-            continue;
-        }
-        let Some(open) = next_code_token(b, i) else {
-            continue;
-        };
-        if b[open] != b'(' {
-            continue;
-        }
-        let Some(close) = b[open + 1..b.len().min(open + 1 + 4096)]
-            .iter()
-            .position(|&c| c == b')' || c == b'(')
-            .map(|e| open + 1 + e)
-        else {
-            continue;
-        };
-        if b[close] != b')' {
-            continue;
-        }
-        let cols: Vec<&str> = text[open + 1..close]
-            .split(',')
-            .map(|w| w.trim().trim_matches(['`', '"', '[', ']']))
-            .collect();
-        if !cols.iter().any(|w| is_secret_name(w)) {
-            continue;
-        }
-        let Some(v) = next_code_token(b, close + 1) else {
-            continue;
-        };
-        i = if keyword_at(v, "values") {
-            v + 6
-        } else if keyword_at(v, "value") {
-            v + 5
-        } else {
-            continue;
-        };
-        // Each row.
-        for _ in 0..100_000 {
-            let Some(row) = next_code_token(b, i) else {
-                break;
+    let keyword_at = |i: usize, kw: &str| sql_keyword_at(b, i, kw);
+    if insert || copy {
+        for m in SQL_STATEMENT_WORD_RE.find_iter(text) {
+            let is_copy = m.as_str().eq_ignore_ascii_case("copy");
+            let Some(mut i) = next_code_token(b, m.end()) else {
+                continue;
             };
-            if b[row] != b'(' {
-                break;
+            if !is_copy {
+                // `INSERT OR REPLACE`, `INSERT IGNORE`, `INSERT LOW_PRIORITY`.
+                for _ in 0..3 {
+                    let skip = [
+                        "or replace",
+                        "or ignore",
+                        "or abort",
+                        "or rollback",
+                        "or fail",
+                    ]
+                    .iter()
+                    .find(|kw| {
+                        let (a, z) = kw.split_once(' ').unwrap_or((kw, ""));
+                        keyword_at(i, a)
+                            && next_code_token(b, i + a.len()).is_some_and(|n| keyword_at(n, z))
+                    })
+                    .map(|kw| {
+                        let (a, z) = kw.split_once(' ').unwrap_or((kw, ""));
+                        next_code_token(b, i + a.len()).map_or(i, |n| n + z.len())
+                    })
+                    .or_else(|| {
+                        ["ignore", "low_priority", "delayed", "high_priority"]
+                            .iter()
+                            .find(|kw| keyword_at(i, kw))
+                            .map(|kw| i + kw.len())
+                    });
+                    match skip.and_then(|e| next_code_token(b, e)) {
+                        Some(n) => i = n,
+                        None => break,
+                    }
+                }
+                if !keyword_at(i, "into") {
+                    continue;
+                }
+                let Some(t) = next_code_token(b, i + 4) else {
+                    continue;
+                };
+                i = t;
             }
-            i = row + 1;
-            let mut col = 0usize;
-            let mut depth = 0usize;
-            let mut closed = false;
-            while i < b.len() {
-                match b[i] {
-                    b'\'' | b'"' => {
-                        let quote_at = i;
-                        let Some(r) = sql_literal_at(b, quote_at) else {
-                            break;
-                        };
-                        if let Some(name) = cols.get(col).filter(|w| is_secret_name(w)) {
-                            if keyword_literal_hides(name, &text[r.clone()]) {
-                                spans.push(r.clone());
-                            }
-                        }
-                        i = r.end + 1;
+            let table = i;
+            while i < b.len()
+                && (b[i].is_ascii_alphanumeric()
+                    || matches!(b[i], b'_' | b'.' | b'$' | b'"' | b'`' | b'[' | b']'))
+            {
+                i += 1;
+            }
+            if i == table {
+                continue;
+            }
+            let Some(open) = next_code_token(b, i) else {
+                continue;
+            };
+            if b[open] != b'(' {
+                continue;
+            }
+            let Some(close) = b[open + 1..b.len().min(open + 1 + 4096)]
+                .iter()
+                .position(|&c| c == b')' || c == b'(')
+                .map(|e| open + 1 + e)
+            else {
+                continue;
+            };
+            if b[close] != b')' {
+                continue;
+            }
+            let cols: Vec<&str> = text[open + 1..close]
+                .split(',')
+                .map(|w| w.trim().trim_matches(['`', '"', '[', ']']))
+                .collect();
+            if !cols.iter().any(|w| is_secret_name(w)) {
+                continue;
+            }
+            let Some(v) = next_code_token(b, close + 1) else {
+                continue;
+            };
+            if is_copy {
+                copy_rows_spans(text, v, &cols, spans);
+                continue;
+            }
+            if keyword_at(v, "select") {
+                let (items, _) = sql_list_items(text, v + 6, false);
+                for (col, item) in items.iter().enumerate() {
+                    let name = item
+                        .alias
+                        .as_deref()
+                        .filter(|a| is_secret_name(a))
+                        .or_else(|| cols.get(col).copied().filter(|w| is_secret_name(w)));
+                    if let Some(name) = name {
+                        sql_item_spans(text, name, item, spans);
                     }
-                    b'(' => {
-                        depth += 1;
-                        i += 1;
+                }
+                continue;
+            }
+            i = if keyword_at(v, "values") {
+                v + 6
+            } else if keyword_at(v, "value") {
+                v + 5
+            } else {
+                continue;
+            };
+            // Each row.
+            for _ in 0..100_000 {
+                let Some(row) = next_code_token(b, i) else {
+                    break;
+                };
+                if b[row] != b'(' {
+                    break;
+                }
+                let (items, end) = sql_list_items(text, row + 1, true);
+                let Some(end) = end else {
+                    break;
+                };
+                for (col, item) in items.iter().enumerate() {
+                    if let Some(name) = cols.get(col).filter(|w| is_secret_name(w)) {
+                        sql_item_spans(text, name, item, spans);
                     }
-                    b')' if depth > 0 => {
-                        depth -= 1;
-                        i += 1;
-                    }
-                    b')' => {
-                        closed = true;
-                        i += 1;
-                        break;
-                    }
-                    b',' if depth == 0 => {
-                        col += 1;
-                        i += 1;
-                    }
-                    b'-' if b.get(i + 1) == Some(&b'-') => {
-                        i = memchr::memchr(b'\n', &b[i..]).map_or(b.len(), |e| i + e);
-                    }
-                    b'/' if b.get(i + 1) == Some(&b'*') => {
-                        i = memchr::memmem::find(&b[i + 2..], b"*/")
-                            .map_or(b.len(), |e| i + 2 + e + 2);
-                    }
-                    b';' => break,
-                    _ => i += 1,
+                }
+                i = end;
+                match next_code_token(b, i) {
+                    Some(c) if b[c] == b',' => i = c + 1,
+                    _ => break,
                 }
             }
-            if !closed {
-                break;
-            }
-            match next_code_token(b, i) {
-                Some(c) if b[c] == b',' => i = c + 1,
-                _ => break,
+        }
+    }
+    // A literal named by its alias in any select list: `SELECT 'x' AS
+    // password`, `USING (SELECT ... AS api_key)`.
+    if select {
+        for m in SQL_SELECT_WORD_RE.find_iter(text) {
+            let (items, _) = sql_list_items(text, m.end(), false);
+            for item in &items {
+                if let Some(name) = item.alias.as_deref().filter(|a| is_secret_name(a)) {
+                    sql_item_spans(text, name, item, spans);
+                }
             }
         }
+    }
+}
+
+/// Whether the SQL keyword `kw` (any case) starts at `b[i]` and ends there.
+fn sql_keyword_at(b: &[u8], i: usize, kw: &str) -> bool {
+    b.len() >= i + kw.len()
+        && b[i..i + kw.len()].eq_ignore_ascii_case(kw.as_bytes())
+        && !b
+            .get(i + kw.len())
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        && !(i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+}
+
+/// One item of an SQL value or select list: its literals, as chains (a chain
+/// is literals joined by `||`, which SQL concatenates), and its alias (`AS
+/// name`, or a name written right after a literal).
+#[derive(Default)]
+struct SqlItem {
+    chains: Vec<Vec<std::ops::Range<usize>>>,
+    alias: Option<String>,
+}
+
+/// The items of an SQL list from `i`: a row's values up to its closing `)`
+/// (`in_parens`, read for at most 64 KiB), or a select list (at most 16 KiB) up to a clause keyword (`FROM`, `WHERE`,
+/// ...), a `;` or a `)` that closes an enclosing parenthesis. Items are split
+/// at commas outside parentheses. Returns the items and, for a row, the index
+/// just past its `)` (`None` when it never closes).
+fn sql_list_items(text: &str, mut i: usize, in_parens: bool) -> (Vec<SqlItem>, Option<usize>) {
+    const CLAUSES: &[&str] = &[
+        "from",
+        "where",
+        "union",
+        "group",
+        "order",
+        "limit",
+        "on",
+        "returning",
+        "into",
+        "having",
+        "window",
+        "except",
+        "intersect",
+        "when",
+        "then",
+        "using",
+        "values",
+    ];
+    let b = text.as_bytes();
+    let mut items: Vec<SqlItem> = vec![SqlItem::default()];
+    let mut depth = 0usize;
+    // The chain being built, and whether the last token was a literal.
+    let mut chain: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut after_literal = false;
+    let mut want_alias = false;
+    // A row is read to its end; a select list is short, and prose that says
+    // "select" with no clause after it is not read for long.
+    let limit = b
+        .len()
+        .min(i.saturating_add(if in_parens { 64 << 10 } else { 16 << 10 }));
+    let flush = |items: &mut Vec<SqlItem>, chain: &mut Vec<std::ops::Range<usize>>| {
+        if !chain.is_empty() {
+            if let Some(it) = items.last_mut() {
+                it.chains.push(std::mem::take(chain));
+            }
+        }
+    };
+    while i < limit {
+        match b[i] {
+            b'\'' | b'"' => {
+                let Some(r) = sql_literal_at(b, i) else {
+                    break;
+                };
+                i = r.end + 1;
+                chain.push(r);
+                after_literal = true;
+                want_alias = false;
+                continue;
+            }
+            b'$' => {
+                if let Some((r, end)) = sql_dollar_literal_at(b, i) {
+                    i = end;
+                    chain.push(r);
+                    after_literal = true;
+                    want_alias = false;
+                    continue;
+                }
+                i += 1;
+            }
+            b'|' if b.get(i + 1) == Some(&b'|') && after_literal => {
+                // The chain goes on through the operator.
+                i += 2;
+                after_literal = false;
+                continue;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                i += 1;
+                continue;
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                i = memchr::memchr(b'\n', &b[i..limit]).map_or(limit, |e| i + e);
+                continue;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                // A comment is looked for within 4 KiB; one never closed
+                // ends the list (round 110b, R109 D-L3).
+                let from = (i + 2).min(limit);
+                let to = limit.min(from + 4096);
+                match memchr::memmem::find(&b[from..to], b"*/") {
+                    Some(e) => i = from + e + 2,
+                    None => break,
+                }
+                continue;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' if depth > 0 => {
+                depth -= 1;
+                i += 1;
+            }
+            b')' => {
+                flush(&mut items, &mut chain);
+                return (items, in_parens.then_some(i + 1));
+            }
+            b',' if depth == 0 => {
+                flush(&mut items, &mut chain);
+                items.push(SqlItem::default());
+                i += 1;
+            }
+            b';' => break,
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'.')) {
+                    i += 1;
+                }
+                let w = &text[start..i];
+                if depth == 0 && !in_parens && CLAUSES.iter().any(|k| w.eq_ignore_ascii_case(k)) {
+                    break;
+                }
+                if depth == 0 && w.eq_ignore_ascii_case("as") {
+                    want_alias = true;
+                    after_literal = false;
+                    continue;
+                }
+                // A prefix of a literal (`E'..'`, `N'..'`) is no alias.
+                let prefix = matches!(b.get(i), Some(b'\''));
+                if depth == 0 && (want_alias || (after_literal && !prefix)) {
+                    if let Some(it) = items.last_mut() {
+                        it.alias = Some(w.to_string());
+                    }
+                }
+                want_alias = false;
+                if !prefix {
+                    flush(&mut items, &mut chain);
+                }
+                after_literal = false;
+                continue;
+            }
+            _ => i += 1,
+        }
+        flush(&mut items, &mut chain);
+        after_literal = false;
+        want_alias = false;
+    }
+    flush(&mut items, &mut chain);
+    (items, None)
+}
+
+/// The spans hidden in one SQL item under `name`: a chain of literals joined
+/// by `||` is judged as the text it spells and hidden whole; any literal that
+/// is a secret alone is hidden too.
+fn sql_item_spans(text: &str, name: &str, item: &SqlItem, spans: &mut Vec<std::ops::Range<usize>>) {
+    for chain in &item.chains {
+        if chain.len() > 1 {
+            let joined: String = chain.iter().map(|r| &text[r.clone()]).collect();
+            if keyword_literal_hides(name, &joined) {
+                spans.extend(chain.iter().filter(|r| !r.is_empty()).cloned());
+                continue;
+            }
+        }
+        for r in chain {
+            if !r.is_empty() && keyword_literal_hides(name, &text[r.clone()]) {
+                spans.push(r.clone());
+            }
+        }
+    }
+}
+
+/// A PostgreSQL dollar-quoted literal at `b[i]` (`$$body$$` or
+/// `$tag$body$tag$`): the byte range of its body and the index just past its
+/// closing delimiter. A positional parameter (`$1`) is none.
+fn sql_dollar_literal_at(b: &[u8], i: usize) -> Option<(std::ops::Range<usize>, usize)> {
+    let mut j = i + 1;
+    while j < b.len() && j - i <= 64 && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+        j += 1;
+    }
+    if b.get(j) != Some(&b'$') || b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let delim = &b[i..=j];
+    let start = j + 1;
+    let limit = b.len().min(start + 4096);
+    let rel = memchr::memmem::find(&b[start..limit], delim)?;
+    Some((start..start + rel, start + rel + delim.len()))
+}
+
+/// The rows of `COPY t (cols) FROM stdin`, from `at` (just after the column
+/// list): each line after the statement's `;`, its fields split at tabs and
+/// paired with the columns by position, up to a line `\.`.
+fn copy_rows_spans(text: &str, at: usize, cols: &[&str], spans: &mut Vec<std::ops::Range<usize>>) {
+    let b = text.as_bytes();
+    if !sql_keyword_at(b, at, "from") {
+        return;
+    }
+    let Some(src) = next_code_token(b, at + 4) else {
+        return;
+    };
+    if !sql_keyword_at(b, src, "stdin") {
+        return;
+    }
+    let Some(nl) = memchr::memchr(b'\n', &b[src..]).map(|e| src + e + 1) else {
+        return;
+    };
+    let mut line_start = nl;
+    // The data ends at `\.`; without one it is read for at most 1 MiB.
+    let end = b.len().min(nl.saturating_add(1 << 20));
+    while line_start < end {
+        let line_end = memchr::memchr(b'\n', &b[line_start..]).map_or(b.len(), |e| line_start + e);
+        let line = text[line_start..line_end].trim_end_matches('\r');
+        if line == "\\." {
+            break;
+        }
+        let mut field_start = line_start;
+        for (col, field) in line.split('\t').enumerate() {
+            let r = field_start..field_start + field.len();
+            field_start = r.end + 1;
+            if let Some(name) = cols.get(col).filter(|w| is_secret_name(w)) {
+                if field != "\\N" && keyword_literal_hides(name, field) {
+                    spans.push(r);
+                }
+            }
+        }
+        line_start = line_end + 1;
     }
 }
 
@@ -18623,7 +19316,25 @@ fn redact_assignments(text: &str) -> (String, usize) {
         let quoted = caps[1].ends_with(['"', '\'']);
         // `auth.py:12:import x` is the shape of grep output (file, line number,
         // text): the name is a file name, and what follows is a line.
-        if !quoted && is_grep_output_prefix(&caps[1], &caps[2], value) {
+        let in_path = caps
+            .get(2)
+            .is_some_and(|n| text[..n.start()].ends_with(['/', '\\']));
+        if !quoted && is_grep_output_prefix(&caps[1], &caps[2], value, in_path) {
+            pos = val.start();
+            continue;
+        }
+        // Round 110b (R109 D-L5): `grep -H` (or `-Hn`) of a file named
+        // `passwd` in the current folder writes `passwd:root:x:0:0:...`; a
+        // line in passwd(5)'s form, with no password in it, is that file's
+        // line, not a value.
+        if !quoted && caps[1].len() == caps[2].len() + 1 && &caps[2] == "passwd" && {
+            let start = whole.start();
+            let line_end = text[val.start()..]
+                .find(['\n', '\r'])
+                .map_or(text.len(), |e| val.start() + e);
+            (start == 0 || text[..start].ends_with('\n'))
+                && is_passwd_file_line(&text[val.start()..line_end])
+        } {
             pos = val.start();
             continue;
         }
@@ -19592,6 +20303,72 @@ fn redact_delimited(text: &str) -> Option<(String, usize)> {
         }
     }
     None
+}
+
+/// The JSON objects and arrays written in the quoted cells of CSV or TSV text,
+/// redacted as JSON values are (round 110b S-H6). `to_csv` writes a nested
+/// record as JSON in a quoted cell, each quote doubled
+/// (`"{""password"":""x""}"`), and neither the column's name (`db`) nor the
+/// JSON pair reading of the text, which looks for `"password":"x"`, saw the
+/// secret. A quoted cell is read as a CSV reader reads it (the doubled quotes
+/// undone) and parsed as JSON; a cell whose JSON had a secret hidden is
+/// written again, quoted and doubled as before. `None` when nothing was
+/// hidden.
+fn redact_json_cells(text: &str) -> Option<(String, usize)> {
+    let mut cur: Option<String> = None;
+    let mut total = 0usize;
+    for &delim in b",\t;" {
+        let src = cur.as_deref().unwrap_or(text);
+        let Some(records) = delimited_records(src, delim) else {
+            continue;
+        };
+        let mut out = String::with_capacity(src.len());
+        let mut at = 0usize;
+        let mut hidden = 0usize;
+        for cell in records.iter().flatten().filter(|c| c.quoted) {
+            let raw = &src[cell.start..cell.end];
+            let lead = raw.len() - raw.trim_start().len();
+            let body = raw.trim();
+            if body.len() < 2 || !body.starts_with('"') || !body.ends_with('"') {
+                continue;
+            }
+            let inner = &body[1..body.len() - 1];
+            if !inner.trim_start().starts_with(['{', '[']) {
+                continue;
+            }
+            let json_text = inner.replace("\"\"", "\"");
+            let Ok(mut json) = serde_json::from_str::<Json>(&json_text) else {
+                continue;
+            };
+            let before_count = take_redaction_count();
+            redact_json(&mut json);
+            let _ = take_redaction_count();
+            add_redactions(before_count);
+            let Ok(written) = serde_json::to_string(&json) else {
+                continue;
+            };
+            let added = MARKER_RE
+                .find_iter(&written)
+                .count()
+                .saturating_sub(MARKER_RE.find_iter(&json_text).count());
+            if added == 0 {
+                continue;
+            }
+            let start = cell.start + lead;
+            out.push_str(&src[at..start]);
+            out.push('"');
+            out.push_str(&written.replace('"', "\"\""));
+            out.push('"');
+            at = start + body.len();
+            hidden += added;
+        }
+        if hidden > 0 {
+            out.push_str(&src[at..]);
+            total += hidden;
+            cur = Some(out);
+        }
+    }
+    cur.map(|t| (t, total))
 }
 
 /// Whether `word` is the name of a variable that holds a secret (`GITHUB_TOKEN`,
