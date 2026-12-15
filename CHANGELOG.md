@@ -51,7 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "..."`, Oracle's unquoted `IDENTIFIED BY`, PHP's `new PDO` and
   `mysqli_connect` by position, the secret columns of an SQL `INSERT`, a C#
   declaration after attributes, a multiple assignment paired by position, a
-  value below a comment line, and `psk`. Each form is compiled on first use
+  value below a comment line, wpa_supplicant/hostapd `psk=` and
+  `wpa_passphrase=`, and JSON `{"api": {"key": ...}}`. Each form is compiled on first use
   and only for a text that holds its literal words.
 - **Fixed (CI on round 104; D-L1, S-L4: over-redaction):** a call's second
   argument and a placeholder's default are code literals again, hidden only
