@@ -595,6 +595,33 @@ fn run(mut cli: Cli) -> Result<()> {
                 std::process::exit(2);
             }
         }
+    } else if cli.subcommand.is_none() {
+        // The same for a workspace set in the environment (round 102a D-L2):
+        // started outside it, `cd("g8")` and a write took a relative path as
+        // the workspace's while `head("x")` took it as the working
+        // directory's, and the not-found hint named the working directory.
+        // An existing workspace is entered, with the script file made
+        // absolute first; one that does not exist is left to the jail.
+        let ws = std::env::var_os("IRONSHELL_WORKSPACE")
+            .filter(|w| !w.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|w| {
+                !ironshell::safety::names_a_remote_share(&w.to_string_lossy()) && w.is_dir()
+            });
+        if let Some(ws) = ws {
+            let inside = match (std::env::current_dir(), ws.canonicalize()) {
+                (Ok(cwd), Ok(root)) => cwd.canonicalize().is_ok_and(|c| c.starts_with(&root)),
+                _ => true,
+            };
+            if !inside {
+                if let Some(file) = cli.file_and_args.first_mut().filter(|f| f.as_str() != "-") {
+                    if let Ok(abs) = std::path::absolute(&*file) {
+                        *file = abs.to_string_lossy().into_owned();
+                    }
+                }
+                let _ = std::env::set_current_dir(&ws);
+            }
+        }
     }
     // `ish agent serve` and `ish mcp serve` exist for one purpose: to let an AI
     // agent drive this shell. They ran with the *human* safety profile unless

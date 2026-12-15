@@ -519,11 +519,13 @@ fn sh2_a_container_past_the_scan_bounds_fails_closed() {
     }
     std::fs::write(d.ws.join("deep.gz"), &deep).unwrap();
     unjudged("deep.gz");
-    // A gzip that expands past 64 MiB: 66 members of 1 MiB of zeros, then the
-    // key (multi-member gzip, as `gzip -dc` reads it).
-    let mib = gz_of(&vec![0u8; 1 << 20]);
-    let mut bomb = mib.repeat(66);
-    bomb.extend(gz_of(&key));
+    // A gzip whose archive expands past 64 MiB: a tar of 66 MiB of zeros,
+    // then the key. (A plain stream with no archive in it is judged as a
+    // plain file is, up to 256 MiB, since round 102a D-M2.)
+    let mut padded = tar_of("pad.bin", &vec![0u8; 66 << 20]);
+    padded.truncate(padded.len() - 1024);
+    padded.extend(tar_of("k.der", &key));
+    let bomb = gz_of(&padded);
     std::fs::write(d.ws.join("bomb.gz"), &bomb).unwrap();
     unjudged("bomb.gz");
     // A zip member in a compression method the shell cannot read (bzip2,

@@ -21,6 +21,89 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - B-L3: `printf` writes each `invalid number` complaint after the output before it (`printf '%d\n' 5 x 2>&1` is `5`, the complaint, `0`).
   - B-L4: an empty argument for a `*` width or precision is 0, status 0 (`printf '%*d|' '' 5`).
 
+### Security (round 102a)
+
+- **Fixed (S-H1, S-M1: a protected file's bytes through a container):** one
+  byte gate judges every file whose bytes are read, copied, compressed,
+  encrypted or archived. Compressed data the shell cannot decode (xz, bzip2,
+  zstd and its skippable frames, 7z, RAR, lz4, lzip, lzop, `compress`, CAB,
+  RPM) is unjudged wherever it appears: a top-level file is E_POLICY_DENY as
+  before, and a member of a tar, zip, gzip, cpio or ar makes the container
+  unjudged (E_BUDGET_EXCEEDED); `tar_create`, `zip_create`, `zip_add`,
+  `gzip_compress` and `file.copy` of such a file are refused with their own
+  wording, not "holds a private key", and `--explain` says `deny`. A DER
+  private key is found at any offset of a file or member (a linear scan that
+  reads the deadline). A zip is found by its end-of-central-directory record
+  wherever it lies (a self-extracting `.exe`, an executable JAR), its local
+  headers are walked too (a member the directory does not name, or a zip with
+  no directory), and a member marked encrypted is judged as stored and as
+  deflated data when it reads as such. Every tar entry that carries data is
+  judged whatever its type flag (`1`, `7`, `x`, `L` and the rest); cpio
+  (`newc`, `crc`, `odc`) and `ar` archives are opened as containers. Listing,
+  hashing and extracting stay allowed (`tar_extract`, `zip_extract`,
+  `gzip_decompress`, and `xz_decompress`, `bzip2_decompress` and
+  `zstd_decompress` for the opaque formats).
+- **Fixed (D-M1):** a key scan the run's deadline stopped is its own kind,
+  E_BUDGET_EXCEEDED naming the deadline, everywhere: an edit, a copy or an
+  archive of such a file was refused as "holds a private key".
+- **Fixed (D-M2):** a plain gzip stream (one log, not an archive) is scanned
+  as it is decoded, up to 256 MiB expanded, so a `.gz` log of 64 to 256 MiB is
+  read in agent mode; archives keep the 64 MiB, 10,000-member, 4-level bounds.
+  The refusal of an unjudged file names `gzip_decompress` for a plain `.gz`.
+- **Fixed (S-M2, S-M3: existence oracles outside the workspace):** the jail
+  decides first, on the text: the trailing-separator refusal (`../x/f/`) no
+  longer probes a path outside the read jail, and `csv_columns` takes one line
+  as a path (refused outside the workspace whether a file, a folder or nothing
+  is there) and a line break as text. A differential test calls every builtin
+  with a path parameter through the agent API, and every `ish -b` tool, with
+  every outside spelling of a file, a folder and nothing, and finds the same
+  code, message and hint.
+- **Fixed (S-M5, Windows):** a name is also judged as a program that takes
+  its command line in the ANSI code page reads it (`WideCharToMultiByte` with
+  best fit: `kk．der` is `kk.der`, `∕` and `＼` are separators): the read jail
+  judges both readings, a key file reached by the ANSI reading is refused, and
+  in agent mode a program word whose ANSI reading names an existing file that
+  its Unicode reading does not is refused before approval (E_POLICY_DENY).
+- **Fixed (D-H1, regression of 100a, and D-L4):** a secret value that holds
+  `=` (base64 padding, a Fernet key) after `name = ` is redacted again: a token
+  after a blank before `=` is never read as the next field, and a name with a
+  secret's shape is a value. An empty value ends only at a real next field
+  after `&`, `;`, `|` or white space (`password=|role=admin` prints as it is).
+- **Fixed (D-M3):** typed and prefixed declarations with the value on the next
+  line are redacted (`const API_TOKEN: string =`, `val token: String =`,
+  generics and `?`, C#/Objective-C `@"..."`, Kotlin and Python triple quotes,
+  Clojure `(def name "...")`, also on one line).
+- **Fixed (D-L1):** a lone value on the deeper line after `name:` is judged as
+  the same line would judge it: a number under a setting name, code
+  (`process.env.API_KEY`, `os.environ.get(...)`, `var.db_password`) and a
+  setting's URL are shown. `var`, `local` and `module` are code roots.
+- **Fixed (S-L2):** the base64 DER scan reads the deadline every 1,024
+  candidates, so an escaped-`\n` text stops near `--timeout` (still failing
+  closed).
+- **Fixed (S-L3):** `VK_*`, `LIBGL_*`, `__EGL_*`, `GCE_METADATA_*`, `WINE*`,
+  `COVERAGE_PROCESS_START`, `DJANGO_SETTINGS_MODULE`, `FLASK_APP`,
+  `GDK_PIXBUF_MODULE_FILE`, `GDK_PIXBUF_MODULEDIR`, `RESTIC_REPOSITORY`,
+  `RESTIC_REPOSITORY_FILE`, `ANT_HOME`, `ANT_ARGS`, `CLINK_PATH`,
+  `PYENV_VERSION`, `M4PATH`, `PREFIX`, `DESTDIR`, `EXECIGNORE`, `HOSTFILE`,
+  `GVIMINIT`, `SCREENDIR`, `PSQL_HISTORY`, `NSS_DB_DIR`, `CURL_SSL_BACKEND`,
+  `ConEmuDir`, `POSH_THEME`, `RLWRAP_HOME`, `GNUPG_HOME`, `BERRY_BIN_FOLDER`,
+  `INFOPATH`, `ARM_*` and `RCLONE_*` are steering names. Of the 44 names the
+  tester found settable, ten that hold shell state or output settings stay
+  settable: `PWD`, `OLDPWD`, `COLUMNS`, `LINES`, `TIMEFORMAT`, `FIGNORE`,
+  `FUNCNEST`, `POSIXLY_CORRECT`, `PERL_UNICODE` and `PERL_READLINE_NOWARN`.
+- **Fixed (S-L4):** `web_get`, `curl`, `web_sitemap`, `web_robots_txt` and the
+  other web builtins refuse a `gopher:`, `ftp:`, `dict:`, `file:` or other
+  non-web URL with E_BAD_ARG before the approval gate.
+- **Fixed (D-L5):** the not-found hint says "entities", not "entitys".
+- **Fixed (D-L2):** `ish -c` or a script started outside the workspace that
+  `IRONSHELL_WORKSPACE` names starts in it, as with `--workspace`: `cd("g8")`
+  went to the workspace's `g8` while `head("x")` read the working
+  directory's `x`, and the hint named the working directory.
+- **Not fixed (D-L3):** agent-mode `tar_extract` is still several times
+  slower than human mode; the cost is per member (the protected-path and
+  landing checks of the jail, and one journal record per member), and
+  memoizing the landing check alone did not change it measurably.
+
 ### Shell language (round 100c)
 
 - **Security (`ish -b`, agent mode):**

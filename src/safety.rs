@@ -2402,6 +2402,28 @@ pub fn control_char_path_hint(path: &str) -> Option<&'static str> {
     )
 }
 
+/// The plural of the last word of `kind`: "processes", "entities", "keys"
+/// (round 102a D-L5: "source entitys").
+fn english_plural(kind: &str) -> String {
+    let b = kind.as_bytes();
+    let vowel_before_y = b.len() >= 2
+        && matches!(
+            b[b.len() - 2].to_ascii_lowercase(),
+            b'a' | b'e' | b'i' | b'o' | b'u'
+        );
+    if kind.ends_with('y') && !vowel_before_y {
+        format!("{}ies", &kind[..kind.len() - 1])
+    } else if kind.ends_with('s')
+        || kind.ends_with('x')
+        || kind.ends_with("sh")
+        || kind.ends_with("ch")
+    {
+        format!("{kind}es")
+    } else {
+        format!("{kind}s")
+    }
+}
+
 pub fn not_found(builtin: &str, kind: &str, name: &str) -> anyhow::Error {
     // A path is not an identifier. For a file or directory the useful facts are
     // where a relative path was resolved and how to look, not a list to choose
@@ -2433,13 +2455,8 @@ pub fn not_found(builtin: &str, kind: &str, name: &str) -> anyhow::Error {
             })
     } else {
         format!(
-            "list the available {kind}{} and use an identifier from it",
-            // "processes", not "processs".
-            if kind.ends_with('s') || kind.ends_with("sh") || kind.ends_with("ch") {
-                "es"
-            } else {
-                "s"
-            }
+            "list the available {} and use an identifier from it",
+            english_plural(kind)
         )
     };
     anyhow::Error::new(SafetyError {
@@ -10056,7 +10073,18 @@ pub fn windows_trailing_separator_refusal(builtin: &str, path: &str) -> Option<S
         }
         changed = true;
     }
-    if !changed || base.is_empty() || names_a_remote_share(base) || !Path::new(base).is_file() {
+    if !changed || base.is_empty() || names_a_remote_share(base) {
+        return None;
+    }
+    // Round 102a S-M2: the jail decides first. A name outside the workspace is
+    // left to it, so the answer (E_OUTSIDE_WORKSPACE) is the same whether a
+    // file, a folder or nothing lies there: this probe told them apart.
+    if crate::security::outside_read_jail(&resolve_path_str(base))
+        || crate::security::outside_read_jail(&resolve_path_str(path))
+    {
+        return None;
+    }
+    if !Path::new(base).is_file() {
         return None;
     }
     Some(SafetyError {
@@ -11111,6 +11139,120 @@ pub fn canonical_local_path(s: &str) -> PathSpelling {
     windows_path_spelling(s)
 }
 
+/// The reading of `s` by a program that takes its command line in the ANSI
+/// code page (round 102a S-M5): Windows converts the UTF-16 command line with
+/// `WideCharToMultiByte(CP_ACP)` and its best-fit table, so `kk．der` (U+FF0E)
+/// opens `kk.der` and `sub＼..＼x` (U+FF3C) is `sub\..\x` to Git's `bzip2` or
+/// `openssl`. `None` when the reading is `s` itself, and always off Windows
+/// (and on a Windows whose ANSI code page is UTF-8, where nothing is folded).
+///
+/// Each character is converted as Windows converts it; one that the code page
+/// folds to an ASCII character (`．` to `.`, `＼` to `\`, `∕` to `/`, a no-break
+/// space to a space) takes that character, and every other one is kept as
+/// written (a character the code page holds reads as itself, and one it cannot
+/// hold becomes `?`, which no program can open: keeping it keeps a workspace
+/// under such a name judged as it is).
+pub fn ansi_reading(s: &str) -> Option<String> {
+    if s.is_ascii() {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut changed = false;
+    let mut buf = [0u8; 4];
+    for c in s.chars() {
+        if c.is_ascii() {
+            out.push(c);
+            continue;
+        }
+        match ansi_round_trip(c.encode_utf8(&mut buf)) {
+            Some(a) if a.len() == 1 && a.is_ascii() && a != "?" => {
+                out.push_str(&a);
+                changed = true;
+            }
+            _ => out.push(c),
+        }
+    }
+    changed.then_some(out)
+}
+
+#[cfg(windows)]
+fn ansi_round_trip(s: &str) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WideCharToMultiByte(
+            code_page: u32,
+            flags: u32,
+            wide: *const u16,
+            wide_len: i32,
+            out: *mut u8,
+            out_len: i32,
+            default_char: *const u8,
+            used_default: *mut i32,
+        ) -> i32;
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            mb: *const u8,
+            mb_len: i32,
+            out: *mut u16,
+            out_len: i32,
+        ) -> i32;
+    }
+    const CP_ACP: u32 = 0;
+    let wide: Vec<u16> = s.encode_utf16().collect();
+    let wlen = i32::try_from(wide.len()).ok()?;
+    if wlen == 0 {
+        return None;
+    }
+    // SAFETY: each buffer is sized by the call that asks for its length, and
+    // every pointer is valid for the length passed with it.
+    unsafe {
+        let n = WideCharToMultiByte(
+            CP_ACP,
+            0,
+            wide.as_ptr(),
+            wlen,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+        if n <= 0 {
+            return None;
+        }
+        let mut mb = vec![0u8; n as usize];
+        let n = WideCharToMultiByte(
+            CP_ACP,
+            0,
+            wide.as_ptr(),
+            wlen,
+            mb.as_mut_ptr(),
+            n,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+        if n <= 0 {
+            return None;
+        }
+        let m = MultiByteToWideChar(CP_ACP, 0, mb.as_ptr(), n, std::ptr::null_mut(), 0);
+        if m <= 0 {
+            return None;
+        }
+        let mut back = vec![0u16; m as usize];
+        let m = MultiByteToWideChar(CP_ACP, 0, mb.as_ptr(), n, back.as_mut_ptr(), m);
+        if m <= 0 {
+            return None;
+        }
+        back.truncate(m as usize);
+        Some(String::from_utf16_lossy(&back))
+    }
+}
+
+#[cfg(not(windows))]
+fn ansi_round_trip(_s: &str) -> Option<String> {
+    None
+}
+
 /// [`canonical_local_path`] on Windows rules, whatever the platform (so its
 /// table can be tested everywhere).
 pub fn windows_path_spelling(s: &str) -> PathSpelling {
@@ -11311,6 +11453,16 @@ pub fn guard_dispatch(builtin: &str, args: &[crate::value::Value]) -> Result<(),
     .any(|n| crate::builtins::same_implementation(builtin, n));
     if url_checked_here {
         if let Some(text) = args_as_strings.first() {
+            // A scheme these builtins never fetch (`gopher:`, `ftp:`, `file:`)
+            // is E_BAD_ARG before the gate, so no token is issued for a call
+            // that cannot succeed (round 102a S-L4).
+            if !crate::builtins::same_implementation(builtin, "web_browser_open") {
+                if let Err(e) = crate::builtins::refuse_non_web_scheme(builtin, text) {
+                    if let Ok(se) = e.downcast::<SafetyError>() {
+                        return Err(se);
+                    }
+                }
+            }
             let as_http = if let Some(rest) = text.strip_prefix("wss://") {
                 format!("https://{rest}")
             } else if let Some(rest) = text.strip_prefix("ws://") {
@@ -12297,7 +12449,14 @@ lazy_static! {
         // continues the value (see `next_line_continues_value`). D-M2: a value
         // does not start with `;` or `&`, the separators of the fields of a
         // connection string or a query.
-        r#"(?i)(([\p{L}\p{N}_.\-@$]+)["']?\s*(?:=>|:=|[:=])(?:[ \t]*[\\(]?[ \t]*\r?\n)?[ \t]*(?:[!&][A-Za-z0-9!:/._-]*[ \t]+){0,2}(?:[rbfu]{1,2}["']|["']?))((?:[^\s"',}\\;&]|\\[^nrtbfu"\\/\s])(?:[^\s"',}\\]|\\[^nrtbfu"\\/\s]){3,})"#
+        // Round 102a D-H1: it may again (`password=&Zk3p...`), and
+        // `redact_assignments` passes over one whose rest is the next field
+        // (`Host=db;Password=;Pooling=true`, `password=|role=admin`). D-M3: a
+        // type annotation may stand between the name and a `=` with white
+        // space before it (`API_TOKEN: string =`, `val apiKey: String =`), and
+        // `@"` (C#, Objective-C) and a triple quote (Kotlin, Python) open a
+        // quoted value.
+        r#"(?i)(([\p{L}\p{N}_.\-@$]+)["']?(?:[ \t]*:[ \t]*[A-Za-z_][\w.]*(?:<[^<>=\n]*>)?(?:\[\])?\??[ \t]+=|\s*(?:=>|:=|[:=]))(?:[ \t]*[\\(]?[ \t]*\r?\n)?[ \t]*(?:[!&][A-Za-z0-9!:/._-]*[ \t]+){0,2}(?:"""|'''|@["']|[rbfu]{1,2}["']|["']?))((?:[^\s"',}\\]|\\[^nrtbfu"\\/\s])(?:[^\s"',}\\]|\\[^nrtbfu"\\/\s]){3,})"#
     ).unwrap();
 
     /// A JSON object whose `name` (or `key`, `variable`, `var`, `env`) member
@@ -13390,6 +13549,42 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "OBJDUMP",
         "READELF",
         "LESSSECURE",
+        // Round 102a S-L3: a module or plugin a program imports at start
+        // (`COVERAGE_PROCESS_START`, Django's and Flask's app), a pixbuf loader
+        // list, a backup repository, Ant's home and flags, Clink's scripts,
+        // pyenv's version (its shim picks the program), m4's include path,
+        // install prefixes a build writes under, and bash's command and host
+        // completion files.
+        "COVERAGE_PROCESS_START",
+        "DJANGO_SETTINGS_MODULE",
+        "FLASK_APP",
+        "GDK_PIXBUF_MODULE_FILE",
+        "GDK_PIXBUF_MODULEDIR",
+        "RESTIC_REPOSITORY",
+        "RESTIC_REPOSITORY_FILE",
+        "ANT_HOME",
+        "ANT_ARGS",
+        "CLINK_PATH",
+        "PYENV_VERSION",
+        "M4PATH",
+        "PREFIX",
+        "DESTDIR",
+        "EXECIGNORE",
+        "HOSTFILE",
+        // Round 102a S-L3: an init command, a socket or trust-store
+        // folder, a TLS backend, a history file a client writes, and folders
+        // tools load from or install into.
+        "GVIMINIT",
+        "SCREENDIR",
+        "PSQL_HISTORY",
+        "NSS_DB_DIR",
+        "CURL_SSL_BACKEND",
+        "CONEMUDIR",
+        "POSH_THEME",
+        "RLWRAP_HOME",
+        "GNUPG_HOME",
+        "BERRY_BIN_FOLDER",
+        "INFOPATH",
         // Round 92a S-L4: libmagic's database path, which `file(1)` and every
         // libmagic consumer read; a crafted database has been a parser
         // memory-corruption vector.
@@ -13662,6 +13857,17 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "ZIG_",
         "HATCH_",
         "PDM_",
+        // Round 102a S-L3: Vulkan, Mesa and EGL driver and layer paths, the
+        // GCE metadata server's address, and Wine's prefix, DLL path and
+        // settings: each loads code or picks a host.
+        "VK_",
+        "LIBGL_",
+        "__EGL_",
+        "GCE_METADATA_",
+        "WINE",
+        // Terraform's Azure credentials (as `AZURE_*`) and rclone's remotes.
+        "ARM_",
+        "RCLONE_",
     ];
     const SUFFIXES: &[&str] = &[
         "_PROXY",
@@ -14307,6 +14513,20 @@ fn redact_yaml_secret_nodes(text: &str) -> (String, usize) {
                     ),
                     None => (name, item.trim_end(), at),
                 };
+                // Round 102a D-L1: a lone scalar on the deeper line after
+                // `name:` (not a list item, and the node's only line) is the
+                // value the same line would hold, and is judged as that line
+                // is: a number under a setting name, code (`process.env.K`,
+                // `os.environ.get(...)`) and a URL stay.
+                if std::ptr::eq(inner_name, name)
+                    && at == ind
+                    && node_end == i + 2
+                    && !same_line_value_hides(name, v)
+                {
+                    out.push_str(l);
+                    k += 1;
+                    continue;
+                }
                 if v.starts_with(['[', '{']) && !v.starts_with(REDACTION_MARKER) {
                     let open = starts[k] + v_at;
                     if let Some(close) = flow_end(text, open) {
@@ -16120,6 +16340,10 @@ fn value_is_code(value: &str) -> bool {
             "row",
             "user",
             "form",
+            // Round 102a D-L1: Terraform's variables, locals and module outputs.
+            "var",
+            "local",
+            "module",
         ];
         return ROOTS.contains(&c[1].to_ascii_lowercase().as_str());
     }
@@ -16498,13 +16722,93 @@ fn next_line_continues_value(text: &str, start: usize, head: &str) -> bool {
     // (`API_TOKEN =` then `Zk3p9Qw2...`): no entry of the file's syntax, so
     // the value carried down; an ordinary word there (`END`) is not.
     let lone_word = !body.trim_end().contains([' ', '\t']) && literal_looks_secret(body.trim_end());
-    body.starts_with(['"', '\'', '`']) || indent(next) > name_indent || lone_word
+    // Round 102a D-M3: a string literal with a prefix opens the value too
+    // (`@"..."` in C# and Objective-C, `r"..."`, `b'...'`, `f"..."`, `u8"..."`).
+    let prefixed_literal = {
+        let p = body.trim_start_matches(|c: char| {
+            matches!(c, '@' | 'r' | 'b' | 'f' | 'u' | 'R' | 'B' | 'F' | 'U' | '8')
+        });
+        p.len() + 3 >= body.len() && p.len() < body.len() && p.starts_with(['"', '\''])
+    };
+    body.starts_with(['"', '\'', '`'])
+        || prefixed_literal
+        || indent(next) > name_indent
+        || lone_word
+}
+
+/// Whether `value`, written on the line of `name` after its separator, would
+/// be hidden by [`redact_assignments`]: a quoted literal, or an unquoted value
+/// that is not code, that [`assignment_value_hides`] hides (round 102a D-L1:
+/// the next-line form of a value is judged as its same-line form).
+fn same_line_value_hides(name: &str, value: &str) -> bool {
+    let v = value.trim();
+    let quoted = v.len() >= 2
+        && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\'')));
+    if quoted {
+        return assignment_value_hides(name, &v[1..v.len() - 1]);
+    }
+    if v.starts_with(['"', '\'']) {
+        return true;
+    }
+    let v = v.trim_end_matches([',', ';']);
+    !value_is_code(v) && assignment_value_hides(name, v)
 }
 
 /// Whether an unquoted value is itself a field (`role=admin`, `--user=x`,
 /// `status=200`): the next field of a line whose own value was empty.
+///
+/// Round 102a D-H1: only a real field counts: a name that is a plain
+/// identifier (a letter or `_` first, then letters, digits, `_`, `.` or `-`,
+/// at most 64 characters, without a secret's shape: digits with capitals, or
+/// digits in a word of 8 or more characters that [`literal_looks_secret`]
+/// takes), up to two dashes before it, then `=` and a value that does not
+/// open with another `=`. A value that holds `=` itself, as base64 padding
+/// (`c2VjcmV0cGFzc3dvcmQ=`, `Zk3p...==`) or inside a token
+/// (`Zk3p9Qw2=Lm8Rt5Yx`), is the value, not a field.
 fn value_is_next_field(value: &str) -> bool {
-    NEXT_FIELD_RE.is_match(value)
+    if !NEXT_FIELD_RE.is_match(value) {
+        return false;
+    }
+    let v = value
+        .strip_prefix("--")
+        .or_else(|| value.strip_prefix('-'))
+        .unwrap_or(value);
+    let Some((name, rest)) = v.split_once('=') else {
+        return false;
+    };
+    let digit = name.chars().any(|c| c.is_ascii_digit());
+    let upper = name.chars().any(char::is_uppercase);
+    let field_like = !name.is_empty()
+        && name.len() <= 64
+        && name.starts_with(|c: char| c.is_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && !(digit && (upper || literal_looks_secret(name)));
+    field_like && !rest.is_empty() && !rest.starts_with('=')
+}
+
+/// Whether the separator of an assignment (`caps[1]` of the pattern, the name
+/// and the gap included) has white space before its `=` (`name = value`,
+/// `name\t=\tvalue`). Such a line is written for a value: an empty one is
+/// never followed by another field on it (round 102a D-H1).
+fn blank_before_equals(head: &str) -> bool {
+    head.trim_end()
+        .strip_suffix('=')
+        .is_some_and(|h| h.ends_with([' ', '\t']))
+}
+
+/// Whether an unquoted value that opens with a field separator (`;`, `&`,
+/// `|`) is the next field of a line whose own value was empty
+/// (`Host=db;Password=;Pooling=true`, `a=1&password=&b=2`,
+/// `password=|role=admin`), or a run of separators: not a value (round 102a
+/// D-H1, D-L4). `password=&Zk3p9Qw2Lm8Rt5Yx`, whose rest is no field, is a
+/// value.
+fn separator_then_next_field(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix([';', '&', '|']) else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with([';', '&', '|']) || value_is_next_field(rest)
 }
 
 lazy_static::lazy_static! {
@@ -16531,6 +16835,14 @@ fn redact_assignments(text: &str) -> (String, usize) {
             break;
         };
         let value = val.as_str();
+        // Round 102a D-H1, D-L4: an empty value before the next field of a
+        // connection string, a query or a `|` record (`Password=;Pooling=true`,
+        // `token=&page=2`, `password=|role=admin`) is empty; that field is
+        // judged on its own.
+        if !caps[1].ends_with(['"', '\'']) && separator_then_next_field(value) {
+            pos = val.start() + 1;
+            continue;
+        }
         // A value written in HTML (round 98a D-L2): `api_key=&quot;V&quot;</pre>`
         // ends at its closing `&quot;`, and `password=&lt;your password&gt;` is
         // a placeholder. Only the value is judged and replaced; the markup
@@ -16600,10 +16912,13 @@ fn redact_assignments(text: &str) -> (String, usize) {
         }
         // Round 100a D-M2: an empty value never takes the next field of its
         // line: after a gap, `role=admin` (or `--user=x`) is that field.
+        // Round 102a D-H1: only a real field (see `value_is_next_field`), and
+        // never after `name = ` (white space before the `=`).
         if !quoted
             && !caps[1].contains('\n')
             && caps[1].ends_with([' ', '\t'])
             && caps[1].trim_end().ends_with('=')
+            && !blank_before_equals(&caps[1])
             && value_is_next_field(value)
         {
             pos = val.start();
@@ -16673,6 +16988,12 @@ lazy_static::lazy_static! {
     static ref PROPERTY_SPACE_RE: regex::Regex = regex::Regex::new(
         r#"(?m)^([ \t]*([A-Za-z_][\w-]*(?:\.[\w-]+)+)[ \t]+)([^\s=:]\S*)[ \t]*\r?$"#
     ).unwrap();
+    /// A Clojure definition (`(def api-key "V")`, `(def ^:private token\n  "V")`):
+    /// round 102a D-M3. Group 1 is kept through the opening quote, group 2 is
+    /// the name, group 3 the value.
+    static ref CLOJURE_DEF_RE: regex::Regex = regex::Regex::new(
+        r#"(\(def(?:once)?[ \t]+(?:\^\S+[ \t]+)*([\p{L}\p{N}_.\-*+!?<>]+)\s+")((?:[^"\\\n]|\\.)+)""#
+    ).unwrap();
 }
 
 /// Round 92a S-L1: `setx NAME value`, a properties line with a space for its
@@ -16715,6 +17036,19 @@ fn redact_setx_properties_tables(text: &str) -> (String, usize) {
                     &c[1],
                     &whole.as_str()[v.end() - whole.start()..]
                 )
+            })
+            .into_owned();
+        count += hits;
+    }
+    if cur.contains("(def") {
+        let mut hits = 0usize;
+        cur = CLOJURE_DEF_RE
+            .replace_all(&cur, |c: &regex::Captures| {
+                if !assignment_value_hides(&c[2], &c[3]) {
+                    return c[0].to_string();
+                }
+                hits += 1;
+                format!("{}{REDACTION_MARKER}\"", &c[1])
             })
             .into_owned();
         count += hits;

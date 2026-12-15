@@ -5096,6 +5096,63 @@ fn arg<'a>(builtin: &str, args: &'a [Value], idx: usize, expected: &str) -> Resu
 
 /// The network builtins whose request goes through `security::check_http_url`
 /// after the gate, so a literal internal address is refused before it.
+/// The refusal of a URL whose scheme the web builtins never fetch (round 102a
+/// S-L4: `gopher://`, `ftp://`, `dict://` and `file://` were given an approval
+/// token, then failed with E_BAD_ARG once approved). E_BAD_ARG before the
+/// gate, so no token is issued for a call that cannot succeed. A URL with no
+/// scheme (`example.com/x`, `host:8080/x`) is left to the builtin.
+pub(crate) fn refuse_non_web_scheme(builtin: &str, url: &str) -> Result<()> {
+    let t = url.trim_start_matches(|c: char| c <= ' ');
+    let Some(colon) = t.find(':') else {
+        return Ok(());
+    };
+    let scheme = &t[..colon];
+    let is_scheme = !scheme.is_empty()
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    let lower = scheme.to_ascii_lowercase();
+    let explicit = t[colon..].starts_with("://")
+        || matches!(
+            lower.as_str(),
+            "file"
+                | "data"
+                | "javascript"
+                | "gopher"
+                | "dict"
+                | "ftp"
+                | "ftps"
+                | "ldap"
+                | "ldaps"
+                | "tftp"
+                | "telnet"
+                | "smb"
+                | "smbs"
+                | "imap"
+                | "imaps"
+                | "pop3"
+                | "pop3s"
+                | "smtp"
+                | "smtps"
+                | "rtsp"
+                | "mqtt"
+                | "scp"
+                | "sftp"
+                | "jar"
+                | "netdoc"
+        );
+    if !is_scheme || !explicit || matches!(lower.as_str(), "http" | "https" | "ws" | "wss") {
+        return Ok(());
+    }
+    Err(crate::safety::bad_arg_with_hint(
+        builtin,
+        "an http:// or https:// URL",
+        &format!("a {lower}: URL"),
+        "only http and https URLs are fetched; this call cannot succeed with another scheme, so no approval is asked for it",
+    ))
+}
+
 fn ssrf_checked_after_gate(builtin: &str) -> bool {
     (builtin.starts_with("web_") && !matches!(builtin, "web_open_url" | "web_browser_open"))
         || matches!(builtin, "http_get" | "wget_download" | "workflow_http")
@@ -5138,6 +5195,9 @@ pub(crate) fn guard_network_bound(builtin: &str, url: &str, sent: serde_json::Va
     // would be denied after approval. Others are not checked: opening a URL in
     // the user's browser is not a request the shell makes, and `ai_backends`
     // probes local model servers on localhost by design.
+    if ssrf_checked_after_gate(builtin) || matches!(builtin, "curl" | "fetch" | "scrape") {
+        refuse_non_web_scheme(builtin, url)?;
+    }
     if ssrf_checked_after_gate(builtin) {
         crate::security::refuse_literal_internal_url(builtin, url)?;
     }
@@ -13656,6 +13716,16 @@ fn bi_csv_columns(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 
     // A remote-share string is never probed: exists() on it opens a connection.
     let probed = !crate::safety::names_a_remote_share(&subject);
+    // Text or path is decided by the text, never by what exists (round 102a
+    // S-M3): one line that names a place outside the read jail is a path, and
+    // is refused as one whether a file, a folder or nothing is there, so the
+    // answer does not tell which. A line break makes it text. A share is judged
+    // on its text in agent mode and never opened.
+    if !subject.contains(['\n', '\r'])
+        && (probed || crate::safety::current_mode() == crate::safety::Mode::Agent)
+    {
+        crate::security::check_read_jail("csv_columns", &subject)?;
+    }
     // A directory is not a CSV file, and its name is not CSV text either.
     if probed && std::path::Path::new(&subject).is_dir() {
         crate::security::check_read_jail("csv_columns", &subject)?;
@@ -46126,9 +46196,16 @@ fn zip_add_tree(
     // holds a private key is not compressed into an archive in agent mode. It
     // is noted and left out, and the call is refused once the walk has named
     // every such file (round 77: the refusal named none).
-    if crate::security::refuse_key_edit(builtin, &shown).is_err() {
-        st.keys.push(entry_name.to_string());
-        return Ok(());
+    // Round 102a D-M1: a file that could not be judged (a scan the deadline
+    // stopped, a container past the bounds, opaque compressed data) is refused
+    // as such, at once; only one judged to hold a key is named in the list.
+    match crate::security::key_edit_kind(builtin, &shown) {
+        Some(kind) if kind.is_judged_secret() => {
+            st.keys.push(entry_name.to_string());
+            return Ok(());
+        }
+        Some(_) => crate::security::refuse_key_edit(builtin, &shown)?,
+        None => {}
     }
     zip_claim_name(builtin, st, entry_name)?;
     #[cfg(unix)]
@@ -48167,9 +48244,16 @@ fn tar_add_tree<W: std::io::Write>(
     // A file found in a folder member is judged as a named member is: one that
     // holds a private key is not put into an archive in agent mode. It is noted
     // and left out; the call is refused naming every one (round 77).
-    if meta.is_file() && crate::security::refuse_key_edit(B, &shown).is_err() {
-        st.keys.push(name.to_string());
-        return Ok(());
+    // Round 102a D-M1: see `zip_add_tree`.
+    if meta.is_file() {
+        match crate::security::key_edit_kind(B, &shown) {
+            Some(kind) if kind.is_judged_secret() => {
+                st.keys.push(name.to_string());
+                return Ok(());
+            }
+            Some(_) => crate::security::refuse_key_edit(B, &shown)?,
+            None => {}
+        }
     }
     if let (Some(t), true) = (epoch, meta.is_file()) {
         let mut f =
