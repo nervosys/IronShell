@@ -370,8 +370,10 @@ fn grid(source: &str, programs: bool) {
     }
     // macOS opens `/dev/stdin` as a copy of the descriptor, sharing a file's
     // offset, where Linux (and this table) reopens the file; its `xargs` has
-    // no `-a`, and it has no `timeout`.
-    if cfg!(target_os = "macos") && (source == "file" || programs) {
+    // no `-a`, and it has no `timeout`. The `own` rows run `sh h.sh`, which
+    // off Windows is the system `sh` with the host's tools: macOS's BSD `wc`
+    // pads its count and its `test -s` is true on a pipe that holds data.
+    if cfg!(target_os = "macos") && (source == "file" || source == "own" || programs) {
         return;
     }
     let needs: &[&str] = if programs {
