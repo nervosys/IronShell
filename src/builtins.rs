@@ -32384,14 +32384,23 @@ fn bi_tx_rollback(_args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     // process that is gone left open (killed, or crashed before the end of its
     // run), newest first.
     if !crate::tx::is_active() && crate::tx::stale().iter().any(|s| s.operations.is_some()) {
-        let (ids, n) = crate::tx::recover_stale()?;
+        let done = crate::tx::recover_stale()?;
         let mut r = BTreeMap::new();
         r.insert("rolled_back".to_string(), Value::Bool(true));
-        r.insert("restored".to_string(), Value::Int(n as i64));
+        r.insert("restored".to_string(), Value::Int(done.restored as i64));
         r.insert(
             "recovered".to_string(),
-            Value::Array(ids.into_iter().map(Value::Str).collect()),
+            Value::Array(done.ids.into_iter().map(Value::Str).collect()),
         );
+        // A change recorded without a copy of what it replaced (it held a
+        // secret entered privately) cannot be put back by this process: it is
+        // named with why, and the rest was rolled back (round 106b S-L2).
+        if !done.not_restored.is_empty() {
+            r.insert(
+                "not_restored".to_string(),
+                Value::Array(done.not_restored.into_iter().map(Value::Str).collect()),
+            );
+        }
         return Ok(Value::Record(r));
     }
     let n = crate::tx::rollback()?;
@@ -32433,9 +32442,16 @@ fn bi_tx_status(_args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
                     "operations".to_string(),
                     s.operations.map_or(Value::Null, |n| Value::Int(n as i64)),
                 );
+                // Recoverable only when every change can be put back: a
+                // change whose record kept no copy of what it replaced (it
+                // held a secret) cannot be, and is named with why.
                 row.insert(
                     "recoverable".to_string(),
-                    Value::Bool(s.operations.is_some()),
+                    Value::Bool(s.operations.is_some() && s.not_restorable.is_empty()),
+                );
+                row.insert(
+                    "not_restorable".to_string(),
+                    Value::Array(s.not_restorable.into_iter().map(Value::Str).collect()),
                 );
                 Value::Record(row)
             })

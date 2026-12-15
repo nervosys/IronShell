@@ -605,6 +605,29 @@ pub struct Stale {
     pub operations: Option<usize>,
     /// When it began (seconds since 1970), for ordering.
     pub began: u64,
+    /// The recorded changes no later process can put back, each with why: the
+    /// record was written without a copy of what the change replaced, because
+    /// that held a secret entered privately (round 106b S-L2). Empty when
+    /// every change can be put back.
+    pub not_restorable: Vec<String>,
+}
+
+/// Why a process other than the one that recorded `u` cannot put its change
+/// back, or `None` when it can. A withheld record keeps no copy on disk of
+/// what the change replaced (see [`crate::secret_input::TX_WITHHELD`]): a
+/// record whose path was withheld names nothing to restore, and one whose
+/// earlier content was withheld has no backup to restore from. A withheld
+/// record of a path the transaction created can still be undone: the path is
+/// removed.
+fn not_restorable_later(u: &Undo) -> Option<String> {
+    let why = u.withheld.as_deref()?;
+    if u.original.as_os_str().is_empty() {
+        return Some(format!("a change in this transaction: {why}"));
+    }
+    if u.meta.is_none() && u.existed && u.backup.is_none() && u.held.is_none() {
+        return Some(format!("`{}`: {why}", u.original.display()));
+    }
+    None
 }
 
 /// The transactions under this workspace's `.ironshell/tx` whose process is
@@ -659,9 +682,15 @@ pub fn stale() -> Vec<Stale> {
             .and_then(|o| o.get("began"))
             .and_then(|p| p.as_u64())
             .unwrap_or(0);
+        let undos = load_undos(&dir);
         out.push(Stale {
             id,
-            operations: load_undos(&dir).map(|u| u.len()),
+            operations: undos.as_ref().map(|u| u.len()),
+            not_restorable: undos
+                .iter()
+                .flatten()
+                .filter_map(not_restorable_later)
+                .collect(),
             dir,
             pid,
             began,
@@ -671,13 +700,25 @@ pub fn stale() -> Vec<Stale> {
     out
 }
 
+/// What [`recover_stale`] did: the transactions rolled back, the paths
+/// restored, and the changes no later process could put back, each with why
+/// (see [`Stale::not_restorable`]).
+pub struct Recovered {
+    pub ids: Vec<String>,
+    pub restored: usize,
+    pub not_restored: Vec<String>,
+}
+
 /// Roll back every stale transaction (see [`stale`]) that has a record,
 /// newest first, replaying each one's changes newest first, and remove its
-/// directory. Returns the ids rolled back and the paths restored. A change
-/// that cannot be put back is E_IO naming it; that transaction's directory is
-/// kept.
-pub fn recover_stale() -> Result<(Vec<String>, usize)> {
+/// directory. A change whose record was written without a copy of what it
+/// replaced (it held a secret) cannot be put back by this process: it is
+/// reported in [`Recovered::not_restored`], not as a failure, and the rest of
+/// that transaction is rolled back. Any other change that cannot be put back
+/// is E_IO naming it; that transaction's directory is kept.
+pub fn recover_stale() -> Result<Recovered> {
     let mut ids = Vec::new();
+    let mut not_restored = Vec::new();
     let mut restored = 0usize;
     let mut failures = Vec::new();
     let mut kept = None;
@@ -702,6 +743,10 @@ pub fn recover_stale() -> Result<(Vec<String>, usize)> {
         }
         let before = failures.len();
         for u in undos.iter().rev() {
+            if let Some(why) = not_restorable_later(u) {
+                not_restored.push(why);
+                continue;
+            }
             match restore_one(u) {
                 Ok(true) => restored += 1,
                 Ok(false) => {}
@@ -722,7 +767,11 @@ pub fn recover_stale() -> Result<(Vec<String>, usize)> {
             kept.as_deref(),
         ));
     }
-    Ok((ids, restored))
+    Ok(Recovered {
+        ids,
+        restored,
+        not_restored,
+    })
 }
 
 /// Why the record `u` of the stale transaction in `dir` may not be replayed in
