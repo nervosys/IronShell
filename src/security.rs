@@ -8831,9 +8831,10 @@ pub fn validate_command(command: &str, args: &[String]) -> Result<()> {
 
     // Log attempt if configured
     if config.log_attempts {
-        eprintln!(
+        crate::seprintln!(
             "[SECURITY] Command validation: command='{}', args={:?}",
-            command, args
+            command,
+            args
         );
     }
 
@@ -10419,10 +10420,10 @@ pub fn get_api_key_env(var_name: &str, provider: &str) -> Result<String> {
     validate_api_key_format(&key, provider)?;
 
     // Log that key was retrieved (but don't log the key itself!)
-    eprintln!(
+    crate::seprintln!(
         "[SECURITY WARNING] Using deprecated get_api_key_env(). Consider migrating to SecureApiConfig."
     );
-    eprintln!(
+    crate::seprintln!(
         "[SECURITY] Retrieved {} API key from environment (length: {})",
         provider,
         key.len()
@@ -10520,7 +10521,7 @@ pub fn sanitize_error_message(err: &anyhow::Error, level: ErrorLevel) -> String 
         }
         ErrorLevel::Internal => {
             // Log full error (would go to SIEM in production)
-            eprintln!("[SECURITY AUDIT] Internal error: {:?}", err);
+            crate::seprintln!("[SECURITY AUDIT] Internal error: {:?}", err);
 
             // Return generic message
             "An internal error occurred. Please contact support if this persists.".to_string()

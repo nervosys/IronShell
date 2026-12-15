@@ -298,7 +298,7 @@ impl DistributedSwarm {
                             tokio::spawn(handle_connection(stream, addr, agents_clone, tx_clone));
                         }
                         Err(e) => {
-                            eprintln!("Failed to accept connection: {}", e);
+                            crate::seprintln!("Failed to accept connection: {}", e);
                         }
                     }
                 }

@@ -146,8 +146,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         // Use configured AI provider or show warning
         let default_model = std::env::var("IRONSHELL_AI").unwrap_or_else(|_| {
-            eprintln!("Warning: IRONSHELL_AI not set. AI features will not work.");
-            eprintln!("Set IRONSHELL_AI=openai|ollama|compat to enable AI.");
+            crate::seprintln!("Warning: IRONSHELL_AI not set. AI features will not work.");
+            crate::seprintln!("Set IRONSHELL_AI=openai|ollama|compat to enable AI.");
             String::new()
         });
 

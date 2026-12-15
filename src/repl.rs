@@ -243,7 +243,7 @@ fn max_output_bytes() -> Option<usize> {
     match raw.trim().parse::<usize>() {
         Ok(max) => Some(max),
         Err(_) => {
-            eprintln!(
+            crate::seprintln!(
                 "ish: IRONSHELL_MAX_OUTPUT_BYTES={raw:?} is not a byte count; no cap applied"
             );
             None
@@ -258,7 +258,29 @@ fn max_output_bytes() -> Option<usize> {
 /// status is decided before this runs, so a cut never changes it.
 fn print_result(out: &str) {
     // A secret entered privately is hidden in every mode (src/secret_input.rs).
-    let out: &str = &crate::secret_input::scrub_text(out);
+    print_capped(&crate::secret_input::scrub_text(out));
+}
+
+/// Print a structured rendering (`--deterministic` JSON, AECON) of a value
+/// whose tree was scrubbed before it was rendered (`scrub_value`): its text is
+/// never edited, so it stays valid. Should a secret still show in it (a
+/// secret that spans the rendering's own punctuation), the whole result is
+/// withheld as the rendering of the marker, `withheld`.
+fn print_structured(out: &str, withheld: impl FnOnce() -> Option<String>) {
+    if crate::secret_input::holds_secret(out) {
+        crate::seprintln!(
+            "ish: the result was withheld: it shows a secret entered privately in a form that \
+             cannot be hidden value by value"
+        );
+        if let Some(marker) = withheld() {
+            print_capped(&marker);
+        }
+        return;
+    }
+    print_capped(out);
+}
+
+fn print_capped(out: &str) {
     let Some(max) = max_output_bytes() else {
         println!("{out}");
         return;
@@ -267,14 +289,11 @@ fn print_result(out: &str) {
         println!("{out}");
         return;
     }
-    let mut keep = max;
-    while !out.is_char_boundary(keep) {
-        keep -= 1;
-    }
-    println!("{}", &out[..keep]);
-    eprintln!(
+    let kept = crate::secret_input::output_head_bytes(out, max).text;
+    println!("{kept}");
+    crate::seprintln!(
         "ish: output cut at IRONSHELL_MAX_OUTPUT_BYTES={max}: {} bytes omitted",
-        out.len() - keep
+        out.len().saturating_sub(kept.len())
     );
 }
 
@@ -309,7 +328,7 @@ pub fn run_one_as(env: &mut Env, code: &str, surface: crate::record::Surface) ->
     // fails midway leaves the files as they were before tx_begin().
     if let Some(outcome) = crate::tx::end_of_run() {
         match outcome {
-            Ok((id, n)) => eprintln!(
+            Ok((id, n)) => crate::seprintln!(
                 "ish: transaction {id} was still open when the run ended, so it was rolled back \
                  ({n} path(s) restored); call tx_commit() to keep the changes"
             ),
@@ -351,7 +370,9 @@ pub fn run_one_as(env: &mut Env, code: &str, surface: crate::record::Surface) ->
                     v
                 };
                 if let Some(out) = crate::builtins::render_canonical(&v) {
-                    print_result(&out);
+                    print_structured(&out, || {
+                        crate::builtins::render_canonical(&crate::secret_input::marker_value())
+                    });
                 }
                 return Ok(0);
             }
@@ -361,7 +382,9 @@ pub fn run_one_as(env: &mut Env, code: &str, surface: crate::record::Surface) ->
             // `| aecon`. The human REPL keeps its colorized pretty-printer.
             if crate::safety::current_mode() == crate::safety::Mode::Agent {
                 if let Some(out) = crate::builtins::render_agent(&v, budget) {
-                    print_result(&out);
+                    print_structured(&out, || {
+                        crate::builtins::render_agent(&crate::secret_input::marker_value(), None)
+                    });
                 }
                 return Ok(0);
             }
@@ -456,14 +479,14 @@ fn print_eval_error(e: &anyhow::Error, color: bool, line: Option<usize>, note: O
                 if let Some(err) = json.get_mut("error").and_then(|v| v.as_object_mut()) {
                     err.insert("line".to_string(), serde_json::Value::from(n));
                 }
-                eprintln!("{json}");
+                crate::seprintln!("{json}");
             }
             (_, Some(n)) => match &note {
-                Some(t) => eprintln!("{}", scrub(format!("{e} (at line {n} {t})"))),
-                None => eprintln!("{}", scrub(format!("{e} (at line {n})"))),
+                Some(t) => crate::seprintln!("{}", scrub(format!("{e} (at line {n} {t})"))),
+                None => crate::seprintln!("{}", scrub(format!("{e} (at line {n})"))),
             },
-            (Some(se), None) => eprintln!("{}", se.to_json()),
-            (None, None) => eprintln!("{}", scrub(format!("{e}"))),
+            (Some(se), None) => crate::seprintln!("{}", se.to_json()),
+            (None, None) => crate::seprintln!("{}", scrub(format!("{e}"))),
         }
         if crate::safety::redaction_enabled() {
             crate::safety::note_redactions_on_stderr();
@@ -481,17 +504,17 @@ fn print_eval_error(e: &anyhow::Error, color: bool, line: Option<usize>, note: O
     if let Some(pe) = e.downcast_ref::<crate::parser::ParseError>() {
         let code = crate::parser::ParseError::CODE;
         if color {
-            eprintln!(
+            crate::seprintln!(
                 "{}{}{} {}",
                 "error[".red().bold(),
                 code.red().bold(),
                 "]:".red().bold(),
                 pe.message
             );
-            eprintln!("  {} {}", "hint:".yellow().bold(), pe.hint);
+            crate::seprintln!("  {} {}", "hint:".yellow().bold(), pe.hint);
         } else {
-            eprintln!("error[{code}]: {}", pe.message);
-            eprintln!("  hint: {}", pe.hint);
+            crate::seprintln!("error[{code}]: {}", pe.message);
+            crate::seprintln!("  hint: {}", pe.hint);
         }
         return;
     }
@@ -499,7 +522,7 @@ fn print_eval_error(e: &anyhow::Error, color: bool, line: Option<usize>, note: O
     if let Some(se) = e.downcast_ref::<SafetyError>() {
         let code = se.code.as_str();
         if color {
-            eprintln!(
+            crate::seprintln!(
                 "{}{}{} {}",
                 "error[".red().bold(),
                 code.red().bold(),
@@ -507,30 +530,30 @@ fn print_eval_error(e: &anyhow::Error, color: bool, line: Option<usize>, note: O
                 se.message
             );
             if let Some(at) = &at {
-                eprintln!("{at}");
+                crate::seprintln!("{at}");
             }
             if !se.hint.is_empty() {
-                eprintln!("  {} {}", "hint:".yellow().bold(), se.hint);
+                crate::seprintln!("  {} {}", "hint:".yellow().bold(), se.hint);
             }
             print_extra_fields(se);
             if let Some(a) = &se.approval {
-                eprintln!(
+                crate::seprintln!(
                     "  {} {}",
                     "approve:".cyan().bold(),
                     crate::safety::approval_instruction(&a.token)
                 );
             }
         } else {
-            eprintln!("error[{code}]: {}", se.message);
+            crate::seprintln!("error[{code}]: {}", se.message);
             if let Some(at) = &at {
-                eprintln!("{at}");
+                crate::seprintln!("{at}");
             }
             if !se.hint.is_empty() {
-                eprintln!("  hint: {}", se.hint);
+                crate::seprintln!("  hint: {}", se.hint);
             }
             print_extra_fields(se);
             if let Some(a) = &se.approval {
-                eprintln!(
+                crate::seprintln!(
                     "  approve: {}",
                     crate::safety::approval_instruction(&a.token)
                 );
@@ -540,12 +563,12 @@ fn print_eval_error(e: &anyhow::Error, color: bool, line: Option<usize>, note: O
     }
 
     if color {
-        eprintln!("{} {e}", "error:".red().bold());
+        crate::seprintln!("{} {e}", "error:".red().bold());
     } else {
-        eprintln!("error: {e}");
+        crate::seprintln!("error: {e}");
     }
     if let Some(at) = &at {
-        eprintln!("{at}");
+        crate::seprintln!("{at}");
     }
 }
 
@@ -563,7 +586,7 @@ fn print_extra_fields(se: &crate::safety::SafetyError) {
         } else {
             shown
         };
-        eprintln!("  {key}: {shown}");
+        crate::seprintln!("  {key}: {shown}");
     }
 }
 

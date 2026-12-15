@@ -29828,7 +29828,7 @@ fn arith_error_place(text: &str, why: &str) -> (String, String) {
     // bash names the expression without its leading blanks, and keeps the
     // trailing ones (`$((4/0 ))` names `4/0 `).
     (
-        text.trim_start().chars().take(200).collect(),
+        crate::secret_input::head(text.trim_start(), 200).text,
         why.to_string(),
     )
 }
@@ -29961,7 +29961,7 @@ impl ArithEval<'_> {
     fn nested(&mut self, f: impl FnOnce(&mut Self) -> ArithResult) -> ArithResult {
         if self.nest >= ARITH_MAX_NEST {
             // The text after the cursor can be megabytes of parentheses.
-            let token: String = self.rest_from(self.i).chars().take(40).collect();
+            let token = crate::secret_input::head(&self.rest_from(self.i), 40).text;
             return Err(format!(
                 "expression recursion level exceeded (error token is \"{token}\")"
             ));
@@ -30053,7 +30053,7 @@ impl ArithEval<'_> {
         // in it that would open one more.
         if self.depth + 1 >= ARITH_MAX_NEST || self.nest >= ARITH_MAX_NEST {
             let here: String = self.s.iter().collect();
-            let here: String = here.trim().chars().take(200).collect();
+            let here = crate::secret_input::head(here.trim(), 200).text;
             return Err(format!(
                 "{ARITH_PLACE}{here}{ARITH_PLACE}expression recursion level exceeded (error token is \"{name}\")"
             ));
@@ -30074,7 +30074,7 @@ impl ArithEval<'_> {
             if why.starts_with(ARITH_PLACE) {
                 why
             } else {
-                let shown: String = t.chars().take(200).collect();
+                let shown = crate::secret_input::head(t, 200).text;
                 format!("{ARITH_PLACE}{shown}{ARITH_PLACE}{why}")
             }
         })
@@ -30085,7 +30085,7 @@ impl ArithEval<'_> {
     /// marked as the place of the error.
     fn place_to_here(&self) -> String {
         let upto: String = self.s[..self.i.min(self.s.len())].iter().collect();
-        let shown: String = upto.trim_start().chars().take(200).collect();
+        let shown = crate::secret_input::head(upto.trim_start(), 200).text;
         format!("{ARITH_PLACE}{shown}{ARITH_PLACE}")
     }
 

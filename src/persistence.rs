@@ -161,13 +161,9 @@ impl Conversation {
             {
                 let content = &first_user_msg.content;
                 let title = if content.len() > 50 {
-                    let mut end = 47.min(content.len());
-                    while end > 0 && !content.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    format!("{}...", &content[..end])
+                    format!("{}...", crate::secret_input::head_bytes(content, 47).text)
                 } else {
-                    content.clone()
+                    crate::secret_input::shown(content).into_owned()
                 };
                 self.title = Some(title);
             }

@@ -458,7 +458,7 @@ fn exit_on_cli_error(e: clap::Error, argv: &[std::ffi::OsString]) -> ! {
         got: String::new(),
         extra: serde_json::Map::new(),
     };
-    eprintln!("{}", error.to_json());
+    ironshell::seprintln!("{}", error.to_json());
     std::process::exit(error.code.exit_code());
 }
 
@@ -542,7 +542,7 @@ fn run(mut cli: Cli) -> Result<()> {
             Ok(v) => match v.trim().parse::<u64>() {
                 Ok(n) => Some(n),
                 Err(_) => {
-                    eprintln!(
+                    ironshell::seprintln!(
                         "ish: IRONSHELL_TIMEOUT must be a whole number of seconds, not {v:?}"
                     );
                     std::process::exit(2);
@@ -569,8 +569,10 @@ fn run(mut cli: Cli) -> Result<()> {
         // opens an SMB session (see `names_a_remote_share`).
         let given = std::path::Path::new(ws);
         if !ironshell::safety::names_a_remote_share(ws) && !given.is_dir() {
-            eprintln!("ish: --workspace {ws} does not exist");
-            eprintln!("hint: create the directory first (for example: mkdir {ws}), then run again");
+            ironshell::seprintln!("ish: --workspace {ws} does not exist");
+            ironshell::seprintln!(
+                "hint: create the directory first (for example: mkdir {ws}), then run again"
+            );
             std::process::exit(2);
         }
         // Fixed as an absolute path now, so a later `cd` does not move the jail
@@ -595,7 +597,7 @@ fn run(mut cli: Cli) -> Result<()> {
                 }
             }
             if let Err(e) = std::env::set_current_dir(&ws) {
-                eprintln!("ish: cannot enter the workspace {ws:?}: {e}");
+                ironshell::seprintln!("ish: cannot enter the workspace {ws:?}: {e}");
                 std::process::exit(2);
             }
         }
@@ -682,7 +684,7 @@ fn run(mut cli: Cli) -> Result<()> {
         // Under -b the words are positional parameters; under plain -c nothing
         // reads them, so say so instead of dropping them without a word.
         if !cli.bash && !c_args.is_empty() {
-            eprintln!(
+            ironshell::seprintln!(
                 "ish: arguments after -c are ignored (args() is empty under -c); use a script file. \
                  If you meant them as part of the code, the shell probably split it at a quote: \
                  put the code in a .ish file, or quote it as one argument"
@@ -787,7 +789,7 @@ fn run(mut cli: Cli) -> Result<()> {
         // `explain`, which wraps the message as a builtin argument error, nested
         // that JSON inside a string and exited 1.
         if let Err(e) = ironshell::parser::parse_program(&code) {
-            eprintln!("{e}");
+            ironshell::seprintln!("{e}");
             std::process::exit(ironshell::repl::exit_status_for(&e));
         }
         // A file's imports are read relative to the file, as a run reads them.
@@ -991,7 +993,7 @@ async fn handle_mcp_command(command: McpCommands) -> Result<()> {
                 "dangerous" => SafetyLevel::Dangerous,
                 "critical" => SafetyLevel::Critical,
                 _ => {
-                    eprintln!("Invalid safety level: {}. Using 'caution'", safety);
+                    ironshell::seprintln!("Invalid safety level: {}. Using 'caution'", safety);
                     SafetyLevel::Caution
                 }
             };
@@ -1182,16 +1184,16 @@ fn handle_agent_api_command(command: AgentApiCommands) -> Result<()> {
                     }
                 }
             } else {
-                eprintln!("Error: {}", response.error.unwrap_or_default());
+                ironshell::seprintln!("Error: {}", response.error.unwrap_or_default());
             }
             Ok(())
         }
         AgentApiCommands::Interactive => {
             // The banner goes to stderr, so stdout carries only responses: one
             // compact JSON line per request line.
-            eprintln!("🤖 IronShell Agent API - Interactive Mode");
-            eprintln!("Send JSON requests (one per line), receive JSON responses");
-            eprintln!("Press Ctrl+D to exit\n");
+            ironshell::seprintln!("🤖 IronShell Agent API - Interactive Mode");
+            ironshell::seprintln!("Send JSON requests (one per line), receive JSON responses");
+            ironshell::seprintln!("Press Ctrl+D to exit\n");
 
             let stdin = io::stdin();
             let mut stdout = io::stdout();
@@ -1205,7 +1207,7 @@ fn handle_agent_api_command(command: AgentApiCommands) -> Result<()> {
                     }
                     Ok(_) => {} // Empty line, skip
                     Err(e) => {
-                        eprintln!("Read error: {}", e);
+                        ironshell::seprintln!("Read error: {}", e);
                         break;
                     }
                 }
@@ -1295,7 +1297,7 @@ fn handle_assist(
                     history.push(format!("User: {}", input));
                     history.push(format!("Assistant: {}", code));
                 }
-                Err(e) => eprintln!("error: {e}"),
+                Err(e) => ironshell::seprintln!("error: {e}"),
             }
             println!();
         }

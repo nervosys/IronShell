@@ -52,15 +52,9 @@ use crate::env::Env;
 
 /// Truncate `s` to at most `max_bytes` bytes on a valid UTF-8 character
 /// boundary so multi-byte text never panics.
-fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> String {
+    // The one cut for display (src/secret_input.rs): scrubbed whole first.
+    crate::secret_input::head_bytes(s, max_bytes).text
 }
 
 /// Normalize a path for component-boundary containment checks: resolves `.`
@@ -320,7 +314,7 @@ impl HierarchyState {
     pub fn deregister_agent(&self, id: &AgentId) {
         self.active_agents.fetch_sub(1, Ordering::SeqCst);
         if self.config.trace_enabled {
-            eprintln!("[RLM] Agent {} completed", id);
+            crate::seprintln!("[RLM] Agent {} completed", id);
         }
     }
 
@@ -1077,7 +1071,7 @@ impl RecursiveAgent {
         self.children_spawned += 1;
 
         if self.state.config.trace_enabled {
-            eprintln!(
+            crate::seprintln!(
                 "[RLM] {} spawning child {} for: {}",
                 self.id,
                 child_id,
@@ -1389,7 +1383,7 @@ Spawning rules:
                         .to_string();
 
                     if self.state.config.trace_enabled {
-                        eprintln!(
+                        crate::seprintln!(
                             "[RLM] {} final output: {}",
                             self.id,
                             truncate_utf8_prefix(&out, 100)

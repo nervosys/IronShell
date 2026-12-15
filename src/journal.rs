@@ -131,7 +131,10 @@ impl Fingerprint {
             Before::Contents(bytes) => {
                 use ironcrypto::core_types::traits::Digest;
                 let digest = ironcrypto::hash::Sha256::digest(bytes.as_slice()).ok()?;
-                Some(Fingerprint::Digest(hex::encode(digest)))
+                Some(Fingerprint::digest_of(
+                    hex::encode(digest),
+                    crate::secret_input::touches_secret([bytes.as_slice()]),
+                ))
             }
             Before::Absent => Some(Fingerprint::Absent),
             Before::Directory | Before::Irreversible(_) => None,
@@ -152,6 +155,7 @@ impl Fingerprint {
         }
         let mut file = std::fs::File::open(p).ok()?;
         let mut hasher = ironcrypto::hash::Sha256::new();
+        let mut scan = crate::secret_input::SecretScan::new();
         let mut buf = vec![0u8; 1 << 20];
         loop {
             let n = file.read(&mut buf).ok()?;
@@ -159,8 +163,31 @@ impl Fingerprint {
                 break;
             }
             hasher.update(&buf[..n]);
+            scan.feed(&buf[..n]);
         }
-        Some(Fingerprint::Digest(hex::encode(hasher.finalize().ok()?)))
+        Some(Fingerprint::digest_of(
+            hex::encode(hasher.finalize().ok()?),
+            scan.found(),
+        ))
+    }
+
+    /// The fingerprint for a SHA-256 in hex. For contents that hold a secret
+    /// entered privately it is keyed ([`crate::secret_input::keyed_digest`]):
+    /// a plain hash of a short PIN is reversed offline, and the keyed one is
+    /// good only for this process's own comparisons (round 103 S-M4). The
+    /// same contents give the same keyed digest within the process, so the
+    /// check that a file was not changed since still works.
+    fn digest_of(hex: String, holds_secret: bool) -> Fingerprint {
+        if holds_secret {
+            Fingerprint::Digest(crate::secret_input::keyed_digest(hex.as_bytes()))
+        } else {
+            Fingerprint::Digest(hex)
+        }
+    }
+
+    /// Whether this fingerprint was made from contents that held a secret.
+    fn is_keyed(&self) -> bool {
+        matches!(self, Fingerprint::Digest(d) if crate::secret_input::is_keyed(d))
     }
 }
 
@@ -459,15 +486,28 @@ fn persist_in(dir: Option<PathBuf>, e: &Entry) {
     let path = dir.join(format!("{:08}.json", e.seq));
     let written = make_private_dir(&dir).and_then(|()| {
         let mut stored = StoredEntry::from(e);
-        // A file that held a secret entered privately is not copied into the
-        // session directory (src/secret_input.rs): the step is kept on disk as
-        // irreversible, and only this process can undo it.
-        if stored
-            .contents
-            .as_deref()
-            .is_some_and(crate::secret_input::bytes_hold_secret)
-        {
+        // A step that touched a secret entered privately (its path, the
+        // contents before it, the contents it left) is written to the session
+        // directory without it (src/secret_input.rs): no contents, no digest
+        // of the new contents (a keyed one means nothing to a later process,
+        // and a plain one of a short PIN is reversed offline), the path with
+        // the secret replaced, and the step irreversible. The entry in memory
+        // keeps all of it, so this process can still undo the step.
+        let touched = e.after.as_ref().is_some_and(Fingerprint::is_keyed)
+            || crate::secret_input::touches_secret([
+                e.path.as_bytes(),
+                stored.contents.as_deref().unwrap_or_default(),
+                stored
+                    .irreversible
+                    .as_deref()
+                    .unwrap_or_default()
+                    .as_bytes(),
+            ]);
+        if touched {
             stored.contents = None;
+            stored.after = None;
+            stored.directory = false;
+            stored.path = crate::secret_input::scrub_text(&stored.path).into_owned();
             stored.irreversible = Some(crate::secret_input::JOURNAL_WITHHELD.to_string());
         }
         let json = serde_json::to_vec(&stored)

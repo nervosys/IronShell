@@ -64,15 +64,9 @@ pub struct Plan {
 /// - Each step has validated tool name and arguments
 /// Return a prefix of `s` at most `max_bytes` bytes long on a valid UTF-8
 /// character boundary, so multi-byte text never panics.
-fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> String {
+    // The one cut for display (src/secret_input.rs): scrubbed whole first.
+    crate::secret_input::head_bytes(s, max_bytes).text
 }
 
 pub fn plan(goal: &str) -> Result<Plan> {
@@ -84,7 +78,7 @@ pub fn plan(goal: &str) -> Result<Plan> {
     check_rate_limit("agent_plan", 10, Duration::from_secs(60))
         .context("Rate limit exceeded for agent planning")?;
 
-    eprintln!(
+    crate::seprintln!(
         "[AGENT] Creating plan for goal: {}",
         if sanitized_goal.len() > 100 {
             format!("{}...", truncate_utf8_prefix(&sanitized_goal, 100))
@@ -274,11 +268,11 @@ pub fn execute(plan: &Plan) -> Result<()> {
     check_rate_limit("agent_execute", 5, Duration::from_secs(60))
         .context("Rate limit exceeded for agent execution")?;
 
-    eprintln!("[AGENT] Executing plan with {} steps", plan.steps.len());
+    crate::seprintln!("[AGENT] Executing plan with {} steps", plan.steps.len());
 
     // Validate and execute each step
     for (i, step) in plan.steps.iter().enumerate() {
-        eprintln!(
+        crate::seprintln!(
             "[AGENT] Step {}/{}: {} {:?}",
             i + 1,
             plan.steps.len(),
@@ -315,7 +309,7 @@ pub fn execute(plan: &Plan) -> Result<()> {
         execute_step(&step.tool, &args).with_context(|| format!("Step {}: execution failed", i))?;
     }
 
-    eprintln!("[AGENT] Plan execution completed successfully");
+    crate::seprintln!("[AGENT] Plan execution completed successfully");
     Ok(())
 }
 
@@ -386,8 +380,8 @@ fn execute_step(tool: &str, args: &[String]) -> Result<()> {
 fn execute_step_within(tool: &str, args: &[String], timeout_secs: u64) -> Result<()> {
     let start_time = Instant::now();
 
-    eprintln!("[AGENT] Executing: {} {:?}", tool, args);
-    eprintln!(
+    crate::seprintln!("[AGENT] Executing: {} {:?}", tool, args);
+    crate::seprintln!(
         "[AGENT] Sandbox: timeout={}s, max_output={}MB",
         timeout_secs,
         MAX_OUTPUT_SIZE_BYTES / (1024 * 1024)
@@ -415,7 +409,7 @@ fn execute_step_within(tool: &str, args: &[String], timeout_secs: u64) -> Result
     })?;
 
     if run.timed_out {
-        eprintln!("[AGENT] ❌ Timeout exceeded ({}s)", timeout_secs);
+        crate::seprintln!("[AGENT] ❌ Timeout exceeded ({}s)", timeout_secs);
         return Err(crate::safety::budget_exceeded(
             "agent",
             format!("`{tool}` did not finish within {timeout_secs} s"),
@@ -423,7 +417,7 @@ fn execute_step_within(tool: &str, args: &[String], timeout_secs: u64) -> Result
         ));
     }
     if run.stdout_truncated {
-        eprintln!(
+        crate::seprintln!(
             "[AGENT] ❌ Output size limit exceeded ({}MB)",
             MAX_OUTPUT_SIZE_BYTES / (1024 * 1024)
         );
@@ -435,7 +429,7 @@ fn execute_step_within(tool: &str, args: &[String], timeout_secs: u64) -> Result
     }
     if !run.success {
         let stderr_str = String::from_utf8_lossy(&run.stderr);
-        eprintln!("[AGENT] ❌ Command failed: {}", stderr_str);
+        crate::seprintln!("[AGENT] ❌ Command failed: {}", stderr_str);
         return Err(anyhow!(
             "Command failed with exit code {}: {}",
             run.code.unwrap_or(-1),
@@ -447,7 +441,7 @@ fn execute_step_within(tool: &str, args: &[String], timeout_secs: u64) -> Result
     let total_bytes = run.stdout.len();
     let stdout_str = String::from_utf8_lossy(&run.stdout);
 
-    eprintln!(
+    crate::seprintln!(
         "[AGENT] ✓ Completed in {:.2}s ({} bytes output)",
         elapsed.as_secs_f64(),
         total_bytes
@@ -460,7 +454,7 @@ fn execute_step_within(tool: &str, args: &[String], timeout_secs: u64) -> Result
         } else {
             stdout_str.to_string()
         };
-        eprintln!("[AGENT] Output: {}", preview.replace('\n', " "));
+        crate::seprintln!("[AGENT] Output: {}", preview.replace('\n', " "));
     }
 
     Ok(())
@@ -498,7 +492,7 @@ fn configure_sandbox(_cmd: &mut Command) -> Result<()> {
     // - CREATE_SUSPENDED for job assignment
     // - SetInformationJobObject for limits
 
-    eprintln!("[AGENT] Sandbox: Windows (timeout + output limits)");
+    crate::seprintln!("[AGENT] Sandbox: Windows (timeout + output limits)");
     Ok(())
 }
 
@@ -555,7 +549,7 @@ fn configure_sandbox(cmd: &mut Command) -> Result<()> {
         });
     }
 
-    eprintln!(
+    crate::seprintln!(
         "[AGENT] Sandbox: Linux (setrlimit: CPU={}s, MEM=512MB, FSIZE=100MB)",
         MAX_EXECUTION_TIMEOUT_SECS
     );
@@ -604,7 +598,7 @@ fn configure_sandbox(cmd: &mut Command) -> Result<()> {
         });
     }
 
-    eprintln!(
+    crate::seprintln!(
         "[AGENT] Sandbox: macOS (setrlimit: CPU={}s, MEM=512MB, FSIZE=100MB)",
         MAX_EXECUTION_TIMEOUT_SECS
     );
@@ -613,7 +607,7 @@ fn configure_sandbox(cmd: &mut Command) -> Result<()> {
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn configure_sandbox(_cmd: &mut Command) -> Result<()> {
-    eprintln!("[AGENT] Sandbox: Fallback (timeout + output limits only)");
+    crate::seprintln!("[AGENT] Sandbox: Fallback (timeout + output limits only)");
     Ok(())
 }
 
@@ -765,7 +759,7 @@ mod tests {
 
         let result = execute(&plan);
         if let Err(e) = &result {
-            eprintln!("Error executing command: {:?}", e);
+            crate::seprintln!("Error executing command: {:?}", e);
         }
         assert!(result.is_ok(), "command should succeed");
 

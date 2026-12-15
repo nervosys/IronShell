@@ -1,0 +1,10 @@
+# Raw writes to stderr allowed in src/, one line per file: `path: count: reason`.
+# A count is the raw occurrences, comments included, of `eprint!(`, `eprintln!(`
+# and `io::stderr()` (other than `io::stderr().is_terminal()`) in the file. The
+# shell's own messages go through `seprint!`/`seprintln!`
+# (secret_input::write_stderr), which hide a secret entered privately in every
+# mode (round 103 S-M3). The ratchet fails on a count above this, and on a
+# count below it until the number here is lowered.
+src/secret_input.rs: 3: write_stderr itself, and two skip notes in a console unit test
+src/posix.rs: 7: the POSIX subset's own stderr sink (write_real_stderr, flush_real_stderr, refusal_line and the `read -p` prompt), each through `redacted`, which runs secret_input::scrub_bytes first
+src/bin/aimodel.rs: 12: a separate model-daemon binary; it never reads or registers a secret, so its registry is always empty

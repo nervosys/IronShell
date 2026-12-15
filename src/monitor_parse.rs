@@ -26,7 +26,7 @@ fn text(s: &str) -> Value {
 
 /// A line that could not be read, as a coded failure that quotes it.
 fn unreadable(builtin: &str, tool: &str, what: &str, line: &str) -> anyhow::Error {
-    let shown: String = line.chars().take(120).collect();
+    let shown = crate::secret_input::head(line, 120).text;
     safety::tool_failed(builtin, tool, None, &format!("{what}: {shown:?}"))
 }
 

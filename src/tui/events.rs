@@ -101,13 +101,13 @@ fn handle_chat_normal(app: &mut App, key: crossterm::event::KeyEvent) -> Result<
             let markdown = app.export_to_markdown();
             // In real implementation, save to file
             std::fs::write("conversation_export.md", markdown)
-                .unwrap_or_else(|_| eprintln!("Failed to export conversation"));
+                .unwrap_or_else(|_| crate::seprintln!("Failed to export conversation"));
         }
         KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             // Export conversation to JSON
             if let Ok(json) = app.export_to_json() {
                 std::fs::write("conversation_export.json", json)
-                    .unwrap_or_else(|_| eprintln!("Failed to export JSON"));
+                    .unwrap_or_else(|_| crate::seprintln!("Failed to export JSON"));
             }
         }
         KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -172,9 +172,12 @@ fn handle_agent_normal(app: &mut App, key: crossterm::event::KeyEvent) -> Result
             let metrics = app.get_agent_metrics();
             // In real implementation, this would show a metrics panel
             for metric in metrics {
-                eprintln!(
+                crate::seprintln!(
                     "Agent: {} | Status: {:?} | Uptime: {}s | Tools: {}",
-                    metric.name, metric.status, metric.uptime_seconds, metric.tool_count
+                    metric.name,
+                    metric.status,
+                    metric.uptime_seconds,
+                    metric.tool_count
                 );
             }
         }
@@ -364,7 +367,7 @@ fn handle_search_normal(app: &mut App, key: crossterm::event::KeyEvent) -> Resul
         {
             let result_idx = app.search_results[app.search_result_index];
             if let Some(msg) = app.messages.get(result_idx) {
-                eprintln!("Would copy: {}", msg.content);
+                crate::seprintln!("Would copy: {}", msg.content);
             }
         }
         _ => {}

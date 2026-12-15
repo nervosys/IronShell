@@ -61,7 +61,7 @@ where
     tokio::select! {
         r = server => r,
         _ = deadline => {
-            eprintln!("shutdown: connections still open after {}s were closed", drain.as_secs());
+            crate::seprintln!("shutdown: connections still open after {}s were closed", drain.as_secs());
             Ok(())
         }
     }
@@ -92,7 +92,7 @@ pub async fn shutdown_signal() {
         _ = ctrl_c => {}
         _ = term => {}
     }
-    eprintln!("shutdown: signal received, finishing open requests");
+    crate::seprintln!("shutdown: signal received, finishing open requests");
 }
 
 #[cfg(test)]

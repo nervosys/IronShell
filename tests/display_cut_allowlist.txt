@@ -1,0 +1,21 @@
+# Text cuts allowed in src/ outside the one display cut, one line per file:
+# `path: count: reason`. A count is the raw occurrences, comments included, of
+# `chars().take(`, `is_char_boundary(`, `char_indices().nth(` and
+# `floor_char_boundary` in the file. Every preview of user data that is cut
+# short for display goes through secret_input::head, head_bytes, tail or clip,
+# which scrub a secret entered privately (and, in agent mode, a shaped secret)
+# from the whole text before the cut and hide a piece of one left at the edge
+# (round 103 S-M2). The ratchet fails on a count above this, and on a count
+# below it until the number here is lowered. These cuts are not previews.
+src/secret_input.rs: 3: the one display cut itself (head_of, head_bytes_of, tail)
+src/agent_api.rs: 2: truncate_description cuts the shell's own builtin descriptions to the provider's 1,024-character limit; no user data
+src/builtins.rs: 3: a `.exe` suffix test on a program name; the column of a serde error used to find the number literal it names, which is then quoted whole; whois output cut to a size before it is parsed into fields, and the record is scrubbed on output
+src/expression_refactor.rs: 2: checks that a source range lies on character boundaries before an edit
+src/rename_refactor.rs: 2: checks that a source range lies on character boundaries before an edit
+src/line_editor.rs: 2: the text before the cursor, for cursor movement; nothing is shown cut
+src/main.rs: 1: the shell's own MCP tool descriptions in `ish mcp tools`; no user data
+src/prompt.rs: 1: the first 7 characters of a git commit id for the prompt
+src/posix.rs: 5: positional work, not previews: a line and column from a character offset, two prefix and one-character tests, printf's `%.Ns` precision (bash's own output), and the bytes of a held character
+src/safety.rs: 8: span bookkeeping inside the redactor (character-boundary checks of match offsets); nothing is shown cut
+src/web_xpath.rs: 1: the 33-byte window an HTML entity name is read from
+src/yaml.rs: 1: the byte offset of the n-th character, for the parser's positions
