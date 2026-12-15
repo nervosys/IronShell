@@ -1596,6 +1596,12 @@ pub fn check_read_jail(builtin: &str, path: &str) -> Result<()> {
     }
     crate::safety::refuse_hard_linked_read(builtin, path)?;
     if !reads_no_content(builtin) && reads_text(builtin) {
+        // Round 108 D-L2: `gzip_read` refuses a stream that expands past its
+        // cap before the scan reads the stream for a key, as in human mode
+        // (a 250 MiB log was scanned for 54 s before that answer).
+        if builtin == "gzip_read" && key_rules_apply() {
+            crate::builtins::gzip_read_cap_first(builtin, path)?;
+        }
         refuse_private_key_read(builtin, path)?;
     }
     // A writing builtin that reads `path` to derive what it writes (the source
@@ -5194,15 +5200,7 @@ impl ProtectedContent {
     pub fn hint_for(self, path: &str) -> String {
         match self {
             ProtectedContent::OpaqueCompressed => {
-                let route = match opaque_compressed_format(path) {
-                    Some("xz") | Some("lzma") => "xz_decompress (it takes a .xz or .lzma file)",
-                    Some("bzip2") => "bzip2_decompress",
-                    Some("zstd") => "zstd_decompress",
-                    _ => "the program for its format, as an approved command",
-                };
-                format!(
-                    "decompress it first with {route}, and read what it holds; listing and hashing it are allowed"
-                )
+                opaque_compressed_hint(path, opaque_compressed_format(path).unwrap_or("compressed"))
             }
             ProtectedContent::OpaqueMember | ProtectedContent::UnjudgedContainer => {
                 let (_, route) = container_kind(path);
@@ -5605,6 +5603,10 @@ pub fn protected_content(path: &str) -> Option<ProtectedContent> {
     // seconds keyed by path, length and modification time, and a key renamed
     // over a judged file of the same length and time was read under the
     // other file's verdict. Every gate judges the bytes that are there now.
+    let key = verdict_key(path, &meta);
+    if let Some(found) = call_verdict(&key) {
+        return found;
+    }
     let found = protected_content_scan(path, &meta);
     // Round 102a D-M1: a scan the run's deadline stopped counted as a key
     // (fail closed) and every caller said the file "holds a private key". It
@@ -5614,7 +5616,118 @@ pub fn protected_content(path: &str) -> Option<ProtectedContent> {
     if crate::safety::deadline_passed() {
         return Some(ProtectedContent::ScanDeadline);
     }
+    keep_call_verdict(key, found);
     found
+}
+
+/// What a verdict within one builtin call is kept under: the path and the
+/// file's length, times and (on Unix) device and inode.
+#[derive(PartialEq, Eq)]
+struct VerdictKey {
+    path: String,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    inode: (u64, u64),
+}
+
+fn verdict_key(path: &str, meta: &fs::Metadata) -> VerdictKey {
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let inode = (0, 0);
+    VerdictKey {
+        path: path.to_string(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        created: meta.created().ok(),
+        inode,
+    }
+}
+
+thread_local! {
+    /// The verdicts made since the builtin call now running began (round 108
+    /// D-L2). The dispatcher's read jail and the builtin's own checks judge
+    /// the same file two or three times in one call (`file.read`,
+    /// `gzip_read`), each a full scan since round 106a removed the ten-second
+    /// cache of round 104a (S-H1: a key renamed over a judged file was read
+    /// under its verdict). A verdict is reused only within one call and only
+    /// for the same path, length, times and inode: no code of the script runs
+    /// between two judgements of one call, since a nested builtin call (a
+    /// lambda's, through `map` or `each`) starts with none kept and leaves
+    /// none behind. `None` outside a builtin call: nothing is kept.
+    static CALL_VERDICTS: std::cell::RefCell<Option<Vec<(VerdictKey, Option<ProtectedContent>)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The span of one builtin call for [`CALL_VERDICTS`]: verdicts made within it
+/// are reused within it, and the call that encloses it keeps none of them, nor
+/// of its own from before it.
+pub(crate) struct VerdictScope {
+    enclosed: bool,
+}
+
+pub(crate) fn verdict_scope() -> VerdictScope {
+    let enclosed = CALL_VERDICTS.with(|c| c.replace(Some(Vec::new())).is_some());
+    CALL_CHECKS.with(|c| c.borrow_mut().clear());
+    VerdictScope { enclosed }
+}
+
+impl Drop for VerdictScope {
+    fn drop(&mut self) {
+        let after = self.enclosed.then(Vec::new);
+        CALL_VERDICTS.with(|c| *c.borrow_mut() = after);
+        CALL_CHECKS.with(|c| c.borrow_mut().clear());
+    }
+}
+
+fn call_verdict(key: &VerdictKey) -> Option<Option<ProtectedContent>> {
+    CALL_VERDICTS.with(|c| {
+        c.borrow()
+            .as_ref()?
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| *v)
+    })
+}
+
+thread_local! {
+    /// The checks of [`first_in_call`] made in the builtin call now running.
+    static CALL_CHECKS: std::cell::RefCell<Vec<(&'static str, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the check `what` of `path` is the first in the builtin call now
+/// running (it is counted as made). Outside a builtin call every check is
+/// the first.
+pub(crate) fn first_in_call(what: &'static str, path: &str) -> bool {
+    if CALL_VERDICTS.with(|c| c.borrow().is_none()) {
+        return true;
+    }
+    CALL_CHECKS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.iter().any(|(w, p)| *w == what && p == path) {
+            return false;
+        }
+        c.push((what, path.to_string()));
+        true
+    })
+}
+
+fn keep_call_verdict(key: VerdictKey, found: Option<ProtectedContent>) {
+    if found == Some(ProtectedContent::ScanDeadline) {
+        return;
+    }
+    CALL_VERDICTS.with(|c| {
+        if let Some(kept) = c.borrow_mut().as_mut() {
+            if kept.len() < 64 {
+                kept.push((key, found));
+            }
+        }
+    });
 }
 
 /// [`protected_content`] of a regular file, the deadline not yet judged.
@@ -5871,13 +5984,7 @@ fn container_protected_content(path: &str, head: &[u8], file_len: u64) -> Option
 /// `None`.
 fn plain_stream_verdict(path: &str, kind: StreamKind) -> Option<Option<ProtectedContent>> {
     use std::io::{Read, Write};
-    let file = fs::File::open(path).ok()?;
-    let reader = std::io::BufReader::new(file);
-    let mut decoder: Box<dyn Read> = match kind {
-        StreamKind::Gzip => Box::new(flate2::read::MultiGzDecoder::new(reader)),
-        StreamKind::Zlib => Box::new(flate2::read::ZlibDecoder::new(reader)),
-        StreamKind::RawDeflate => Box::new(flate2::read::DeflateDecoder::new(reader)),
-    };
+    let mut decoder = open_plain_stream(path, kind)?;
     let mut first = Vec::with_capacity(64 * 1024);
     // An error past what decodes is judged on what decoded, as before.
     let _ = (&mut decoder)
@@ -5928,7 +6035,7 @@ fn plain_stream_verdict(path: &str, kind: StreamKind) -> Option<Option<Protected
             bytes: CONTAINER_SCAN_MAX_BYTES.saturating_sub(first.len() as u64),
             entries: CONTAINER_SCAN_MAX_ENTRIES,
         };
-        if let Some(kind) = lzma_alone_prefix_verdict(&first, true, 1, &mut lzma_budget) {
+        if let Some(kind) = lzma_alone_bytes_verdict(&first, 1, &mut lzma_budget) {
             return Some(Some(kind));
         }
         if kind != StreamKind::RawDeflate {
@@ -5940,14 +6047,23 @@ fn plain_stream_verdict(path: &str, kind: StreamKind) -> Option<Option<Protected
         }
         return Some(None);
     }
-    // A larger stream that opens an LZMA_Alone stream (round 106a S-H2): its
-    // first part is decoded, and a stream that goes on past it is not judged.
-    let mut lzma_budget = ContainerBudget {
-        bytes: CONTAINER_SCAN_MAX_BYTES,
-        entries: CONTAINER_SCAN_MAX_ENTRIES,
-    };
-    if let Some(kind) = lzma_alone_prefix_verdict(&first, false, 1, &mut lzma_budget) {
-        return Some(Some(kind));
+    // A larger stream that opens an LZMA_Alone stream (round 106a S-H2) is
+    // decoded as it comes from a second read of the file, to its end (round
+    // 108 D-M1: only its first 4 MiB were decoded, and an LZMA stream that went
+    // on past them was refused unjudged, so the `.gz` of an 8 MB sparse array
+    // could not be read).
+    if crate::lzma_trial::header_candidate(&first) {
+        let Some(again) = open_plain_stream(path, kind) else {
+            return Some(Some(ProtectedContent::UnjudgedContainer));
+        };
+        let mut lzma_budget = ContainerBudget {
+            bytes: CONTAINER_SCAN_MAX_BYTES,
+            entries: CONTAINER_SCAN_MAX_ENTRIES,
+        };
+        let decoded = crate::lzma_trial::decode(again, LZMA_TRIAL_MAX + 1);
+        if let Some(kind) = lzma_decoded_verdict(decoded, 1, &mut lzma_budget) {
+            return Some(Some(kind));
+        }
     }
     // A larger stream: spilled to a temporary file, bounded by KEY_SCAN_MAX.
     let tmp = std::env::temp_dir().join(format!(".ish-gzscan-{}", uuid::Uuid::new_v4()));
@@ -5987,6 +6103,16 @@ fn plain_stream_verdict(path: &str, kind: StreamKind) -> Option<Option<Protected
     let _ = fs::remove_file(&tmp);
     // A stream that could not be spilled is not judged: it fails closed.
     Some(verdict.unwrap_or(Some(ProtectedContent::UnjudgedContainer)))
+}
+
+/// The decompressed stream of the file at `path`, from its start.
+fn open_plain_stream(path: &str, kind: StreamKind) -> Option<Box<dyn std::io::Read>> {
+    let reader = std::io::BufReader::new(fs::File::open(path).ok()?);
+    Some(match kind {
+        StreamKind::Gzip => Box::new(flate2::read::MultiGzDecoder::new(reader)),
+        StreamKind::Zlib => Box::new(flate2::read::ZlibDecoder::new(reader)),
+        StreamKind::RawDeflate => Box::new(flate2::read::DeflateDecoder::new(reader)),
+    })
 }
 
 /// The wrapper of a single compressed stream that [`plain_stream_verdict`]
@@ -6207,7 +6333,7 @@ fn container_bytes_protected(
             return OPAQUE;
         }
         // Round 106a S-H2: an LZMA_Alone member is decoded and judged.
-        if let Some(kind) = lzma_alone_prefix_verdict(buf, true, depth, budget) {
+        if let Some(kind) = lzma_alone_bytes_verdict(buf, depth, budget) {
             return Some(kind);
         }
     }
@@ -6493,57 +6619,63 @@ fn lzma_alone_decode_file(path: &str) -> Option<crate::lzma_trial::Decoded> {
 
 /// The verdict on a file that may be an LZMA_Alone stream (round 106a S-H2;
 /// round 104a judged its header's shape, so a size field of 2^38 passed and
-/// a MATLAB v4 `.mat` file was refused). The file is decoded: a file that is
-/// no LZMA stream stops within a few bytes, and what decoded before the stop
-/// is judged as an archive member is (`xz -dc` prints it before it fails); a
-/// stream that decodes past [`LZMA_TRIAL_MAX`] cannot be judged and is
-/// opaque. `None` when it is not LZMA or holds nothing protected.
+/// a MATLAB v4 `.mat` file was refused). The file is decoded as every real
+/// decoder would decode it, and no further (round 108 D-M1, see
+/// `lzma_trial`): a file that is no LZMA stream stops within a few bytes, and
+/// what decoded before the stop is judged as an archive member is (`xz -dc`
+/// prints it before it fails); a stream that decodes past [`LZMA_TRIAL_MAX`]
+/// cannot be judged and is opaque. `None` when it is not LZMA or holds
+/// nothing protected.
 fn lzma_alone_file_verdict(path: &str, head: &[u8]) -> Option<ProtectedContent> {
-    use crate::lzma_trial::End;
     if !crate::lzma_trial::header_candidate(head) {
         return None;
     }
     let decoded = lzma_alone_decode_file(path)?;
-    match decoded.end {
-        End::Deadline => return Some(ProtectedContent::ScanDeadline),
-        End::Limit => return Some(ProtectedContent::OpaqueCompressed),
-        End::Clean | End::DataError | End::Truncated => {}
-    }
-    if decoded.out.len() < RAW_DEFLATE_TRIAL_MIN {
-        return None;
+    if decoded.end == crate::lzma_trial::End::Limit {
+        return Some(ProtectedContent::OpaqueCompressed);
     }
     let mut budget = ContainerBudget {
-        bytes: CONTAINER_SCAN_MAX_BYTES.saturating_sub(decoded.out.len() as u64),
+        bytes: CONTAINER_SCAN_MAX_BYTES,
         entries: CONTAINER_SCAN_MAX_ENTRIES,
     };
-    container_bytes_protected(&decoded.out, 1, &mut budget, false)
+    lzma_decoded_verdict(decoded, 1, &mut budget)
 }
 
-/// [`lzma_alone_file_verdict`] of bytes in memory: an archive member
-/// (`whole`), or the first part of a decoded stream, for which a decode that
-/// runs to the end of the bytes given means the stream goes on past what is
-/// judged.
-fn lzma_alone_prefix_verdict(
+/// [`lzma_alone_file_verdict`] of an archive member or a decompressed stream
+/// held whole in memory.
+fn lzma_alone_bytes_verdict(
     buf: &[u8],
-    whole: bool,
     depth: usize,
     budget: &mut ContainerBudget,
 ) -> Option<ProtectedContent> {
-    use crate::lzma_trial::End;
     if !crate::lzma_trial::header_candidate(buf) || depth >= CONTAINER_SCAN_MAX_DEPTH {
         return None;
     }
     let max = (budget.bytes.min(CONTAINER_SCAN_MAX_BYTES) as usize).saturating_add(1);
-    let decoded = crate::lzma_trial::decode(buf, max);
+    lzma_decoded_verdict(crate::lzma_trial::decode(buf, max), depth, budget)
+}
+
+/// The verdict on what an LZMA_Alone trial decoded: a decode past its bound
+/// is a container that could not be judged, one the deadline stopped is
+/// [`ProtectedContent::ScanDeadline`], and what decoded otherwise (to the
+/// stream's end, to the end of the input, or up to the byte where it stopped
+/// being LZMA) is judged as an archive member is.
+fn lzma_decoded_verdict(
+    decoded: crate::lzma_trial::Decoded,
+    depth: usize,
+    budget: &mut ContainerBudget,
+) -> Option<ProtectedContent> {
+    use crate::lzma_trial::End;
     match decoded.end {
         End::Deadline => return Some(ProtectedContent::ScanDeadline),
         End::Limit => return Some(ProtectedContent::UnjudgedContainer),
-        End::Truncated if !whole => return Some(ProtectedContent::UnjudgedContainer),
         End::Clean | End::DataError | End::Truncated => {}
     }
     if decoded.out.len() < RAW_DEFLATE_TRIAL_MIN {
         return None;
     }
+    // Only a stream that decodes to its end is charged, as a raw deflate
+    // trial is, so members that are no streams do not use the budget up.
     if decoded.end == End::Clean {
         budget.bytes = budget.bytes.saturating_sub(decoded.out.len() as u64);
     }
@@ -7891,8 +8023,28 @@ fn opaque_compressed_refusal(builtin: &str, path: &str, format: &str) -> anyhow:
             "access denied: {} is {format} compressed data, which cannot be inspected for private keys in agent mode, so its bytes are not printed",
             shown_for_refusal(path)
         ),
-        ProtectedContent::OpaqueCompressed.hint_for(path),
+        opaque_compressed_hint(path, format),
     )
+}
+
+/// The hint of a refusal of opaque compressed data: a decompressing builtin
+/// only when it takes the file as it is named (round 108 D-L1 of round 107:
+/// a raw array that decoded as an LZMA stream was sent to `xz_decompress`,
+/// which takes only a name ending in `.xz` or `.lzma`).
+fn opaque_compressed_hint(path: &str, format: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    let route = match format {
+        "xz" | "lzma" if lower.ends_with(".xz") || lower.ends_with(".lzma") => {
+            "decompress it first with xz_decompress"
+        }
+        "bzip2" if lower.ends_with(".bz2") => "decompress it first with bzip2_decompress",
+        "zstd" if lower.ends_with(".zst") => "decompress it first with zstd_decompress",
+        "xz" | "lzma" | "bzip2" | "zstd" => {
+            "decompress it first with the program for its format, as an approved command (xz_decompress, bzip2_decompress and zstd_decompress take a file named .xz or .lzma, .bz2 and .zst)"
+        }
+        _ => "decompress it first with the program for its format, as an approved command",
+    };
+    format!("{route}, and read what it holds; listing and hashing it are allowed")
 }
 
 /// Whether in-memory bytes hold a protected secret (binary container / DER key,
@@ -11478,6 +11630,66 @@ pub fn sanitize_tui_output(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 108 (D-M1 of round 107): a decompressing builtin is named only
+    /// for a file it takes by its name.
+    #[test]
+    fn opaque_hint_names_a_builtin_only_for_its_names() {
+        assert!(opaque_compressed_hint("a/x.lzma", "lzma").contains("xz_decompress, and"));
+        assert!(opaque_compressed_hint("x.XZ", "xz").contains("xz_decompress, and"));
+        assert!(opaque_compressed_hint("x.bz2", "bzip2").contains("bzip2_decompress, and"));
+        assert!(opaque_compressed_hint("x.zst", "zstd").contains("zstd_decompress, and"));
+        for (path, format) in [
+            ("grid_i32.bin", "lzma"),
+            ("data.npy", "xz"),
+            ("x.lzma.bak", "lzma"),
+            ("x.bin", "bzip2"),
+            ("x.zstd", "zstd"),
+        ] {
+            let hint = opaque_compressed_hint(path, format);
+            assert!(
+                hint.contains("the program for its format"),
+                "{path}: {hint}"
+            );
+            assert!(hint.contains("take a file named"), "{path}: {hint}");
+        }
+        assert!(!opaque_compressed_hint("x.7z", "7z").contains("_decompress"));
+    }
+
+    /// Round 108 (D-L2): a verdict is kept within one builtin call and is
+    /// gone after it; a nested call starts with none.
+    #[test]
+    fn call_verdicts_are_scoped_to_one_call() {
+        let dir = std::env::temp_dir().join(format!("ish-verdict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a.txt");
+        std::fs::write(&p, b"plain\n").unwrap();
+        let path = p.to_string_lossy().into_owned();
+        let meta = fs::metadata(&p).unwrap();
+        let key = || verdict_key(&path, &meta);
+        assert_eq!(call_verdict(&key()), None, "kept outside a call");
+        keep_call_verdict(key(), None);
+        assert_eq!(call_verdict(&key()), None, "kept outside a call");
+        {
+            let _outer = verdict_scope();
+            keep_call_verdict(key(), Some(ProtectedContent::PrivateKey));
+            assert_eq!(
+                call_verdict(&key()),
+                Some(Some(ProtectedContent::PrivateKey))
+            );
+            {
+                let _inner = verdict_scope();
+                assert_eq!(call_verdict(&key()), None, "a nested call saw it");
+                keep_call_verdict(key(), None);
+            }
+            assert_eq!(call_verdict(&key()), None, "the nested call's survived");
+            // A deadline verdict is never kept.
+            keep_call_verdict(key(), Some(ProtectedContent::ScanDeadline));
+            assert_eq!(call_verdict(&key()), None);
+        }
+        assert_eq!(call_verdict(&key()), None, "kept past the call");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn glob_base_and_remote_specs() {

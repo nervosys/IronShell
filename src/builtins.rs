@@ -4482,7 +4482,11 @@ pub fn call_with_input(
         .map_err(|e| crate::safety::ensure_structured(name, e))?;
 
     let prev = crate::safety::begin_builtin_call();
+    // Round 108 D-L2: a file judged for a private key twice in this call (by
+    // the dispatcher's read jail and by the builtin) is scanned once.
+    let verdicts = crate::security::verdict_scope();
     let result = call_with_input_inner(name, args, input, env);
+    drop(verdicts);
     crate::safety::end_builtin_call(prev);
     result.map_err(|e| crate::safety::ensure_structured(name, e))
 }
@@ -4810,11 +4814,24 @@ pub(crate) fn path_spelling_refusal(builtin: &str, s: &str) -> Option<crate::saf
         return None;
     }
     let (what, instead) = if is_file_url {
-        let rest = &s["file:".len()..];
-        let rest = rest.strip_prefix("//").unwrap_or(rest);
+        let after = &s["file:".len()..];
+        let authority = after.starts_with("//");
+        let rest = after.strip_prefix("//").unwrap_or(after);
+        let host = rest.split('/').next().unwrap_or("");
         // `file:///C:/x` names `C:/x`; `file:///x` names `/x`; `file://host/s`
-        // names the share `//host/s`.
-        let path = if rest.starts_with('/') {
+        // names the share `//host/s`; `file://localhost/x` names `/x`. Round
+        // 108 D-L7: `file://report.csv` and `file:report.csv`, with no path
+        // after the name, were offered as `//report.csv`, a share; the name
+        // itself is what they mean.
+        let rest = if authority && host.eq_ignore_ascii_case("localhost") && rest.len() > host.len()
+        {
+            &rest[host.len()..]
+        } else {
+            rest
+        };
+        let path = if !authority && !rest.starts_with('/') || !rest.contains('/') {
+            rest.to_string()
+        } else if rest.starts_with('/') {
             let b = rest.as_bytes();
             if b.len() >= 3 && b[1].is_ascii_alphabetic() && b[2] == b':' {
                 rest[1..].to_string()
@@ -49479,6 +49496,10 @@ fn tar_extract_in_process(archive: &str, root: &str) -> Result<bool> {
     }
     stage.commit_into(B, root_path)?;
     let mut fallback_made: usize = 0;
+    // Round 108 (D-L4 of round 107): a link that could be neither a link nor
+    // a junction or copy (its target is not in the archive) is named, as the
+    // help says; it was dropped silently.
+    let mut fallback_failed: Vec<String> = Vec::new();
     for (link, target) in &deferred {
         if windows_link_fallback(root, link, target) {
             fallback_made += 1;
@@ -49488,8 +49509,18 @@ fn tar_extract_in_process(archive: &str, root: &str) -> Result<bool> {
             );
         } else {
             skipped_links += 1;
+            let shown = link.strip_prefix(root_path).unwrap_or(link);
+            fallback_failed.push(format!(
+                "{} -> {target}",
+                shown.to_string_lossy().replace('\\', "/")
+            ));
         }
     }
+    note_links_not_created(
+        B,
+        &fallback_failed,
+        "this session may not create symbolic links, and the target is not a file or folder inside the destination",
+    );
     extracted += fallback_made;
     if extracted == 0 && skipped_links > 0 && not_created.is_empty() {
         return Err(crate::safety::bad_state_with_hint(
@@ -50089,6 +50120,41 @@ pub fn __test_gzip_decompress_capped(file: &str, cap: u64) -> Result<Value> {
 }
 
 /// All of a gzip stream in memory: every member, at most `cap` bytes out.
+/// The `gzip_read` cap, judged before the key scan reads the stream (round
+/// 108 D-L2): E_BUDGET_EXCEEDED, as [`gunzip_to_vec`] says it, when the file
+/// decompresses past [`crate::security::max_file_size_bytes`]. Anything else
+/// (no file, no gzip data) is left to the builtin, which reports it. The
+/// count is made once per call.
+pub(crate) fn gzip_read_cap_first(builtin: &str, path: &str) -> Result<()> {
+    let resolved = crate::safety::resolve_path_str(path);
+    if !crate::security::first_in_call("gzip_read_cap", &resolved) {
+        return Ok(());
+    }
+    let Ok(file) = fs::File::open(&resolved) else {
+        return Ok(());
+    };
+    let cap = crate::security::max_file_size_bytes()?;
+    match gunzip_capped(
+        GzMembers::new(std::io::BufReader::new(file)),
+        &mut std::io::sink(),
+        cap,
+    ) {
+        Ok(false) => Err(gzip_cap_error(builtin, path, cap)),
+        _ => Ok(()),
+    }
+}
+
+fn gzip_cap_error(builtin: &str, label: &str, cap: u64) -> anyhow::Error {
+    crate::safety::budget_exceeded(
+        builtin,
+        format!(
+            "{builtin}: {label} decompresses to more than {} MiB and was stopped",
+            cap / (1024 * 1024)
+        ),
+        "raise max_file_size_mb, or write the file out with gzip_decompress and read part of it with head, tail or line_read",
+    )
+}
+
 fn gunzip_to_vec<R: std::io::BufRead>(
     builtin: &str,
     label: &str,
@@ -50098,14 +50164,7 @@ fn gunzip_to_vec<R: std::io::BufRead>(
     let mut out = Vec::new();
     match gunzip_capped(GzMembers::new(src), &mut out, cap) {
         Ok(true) => Ok(out),
-        Ok(false) => Err(crate::safety::budget_exceeded(
-            builtin,
-            format!(
-                "{builtin}: {label} decompresses to more than {} MiB and was stopped",
-                cap / (1024 * 1024)
-            ),
-            "raise max_file_size_mb, or write the file out with gzip_decompress and read part of it with head, tail or line_read",
-        )),
+        Ok(false) => Err(gzip_cap_error(builtin, label, cap)),
         Err(e) => {
             // `unexpected end of file` for both a cut-off stream and text that
             // is no gzip at all hid which one the file was. The bytes are what
