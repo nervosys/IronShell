@@ -15688,7 +15688,7 @@ const NO_READ_PROGRAMS: &[&str] = &[
 /// Whether a program that names its own standard input in its words (see
 /// [`names_own_stdin`]) reads it by that name (round 106c): a command it
 /// runs (itself, the command `env` or a wrapper runs, a command of a `sh -c`
-/// string, a script a shell reads) has such a name as an operand and is not
+/// string, a script a shell reads) has such a name in a word and is not
 /// one of [`NO_READ_PROGRAMS`], or a `sh -c` string reads it with `<`. A
 /// shell's own `-c` string and the `$0` after it are not read as files; a
 /// command line too large to read through is taken to read it.
@@ -15729,8 +15729,13 @@ fn reads_own_stdin_by_name(cmd: &std::process::Command) -> bool {
         ) {
             return shell_file_script(&c.argv).is_some_and(|(f, _)| is_own_stdin_name(&f));
         }
+        // Any other program is taken to read a name of its standard input
+        // anywhere in a word (`sed '1r /dev/stdin'`, `awk 'getline <
+        // "/dev/stdin"'`, `--input=/dev/stdin`).
         c.argv[1..].iter().any(|w| {
-            is_own_stdin_name(w) || w.split_once('=').is_some_and(|(_, v)| is_own_stdin_name(v))
+            ["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"]
+                .iter()
+                .any(|n| w.contains(n))
         })
     })
 }

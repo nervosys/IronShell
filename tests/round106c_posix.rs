@@ -305,6 +305,14 @@ fn bh5_a_reader_of_dev_stdin_takes_what_bash_gives_it() {
         bad.len(),
         bad.join("\n")
     );
+    // A name of the standard input inside a word is read too.
+    check(
+        "bh5_word",
+        &[(
+            "printf '1\\n2\\n' | sed '1r /dev/stdin' a.txt",
+            "l1\n1\n2\nl2\nl3\nl4\nl5\n",
+        )],
+    );
 }
 
 // ── B-H1: an operand in a word that is not split ────────────────────────────
