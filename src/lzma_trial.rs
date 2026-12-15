@@ -1,5 +1,5 @@
-//! A bounded LZMA_Alone decoder for the private-key gate (round 106a S-H2,
-//! round 108 D-M1).
+//! A bounded LZMA decoder for the private-key gate (round 106a S-H2, round
+//! 108 D-M1, round 110a).
 //!
 //! LZMA_Alone (`.lzma`, `xz --format=lzma`, the LZMA SDK's `lzma e`) has no
 //! magic number. Round 104a recognised it by the shape of its 13-byte header,
@@ -8,6 +8,12 @@
 //! while ordinary files whose first bytes fit the shape (MATLAB v4 `.mat`
 //! data) were refused. The stream is recognised by decoding it: what decodes
 //! is judged, and a file that does not decode is not LZMA.
+//!
+//! Round 110a S-H4: the two other wrappers 7-Zip opens by content are decoded
+//! the same way: `.lzma86` (a filter byte, 0 or 1 for the x86 BCJ filter,
+//! before an LZMA_Alone header) and LZMA-compressed Flash (`ZWS`: a version,
+//! the file's length, the packed length and five property bytes, then the
+//! raw LZMA data), each as 7-Zip decodes it ([`Wrapper`]).
 //!
 //! The decoder follows the LZMA specification's reference decoder (Igor
 //! Pavlov's `LzmaSpec.cpp`, public domain), and accepts every stream any of
@@ -24,33 +30,46 @@
 //! - the uncompressed size only ends the stream (an end marker ends it too);
 //!   no size is refused (7-Zip refuses one of 2^56 or more, `xz` without
 //!   `--format=lzma` one of 2^38 or more, xz-java one of 2^63 or more);
-//! - streams written one after another are all decoded, as 7-Zip does
-//!   (round 107 S-H1).
+//! - an end marker after the stated size is read, as 7-Zip's `LzmaDec` (in
+//!   its `LZMA_FINISH_END` mode) and liblzma 5.4 and later read it: at the
+//!   stated size a range coder whose code is not 0 must be followed by the
+//!   marker, and the next stream starts after it (round 110a S-H2: the
+//!   marker's bytes were read as the next stream's header, which failed, and
+//!   a key in that next stream was never judged);
+//! - streams written one after another are all decoded, as 7-Zip and
+//!   Python's `lzma.decompress` do (round 107 S-H1).
 //!
 //! What every real decoder does check is checked here too, as they check it
 //! (round 108 D-M1, where ordinary sparse arrays were decoded as endless
 //! streams of zeros and refused as LZMA data past 64 MiB): a match distance
 //! must reach no further back than what was decoded and than the dictionary
-//! (the SDK and 7-Zip check it against the header's size raised to 4 KiB,
-//! liblzma and xz-java against that size rounded up to 16 bytes plus a few
-//! hundred bytes of their buffer; this decoder takes the header's size
-//! raised to 4 KiB, rounded up to 16, plus 4 KiB, so it never refuses a
-//! distance one of them takes). The history is kept in a window of that
+//! (the header's size raised to 4 KiB and rounded up to 16 bytes: round
+//! 110a measured xz 5.8.4, 7-Zip and Python's `lzma` with dictionaries of 0,
+//! 1 KiB, 4 KiB and 5000 bytes, and each takes a distance below that limit
+//! and refuses one at it; round 108 added 4 KiB to it, and so decoded a
+//! sparse array past the point where they all stop, into bytes no decoder
+//! gives). The history is kept in a window of that
 //! size, bounded at [`WINDOW_MAX`]; a distance past what the window holds
 //! that a decoder would take ends the decode as a limit (it cannot be
 //! judged), unless every byte that left the window was 0.
 //!
-//! A run of zero literals is decoded in time proportional to the input it
-//! reads, not to the output: while the range coder's code is 0 and the next
-//! input bytes are 0, every bit decodes as 0, so every decoder emits literal
-//! 0 bytes, and once the probabilities of that path are at their bound the
-//! range coder's range follows a fixed map, which this decoder steps through
-//! and, once it repeats, skips whole cycles of (a raw dump of a sparse
-//! numeric array, whose header fields fit LZMA_Alone's, is such a run). The
-//! output keeps [`ZERO_RUN_KEPT`] bytes of such a run, so its bound counts
-//! what can hold a key: no private key holds a run of 4 KiB of zero bytes,
-//! and a rule that reads zeros (DER padding, text with NUL bytes) reads 4 KiB
-//! of them as it reads more.
+//! Every byte decoded is returned, up to the caller's bound (round 110a
+//! S-H1: round 108 kept only 4 KiB of a run of zero bytes, so a PKCS#8 key
+//! with an 8 KiB attribute of zeros was judged shorter than it is and was
+//! not recognised). A run of zero literals is still decoded in time
+//! proportional to the input it reads, not to the output: while the range
+//! coder's code is 0 and the next input bytes are 0, every bit decodes as 0,
+//! so every decoder emits literal 0 bytes, and once the probabilities of that
+//! path are at their bound the range coder's range follows a fixed map,
+//! which this decoder steps through and, once it repeats, skips whole cycles
+//! of; the bytes it writes are the same as decoding each literal (a test
+//! checks the two decode alike). A raw dump of a sparse numeric array, whose
+//! first bytes fit an LZMA header, is such a run. When every byte decoded so
+//! far is 0, a stream that goes on past the bound is decoded on, counting
+//! the zero bytes it writes, to see whether every byte it decodes is 0
+//! ([`Decoded::all_zero`]): bytes that are all 0 hold no key, and are judged
+//! as such whatever their number. Any other byte past the bound ends the
+//! decode as a limit.
 
 use std::io::Read;
 
@@ -73,8 +92,41 @@ pub(crate) enum End {
 
 /// The bytes a trial decoded, and how it ended.
 pub(crate) struct Decoded {
+    /// What decoded, up to the caller's bound.
     pub out: Vec<u8>,
     pub end: End,
+    /// Whether every byte the streams decoded to was 0, those past the bound
+    /// included (none is lost: a byte that is not 0 past the bound ends the
+    /// decode as [`End::Limit`]). Bytes that are all 0 hold no key.
+    pub all_zero: bool,
+    /// How many zero bytes were decoded past the bound (counted, not kept).
+    #[cfg(test)]
+    pub zeros_past: u64,
+    /// How many zero bytes before `out` were dropped (see [`Sink::push`]):
+    /// what the decoders print is that many zero bytes, then `out`.
+    #[cfg(test)]
+    pub skipped: u64,
+}
+
+/// The LZMA wrappers the gate decodes, each as 7-Zip reads it (round 110a
+/// S-H4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wrapper {
+    /// LZMA_Alone: 13 header bytes, then the stream; streams may follow one
+    /// another.
+    Alone,
+    /// `.lzma86` (the LZMA SDK's `Lzma86Enc`, 7-Zip's `lzma86` format): a
+    /// filter byte (0 none, 1 the x86 BCJ filter, whose decoding is applied
+    /// to what decodes), then an LZMA_Alone header and stream; streams may
+    /// follow one another, each with its filter byte.
+    Lzma86,
+    /// LZMA-compressed Flash (`ZWS`): `ZWS`, a version byte, the length of
+    /// the uncompressed file (its 8-byte header included), the packed length,
+    /// five property bytes, then raw LZMA data that decodes to the file's
+    /// body. 7-Zip extracts it as an uncompressed `FWS` file: the 8 bytes
+    /// `FWS`, the version and the length, then the body, and that is what is
+    /// returned.
+    Swf,
 }
 
 /// The header and range-coder bytes every LZMA decoder requires before it
@@ -85,19 +137,38 @@ pub(crate) fn header_candidate(head: &[u8]) -> bool {
     head.len() >= 18 && head[0] < 225 && head[13] == 0
 }
 
+/// The wrappers whose header `head` (the first bytes of a file or member,
+/// at least 22 when it has them) fits. Only a decode says whether the rest is
+/// LZMA, and each that fits is decoded and judged.
+pub(crate) fn wrappers(head: &[u8]) -> Vec<Wrapper> {
+    let mut found = Vec::new();
+    if header_candidate(head) {
+        found.push(Wrapper::Alone);
+    }
+    if head.first().is_some_and(|&f| f <= 1) && header_candidate(&head[1..]) {
+        found.push(Wrapper::Lzma86);
+    }
+    if head.len() >= 22 && head.starts_with(b"ZWS") && head[12] < 225 && head[17] == 0 {
+        found.push(Wrapper::Swf);
+    }
+    found
+}
+
 /// The most history the decoder keeps (a dictionary larger than this is
 /// read up to it).
 const WINDOW_MAX: usize = 64 << 20;
 /// The smallest dictionary every decoder uses, whatever the header says.
 const DICT_MIN: u64 = 4096;
-/// What is added to the header's dictionary size before a distance is
-/// refused: liblzma and xz-java may take a few hundred bytes past it.
-const DICT_SLACK: u64 = 4096;
-/// The zero bytes of a fast-decoded run that the output keeps.
-pub(crate) const ZERO_RUN_KEPT: usize = 4096;
 /// The most literals the zero-run decoder steps through looking for the
 /// range coder's cycle before it gives up looking (it still decodes).
 const CYCLE_SEARCH_MAX: u64 = 1 << 22;
+/// The most work done past the caller's bound while every byte is 0: each
+/// symbol decoded (a match of zeros is one, whatever its length; each zero
+/// literal of a run decoded bit by bit is one). The zero-run path that skips
+/// whole cycles costs time in proportion to its input and is not counted.
+/// Past it the decode ends as a limit (round 110a: a sparse array's 76 MB of
+/// zeros past the bound, which Python's `lzma` prints, is about 2^26).
+const PAST_WORK_MAX: u64 = 1 << 28;
 
 const BIT_MODEL_TOTAL: u32 = 1 << 11;
 const PROB_INIT: u16 = (BIT_MODEL_TOTAL / 2) as u16;
@@ -157,6 +228,29 @@ impl<R: Read> Input<R> {
         let b = self.buf[self.pos];
         self.pos += 1;
         Some(b)
+    }
+
+    /// How many bytes are buffered after making sure, where the input has
+    /// them, that at least `n` are (the unread bytes are moved to the
+    /// buffer's start first). Nothing is consumed.
+    fn ensure(&mut self, n: usize) -> usize {
+        while self.len - self.pos < n && !self.eof {
+            if self.pos > 0 {
+                self.buf.copy_within(self.pos..self.len, 0);
+                self.len -= self.pos;
+                self.pos = 0;
+            }
+            if self.len == self.buf.len() {
+                break;
+            }
+            match self.inner.read(&mut self.buf[self.len..]) {
+                Ok(0) => self.eof = true,
+                Ok(n) => self.len += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => self.eof = true,
+            }
+        }
+        self.len - self.pos
     }
 
     /// How many zero bytes come next, as far as the buffer holds them (the
@@ -411,8 +505,9 @@ impl LenDecoder {
 }
 
 /// Decode the LZMA_Alone stream that `input` holds, up to `max_out` bytes of
-/// output (a stream still going at that point ends with [`End::Limit`]).
-/// What decoded before an error is returned with it: `xz -dc` prints it too.
+/// output (a stream still going at that point ends with [`End::Limit`],
+/// unless every byte it decoded is 0: see [`Decoded::all_zero`]). What
+/// decoded before an error is returned with it: `xz -dc` prints it too.
 ///
 /// Streams written one after another are all decoded, as 7-Zip and the LZMA
 /// SDK decode them (round 107 S-H1: the first stream ended the decode, so an
@@ -421,21 +516,19 @@ impl LenDecoder {
 /// its output follows the one before. A stream that ends cleanly with more
 /// bytes after it is followed by the next; bytes after it that are no stream
 /// end the decode as [`End::DataError`], with everything decoded before them.
-///
-/// A run of zero literals keeps [`ZERO_RUN_KEPT`] bytes in the output (see
-/// the module's notes), so `max_out` bounds the rest.
+#[cfg(test)]
 pub(crate) fn decode<R: Read>(input: R, max_out: usize) -> Decoded {
-    decode_with(input, max_out, Some(ZERO_RUN_KEPT))
+    decode_wrapped(Wrapper::Alone, input, max_out)
 }
 
-/// [`decode`], keeping `zero_run_kept` bytes of a run of zero literals, or
-/// with every literal decoded one by one (`None`, for tests that check the
-/// two decode the same bytes).
-pub(crate) fn decode_with<R: Read>(
-    input: R,
-    max_out: usize,
-    zero_run_kept: Option<usize>,
-) -> Decoded {
+/// [`decode`] of the data `wrapper` holds (round 110a S-H4).
+pub(crate) fn decode_wrapped<R: Read>(wrapper: Wrapper, input: R, max_out: usize) -> Decoded {
+    decode_impl(wrapper, input, max_out, true)
+}
+
+/// [`decode_wrapped`]; `fast` takes the zero-run path (tests turn it off to
+/// check that both decode the same bytes).
+fn decode_impl<R: Read>(wrapper: Wrapper, input: R, max_out: usize, fast: bool) -> Decoded {
     let mut input = Input {
         inner: input,
         buf: vec![0u8; INPUT_BUF].into_boxed_slice(),
@@ -444,57 +537,228 @@ pub(crate) fn decode_with<R: Read>(
         eof: false,
     };
     let mut out = Vec::new();
-    loop {
-        let end = decode_one(&mut input, &mut out, max_out, zero_run_kept);
-        if end != End::Clean {
-            out.truncate(max_out);
-            return Decoded { out, end };
-        }
-        if input.at_end() {
-            return Decoded {
-                out,
-                end: End::Clean,
+    let mut sink = Sink {
+        out: &mut out,
+        max: max_out,
+        nonzero: false,
+        zeros_past: 0,
+        past_work: 0,
+        reset_work: 0,
+        skipped: 0,
+    };
+    let end = if wrapper == Wrapper::Swf {
+        decode_swf(&mut input, &mut sink, fast)
+    } else {
+        loop {
+            let filter = if wrapper == Wrapper::Lzma86 {
+                match input.byte() {
+                    Some(f) if f <= 1 => f,
+                    Some(_) => break End::DataError,
+                    None => break End::Truncated,
+                }
+            } else {
+                0
             };
-        }
-        if out.len() >= max_out {
-            out.truncate(max_out);
-            return Decoded {
-                out,
-                end: End::Limit,
+            let start = sink.total();
+            let end = match read_header(&mut input) {
+                Ok(header) => decode_stream(&mut input, &mut sink, header, fast),
+                Err(end) => end,
             };
+            if filter == 1 {
+                // This stream's bytes that are kept, and where the first of
+                // them lies in the stream (a zero prefix may have been
+                // dropped, see [`Sink::push`]).
+                let at = start
+                    .saturating_sub(sink.skipped)
+                    .min(sink.out.len() as u64);
+                let pos = sink.skipped + at - start;
+                x86_decode(&mut sink.out[at as usize..], pos as u32);
+            }
+            if end != End::Clean {
+                break end;
+            }
+            if input.at_end() {
+                break End::Clean;
+            }
+            if crate::safety::deadline_passed() {
+                break End::Deadline;
+            }
         }
+    };
+    let all_zero = !sink.nonzero;
+    #[cfg(test)]
+    let (zeros_past, skipped) = (sink.zeros_past, sink.skipped);
+    Decoded {
+        out,
+        end,
+        all_zero,
+        #[cfg(test)]
+        zeros_past,
+        #[cfg(test)]
+        skipped,
     }
 }
 
-/// One stream of [`decode`], its output appended to `out`.
-fn decode_one<R: Read>(
-    input: &mut Input<R>,
-    out: &mut Vec<u8>,
-    max_out: usize,
-    zero_run_kept: Option<usize>,
-) -> End {
-    let mut header = [0u8; 13];
-    for slot in header.iter_mut() {
+/// An LZMA stream's header: the properties byte, the dictionary size and the
+/// uncompressed size, when it is stated.
+struct Header {
+    props: u8,
+    dict: u32,
+    size: Option<u64>,
+}
+
+/// The 13 bytes of an LZMA_Alone header.
+fn read_header<R: Read>(input: &mut Input<R>) -> Result<Header, End> {
+    let mut h = [0u8; 13];
+    for slot in h.iter_mut() {
+        *slot = input.byte().ok_or(End::Truncated)?;
+    }
+    if h[0] >= 225 {
+        return Err(End::DataError);
+    }
+    let size = u64::from_le_bytes([h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12]]);
+    Ok(Header {
+        props: h[0],
+        dict: u32::from_le_bytes([h[1], h[2], h[3], h[4]]),
+        size: (size != u64::MAX).then_some(size),
+    })
+}
+
+/// The `ZWS` wrapper: its 17-byte header, the 8 bytes of the `FWS` header
+/// 7-Zip writes in front of the body, then the body, whose size is the
+/// stated file length less those 8 bytes.
+fn decode_swf<R: Read>(input: &mut Input<R>, sink: &mut Sink<'_>, fast: bool) -> End {
+    let mut h = [0u8; 17];
+    for slot in h.iter_mut() {
         match input.byte() {
             Some(b) => *slot = b,
             None => return End::Truncated,
         }
     }
-    let props = header[0];
-    if props >= 225 {
+    if !h.starts_with(b"ZWS") || h[12] >= 225 {
         return End::DataError;
     }
+    for b in [b'F', b'W', b'S', h[3], h[4], h[5], h[6], h[7]] {
+        if let Err(stop) = sink.push(b) {
+            return stop_end(stop);
+        }
+    }
+    let length = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
+    let header = Header {
+        props: h[12],
+        dict: u32::from_le_bytes([h[13], h[14], h[15], h[16]]),
+        size: Some(u64::from(length).saturating_sub(8)),
+    };
+    decode_stream(input, sink, header, fast)
+}
+
+/// Where decoded bytes go: kept up to the caller's bound; past it, counted
+/// while every byte decoded is 0.
+struct Sink<'a> {
+    out: &'a mut Vec<u8>,
+    max: usize,
+    /// Whether a byte that is not 0 was decoded.
+    nonzero: bool,
+    zeros_past: u64,
+    /// The work done past the bound (see [`PAST_WORK_MAX`]).
+    past_work: u64,
+    /// The zero bytes dropped from the start of the output: when every byte
+    /// so far is 0 and the bound is reached, the first byte that is not 0
+    /// starts what is kept again.
+    skipped: u64,
+    /// The probabilities set up for the streams decoded so far (each stream
+    /// starts with all of them reset, as in every decoder).
+    reset_work: u64,
+}
+
+impl Sink<'_> {
+    #[inline]
+    fn push(&mut self, b: u8) -> Result<(), Stop> {
+        if self.out.len() < self.max {
+            self.out.push(b);
+            self.nonzero |= b != 0;
+            return Ok(());
+        }
+        if b != 0 && !self.nonzero && self.past_work < PAST_WORK_MAX {
+            // Every byte so far is 0, and a key starts with a byte that is
+            // not (a DER SEQUENCE, a PEM line, a JSON object): what is kept
+            // starts again here, so a key behind any run of zeros is judged
+            // (the zeros dropped are counted in `skipped`).
+            self.skipped += self.out.len() as u64 + self.zeros_past;
+            self.zeros_past = 0;
+            self.out.clear();
+            self.out.push(b);
+            self.nonzero = true;
+            return Ok(());
+        }
+        if b != 0 || self.nonzero || self.past_work >= PAST_WORK_MAX {
+            // Not all zero, or not proven so.
+            self.nonzero = true;
+            return Err(Stop::Bound(End::Limit));
+        }
+        self.zeros_past += 1;
+        self.past_work += 1;
+        Ok(())
+    }
+
+    /// `n` zero bytes at once (a zero run, or a match while every byte is 0),
+    /// at the cost of `work` past the bound.
+    fn push_zeros(&mut self, n: u64, work: u64) -> Result<(), Stop> {
+        let room = (self.max - self.out.len()) as u64;
+        let take = n.min(room) as usize;
+        self.out.resize(self.out.len() + take, 0);
+        let rest = n - take as u64;
+        if rest > 0 {
+            if self.nonzero || self.past_work >= PAST_WORK_MAX {
+                self.nonzero = true;
+                return Err(Stop::Bound(End::Limit));
+            }
+            self.past_work += work;
+            self.zeros_past += rest;
+        }
+        Ok(())
+    }
+
+    /// How many bytes were decoded, kept or not.
+    fn total(&self) -> u64 {
+        self.skipped + self.out.len() as u64 + self.zeros_past
+    }
+
+    /// Whether every byte so far is 0 and the bound is reached, so that a
+    /// match copies zeros and nothing more is kept.
+    fn zeros_past_bound(&self) -> bool {
+        !self.nonzero && self.out.len() >= self.max
+    }
+
+    /// Whether the decode can go no further: the bound is reached and a byte
+    /// that is not 0 was decoded.
+    fn full(&self) -> bool {
+        self.out.len() >= self.max && self.nonzero
+    }
+}
+
+/// The most probabilities the streams of one input may reset between them
+/// (a stream of `lc + lp = 12` has 3 Mi): an input of many tiny streams
+/// costs no more than this before the decode ends as a limit.
+const RESET_WORK_MAX: u64 = 1 << 28;
+
+/// One stream, its header read, its output written to `sink`.
+fn decode_stream<R: Read>(
+    input: &mut Input<R>,
+    sink: &mut Sink<'_>,
+    header: Header,
+    fast: bool,
+) -> End {
+    let props = header.props;
     let lc = u32::from(props % 9);
     let lp = u32::from((props / 9) % 5);
     let pb = u32::from(props / 45);
-    let dict = u64::from(u32::from_le_bytes([
-        header[1], header[2], header[3], header[4],
-    ]));
-    let dict_limit = ((dict.max(DICT_MIN) + 15) & !15) + DICT_SLACK;
-    let size = u64::from_le_bytes([
-        header[5], header[6], header[7], header[8], header[9], header[10], header[11], header[12],
-    ]);
-    let known_size = (size != u64::MAX).then_some(size);
+    let dict = u64::from(header.dict);
+    // Round 110a: the limit xz 5.8, 7-Zip and Python's `lzma` apply,
+    // measured: a distance below the dictionary raised to 4 KiB and rounded
+    // up to 16 is taken, and one at it refused (round 108 added 4 KiB more,
+    // and decoded past where every one of them stops).
+    let dict_limit = (dict.max(DICT_MIN) + 15) & !15;
     let mut rc = RangeDecoder {
         input,
         range: 0,
@@ -503,19 +767,43 @@ fn decode_one<R: Read>(
     if let Err(stop) = rc.init() {
         return stop_end(stop);
     }
-    if known_size == Some(0) {
+    // A stream of size 0 whose code is 0 is done before its first symbol
+    // (an all-zero input reads as such streams one after another, 18 bytes
+    // each), and sets up no probabilities.
+    if header.size == Some(0) && rc.code == 0 {
         return End::Clean;
     }
-    let mut stream = Stream::new(lc, lp, pb, dict_limit, known_size);
-    match stream.symbols(&mut rc, out, max_out, zero_run_kept) {
-        Ok(End::Clean) => {
+    sink.reset_work += 0x300u64 << (lc + lp);
+    if sink.reset_work > RESET_WORK_MAX {
+        return End::Limit;
+    }
+    let mut stream = Stream::new(lc, lp, pb, dict_limit, header.size);
+    match stream.symbols(&mut rc, sink, fast) {
+        Ok(Ended::Marker) => {
             // The range coder's last normalization belongs to this stream:
             // the LZMA SDK and 7-Zip read it before the next stream's header
             // (a missing byte at the input's end changes nothing decoded).
             let _ = rc.normalize();
             End::Clean
         }
-        Ok(end) => end,
+        Ok(Ended::Size) => {
+            // At the stated size a decoder whose code is 0 is done. Any other
+            // code must be followed by the end marker (round 110a S-H2: 7-Zip
+            // in its LZMA_FINISH_END mode, and liblzma since 5.4, read it
+            // there; without it, both stop with a data error).
+            if rc.normalize().is_err() || rc.code == 0 {
+                return End::Clean;
+            }
+            match stream.end_marker(&mut rc) {
+                Ok(true) => {
+                    let _ = rc.normalize();
+                    End::Clean
+                }
+                Ok(false) => End::DataError,
+                Err(stop) => stop_end(stop),
+            }
+        }
+        Ok(Ended::Stopped(end)) => end,
         Err(stop) => stop_end(stop),
     }
 }
@@ -528,6 +816,82 @@ fn stop_end(stop: Stop) -> End {
     }
 }
 
+/// How [`Stream::symbols`] ended.
+enum Ended {
+    /// The end marker.
+    Marker,
+    /// The stated uncompressed size was reached.
+    Size,
+    /// Anything else: a data error, the bound or the deadline.
+    Stopped(End),
+}
+
+/// The x86 BCJ filter's decoding (liblzma's `simple/x86.c`, the LZMA SDK's
+/// `Bra86.c`, which agree), applied to a whole stream's output from its first
+/// byte, as 7-Zip applies it to an `.lzma86` stream whose filter byte is 1:
+/// the operand of each `E8` (CALL) or `E9` (JMP) whose high byte is 00 or FF
+/// is turned back from the absolute address the encoder wrote into the
+/// relative one. The last four bytes, which hold no whole instruction, are
+/// left as they are, as both leave them.
+fn x86_decode(buf: &mut [u8], start: u32) {
+    const ALLOWED: [bool; 8] = [true, true, true, false, true, false, false, false];
+    const BIT_NUMBER: [u32; 8] = [0, 1, 2, 2, 3, 3, 3, 3];
+    let ms_byte = |b: u8| b == 0 || b == 0xff;
+    if buf.len() < 5 {
+        return;
+    }
+    let mut prev_mask = 0u32;
+    let mut prev_pos = start.wrapping_sub(5);
+    let limit = buf.len() - 5;
+    let mut i = 0usize;
+    while i <= limit {
+        if buf[i] != 0xe8 && buf[i] != 0xe9 {
+            i += 1;
+            continue;
+        }
+        let pos = start.wrapping_add(i as u32);
+        let offset = pos.wrapping_sub(prev_pos);
+        prev_pos = pos;
+        if offset > 5 {
+            prev_mask = 0;
+        } else {
+            for _ in 0..offset {
+                prev_mask &= 0x77;
+                prev_mask <<= 1;
+            }
+        }
+        let b4 = buf[i + 4];
+        let m = prev_mask >> 1;
+        if ms_byte(b4) && m < 0x10 && ALLOWED[(m & 7) as usize] {
+            let mut src = u32::from_le_bytes([buf[i + 1], buf[i + 2], buf[i + 3], b4]);
+            let mut dest;
+            loop {
+                dest = src.wrapping_sub(pos.wrapping_add(5));
+                if prev_mask == 0 {
+                    break;
+                }
+                let n = BIT_NUMBER[((prev_mask >> 1) & 7) as usize];
+                if !ms_byte((dest >> (24 - n * 8)) as u8) {
+                    break;
+                }
+                src = dest ^ ((1u32 << (32 - n * 8)) - 1);
+            }
+            buf[i + 4] = !(((dest >> 24) & 1).wrapping_sub(1)) as u8;
+            buf[i + 3] = (dest >> 16) as u8;
+            buf[i + 2] = (dest >> 8) as u8;
+            buf[i + 1] = dest as u8;
+            i += 5;
+            prev_mask = 0;
+        } else {
+            i += 1;
+            prev_mask |= 1;
+            if ms_byte(b4) {
+                prev_mask |= 0x10;
+            }
+        }
+    }
+}
+
 /// The decoder's state for one stream.
 struct Stream {
     lc: u32,
@@ -535,8 +899,10 @@ struct Stream {
     pb: u32,
     dict_limit: u64,
     known_size: Option<u64>,
-    /// Bytes decoded in this stream (the output keeps fewer of a zero run).
+    /// Bytes decoded in this stream.
     total: u64,
+    state: usize,
+    reps: [usize; 4],
     window: Window,
     literal_probs: Vec<u16>,
     pos_slot: [[u16; 64]; 4],
@@ -561,6 +927,8 @@ impl Stream {
             dict_limit,
             known_size,
             total: 0,
+            state: 0,
+            reps: [0; 4],
             window: Window::new(dict_limit.min(WINDOW_MAX as u64) as usize),
             literal_probs: vec![PROB_INIT; 0x300usize << (lc + lp)],
             pos_slot: [[PROB_INIT; 64]; 4],
@@ -578,10 +946,10 @@ impl Stream {
     }
 
     #[inline]
-    fn put(&mut self, out: &mut Vec<u8>, b: u8) {
+    fn put(&mut self, sink: &mut Sink<'_>, b: u8) -> Result<(), Stop> {
         self.window.push(b);
-        out.push(b);
         self.total += 1;
+        sink.push(b)
     }
 
     /// Whether a distance is one every decoder refuses: past what was
@@ -591,42 +959,67 @@ impl Stream {
         dist as u64 >= self.total.min(self.dict_limit)
     }
 
+    /// Whether the next symbol is the end marker (a match whose distance is
+    /// `0xFFFF_FFFF`), read after the stated size.
+    fn end_marker<R: Read>(&mut self, rc: &mut RangeDecoder<'_, R>) -> Result<bool, Stop> {
+        let pos_state = self.total as usize & ((1usize << self.pb) - 1);
+        if rc.bit(&mut self.is_match[(self.state << 4) + pos_state])? == 0 {
+            return Ok(false);
+        }
+        if rc.bit(&mut self.is_rep[self.state])? != 0 {
+            return Ok(false);
+        }
+        let len = self.len_decoder.decode(rc, pos_state)?;
+        let dist = decode_distance(
+            rc,
+            &mut self.pos_slot,
+            &mut self.pos_decoders,
+            &mut self.align,
+            len,
+        )?;
+        Ok(dist == 0xFFFF_FFFF)
+    }
+
     fn symbols<R: Read>(
         &mut self,
         rc: &mut RangeDecoder<'_, R>,
-        out: &mut Vec<u8>,
-        max_out: usize,
-        zero_run_kept: Option<usize>,
-    ) -> Result<End, Stop> {
+        sink: &mut Sink<'_>,
+        fast: bool,
+    ) -> Result<Ended, Stop> {
         let (lc, pb_mask, lp_mask) = (self.lc, (1usize << self.pb) - 1, (1usize << self.lp) - 1);
-        let (mut rep0, mut rep1, mut rep2, mut rep3) = (0usize, 0usize, 0usize, 0usize);
-        let mut state = 0usize;
-        let mut next_deadline_check = out.len() + (1 << 20);
+        let mut next_deadline_check = self.total + (1 << 20);
         loop {
             if let Some(size) = self.known_size {
                 if self.total >= size {
-                    return Ok(End::Clean);
+                    return Ok(Ended::Size);
                 }
             }
-            if out.len() >= max_out {
-                return Ok(End::Limit);
+            if sink.full() {
+                return Ok(Ended::Stopped(End::Limit));
             }
-            if out.len() >= next_deadline_check {
-                next_deadline_check += 1 << 20;
+            if self.total >= next_deadline_check {
+                next_deadline_check = self.total + (1 << 20);
                 if crate::safety::deadline_passed() {
-                    return Ok(End::Deadline);
+                    return Ok(Ended::Stopped(End::Deadline));
                 }
             }
-            if let Some(keep) = zero_run_kept {
-                if rc.code == 0 && state == 0 && self.zero_literals_ready() {
-                    let n = self.zero_literals(rc)?;
-                    if n > 0 {
-                        let kept = n.min(keep as u64).min((max_out - out.len()) as u64) as usize;
-                        out.resize(out.len() + kept, 0);
-                        continue;
-                    }
+            if fast && self.state == 0 && self.zero_literals_ready() {
+                let n = if rc.code == 0 {
+                    self.zero_literals(rc)?
+                } else {
+                    0
+                };
+                if n > 0 {
+                    sink.push_zeros(n, 0)?;
+                    continue;
+                }
+                let n = self.zero_literals_coded(rc)?;
+                if n > 0 {
+                    sink.push_zeros(n, n)?;
+                    continue;
                 }
             }
+            let state = self.state;
             let pos = self.total as usize;
             let pos_state = pos & pb_mask;
             if rc.bit(&mut self.is_match[(state << 4) + pos_state])? == 0 {
@@ -639,9 +1032,9 @@ impl Stream {
                 let probs = &mut self.literal_probs[0x300 * lit_state..0x300 * (lit_state + 1)];
                 let mut symbol = 1usize;
                 if state >= 7 {
-                    let mut match_byte = match self.window.get(rep0) {
+                    let mut match_byte = match self.window.get(self.reps[0]) {
                         Some(b) => u32::from(b),
-                        None => return Ok(End::Limit),
+                        None => return Ok(Ended::Stopped(End::Limit)),
                     };
                     while symbol < 0x100 {
                         let match_bit = ((match_byte >> 7) & 1) as usize;
@@ -656,14 +1049,14 @@ impl Stream {
                 while symbol < 0x100 {
                     symbol = (symbol << 1) | rc.bit(&mut probs[symbol])? as usize;
                 }
-                self.put(out, (symbol - 0x100) as u8);
-                state = if state < 4 {
+                self.state = if state < 4 {
                     0
                 } else if state < 10 {
                     state - 3
                 } else {
                     state - 6
                 };
+                self.put(sink, (symbol - 0x100) as u8)?;
                 continue;
             }
             let mut len;
@@ -673,37 +1066,37 @@ impl Stream {
                 }
                 if rc.bit(&mut self.is_rep_g0[state])? == 0 {
                     if rc.bit(&mut self.is_rep0_long[(state << 4) + pos_state])? == 0 {
-                        state = if state < 7 { 9 } else { 11 };
-                        let Some(b) = self.window.get(rep0) else {
-                            return Ok(End::Limit);
+                        self.state = if state < 7 { 9 } else { 11 };
+                        let Some(b) = self.window.get(self.reps[0]) else {
+                            return Ok(Ended::Stopped(End::Limit));
                         };
-                        self.put(out, b);
+                        self.put(sink, b)?;
                         continue;
                     }
                 } else {
                     let dist;
                     if rc.bit(&mut self.is_rep_g1[state])? == 0 {
-                        dist = rep1;
+                        dist = self.reps[1];
                     } else {
                         if rc.bit(&mut self.is_rep_g2[state])? == 0 {
-                            dist = rep2;
+                            dist = self.reps[2];
                         } else {
-                            dist = rep3;
-                            rep3 = rep2;
+                            dist = self.reps[3];
+                            self.reps[3] = self.reps[2];
                         }
-                        rep2 = rep1;
+                        self.reps[2] = self.reps[1];
                     }
-                    rep1 = rep0;
-                    rep0 = dist;
+                    self.reps[1] = self.reps[0];
+                    self.reps[0] = dist;
                 }
                 len = self.rep_len_decoder.decode(rc, pos_state)?;
-                state = if state < 7 { 8 } else { 11 };
+                self.state = if state < 7 { 8 } else { 11 };
             } else {
-                rep3 = rep2;
-                rep2 = rep1;
-                rep1 = rep0;
+                self.reps[3] = self.reps[2];
+                self.reps[2] = self.reps[1];
+                self.reps[1] = self.reps[0];
                 len = self.len_decoder.decode(rc, pos_state)?;
-                state = if state < 7 { 7 } else { 10 };
+                self.state = if state < 7 { 7 } else { 10 };
                 let dist = decode_distance(
                     rc,
                     &mut self.pos_slot,
@@ -712,31 +1105,38 @@ impl Stream {
                     len,
                 )?;
                 if dist == 0xFFFF_FFFF {
-                    // The end marker.
-                    return Ok(End::Clean);
+                    return Ok(Ended::Marker);
                 }
-                rep0 = dist as usize;
-                if self.distance_invalid(rep0) {
+                self.reps[0] = dist as usize;
+                if self.distance_invalid(self.reps[0]) {
                     return Err(Stop::Data);
                 }
             }
             len += MATCH_MIN_LEN;
-            let mut truncated = false;
+            let mut cut = false;
             if let Some(size) = self.known_size {
                 let left = size.saturating_sub(self.total);
                 if (len as u64) > left {
                     len = left as usize;
-                    truncated = true;
+                    cut = true;
                 }
             }
-            for _ in 0..len {
-                let Some(b) = self.window.get(rep0) else {
-                    return Ok(End::Limit);
-                };
-                self.put(out, b);
+            if sink.zeros_past_bound() {
+                // Every byte so far is 0, the window's too: the match copies
+                // zeros, counted as one step.
+                self.window.push_zeros(len as u64);
+                self.total += len as u64;
+                sink.push_zeros(len as u64, 1)?;
+            } else {
+                for _ in 0..len {
+                    let Some(b) = self.window.get(self.reps[0]) else {
+                        return Ok(Ended::Stopped(End::Limit));
+                    };
+                    self.put(sink, b)?;
+                }
             }
-            if truncated {
-                return Ok(End::DataError);
+            if cut {
+                return Ok(Ended::Stopped(End::DataError));
             }
         }
     }
@@ -841,6 +1241,76 @@ impl Stream {
             }
         }
         rc.range = range;
+        self.total += done;
+        self.window.push_zeros(done);
+        Ok(done)
+    }
+
+    /// Decode a run of zero literals whatever the code (round 110a S-H1:
+    /// the run of [`Stream::zero_literals`] needs a code of 0, and a sparse
+    /// array's zeros decode with any code, one bit at a time). In state 0
+    /// after a 0 byte with the probabilities at their bound, each bit of a
+    /// zero literal leaves the probabilities as they are, so a literal is 0
+    /// when the code stays below the bound at each of its nine bits; the loop
+    /// does exactly the work of the ordinary decode of those bits, without
+    /// the window and the probability updates, and stops before the first
+    /// literal that is not a 0 byte (the ordinary decode goes on from there),
+    /// at the stated size, where fewer than nine bytes are buffered, and at
+    /// the deadline. Returns how many literals it decoded.
+    fn zero_literals_coded<R: Read>(&mut self, rc: &mut RangeDecoder<'_, R>) -> Result<u64, Stop> {
+        const MARGIN: usize = 9;
+        let left = self
+            .known_size
+            .map_or(u64::MAX, |s| s.saturating_sub(self.total));
+        let (mut range, mut code) = (rc.range, rc.code);
+        let mut done = 0u64;
+        let mut next_deadline_check = 1u64 << 20;
+        'outer: loop {
+            let avail = rc.input.ensure(MARGIN);
+            if avail < MARGIN {
+                break;
+            }
+            let buf = &rc.input.buf[rc.input.pos..rc.input.len];
+            let mut at = 0usize;
+            while at + MARGIN <= buf.len() {
+                if done >= left {
+                    rc.input.pos += at;
+                    break 'outer;
+                }
+                if done >= next_deadline_check {
+                    next_deadline_check = done + (1 << 20);
+                    if crate::safety::deadline_passed() {
+                        rc.input.pos += at;
+                        rc.range = range;
+                        rc.code = code;
+                        self.total += done;
+                        self.window.push_zeros(done);
+                        return Err(Stop::Bound(End::Deadline));
+                    }
+                }
+                let (mut r, mut c, mut p) = (range, code, at);
+                for _ in 0..9 {
+                    if r < TOP {
+                        r <<= 8;
+                        c = (c << 8) | u32::from(buf[p]);
+                        p += 1;
+                    }
+                    let bound = (r >> 11) * u32::from(PROB_MAX);
+                    if c >= bound {
+                        rc.input.pos += at;
+                        break 'outer;
+                    }
+                    r = bound;
+                }
+                range = r;
+                code = c;
+                at = p;
+                done += 1;
+            }
+            rc.input.pos += at;
+        }
+        rc.range = range;
+        rc.code = code;
         self.total += done;
         self.window.push_zeros(done);
         Ok(done)
@@ -1267,10 +1737,10 @@ mod tests {
     fn what_xz_and_7zip_print_is_a_prefix_of_what_decodes() {
         for (name, hex, xz_len, xz_hash, sz_len, sz_hash) in DIFFERENTIAL {
             let input = unhex(hex);
-            let slow = decode_with(&input[..], 1 << 24, None);
-            let all = decode_with(&input[..], 1 << 24, Some(usize::MAX));
-            assert_eq!(slow.out, all.out, "{name}: the zero-run path differs");
-            assert_eq!(slow.end, all.end, "{name}");
+            let slow = decode_impl(Wrapper::Alone, &input[..], 1 << 24, false);
+            let fast = decode(&input[..], 1 << 24);
+            assert_eq!(slow.out, fast.out, "{name}: the zero-run path differs");
+            assert_eq!(slow.end, fast.end, "{name}");
             for (who, len, hash) in [("xz", xz_len, xz_hash), ("7z", sz_len, sz_hash)] {
                 assert!(slow.out.len() >= *len, "{name}: {who} printed more");
                 assert_eq!(
@@ -1282,180 +1752,390 @@ mod tests {
         }
     }
 
-    /// A literal-only LZMA_Alone encoder (the range encoder of the LZMA
-    /// specification) for `zeros` zero bytes and then `payload`, with the
-    /// size in the header and no end marker; the zero run's coded bytes are
-    /// all 0 once its range repeats, so whole cycles of it are written at
-    /// once. xz and 7-Zip decode what it writes to the zeros and the payload.
-    fn zeros_then(zeros: u64, payload: &[u8]) -> Vec<u8> {
-        struct Enc {
-            low: u64,
-            range: u32,
-            cache: u8,
-            cache_size: u64,
-            out: Vec<u8>,
+    /// A literal-only LZMA encoder (the range encoder of the LZMA
+    /// specification, `lc 3, lp 0, pb 2`), for tests: runs of zero bytes
+    /// (whose coded bytes are all 0 once the range repeats, so whole cycles
+    /// are written at once), literals and the end marker. xz and 7-Zip decode
+    /// what it writes.
+    struct Enc {
+        low: u64,
+        range: u32,
+        cache: u8,
+        cache_size: u64,
+        out: Vec<u8>,
+        is_match: [u16; 4],
+        lit: Vec<u16>,
+        pos: u64,
+        prev: u8,
+    }
+
+    impl Enc {
+        fn new() -> Self {
+            Enc {
+                low: 0,
+                range: u32::MAX,
+                cache: 0,
+                cache_size: 1,
+                out: Vec::new(),
+                is_match: [1024; 4],
+                lit: vec![1024; 0x300 << 3],
+                pos: 0,
+                prev: 0,
+            }
         }
-        impl Enc {
-            fn shift_low(&mut self) {
-                if self.low < 0xFF00_0000 || self.low >= 1 << 32 {
-                    let carry = (self.low >> 32) as u8;
-                    let mut temp = self.cache;
-                    loop {
-                        self.out.push(temp.wrapping_add(carry));
-                        temp = 0xFF;
-                        self.cache_size -= 1;
-                        if self.cache_size == 0 {
-                            break;
+
+        fn shift_low(&mut self) {
+            if self.low < 0xFF00_0000 || self.low >= 1 << 32 {
+                let carry = (self.low >> 32) as u8;
+                let mut temp = self.cache;
+                loop {
+                    self.out.push(temp.wrapping_add(carry));
+                    temp = 0xFF;
+                    self.cache_size -= 1;
+                    if self.cache_size == 0 {
+                        break;
+                    }
+                }
+                self.cache = (self.low >> 24) as u8;
+            }
+            self.cache_size += 1;
+            self.low = (self.low & 0x00FF_FFFF) << 8;
+        }
+
+        fn bit(&mut self, p: &mut u16, b: u32) {
+            let bound = (self.range >> 11) * u32::from(*p);
+            if b == 0 {
+                self.range = bound;
+                *p += (2048 - *p) >> 5;
+            } else {
+                self.low += u64::from(bound);
+                self.range -= bound;
+                *p -= *p >> 5;
+            }
+            while self.range < TOP {
+                self.range <<= 8;
+                self.shift_low();
+            }
+        }
+
+        fn fresh_bit(&mut self, b: u32) {
+            let mut p = 1024u16;
+            self.bit(&mut p, b);
+        }
+
+        fn literal(&mut self, byte: u8) {
+            let mut m = self.is_match[(self.pos & 3) as usize];
+            self.bit(&mut m, 0);
+            self.is_match[(self.pos & 3) as usize] = m;
+            let base = 0x300 * usize::from(self.prev >> 5);
+            let mut sym = 1usize;
+            for i in (0..8).rev() {
+                let b = u32::from(byte >> i) & 1;
+                let mut p = self.lit[base + sym];
+                self.bit(&mut p, b);
+                self.lit[base + sym] = p;
+                sym = (sym << 1) | b as usize;
+            }
+            self.pos += 1;
+            self.prev = byte;
+        }
+
+        fn zeros(&mut self, zeros: u64) {
+            let mut done = 0u64;
+            let (mut power, mut lam) = (1u64, 0u64);
+            let mut tortoise: Option<(u32, usize)> = None;
+            let mut cycle: Option<(u32, u64, usize)> = None;
+            while done < zeros {
+                if let Some((anchor, len, bytes)) = cycle {
+                    if self.range == anchor && self.low == 0 && self.cache == 0 {
+                        let k = (zeros - done) / len;
+                        if k > 0 {
+                            self.out.resize(self.out.len() + k as usize * bytes, 0);
+                            self.pos += k * len;
+                            done += k * len;
+                            continue;
                         }
                     }
-                    self.cache = (self.low >> 24) as u8;
                 }
-                self.cache_size += 1;
-                self.low = (self.low & 0x00FF_FFFF) << 8;
+                self.literal(0);
+                done += 1;
+                if cycle.is_none() && done > 5000 && self.low == 0 {
+                    match tortoise {
+                        None => {
+                            tortoise = Some((self.range, self.out.len()));
+                            lam = 0;
+                        }
+                        Some((r, at)) => {
+                            lam += 1;
+                            if self.range == r {
+                                cycle = Some((r, lam, self.out.len() - at));
+                            } else if lam == power {
+                                tortoise = Some((self.range, self.out.len()));
+                                power *= 2;
+                                lam = 0;
+                            }
+                        }
+                    }
+                }
             }
-            fn bit(&mut self, p: &mut u16, b: u32) {
-                let bound = (self.range >> 11) * u32::from(*p);
-                if b == 0 {
-                    self.range = bound;
-                    *p += (2048 - *p) >> 5;
-                } else {
-                    self.low += u64::from(bound);
-                    self.range -= bound;
-                    *p -= *p >> 5;
-                }
+        }
+
+        /// The end marker: a match (state 0) of length 2 whose distance is
+        /// `0xFFFF_FFFF`, every probability on its path untouched.
+        fn marker(&mut self) {
+            let mut m = self.is_match[(self.pos & 3) as usize];
+            self.bit(&mut m, 1);
+            self.fresh_bit(0); // is_rep
+            self.fresh_bit(0); // len choice
+            for _ in 0..3 {
+                self.fresh_bit(0); // len low tree
+            }
+            for _ in 0..6 {
+                self.fresh_bit(1); // pos slot 63
+            }
+            for _ in 0..26 {
+                self.range >>= 1;
+                self.low += u64::from(self.range);
                 while self.range < TOP {
                     self.range <<= 8;
                     self.shift_low();
                 }
             }
-        }
-        let mut e = Enc {
-            low: 0,
-            range: u32::MAX,
-            cache: 0,
-            cache_size: 1,
-            out: Vec::new(),
-        };
-        // lc 3, lp 0, pb 2: the defaults.
-        let mut is_match = [1024u16; 4];
-        let mut lit = vec![1024u16; 0x300 << 3];
-        let mut pos = 0u64;
-        let mut prev = 0u8;
-        let mut literal = |e: &mut Enc, byte: u8, pos: &mut u64| {
-            e.bit(&mut is_match[(*pos & 3) as usize], 0);
-            let base = 0x300 * usize::from(prev >> 5);
-            let mut sym = 1usize;
-            for i in (0..8).rev() {
-                let b = u32::from(byte >> i) & 1;
-                e.bit(&mut lit[base + sym], b);
-                sym = (sym << 1) | b as usize;
-            }
-            *pos += 1;
-            prev = byte;
-        };
-        let mut done = 0u64;
-        let (mut power, mut lam) = (1u64, 0u64);
-        let mut tortoise: Option<(u32, usize)> = None;
-        let mut cycle: Option<(u32, u64, usize)> = None;
-        while done < zeros {
-            if let Some((anchor, len, bytes)) = cycle {
-                if e.range == anchor && e.low == 0 && e.cache == 0 {
-                    let k = (zeros - done) / len;
-                    if k > 0 {
-                        e.out.resize(e.out.len() + k as usize * bytes, 0);
-                        pos += k * len;
-                        done += k * len;
-                        continue;
-                    }
-                }
-            }
-            literal(&mut e, 0, &mut pos);
-            done += 1;
-            if cycle.is_none() && done > 5000 && e.low == 0 {
-                match tortoise {
-                    None => {
-                        tortoise = Some((e.range, e.out.len()));
-                        lam = 0;
-                    }
-                    Some((r, at)) => {
-                        lam += 1;
-                        if e.range == r {
-                            cycle = Some((r, lam, e.out.len() - at));
-                        } else if lam == power {
-                            tortoise = Some((e.range, e.out.len()));
-                            power *= 2;
-                            lam = 0;
-                        }
-                    }
-                }
+            for _ in 0..4 {
+                self.fresh_bit(1); // align
             }
         }
+
+        fn finish(mut self) -> Vec<u8> {
+            for _ in 0..5 {
+                self.shift_low();
+            }
+            self.out
+        }
+    }
+
+    /// An LZMA_Alone stream of `zeros` zero bytes then `payload`, the size
+    /// stated or not, with an end marker or not.
+    fn alone(zeros: u64, payload: &[u8], size: bool, marker: bool) -> Vec<u8> {
+        let mut e = Enc::new();
+        e.zeros(zeros);
         for &b in payload {
-            literal(&mut e, b, &mut pos);
+            e.literal(b);
         }
-        for _ in 0..5 {
-            e.shift_low();
+        if marker {
+            e.marker();
         }
         let mut blob = vec![0x5d];
         blob.extend_from_slice(&(1u32 << 20).to_le_bytes());
-        blob.extend_from_slice(&(zeros + payload.len() as u64).to_le_bytes());
-        blob.extend_from_slice(&e.out);
+        let stated = if size {
+            zeros + payload.len() as u64
+        } else {
+            u64::MAX
+        };
+        blob.extend_from_slice(&stated.to_le_bytes());
+        blob.extend_from_slice(&e.finish());
         blob
+    }
+
+    fn zeros_then(zeros: u64, payload: &[u8]) -> Vec<u8> {
+        alone(zeros, payload, true, false)
     }
 
     #[test]
     fn a_zero_run_decodes_as_literal_by_literal() {
         let payload = b"after the zeros: a payload\n".repeat(3);
         let blob = zeros_then(300_000, &payload);
-        let slow = decode_with(&blob[..], 1 << 24, None);
+        let slow = decode_impl(Wrapper::Alone, &blob[..], 1 << 24, false);
         assert_eq!(slow.end, End::Clean);
         assert_eq!(slow.out.len(), 300_000 + payload.len());
         assert!(slow.out.ends_with(&payload));
-        let all = decode_with(&blob[..], 1 << 24, Some(usize::MAX));
-        assert_eq!((all.out, all.end), (slow.out, slow.end));
-        let kept = decode(&blob[..], 1 << 24);
-        assert_eq!(kept.end, End::Clean);
-        // The zeros decoded before the path's probabilities reach their
-        // bound, then the kept part of the run, then the payload.
-        assert!(kept.out.len() < 4 * ZERO_RUN_KEPT, "{}", kept.out.len());
-        assert!(kept.out.ends_with(&payload));
+        let fast = decode(&blob[..], 1 << 24);
+        assert_eq!((fast.out, fast.end), (slow.out, slow.end));
+        assert!(!fast.all_zero);
     }
 
-    /// A payload after more zeros than the trial's output bound (64 MiB in
-    /// the gate) is reached and returned, in time proportional to the input:
-    /// a crafted prefix of filler cannot push a key past the judgement.
+    /// Round 110a S-H1: every zero byte of a run is returned (round 108 kept
+    /// 4 KiB of it), so what is judged has the length the decoders print.
     #[test]
-    fn a_payload_after_100_mib_of_zeros_is_reached() {
+    fn every_byte_of_a_zero_run_is_returned() {
+        let payload = b"tail".to_vec();
+        for zeros in [4095u64, 4096, 8192, 65_536, 1 << 20] {
+            let d = decode(&zeros_then(zeros, &payload)[..], 64 << 20);
+            assert_eq!(d.end, End::Clean);
+            assert_eq!(d.out.len() as u64, zeros + 4, "{zeros}");
+            assert!(d.out[..zeros as usize].iter().all(|&b| b == 0));
+            assert!(d.out.ends_with(&payload));
+        }
+    }
+
+    /// Round 110a S-H1: a payload after more zero bytes than the bound is
+    /// kept from its first byte that is not 0, the zeros before it counted
+    /// (a key starts with a byte that is not 0), in time proportional to the
+    /// input; more than the bound after that first byte is a limit.
+    #[test]
+    fn a_payload_past_the_bound_is_kept_from_its_first_byte() {
         let payload = b"the payload after the filler\n".repeat(4);
         let blob = zeros_then(100 << 20, &payload);
         let started = std::time::Instant::now();
         let d = decode(&blob[..], (64 << 20) + 1);
         assert_eq!(d.end, End::Clean);
-        assert!(d.out.ends_with(&payload));
-        assert!(d.out.len() < 4 * ZERO_RUN_KEPT, "{}", d.out.len());
+        assert_eq!(d.out, payload);
+        assert_eq!(d.skipped, 100 << 20);
+        assert!(!d.all_zero);
         let limit = if cfg!(debug_assertions) { 30 } else { 4 };
         assert!(started.elapsed().as_secs() < limit);
+        // The bytes after the first that is not 0 are bounded as before.
+        let d = decode(&blob[..], 16);
+        assert_eq!(d.end, End::Limit);
+        assert_eq!(&d.out[..], &payload[..16]);
+        // Under the bound, everything is kept.
+        let d = decode(&zeros_then(3 << 20, &payload)[..], (64 << 20) + 1);
+        assert_eq!(d.end, End::Clean);
+        assert_eq!(d.out.len(), (3 << 20) + payload.len());
+        assert_eq!(d.skipped, 0);
+        assert!(d.out.ends_with(&payload));
     }
 
-    /// A raw sparse array (its first bytes fit the header) stops within a
-    /// few KiB: the zeros decode as zero literals, and the first nonzero
-    /// value is no LZMA symbol a decoder takes, or it never ends.
+    /// A raw sparse array whose first bytes fit the header, with nothing but
+    /// zeros after them: every decoder that takes the header decodes zero
+    /// bytes to the end of the input, past the bound, and so does this one,
+    /// quickly, saying that every byte was 0.
     #[test]
-    fn a_sparse_array_is_decoded_briefly() {
+    fn an_all_zero_stream_past_the_bound_is_all_zero() {
         let mut a = vec![0u8; 4 << 20];
         a[0] = 0x5d;
         a[5..13].fill(0xff);
-        let mut x = 7u32;
-        for _ in 0..40 {
-            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            let at = 64 + (x as usize % (a.len() - 64));
-            a[at] = (x >> 16) as u8 | 1;
-        }
         let started = std::time::Instant::now();
         let d = decode(&a[..], (64 << 20) + 1);
-        assert_ne!(d.end, End::Limit);
-        assert!(d.out.len() < 1 << 20, "{}", d.out.len());
+        assert_eq!(d.end, End::Truncated);
+        assert!(d.all_zero);
+        assert!(d.zeros_past > 0);
+        assert_eq!(d.out.len(), (64 << 20) + 1);
         let limit = if cfg!(debug_assertions) { 30 } else { 2 };
         assert!(started.elapsed().as_secs() < limit);
+    }
+
+    /// Round 110a S-H2: a stream whose size is stated and that ends with an
+    /// end marker anyway (the LZMA SDK's `lzma e -eos`), then another stream:
+    /// 7-Zip reads the marker at the stated size and decodes the next stream,
+    /// and so does this decoder. Without the marker, the next stream follows
+    /// at once; a code that is not 0 at the size with no marker is a data
+    /// error.
+    #[test]
+    fn an_end_marker_after_the_stated_size_is_read() {
+        let first = b"GET /index.html 200 OK\n".repeat(20);
+        let second = b"the second stream\n".repeat(3);
+        for (size, marker) in [(true, true), (true, false), (false, true)] {
+            let s1 = alone(0, &first, size, marker);
+            let s2 = alone(0, &second, true, false);
+            let s3 = alone(0, &first, false, true);
+            let all = [s1.clone(), s2.clone(), s3.clone()].concat();
+            let d = decode(&all[..], 1 << 20);
+            assert_eq!(d.end, End::Clean, "size {size} marker {marker}");
+            assert_eq!(d.out, [&first[..], &second[..], &first[..]].concat());
+            // Garbage between the streams ends the decode there.
+            let junk = [s1, vec![0xff; 9], s2].concat();
+            let d = decode(&junk[..], 1 << 20);
+            assert_eq!(d.end, End::DataError);
+            assert_eq!(d.out, first);
+        }
+        // A stated size of 0 followed by an end marker, then a stream.
+        let empty = alone(0, b"", true, true);
+        let all = [empty, alone(0, &second, true, false)].concat();
+        let d = decode(&all[..], 1 << 20);
+        assert_eq!((d.end, d.out), (End::Clean, second.clone()));
+    }
+
+    /// The bytes the BCJ test runs on: an LCG's bytes, with `E8`, `E9`, 00
+    /// and FF frequent.
+    fn x86_sample() -> Vec<u8> {
+        let mut x = 12_345u32;
+        (0..4096)
+            .map(|_| {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let r = (x >> 16) as u8;
+                match r % 7 {
+                    0 => 0xe8,
+                    1 => 0xe9,
+                    2 => 0x00,
+                    3 => 0xff,
+                    _ => r,
+                }
+            })
+            .collect()
+    }
+
+    /// The x86 BCJ decoding of [`x86_sample`] is what liblzma's gives
+    /// (Python: `lzma.decompress` of its raw LZMA1 compression with the
+    /// filters `[FILTER_X86, FILTER_LZMA1]`; 499 bytes change).
+    #[test]
+    fn the_x86_filter_decodes_as_liblzma_does() {
+        let mut b = x86_sample();
+        assert_eq!(fnv(&b), 0x6bce_2471_688c_08c3);
+        x86_decode(&mut b, 0);
+        assert_eq!(fnv(&b), 0x9b3b_1150_467b_3c20);
+    }
+
+    /// Round 110a S-H1: the zero literals of a sparse numeric array (its
+    /// raw bytes, whose first fit an LZMA header, read as a stream: the code
+    /// is anything) decode alike by the run loop and bit by bit.
+    #[test]
+    fn zero_literals_with_any_code_decode_as_bit_by_bit() {
+        let mut x = 7u32;
+        for (lead, len) in [(0x93u8, 256 << 10), (0x5d, 128 << 10)] {
+            let mut b = vec![0u8; len];
+            b[0] = lead;
+            b[11] = 0xaa;
+            for at in (64..len).step_by(8) {
+                x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                if (x >> 16).is_multiple_of(97) {
+                    b[at] = (x >> 8) as u8;
+                }
+            }
+            for max in [1usize << 16, 1 << 22] {
+                let slow = decode_impl(Wrapper::Alone, &b[..], max, false);
+                let fast = decode_impl(Wrapper::Alone, &b[..], max, true);
+                assert_eq!(fast.end, slow.end, "{lead:x} {max}");
+                assert_eq!(fast.out, slow.out, "{lead:x} {max}");
+                assert_eq!(fast.all_zero, slow.all_zero, "{lead:x} {max}");
+                assert_eq!(fast.zeros_past, slow.zeros_past, "{lead:x} {max}");
+            }
+        }
+    }
+
+    /// Round 110a S-H4: `.lzma86`, with each filter byte, and `ZWS`.
+    #[test]
+    fn lzma86_and_swf_are_decoded() {
+        let log = log();
+        assert!(!wrappers(&unhex(LOG_HEX)).contains(&Wrapper::Lzma86));
+        let l86 = [vec![0u8], unhex(LOG_HEX)].concat();
+        assert!(wrappers(&l86).contains(&Wrapper::Lzma86));
+        let d = decode_wrapped(Wrapper::Lzma86, &l86[..], 1 << 20);
+        assert_eq!((d.end, d.out), (End::Clean, log.clone()));
+        // Filter 1: what decodes is the BCJ encoding, turned back.
+        let sample = x86_sample();
+        let s = alone(0, &sample, false, true);
+        let l86x = [vec![1u8], s.clone(), vec![0u8], s].concat();
+        let d = decode_wrapped(Wrapper::Lzma86, &l86x[..], 1 << 20);
+        assert_eq!(d.end, End::Clean);
+        assert_eq!(d.out.len(), 2 * sample.len());
+        assert_eq!(fnv(&d.out[..4096]), 0x9b3b_1150_467b_3c20);
+        assert_eq!(&d.out[4096..], &sample[..]);
+        // ZWS: version 13, the length with its 8-byte header, then the
+        // properties and the raw stream.
+        let raw = alone(0, &log, true, false);
+        let mut swf = b"ZWS\x0d".to_vec();
+        swf.extend_from_slice(&(log.len() as u32 + 8).to_le_bytes());
+        swf.extend_from_slice(&(raw.len() as u32 - 13).to_le_bytes());
+        swf.extend_from_slice(&raw[..5]);
+        swf.extend_from_slice(&raw[13..]);
+        assert!(wrappers(&swf).contains(&Wrapper::Swf));
+        let d = decode_wrapped(Wrapper::Swf, &swf[..], 1 << 20);
+        assert_eq!(d.end, End::Clean);
+        let mut want = b"FWS\x0d".to_vec();
+        want.extend_from_slice(&(log.len() as u32 + 8).to_le_bytes());
+        want.extend_from_slice(&log);
+        assert_eq!(d.out, want);
+        assert!(!d.all_zero);
     }
 }

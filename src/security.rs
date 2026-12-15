@@ -2670,9 +2670,16 @@ fn buffer_holds_base64_pem(buf: &[u8]) -> bool {
     !base64_pem_hits(buf, false).is_empty() || !base64_pem_hits(buf, true).is_empty()
 }
 
-/// The longest base64 run, in characters, judged as an encoded DER key: an
-/// 8192-bit RSA key in PKCS#8 is about 6.4 KB, 8.6 K characters.
+/// The longest base64 run, in characters, judged as an encoded DER key of any
+/// shape: an 8192-bit RSA key in PKCS#8 is about 6.4 KB, 8.6 K characters.
+/// Round 110a S-H3: a longer one is judged when it opens as a PKCS#8 or
+/// encrypted PKCS#8 key ([`der_key_prefix`]), up to
+/// [`B64_DER_LONG_MAX_CHARS`], and past that by what opens it.
 const B64_DER_MAX_CHARS: usize = 64 * 1024;
+
+/// The longest base64 run decoded to judge a PKCS#8 key whole: the base64 of
+/// [`DER_KEY_READ_MAX`] bytes.
+const B64_DER_LONG_MAX_CHARS: usize = (DER_KEY_READ_MAX as usize).div_ceil(3) * 4 + 4;
 
 /// The shortest DER private key judged (an Ed25519 key in PKCS#8 is 48 bytes).
 const B64_DER_MIN_BYTES: usize = 40;
@@ -2869,10 +2876,22 @@ fn base64_der_key_at(buf: &[u8], at: usize, skip: usize) -> Option<usize> {
     let (whole, chars, pos) = match len {
         Some(len) => {
             let whole = hdr + len;
-            if whole < B64_DER_MIN_BYTES || (skip + whole).div_ceil(3) * 4 > B64_DER_MAX_CHARS {
+            let need = (skip + whole).div_ceil(3) * 4;
+            if whole < B64_DER_MIN_BYTES {
                 return None;
             }
-            let need = (skip + whole).div_ceil(3) * 4;
+            if need > B64_DER_MAX_CHARS {
+                let (pre, _) = b64_run_chars(buf, at, 1024);
+                let pre = decode_b64_chars(&pre);
+                if !pre.get(skip..).is_some_and(der_key_prefix) {
+                    return None;
+                }
+                if need > B64_DER_LONG_MAX_CHARS {
+                    // Too long to decode whole: judged by what opens it.
+                    let (_, pos) = b64_run_chars(buf, at, need);
+                    return Some(pos.last().map_or(at, |p| p + 1));
+                }
+            }
             let (chars, pos) = b64_run_chars(buf, at, need);
             (whole, chars, pos)
         }
@@ -5434,8 +5453,51 @@ fn ber_octets_nonempty(tag: u8, content: &[u8]) -> bool {
 }
 
 /// The most bytes of a file that opens with a DER SEQUENCE read to judge it
-/// as a key whole.
-const DER_KEY_READ_MAX: u64 = 64 * 1024;
+/// as a key whole (round 110a S-H3: 64 KiB were read whatever the SEQUENCE
+/// said, and a PKCS#8 key of 65 KB, its attributes or public key carried in
+/// it, was never judged). A key that states more than this is judged by the
+/// elements that open it ([`der_key_prefix`]).
+const DER_KEY_READ_MAX: u64 = 16 * 1024 * 1024;
+
+/// Whether `head`, the first bytes of a SEQUENCE too long to judge whole,
+/// opens as a PKCS#8 private key (`PrivateKeyInfo` / `OneAsymmetricKey`:
+/// version 0 or 1, an AlgorithmIdentifier that opens with an OID, then the
+/// header of the OCTET STRING that holds the key) or as an
+/// `EncryptedPrivateKeyInfo` (a password-based encryption AlgorithmIdentifier,
+/// then the header of the OCTET STRING). These are the keys that grow without
+/// bound (attributes, or a post-quantum key's public key, carried in them); a
+/// certificate, a CRL, a CMS structure, a CSR and a DigestInfo open
+/// otherwise (see [`der_private_key_content`]).
+fn der_key_prefix(head: &[u8]) -> bool {
+    let Some((0x30, h, _)) = der_header(head) else {
+        return false;
+    };
+    let Some(body) = head.get(h..) else {
+        return false;
+    };
+    match ber_tlv(body, 0) {
+        Some((0x02, version, n)) => {
+            if version != [0] && version != [1] {
+                return false;
+            }
+            let rest = &body[n..];
+            let Some((0x30, ah, _)) = der_header(rest) else {
+                return false;
+            };
+            if rest.get(ah) != Some(&0x06) {
+                return false;
+            }
+            let Some((_, _, an)) = ber_tlv(rest, 0) else {
+                return false;
+            };
+            matches!(rest.get(an), Some(0x04 | 0x24))
+        }
+        Some((0x30, alg, n)) => {
+            password_encryption_alg(alg) && matches!(body.get(n), Some(0x04 | 0x24))
+        }
+        _ => false,
+    }
+}
 
 /// The DER of the OID pkcs7-data (1.2.840.113549.1.7.1), with its header.
 const PKCS7_DATA_OID: [u8; 11] = [
@@ -5785,18 +5847,32 @@ fn protected_content_single(path: &str, meta: &fs::Metadata) -> Option<Protected
         return None;
     }
     let mut file = fs::File::open(path).ok()?;
-    let mut head = Vec::with_capacity(1024);
-    (&file).take(1024).read_to_end(&mut head).ok()?;
-    // A DER key is judged whole (round 96a D-M1), so a file that opens with a
-    // SEQUENCE is read up to the largest key there is (an RSA key of 16384
-    // bits is under 10 KiB).
-    if head.first() == Some(&0x30) && head.len() == 1024 {
-        (&file)
-            .take(DER_KEY_READ_MAX - 1024)
-            .read_to_end(&mut head)
-            .ok()?;
-    }
+    // Round 110a S-H4: 4 KiB, so that formats named by a field past the first
+    // KiB (HFS+ at 1024) are seen.
+    let mut head = Vec::with_capacity(HEAD_READ);
+    (&file).take(HEAD_READ as u64).read_to_end(&mut head).ok()?;
     let file_len = meta.len();
+    // A DER key is judged whole (round 96a D-M1), so a file that opens with a
+    // SEQUENCE is read up to the length the SEQUENCE states (to the end of the
+    // file for BER's indefinite length), within DER_KEY_READ_MAX (round 110a
+    // S-H3: a fixed 64 KiB was read, and a longer key was never judged).
+    let mut stated = None;
+    if head.first() == Some(&0x30) && head.len() == HEAD_READ {
+        stated = match der_header(&head) {
+            Some((_, h, Some(len))) => Some((h as u64).saturating_add(len as u64)),
+            _ => Some(file_len),
+        };
+        let want = stated
+            .unwrap_or(file_len)
+            .min(file_len)
+            .min(DER_KEY_READ_MAX);
+        if want > HEAD_READ as u64 {
+            (&file)
+                .take(want - HEAD_READ as u64)
+                .read_to_end(&mut head)
+                .ok()?;
+        }
+    }
     let tail_is_padding = |offset: u64| -> bool {
         if (file_len as usize) <= head.len() {
             return head
@@ -5825,15 +5901,52 @@ fn protected_content_single(path: &str, meta: &fs::Metadata) -> Option<Protected
     if let Some(kind) = binary_protected_kind(&head, file_len, tail_is_padding) {
         return Some(kind);
     }
+    // A SEQUENCE that states more than is read, and that opens as a PKCS#8 or
+    // encrypted PKCS#8 key, is judged by what opens it.
+    if stated.is_some_and(|whole| whole > DER_KEY_READ_MAX && whole <= file_len)
+        && der_key_prefix(&head)
+    {
+        return Some(ProtectedContent::PrivateKey);
+    }
     // Round 102a S-H1: compressed data the shell cannot decode is not judged,
     // and is refused for every use of its bytes, wherever the scan meets it.
-    if opaque_compressed_format_of(&head, Some(file_len)).is_some() {
+    if opaque_compressed_format_of(&head, Some(file_len)).is_some()
+        || opaque_by_place(path, &head, file_len).is_some()
+    {
         return Some(ProtectedContent::OpaqueCompressed);
     }
     // Round 106a S-H2: LZMA_Alone has no magic number, so it is recognised by
     // decoding it, and what decodes is judged.
     if let Some(kind) = lzma_alone_file_verdict(path, &head) {
         return Some(kind);
+    }
+    // Round 110a S-H4: uuencoded and Intel HEX text, which libarchive and
+    // 7-Zip decode.
+    if uu_head(&head) || ihex_head(&head) {
+        if file_len > CONTAINER_SCAN_MAX_BYTES {
+            return Some(ProtectedContent::UnjudgedContainer);
+        }
+        let text = fs::read(path).ok()?;
+        if let Some(out) = text_decoded(&text) {
+            let mut budget = ContainerBudget {
+                bytes: CONTAINER_SCAN_MAX_BYTES,
+                entries: CONTAINER_SCAN_MAX_ENTRIES,
+            };
+            if let Some(kind) = container_bytes_protected(&out, 1, &mut budget, false) {
+                return Some(kind);
+            }
+        }
+    }
+    // Round 110a S-H4: zlib-compressed Flash (`CWS`), as 7-Zip extracts it.
+    if swf_zlib_head(&head) {
+        let mut budget = ContainerBudget {
+            bytes: CONTAINER_SCAN_MAX_BYTES,
+            entries: CONTAINER_SCAN_MAX_ENTRIES,
+        };
+        let file = fs::File::open(path).ok()?;
+        if let Some(kind) = swf_zlib_verdict(&head, std::io::BufReader::new(file), 1, &mut budget) {
+            return Some(kind);
+        }
     }
     if let Some(kind) = container_protected_content(path, &head, file_len) {
         return Some(kind);
@@ -5852,6 +5965,271 @@ fn protected_content_single(path: &str, meta: &fs::Metadata) -> Option<Protected
         return Some(ProtectedContent::PrivateKey);
     }
     text_holds_private_key(path, meta).then_some(ProtectedContent::PrivateKey)
+}
+
+/// The first bytes of a file read to judge what it is.
+const HEAD_READ: usize = 4096;
+
+/// Round 110a S-H4: the opaque formats found by more than the file's first
+/// bytes: NSIS data behind an installer's program, and an Apple disk image's
+/// trailer.
+fn opaque_by_place(path: &str, head: &[u8], file_len: u64) -> Option<&'static str> {
+    use std::io::{Read, Seek, SeekFrom};
+    // An archive behind a program (a 7-Zip, RAR or CAB self-extractor), where
+    // 7-Zip finds it: at the end of the program's sections.
+    if let Some(at) = pe_overlay_start(head).filter(|&at| at < file_len) {
+        let mut f = fs::File::open(path).ok()?;
+        let mut overlay = Vec::with_capacity(HEAD_READ);
+        if f.seek(SeekFrom::Start(at)).is_ok()
+            && (&mut f)
+                .take(HEAD_READ as u64)
+                .read_to_end(&mut overlay)
+                .is_ok()
+        {
+            if let Some(format) = opaque_compressed_format_of(&overlay, Some(file_len - at)) {
+                return Some(format);
+            }
+        }
+    }
+    // An ISO 9660 image whose files are compressed with zisofs, which
+    // libarchive decodes.
+    if file_len > ISO_PVD + 5 {
+        let mut f = fs::File::open(path).ok()?;
+        let mut id = [0u8; 5];
+        if f.seek(SeekFrom::Start(ISO_PVD)).is_ok()
+            && f.read_exact(&mut id).is_ok()
+            && &id == b"CD001"
+        {
+            let _ = f.seek(SeekFrom::Start(0));
+            let mut f = std::io::BufReader::with_capacity(1 << 20, f.take(KEY_SCAN_MAX));
+            let mut carry: Vec<u8> = Vec::new();
+            let mut chunk = vec![0u8; 1 << 20];
+            loop {
+                let n = match f.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                carry.extend_from_slice(&chunk[..n]);
+                if memchr::memmem::find(&carry, &ZISOFS_MAGIC).is_some() {
+                    return Some("zisofs");
+                }
+                let keep = carry.len().saturating_sub(ZISOFS_MAGIC.len() - 1);
+                carry.drain(..keep);
+                if scan_deadline_passed() {
+                    return Some("zisofs");
+                }
+            }
+        }
+    }
+    if file_len >= 512 {
+        let mut f = fs::File::open(path).ok()?;
+        let mut tail = [0u8; 512];
+        if f.seek(SeekFrom::Start(file_len - 512)).is_ok()
+            && f.read_exact(&mut tail).is_ok()
+            && dmg_trailer(&tail)
+        {
+            return Some("DMG");
+        }
+    }
+    if head.starts_with(b"MZ") {
+        if let Some(format) = pe_embedded_archive_file(path) {
+            return Some(format);
+        }
+    }
+    if head.starts_with(b"MZ") && file_len > 512 {
+        let f = fs::File::open(path).ok()?;
+        let mut f = std::io::BufReader::with_capacity(1 << 20, f.take(KEY_SCAN_MAX));
+        let mut block = Vec::with_capacity(512);
+        let mut at = 0u64;
+        loop {
+            block.clear();
+            if (&mut f).take(512).read_to_end(&mut block).is_err() || block.len() < 28 {
+                break;
+            }
+            if at > 0
+                && block[4..8] == [0xef, 0xbe, 0xad, 0xde]
+                && &block[8..20] == b"NullsoftInst"
+                && u32::from_le_bytes([block[0], block[1], block[2], block[3]]) < 16
+                && u64::from(u32::from_le_bytes([
+                    block[24], block[25], block[26], block[27],
+                ])) <= file_len - at
+            {
+                return Some("NSIS");
+            }
+            at += 512;
+            if at.is_multiple_of(64 << 20) && scan_deadline_passed() {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Where the primary volume descriptor of an ISO 9660 image lies, after its
+/// `CD001` type byte.
+const ISO_PVD: u64 = 32769;
+
+/// The header of a file compressed with zisofs (Rock Ridge `ZF`).
+const ZISOFS_MAGIC: [u8; 8] = [0x37, 0xe4, 0x53, 0x96, 0xc9, 0xdb, 0xd6, 0x07];
+
+/// Where the data after a PE program's last section starts (its overlay),
+/// read from its headers in `head`: `MZ`, the `PE` signature where `e_lfanew`
+/// says, and the section table.
+fn pe_overlay_start(head: &[u8]) -> Option<u64> {
+    if !head.starts_with(b"MZ") {
+        return None;
+    }
+    let u16_at = |o: usize| head.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |o: usize| {
+        head.get(o..o + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let pe = u32_at(0x3c)? as usize;
+    if head.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let sections = usize::from(u16_at(pe + 6)?);
+    let table = pe + 24 + usize::from(u16_at(pe + 20)?);
+    let mut end = 0u64;
+    for i in 0..sections.min(96) {
+        let at = table + 40 * i;
+        let size = u64::from(u32_at(at + 16)?);
+        let ptr = u64::from(u32_at(at + 20)?);
+        end = end.max(ptr + size);
+    }
+    (end > 0).then_some(end)
+}
+
+/// An archive in a format the shell cannot decode held anywhere in `buf`, a
+/// window of a program file, as 7-Zip finds one inside a program (in its
+/// resources or after its sections), each recognised by the checksum its
+/// header carries: a 7z start header (a CRC-32 of the 20 bytes after it),
+/// an xz stream header (a CRC-32 of its flags), a RAR 5 main header (a
+/// CRC-32), a RAR 4 archive header (a CRC-16) or a CAB header (its reserved
+/// fields 0 and version 1.3). A program that only holds the signature bytes
+/// (7-Zip's own `7z.dll`, `xz.exe`) has no such header after them.
+fn embedded_archive_at(buf: &[u8]) -> Option<&'static str> {
+    let crc = |b: &[u8]| {
+        let mut c = flate2::Crc::new();
+        c.update(b);
+        c.sum()
+    };
+    let u32_at = |b: &[u8], o: usize| {
+        b.get(o..o + 4)
+            .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+    };
+    for at in memchr::memmem::find_iter(buf, &[0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) {
+        let h = &buf[at..];
+        if h.len() >= 32 && h[6] == 0 && Some(crc(&h[12..32])) == u32_at(h, 8) {
+            return Some("7z");
+        }
+    }
+    for at in memchr::memmem::find_iter(buf, b"\xfd7zXZ\x00") {
+        let h = &buf[at..];
+        if h.len() >= 12 && h[6] == 0 && h[7] <= 0x0f && Some(crc(&h[6..8])) == u32_at(h, 8) {
+            return Some("xz");
+        }
+    }
+    for at in memchr::memmem::find_iter(buf, b"Rar!\x1a\x07") {
+        let h = &buf[at..];
+        if h.get(6..8) == Some(&[1, 0]) && h.len() >= 16 {
+            // RAR 5: a CRC-32 of the header size (a vint) and the header.
+            let mut size = 0usize;
+            let mut n = 0usize;
+            while n < 3 {
+                let b = h[12 + n];
+                size |= usize::from(b & 0x7f) << (7 * n);
+                n += 1;
+                if b & 0x80 == 0 {
+                    break;
+                }
+            }
+            if let Some(body) = h.get(12..12 + n + size) {
+                if size > 0 && Some(crc(body)) == u32_at(h, 8) && body.get(n) == Some(&1) {
+                    return Some("RAR");
+                }
+            }
+        } else if h.get(6) == Some(&0) && h.len() >= 14 {
+            // RAR 4: the archive header's CRC-16 (the low half of a CRC-32).
+            let size = usize::from(u16::from_le_bytes([h[12], h[13]]));
+            if h[9] == 0x73 && size >= 7 {
+                if let Some(body) = h.get(9..7 + size) {
+                    if crc(body) as u16 == u16::from_le_bytes([h[7], h[8]]) {
+                        return Some("RAR");
+                    }
+                }
+            }
+        }
+    }
+    for at in memchr::memmem::find_iter(buf, b"MSCF") {
+        let h = &buf[at..];
+        if h.len() >= 36
+            && u32_at(h, 4) == Some(0)
+            && u32_at(h, 12) == Some(0)
+            && u32_at(h, 20) == Some(0)
+            && h[24] == 3
+            && h[25] == 1
+            && u32_at(h, 8).is_some_and(|size| size >= 36)
+        {
+            return Some("CAB");
+        }
+    }
+    None
+}
+
+/// [`embedded_archive_at`] over a program file, read in windows that overlap
+/// by more than the longest header it checks.
+fn pe_embedded_archive_file(path: &str) -> Option<&'static str> {
+    use std::io::Read;
+    const OVERLAP: usize = 64;
+    let f = fs::File::open(path).ok()?;
+    let mut f = f.take(KEY_SCAN_MAX);
+    let mut buf: Vec<u8> = Vec::with_capacity((1 << 20) + OVERLAP);
+    let mut chunk = vec![0u8; 1 << 20];
+    loop {
+        let n = match f.read(&mut chunk) {
+            Ok(0) => return embedded_archive_at(&buf),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(format) = embedded_archive_at(&buf) {
+            return Some(format);
+        }
+        // A header that runs past the window is looked at again in the next.
+        let keep = buf.len().saturating_sub(OVERLAP);
+        buf.drain(..keep);
+        if scan_deadline_passed() {
+            return None;
+        }
+    }
+}
+
+/// [`opaque_by_place`] of bytes held in memory.
+fn opaque_by_place_of(buf: &[u8]) -> Option<&'static str> {
+    if buf.starts_with(b"MZ") {
+        if let Some(format) = embedded_archive_at(buf) {
+            return Some(format);
+        }
+    }
+    if dmg_trailer(buf) {
+        return Some("DMG");
+    }
+    if let Some(at) = pe_overlay_start(buf).and_then(|at| usize::try_from(at).ok()) {
+        if let Some(format) = buf
+            .get(at..)
+            .and_then(|o| opaque_compressed_format_of(o, Some(o.len() as u64)))
+        {
+            return Some(format);
+        }
+    }
+    if buf.get(ISO_PVD as usize..ISO_PVD as usize + 5) == Some(b"CD001")
+        && memchr::memmem::find(buf, &ZISOFS_MAGIC).is_some()
+    {
+        return Some("zisofs");
+    }
+    (buf.starts_with(b"MZ") && nsis_in(buf)).then_some("NSIS")
 }
 
 /// The most bytes a container is read and expanded to when it is judged for
@@ -5873,6 +6251,148 @@ fn opens_container(buf: &[u8]) -> bool {
         || has_valid_tar_header(buf)
         || cpio_header(buf).is_some()
         || buf.starts_with(b"!<arch>\n")
+        || cfb_header(buf)
+}
+
+/// Whether `buf` opens a Compound File (OLE2: `.doc`, `.xls`, `.ppt`, `.msg`,
+/// `.msi`): its signature, version 3 with 512-byte sectors or version 4 with
+/// 4096-byte ones, and 64-byte mini sectors.
+fn cfb_header(buf: &[u8]) -> bool {
+    buf.len() >= 512
+        && buf.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
+        && matches!(
+            (buf[26], buf[27], buf[30], buf[31]),
+            (3, 0, 9, 0) | (4, 0, 12, 0)
+        )
+        && buf[32..34] == [6, 0]
+}
+
+/// The streams of a Compound File (round 110a S-H4), each put together from
+/// its sectors in the order the file's allocation tables give, as 7-Zip,
+/// libgsf and Office read them: a stream's bytes lie in sectors of 512 or
+/// 4096 bytes, or 64-byte mini sectors for one under 4096 bytes, in any order,
+/// so the scan of the bytes in place cannot judge them. `None` when the
+/// structure does not read (a chain that leaves the file, loops, or is longer
+/// than the file allows), or the streams pass the byte budget.
+fn cfb_streams(buf: &[u8], budget: &mut ContainerBudget) -> Option<Vec<Vec<u8>>> {
+    const FREE: u32 = 0xffff_fffa;
+    let le32 = |b: &[u8], o: usize| -> Option<u32> {
+        b.get(o..o + 4)
+            .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+    };
+    let shift = u32::from(buf[30]);
+    let sector = 1usize << shift;
+    let sector_at = |id: u32| -> Option<&[u8]> {
+        let off = (id as usize).checked_add(1)?.checked_mul(sector)?;
+        buf.get(off..off.checked_add(sector)?)
+    };
+    let max_sectors = buf.len() / sector + 1;
+    // The allocation table's sectors: 109 in the header, then the DIFAT chain.
+    let mut fat_ids: Vec<u32> = (0..109)
+        .filter_map(|i| le32(buf, 76 + 4 * i))
+        .filter(|&id| id < FREE)
+        .collect();
+    let mut difat = le32(buf, 68)?;
+    let mut hops = 0usize;
+    while difat < FREE {
+        hops += 1;
+        if hops > max_sectors {
+            return None;
+        }
+        let s = sector_at(difat)?;
+        let per = sector / 4 - 1;
+        fat_ids.extend(
+            (0..per)
+                .filter_map(|i| le32(s, 4 * i))
+                .filter(|&id| id < FREE),
+        );
+        difat = le32(s, 4 * per)?;
+    }
+    if fat_ids.len() > max_sectors {
+        return None;
+    }
+    let mut fat = Vec::with_capacity(fat_ids.len() * sector / 4);
+    for id in fat_ids {
+        let s = sector_at(id)?;
+        fat.extend((0..sector / 4).filter_map(|i| le32(s, 4 * i)));
+    }
+    // A chain of sector ids from `start` in `table`, at most `limit` long.
+    let chain = |table: &[u32], start: u32, limit: usize| -> Option<Vec<u32>> {
+        let mut ids = Vec::new();
+        let mut id = start;
+        while id < FREE {
+            if ids.len() >= limit {
+                return None;
+            }
+            ids.push(id);
+            id = *table.get(id as usize)?;
+        }
+        Some(ids)
+    };
+    let read = |ids: &[u32], size: usize| -> Option<Vec<u8>> {
+        let mut out = Vec::with_capacity(size.min(ids.len() * sector));
+        for &id in ids {
+            out.extend_from_slice(sector_at(id)?);
+        }
+        if out.len() < size {
+            return None;
+        }
+        out.truncate(size);
+        Some(out)
+    };
+    let dir_ids = chain(&fat, le32(buf, 48)?, max_sectors)?;
+    let dir = read(&dir_ids, dir_ids.len() * sector)?;
+    let cutoff = le32(buf, 56)? as usize;
+    let entry = |i: usize| -> Option<(u8, u32, u64)> {
+        let e = dir.get(i * 128..i * 128 + 128)?;
+        let size = if shift == 9 {
+            u64::from(le32(e, 120)?)
+        } else {
+            u64::from(le32(e, 120)?) | u64::from(le32(e, 124)?) << 32
+        };
+        Some((e[66], le32(e, 116)?, size))
+    };
+    let (root_kind, root_start, root_size) = entry(0)?;
+    if root_kind != 5 {
+        return None;
+    }
+    let mini_ids = chain(&fat, root_start, max_sectors)?;
+    let mini_stream = read(&mini_ids, (root_size as usize).min(mini_ids.len() * sector))?;
+    let minifat_ids = chain(&fat, le32(buf, 60)?, max_sectors)?;
+    let minifat: Vec<u32> = read(&minifat_ids, minifat_ids.len() * sector)?
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|x| u32::from_le_bytes(*x))
+        .collect();
+    let mut streams = Vec::new();
+    for i in 1..dir.len() / 128 {
+        let Some((2, start, size)) = entry(i) else {
+            continue;
+        };
+        if size > budget.bytes || streams.len() >= budget.entries {
+            return None;
+        }
+        let size = size as usize;
+        let data = if size < cutoff {
+            let ids = chain(&minifat, start, mini_stream.len() / 64 + 1)?;
+            let mut out = Vec::with_capacity(size.min(ids.len() * 64));
+            for id in ids {
+                let off = id as usize * 64;
+                out.extend_from_slice(mini_stream.get(off..off + 64)?);
+            }
+            if out.len() < size {
+                return None;
+            }
+            out.truncate(size);
+            out
+        } else {
+            read(&chain(&fat, start, max_sectors)?, size)?
+        };
+        budget.bytes -= data.len() as u64;
+        streams.push(data);
+    }
+    Some(streams)
 }
 
 /// Where a zip archive's end-of-central-directory record lies in `tail`, the
@@ -5946,8 +6466,13 @@ fn container_protected_content(path: &str, head: &[u8], file_len: u64) -> Option
         return plain_stream_verdict(path, StreamKind::Zlib).flatten();
     }
     // Past the bounds the container is not judged, and fails closed (the
-    // coordinator's rule for round 100a: a key inside a 65 MiB tar).
+    // coordinator's rule for round 100a: a key inside a 65 MiB tar). A
+    // Compound File past them (a large `.msi`) is judged in place instead, as
+    // before round 110a: a key it keeps in sectors out of order is not seen.
     if file_len > CONTAINER_SCAN_MAX_BYTES {
+        if cfb_header(head) && !prefixed_zip {
+            return None;
+        }
         return Some(ProtectedContent::UnjudgedContainer);
     }
     let mut data = Vec::with_capacity(file_len as usize);
@@ -6052,7 +6577,7 @@ fn plain_stream_verdict(path: &str, kind: StreamKind) -> Option<Option<Protected
     // 108 D-M1: only its first 4 MiB were decoded, and an LZMA stream that went
     // on past them was refused unjudged, so the `.gz` of an 8 MB sparse array
     // could not be read).
-    if crate::lzma_trial::header_candidate(&first) {
+    for wrapper in crate::lzma_trial::wrappers(&first) {
         let Some(again) = open_plain_stream(path, kind) else {
             return Some(Some(ProtectedContent::UnjudgedContainer));
         };
@@ -6060,7 +6585,7 @@ fn plain_stream_verdict(path: &str, kind: StreamKind) -> Option<Option<Protected
             bytes: CONTAINER_SCAN_MAX_BYTES,
             entries: CONTAINER_SCAN_MAX_ENTRIES,
         };
-        let decoded = crate::lzma_trial::decode(again, LZMA_TRIAL_MAX + 1);
+        let decoded = crate::lzma_trial::decode_wrapped(wrapper, again, LZMA_TRIAL_MAX + 1);
         if let Some(kind) = lzma_decoded_verdict(decoded, 1, &mut lzma_budget) {
             return Some(Some(kind));
         }
@@ -6139,6 +6664,139 @@ fn zlib_header(b: &[u8]) -> bool {
         && cmf >> 4 <= 7
         && flg & 0x20 == 0
         && (u16::from(cmf) << 8 | u16::from(flg)) % 31 == 0
+}
+
+/// Whether `head` opens uuencoded text: `begin`, an octal mode, a name.
+fn uu_head(head: &[u8]) -> bool {
+    let Some(rest) = head.strip_prefix(b"begin ") else {
+        return false;
+    };
+    let mode = rest
+        .iter()
+        .take_while(|b| (b'0'..=b'7').contains(b))
+        .count();
+    (3..=4).contains(&mode) && rest.get(mode) == Some(&b' ')
+}
+
+/// Whether `head` opens an Intel HEX file: its first line one record whose
+/// checksum holds.
+fn ihex_head(head: &[u8]) -> bool {
+    let line = head.split(|&b| b == b'\n').next().unwrap_or(head);
+    head.first() == Some(&b':') && ihex_record(line).is_some()
+}
+
+/// One Intel HEX record (`:` then hex bytes: a count, an address, a type,
+/// the data, a checksum that makes their sum 0): its type and data.
+fn ihex_record(line: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let hex = line.strip_prefix(b":")?;
+    if hex.len() < 10 || hex.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = hex
+        .chunks(2)
+        .map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    let count = usize::from(bytes[0]);
+    if bytes.len() != count + 5 || bytes.iter().fold(0u8, |a, &b| a.wrapping_add(b)) != 0 {
+        return None;
+    }
+    Some((bytes[3], bytes[4..4 + count].to_vec()))
+}
+
+/// The bytes uuencoded or Intel HEX text decodes to, as `uudecode`,
+/// libarchive's `uu` filter and 7-Zip's IHex handler give them (Intel HEX
+/// data records in the order they are written). `None` when the text is not
+/// that encoding to its end (a line that is no record, a uuencoded line
+/// whose length does not hold its bytes).
+fn text_decoded(text: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut lines = text.split(|&b| b == b'\n');
+    if uu_head(text) {
+        lines.next();
+        for line in lines {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line == b"end" || line.is_empty() {
+                break;
+            }
+            let n = usize::from((line[0].wrapping_sub(32)) & 63);
+            if n == 0 {
+                break;
+            }
+            let body = &line[1..];
+            if body.len() < n.div_ceil(3) * 4 {
+                return None;
+            }
+            let mut got = Vec::with_capacity(n + 2);
+            for g in body.chunks(4).take(n.div_ceil(3)) {
+                let v: Vec<u32> = g
+                    .iter()
+                    .map(|&c| u32::from(c.wrapping_sub(32) & 63))
+                    .collect();
+                let w = (v[0] << 18) | (v[1] << 12) | (v[2] << 6) | v[3];
+                got.extend_from_slice(&[(w >> 16) as u8, (w >> 8) as u8, w as u8]);
+            }
+            got.truncate(n);
+            out.extend(got);
+        }
+        return Some(out);
+    }
+    for line in lines {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let (kind, data) = ihex_record(line)?;
+        match kind {
+            0 => out.extend(data),
+            1 => break,
+            2..=5 => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// Whether `head` opens a zlib-compressed Flash file (`CWS`, a version byte,
+/// the length of the uncompressed file, then a zlib stream).
+fn swf_zlib_head(head: &[u8]) -> bool {
+    head.len() >= 10 && head.starts_with(b"CWS") && zlib_header(&head[8..])
+}
+
+/// What 7-Zip extracts from a zlib-compressed Flash file read from its start
+/// by `file` (round 110a S-H4): the 8-byte `FWS` header, then the zlib stream
+/// after the first 8 bytes inflated up to the stated length less those 8 (a
+/// stream that fails gives what inflated before it failed). `None` when the
+/// body is longer than `max`.
+fn swf_zlib_extract<R: std::io::Read>(head: &[u8], mut file: R, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut skip = [0u8; 8];
+    if file.read_exact(&mut skip).is_err() {
+        return Some(Vec::new());
+    }
+    let length = u64::from(u32::from_le_bytes([head[4], head[5], head[6], head[7]]));
+    let mut out = b"FWS".to_vec();
+    out.extend_from_slice(&head[3..8]);
+    let _ = flate2::read::ZlibDecoder::new(file)
+        .take(length.saturating_sub(8).min(max.saturating_add(1)))
+        .read_to_end(&mut out);
+    (out.len() as u64 - 8 <= max).then_some(out)
+}
+
+/// The verdict on a zlib-compressed Flash file: what [`swf_zlib_extract`]
+/// gives is judged as an archive member is; past the byte budget it is a
+/// container that could not be judged.
+fn swf_zlib_verdict<R: std::io::Read>(
+    head: &[u8],
+    file: R,
+    depth: usize,
+    budget: &mut ContainerBudget,
+) -> Option<ProtectedContent> {
+    let Some(out) = swf_zlib_extract(head, file, budget.bytes) else {
+        return Some(ProtectedContent::UnjudgedContainer);
+    };
+    budget.bytes -= (out.len() as u64).saturating_sub(8);
+    container_bytes_protected(&out, depth, budget, false)
 }
 
 /// What is left of the bounds of one [`container_protected_content`] call.
@@ -6329,12 +6987,28 @@ fn container_bytes_protected(
         }
         // A member in a format the shell cannot decode (round 102a S-H1: an
         // xz or bzip2 key in a tar or zip was printed).
-        if opaque_compressed_format_of(buf, Some(buf.len() as u64)).is_some() {
+        if opaque_compressed_format_of(buf, Some(buf.len() as u64)).is_some()
+            || opaque_by_place_of(buf).is_some()
+        {
             return OPAQUE;
         }
         // Round 106a S-H2: an LZMA_Alone member is decoded and judged.
         if let Some(kind) = lzma_alone_bytes_verdict(buf, depth, budget) {
             return Some(kind);
+        }
+        // Round 110a S-H4: a uuencoded or Intel HEX member.
+        if (uu_head(buf) || ihex_head(buf)) && depth < CONTAINER_SCAN_MAX_DEPTH {
+            if let Some(out) = text_decoded(buf) {
+                if let Some(kind) = container_bytes_protected(&out, depth + 1, budget, false) {
+                    return Some(kind);
+                }
+            }
+        }
+        // Round 110a S-H4: a zlib-compressed Flash member.
+        if swf_zlib_head(buf) && depth < CONTAINER_SCAN_MAX_DEPTH {
+            if let Some(kind) = swf_zlib_verdict(buf, buf, depth + 1, budget) {
+                return Some(kind);
+            }
         }
     }
     let zip_at_end =
@@ -6344,8 +7018,9 @@ fn container_bytes_protected(
     let tar = has_valid_tar_header(buf);
     let cpio = cpio_header(buf).is_some();
     let ar = buf.starts_with(b"!<arch>\n");
+    let cfb = cfb_header(buf);
     let zlib = !top && zlib_header(buf);
-    if !(gzip || zip_start || zip_at_end || tar || cpio || ar || zlib) {
+    if !(gzip || zip_start || zip_at_end || tar || cpio || ar || zlib || cfb) {
         // Round 104a S-H1: a member that is a raw deflate stream announces
         // nothing; it is decoded, and what decodes is judged. A member that
         // is none (the usual case) stops at once.
@@ -6411,6 +7086,13 @@ fn container_bytes_protected(
             return OPAQUE;
         };
         return judge(members, budget);
+    }
+    if cfb {
+        // Round 110a S-H4: each stream of a Compound File, put together.
+        let Some(streams) = cfb_streams(buf, budget) else {
+            return OPAQUE;
+        };
+        return judge(streams.iter().map(Vec::as_slice).collect(), budget);
     }
     if zip_start || zip_at_end {
         let mut covered: Vec<(u64, u64)> = Vec::new();
@@ -6588,22 +7270,35 @@ fn raw_deflate_member_verdict(
 /// file is. `None` for any other file.
 pub(crate) fn opaque_compressed_format(path: &str) -> Option<&'static str> {
     use std::io::Read;
-    let mut head = Vec::with_capacity(64);
+    let mut head = Vec::with_capacity(HEAD_READ);
     let file = fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    file.take(64).read_to_end(&mut head).ok()?;
+    file.take(HEAD_READ as u64).read_to_end(&mut head).ok()?;
     if let Some(format) = opaque_compressed_format_of(&head, Some(len)) {
         return Some(format);
     }
+    if let Some(format) = opaque_by_place(path, &head, len) {
+        return Some(format);
+    }
     // Round 106a S-H2: an LZMA_Alone stream is opaque only when it decodes
-    // past what the scan judges (a shorter one is judged by what it holds).
-    if crate::lzma_trial::header_candidate(&head) {
-        let decoded = lzma_alone_decode_file(path)?;
+    // past what the scan judges (a shorter one is judged by what it holds);
+    // so are `.lzma86` and `ZWS` (round 110a S-H4).
+    for wrapper in crate::lzma_trial::wrappers(&head) {
+        let decoded = lzma_decode_file(path, wrapper)?;
         if decoded.end == crate::lzma_trial::End::Limit {
-            return Some("lzma");
+            return Some(lzma_wrapper_name(wrapper));
         }
     }
     None
+}
+
+/// The name of an LZMA wrapper in a refusal.
+fn lzma_wrapper_name(wrapper: crate::lzma_trial::Wrapper) -> &'static str {
+    match wrapper {
+        crate::lzma_trial::Wrapper::Alone => "lzma",
+        crate::lzma_trial::Wrapper::Lzma86 => "lzma86",
+        crate::lzma_trial::Wrapper::Swf => "LZMA-compressed Flash (ZWS)",
+    }
 }
 
 /// The expanded bytes an LZMA_Alone stream is decoded to and judged within
@@ -6611,10 +7306,18 @@ pub(crate) fn opaque_compressed_format(path: &str) -> Option<&'static str> {
 /// data the shell cannot judge.
 const LZMA_TRIAL_MAX: usize = CONTAINER_SCAN_MAX_BYTES as usize;
 
-/// The LZMA_Alone decode of the file at `path`, up to [`LZMA_TRIAL_MAX`].
-fn lzma_alone_decode_file(path: &str) -> Option<crate::lzma_trial::Decoded> {
+/// The decode of the file at `path` as `wrapper` holds it, up to
+/// [`LZMA_TRIAL_MAX`].
+fn lzma_decode_file(
+    path: &str,
+    wrapper: crate::lzma_trial::Wrapper,
+) -> Option<crate::lzma_trial::Decoded> {
     let file = fs::File::open(path).ok()?;
-    Some(crate::lzma_trial::decode(file, LZMA_TRIAL_MAX + 1))
+    Some(crate::lzma_trial::decode_wrapped(
+        wrapper,
+        file,
+        LZMA_TRIAL_MAX + 1,
+    ))
 }
 
 /// The verdict on a file that may be an LZMA_Alone stream (round 106a S-H2;
@@ -6625,20 +7328,23 @@ fn lzma_alone_decode_file(path: &str) -> Option<crate::lzma_trial::Decoded> {
 /// what decoded before the stop is judged as an archive member is (`xz -dc`
 /// prints it before it fails); a stream that decodes past [`LZMA_TRIAL_MAX`]
 /// cannot be judged and is opaque. `None` when it is not LZMA or holds
-/// nothing protected.
+/// nothing protected. Round 110a S-H4: `.lzma86` and `ZWS` Flash are decoded
+/// and judged the same way, each wrapper whose header the file fits.
 fn lzma_alone_file_verdict(path: &str, head: &[u8]) -> Option<ProtectedContent> {
-    if !crate::lzma_trial::header_candidate(head) {
-        return None;
+    for wrapper in crate::lzma_trial::wrappers(head) {
+        let decoded = lzma_decode_file(path, wrapper)?;
+        if decoded.end == crate::lzma_trial::End::Limit {
+            return Some(ProtectedContent::OpaqueCompressed);
+        }
+        let mut budget = ContainerBudget {
+            bytes: CONTAINER_SCAN_MAX_BYTES,
+            entries: CONTAINER_SCAN_MAX_ENTRIES,
+        };
+        if let Some(kind) = lzma_decoded_verdict(decoded, 1, &mut budget) {
+            return Some(kind);
+        }
     }
-    let decoded = lzma_alone_decode_file(path)?;
-    if decoded.end == crate::lzma_trial::End::Limit {
-        return Some(ProtectedContent::OpaqueCompressed);
-    }
-    let mut budget = ContainerBudget {
-        bytes: CONTAINER_SCAN_MAX_BYTES,
-        entries: CONTAINER_SCAN_MAX_ENTRIES,
-    };
-    lzma_decoded_verdict(decoded, 1, &mut budget)
+    None
 }
 
 /// [`lzma_alone_file_verdict`] of an archive member or a decompressed stream
@@ -6648,18 +7354,27 @@ fn lzma_alone_bytes_verdict(
     depth: usize,
     budget: &mut ContainerBudget,
 ) -> Option<ProtectedContent> {
-    if !crate::lzma_trial::header_candidate(buf) || depth >= CONTAINER_SCAN_MAX_DEPTH {
+    if depth >= CONTAINER_SCAN_MAX_DEPTH {
         return None;
     }
-    let max = (budget.bytes.min(CONTAINER_SCAN_MAX_BYTES) as usize).saturating_add(1);
-    lzma_decoded_verdict(crate::lzma_trial::decode(buf, max), depth, budget)
+    for wrapper in crate::lzma_trial::wrappers(buf) {
+        let max = (budget.bytes.min(CONTAINER_SCAN_MAX_BYTES) as usize).saturating_add(1);
+        let decoded = crate::lzma_trial::decode_wrapped(wrapper, buf, max);
+        if let Some(kind) = lzma_decoded_verdict(decoded, depth, budget) {
+            return Some(kind);
+        }
+    }
+    None
 }
 
 /// The verdict on what an LZMA_Alone trial decoded: a decode past its bound
 /// is a container that could not be judged, one the deadline stopped is
 /// [`ProtectedContent::ScanDeadline`], and what decoded otherwise (to the
 /// stream's end, to the end of the input, or up to the byte where it stopped
-/// being LZMA) is judged as an archive member is.
+/// being LZMA) is judged as an archive member is. Bytes that are all 0, however
+/// many (round 110a S-H1: the decoder says so for what it decoded past its
+/// bound too), hold nothing protected: no rule of the scan matches a byte
+/// that is 0 alone, and a test judges such buffers.
 fn lzma_decoded_verdict(
     decoded: crate::lzma_trial::Decoded,
     depth: usize,
@@ -6671,7 +7386,7 @@ fn lzma_decoded_verdict(
         End::Limit => return Some(ProtectedContent::UnjudgedContainer),
         End::Clean | End::DataError | End::Truncated => {}
     }
-    if decoded.out.len() < RAW_DEFLATE_TRIAL_MIN {
+    if decoded.all_zero || decoded.out.len() < RAW_DEFLATE_TRIAL_MIN {
         return None;
     }
     // Only a stream that decodes to its end is charged, as a raw deflate
@@ -6839,9 +7554,192 @@ pub(crate) fn opaque_compressed_format_of(head: &[u8], total: Option<u64>) -> Op
     {
         return Some("LHA");
     }
+    // Round 110a S-H4: the other formats 7-Zip, libarchive and file-roller
+    // open by their content that hold data compressed, or held in blocks in
+    // an order of their own, each named by the fields its reader checks.
+    if let Some(format) = opaque_format_r110(head, total) {
+        return Some(format);
+    }
     // Round 106a S-H2: LZMA_Alone has no magic number and is not named here;
-    // it is recognised by decoding it (`lzma_alone_file_verdict`).
+    // it is recognised by decoding it (`lzma_alone_file_verdict`), as are
+    // `.lzma86` and LZMA- or zlib-compressed Flash (round 110a S-H4).
     None
+}
+
+/// Round 110a S-H4: the formats added to [`opaque_compressed_format_of`]. The
+/// gate judges bytes where they lie, so a format is opaque when what it holds
+/// is compressed (CHM and LIT: LZX; PPMd; CramFS, QCOW, VMDK, NSIS, DMG,
+/// UEFI volumes and capsules, APFS, HFS+ and NTFS: their compressed blocks
+/// or files; lrzip, grzip, rzip, ACE, ALZ, ZOO and StuffIt), or when a
+/// file's bytes lie in blocks it may keep in any order, with headers or
+/// other blocks between them (VHD's dynamic disks, VHDX, VDI, Android's
+/// sparse images). Each is named by the fields its reader requires, so text
+/// that opens with the same letters is not.
+fn opaque_format_r110(head: &[u8], total: Option<u64>) -> Option<&'static str> {
+    let le16 = |o: usize| head.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let le32 = |o: usize| {
+        head.get(o..o + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let be16 = |o: usize| head.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    let be32 = |o: usize| {
+        head.get(o..o + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let at = |o: usize, sig: &[u8]| head.get(o..o + sig.len()) == Some(sig);
+    // CHM (`ITSF`, version 2 or 3 with its header length, then 1).
+    if at(0, b"ITSF")
+        && matches!(
+            (le32(4), le32(8), le32(12)),
+            (Some(2), Some(0x58), Some(1)) | (Some(3), Some(0x60), Some(1))
+        )
+    {
+        return Some("CHM");
+    }
+    // Microsoft Reader and Help 2 (`ITOLITLS`, version 1, header 0x28).
+    if at(0, b"ITOLITLS") && le32(8) == Some(1) && le32(12) == Some(0x28) {
+        return Some("LIT");
+    }
+    // 7-Zip's PPMd (`.pmd`): its 16-byte header and a name that fits.
+    if at(0, &[0x8f, 0xaf, 0xac, 0x84])
+        && le16(14).is_some_and(|n| n <= 1024 && total.is_none_or(|t| 16 + u64::from(n) <= t))
+    {
+        return Some("PPMd");
+    }
+    // CramFS: its magic either way round and `Compressed ROMFS`.
+    if (at(0, &[0x45, 0x3d, 0xcd, 0x28]) || at(0, &[0x28, 0xcd, 0x3d, 0x45]))
+        && at(16, b"Compressed ROMFS")
+    {
+        return Some("CramFS");
+    }
+    // QCOW (version 1 to 3), VMDK sparse extents (version 1 to 3).
+    if at(0, b"QFI\xfb") && be32(4).is_some_and(|v| (1..=3).contains(&v)) {
+        return Some("QCOW");
+    }
+    if at(0, b"KDMV") && le32(4).is_some_and(|v| (1..=3).contains(&v)) {
+        return Some("VMDK");
+    }
+    // VHDX (its 1 MiB header region), VDI (signature at 64, version 1.x),
+    // VHD dynamic and differencing disks (their footer copy at 0, disk type
+    // 3 or 4), Android sparse images (version 1, 28- and 12-byte headers).
+    if at(0, b"vhdxfile") && total.is_none_or(|t| t >= 1 << 20) {
+        return Some("VHDX");
+    }
+    if le32(64) == Some(0xbeda_107f) && le16(70) == Some(1) {
+        return Some("VDI");
+    }
+    if at(0, b"conectix") && be32(60).is_some_and(|t| t == 3 || t == 4) {
+        return Some("VHD");
+    }
+    if le32(0) == Some(0xed26_ff3a)
+        && le16(4) == Some(1)
+        && le16(8) == Some(28)
+        && le16(10) == Some(12)
+    {
+        return Some("Android sparse image");
+    }
+    // A UEFI firmware volume (`_FVH` at 40, revision 1 or 2, a header of at
+    // least 56 bytes) or capsule (one of the three capsule GUIDs).
+    if at(40, b"_FVH")
+        && head.get(55).is_some_and(|r| matches!(r, 1 | 2))
+        && le16(48).is_some_and(|h| h >= 56)
+    {
+        return Some("UEFI firmware volume");
+    }
+    const CAPSULES: [[u8; 16]; 3] = [
+        [
+            0xbd, 0x86, 0x66, 0x3b, 0x76, 0x0d, 0x30, 0x40, 0xb7, 0x0e, 0xb5, 0x51, 0x9e, 0x2f,
+            0xc5, 0xa0,
+        ],
+        [
+            0x8b, 0xa6, 0x3c, 0x4a, 0x23, 0x77, 0xfb, 0x48, 0x80, 0x3d, 0x57, 0x8c, 0xc1, 0xfe,
+            0xc4, 0x4d,
+        ],
+        [
+            0xb9, 0x82, 0x91, 0x53, 0xb5, 0xab, 0x91, 0x43, 0xb6, 0x9a, 0xe3, 0xa9, 0x43, 0xf7,
+            0x2f, 0xcc,
+        ],
+    ];
+    if CAPSULES.iter().any(|g| at(0, g)) && le32(16).is_some_and(|h| (28..=4096).contains(&h)) {
+        return Some("UEFI capsule");
+    }
+    // APFS (`NXSB` at 32, a block size of 4 KiB to 64 KiB), HFS+ and HFSX
+    // (at 1024, versions 4 and 5), NTFS (`NTFS` at 3, a sector size, and the
+    // boot signature): file systems with compressed files.
+    if at(32, b"NXSB")
+        && le32(36).is_some_and(|b| b.is_power_of_two() && (4096..=65536).contains(&b))
+    {
+        return Some("APFS");
+    }
+    if (at(1024, b"H+") && be16(1026) == Some(4)) || (at(1024, b"HX") && be16(1026) == Some(5)) {
+        return Some("HFS+");
+    }
+    if at(3, b"NTFS    ")
+        && le16(11).is_some_and(|b| matches!(b, 512 | 1024 | 2048 | 4096))
+        && at(510, &[0x55, 0xaa])
+    {
+        return Some("NTFS");
+    }
+    // NSIS data at the start (an installer's is found behind its program by
+    // `nsis_in`): flags, the signature, `NullsoftInst`.
+    if at(4, &[0xef, 0xbe, 0xad, 0xde]) && at(8, b"NullsoftInst") && le32(0).is_some_and(|f| f < 16)
+    {
+        return Some("NSIS");
+    }
+    // lrzip (`LRZI`, major version 0), grzip, rzip (version 2), ACE
+    // (`**ACE**` at 7), ALZip, ZOO (its magic at 20), StuffIt.
+    if at(0, b"LRZI") && head.get(4) == Some(&0) {
+        return Some("lrzip");
+    }
+    if at(0, b"GRZipII\x00") {
+        return Some("grzip");
+    }
+    if at(0, b"RZIP") && head.get(4).is_some_and(|v| matches!(v, 1 | 2)) {
+        return Some("rzip");
+    }
+    if at(7, b"**ACE**") {
+        return Some("ACE");
+    }
+    if at(0, b"ALZ\x01") && head.len() >= 8 {
+        return Some("ALZ");
+    }
+    if at(0, b"ZOO ") && le32(20) == Some(0xfdc4_a7dc) {
+        return Some("ZOO");
+    }
+    if (at(0, b"SIT!") && at(10, b"rLau")) || at(0, b"StuffIt (c)1997") {
+        return Some("StuffIt");
+    }
+    None
+}
+
+/// Round 110a S-H4: where NSIS data lies behind an installer's program (at a
+/// 512-byte boundary, as 7-Zip finds it): its first header, the flags, the
+/// signature and `NullsoftInst`, whose archive size fits in what follows.
+fn nsis_in(buf: &[u8]) -> bool {
+    let mut at = 512usize;
+    while at + 28 <= buf.len() {
+        let h = &buf[at..at + 28];
+        if h[4..8] == [0xef, 0xbe, 0xad, 0xde]
+            && &h[8..20] == b"NullsoftInst"
+            && u32::from_le_bytes([h[0], h[1], h[2], h[3]]) < 16
+            && u64::from(u32::from_le_bytes([h[24], h[25], h[26], h[27]]))
+                <= (buf.len() - at) as u64
+        {
+            return true;
+        }
+        at += 512;
+    }
+    false
+}
+
+/// Round 110a S-H4: whether `tail`, the last bytes of a file or member, ends
+/// with an Apple disk image's trailer (`koly`, version 4, a 512-byte header),
+/// whose chunks are compressed (zlib, bzip2, LZFSE, xz, ADC).
+fn dmg_trailer(tail: &[u8]) -> bool {
+    tail.len() >= 512 && {
+        let t = &tail[tail.len() - 512..];
+        &t[..4] == b"koly" && t[4..8] == [0, 0, 0, 4] && t[8..12] == [0, 0, 2, 0]
+    }
 }
 
 /// Round 106a D-M2: the formats below were named by four bytes, so text that
@@ -6994,15 +7892,20 @@ const EMBEDDED_DER_OVERLAP: usize = 64 * 1024;
 /// [`EMBEDDED_DER_OVERLAP`], up to [`KEY_SCAN_MAX`], and each window is judged
 /// by [`bytes_hold_embedded_der_key`]. The work is linear in the file's size;
 /// a scan the run's deadline stops counts as a key (the caller reports the
-/// deadline). A key split across SQLite overflow pages is not seen.
+/// deadline). A key split across SQLite overflow pages is not seen. Round
+/// 110a S-H3: a PKCS#8 key longer than the window is read from the file whole
+/// (see [`embedded_der_key`]).
 fn file_holds_embedded_der_key(path: &str) -> bool {
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom};
     let Ok(file) = fs::File::open(path) else {
         return false;
     };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut file = file.take(KEY_SCAN_MAX);
     let mut buf: Vec<u8> = Vec::with_capacity(KEY_SCAN_CHUNK + EMBEDDED_DER_OVERLAP);
     let mut chunk = vec![0u8; KEY_SCAN_CHUNK];
+    // The offset in the file of `buf[0]`.
+    let mut base = 0u64;
     loop {
         let n = match file.read(&mut chunk) {
             Ok(n) => n,
@@ -7010,14 +7913,38 @@ fn file_holds_embedded_der_key(path: &str) -> bool {
             Err(_) => return false,
         };
         buf.extend_from_slice(&chunk[..n]);
-        if scan_deadline_passed() || bytes_hold_embedded_der_key(&buf) {
+        // A key that runs past what is held is read from the file, from its
+        // start to the end the SEQUENCE states.
+        let mut beyond = |at: usize, whole: u64| -> bool {
+            let start = base + at as u64;
+            if start.saturating_add(whole) > file_len {
+                return false;
+            }
+            if whole > DER_KEY_READ_MAX {
+                return true;
+            }
+            let Ok(mut f) = fs::File::open(path) else {
+                return false;
+            };
+            if f.seek(SeekFrom::Start(start)).is_err() {
+                return false;
+            }
+            let mut key = Vec::with_capacity(whole as usize);
+            if f.take(whole).read_to_end(&mut key).is_err() || key.len() as u64 != whole {
+                return false;
+            }
+            binary_protected_kind(&key, whole, |_| true) == Some(ProtectedContent::PrivateKey)
+        };
+        if scan_deadline_passed() || embedded_der_key(&buf, &mut beyond) {
             return true;
         }
         if n == 0 {
             return false;
         }
         if buf.len() > EMBEDDED_DER_OVERLAP {
-            buf.drain(..buf.len() - EMBEDDED_DER_OVERLAP);
+            let drop = buf.len() - EMBEDDED_DER_OVERLAP;
+            buf.drain(..drop);
+            base += drop as u64;
         }
     }
 }
@@ -7032,6 +7959,18 @@ fn file_holds_embedded_der_key(path: &str) -> bool {
 /// length of `buf` (round 102a S-M1), and the run's deadline stops it (a
 /// stopped scan counts as a key).
 fn bytes_hold_embedded_der_key(buf: &[u8]) -> bool {
+    embedded_der_key(buf, &mut |_, _| false)
+}
+
+/// [`bytes_hold_embedded_der_key`] of `buf`, a window of a longer input.
+/// Round 110a S-H3: a SEQUENCE longer than the window that opens as a PKCS#8
+/// or encrypted PKCS#8 key ([`der_key_prefix`]) is judged whole: within
+/// `buf` when it ends there (a key of 65 KB carrying a large attribute), and
+/// otherwise by `beyond`, given where it starts in `buf` and its length,
+/// which reads it from the input past `buf` (a key past the end of the
+/// input is none). The work stays linear: only such an opening, which no
+/// other structure has, is read further.
+fn embedded_der_key(buf: &[u8], beyond: &mut dyn FnMut(usize, u64) -> bool) -> bool {
     const SHORT: &[&[u8]] = &[
         &[
             0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
@@ -7071,6 +8010,24 @@ fn bytes_hold_embedded_der_key(buf: &[u8]) -> bool {
             continue;
         }
         let Some((_, _, whole)) = ber_tlv(rest, 0) else {
+            // Longer than the window: a definite length is read on when the
+            // element opens as a key.
+            if let Some((0x30, h, Some(len))) = der_header(rest) {
+                let whole = h as u64 + len as u64;
+                if whole > rest.len() as u64 && der_key_prefix(rest) {
+                    let held = (buf.len() - at) as u64;
+                    let key = if whole <= held {
+                        let key = &buf[at..at + whole as usize];
+                        binary_protected_kind(key, whole, |_| true)
+                            == Some(ProtectedContent::PrivateKey)
+                    } else {
+                        beyond(at, whole)
+                    };
+                    if key {
+                        return true;
+                    }
+                }
+            }
             continue;
         };
         if whole < 48 || whole > rest.len() {
@@ -8206,6 +9163,9 @@ fn unsupported_archive_format(buf: &[u8]) -> Option<&'static str> {
     if let Some(format) = opaque_compressed_format_of(buf, None) {
         return Some(format);
     }
+    if let Some(format) = opaque_by_place_of(buf) {
+        return Some(format);
+    }
     if buf.len() >= 4 && &buf[..3] == b"BZh" && (b'1'..=b'9').contains(&buf[3]) {
         return Some("bzip2 (.bz2)");
     }
@@ -8739,20 +9699,30 @@ fn scan_bytes_for_keys(
     }
     // Round 106a S-H2: an LZMA_Alone member is decoded, and what decodes is
     // scanned; one that decodes past the scan's bound is not scanned.
-    if crate::lzma_trial::header_candidate(buf) {
+    // Round 110a S-H4: `.lzma86` and `ZWS` Flash as well.
+    for wrapper in crate::lzma_trial::wrappers(buf) {
         use crate::lzma_trial::End;
-        let decoded = crate::lzma_trial::decode(buf, LZMA_TRIAL_MAX + 1);
+        let decoded = crate::lzma_trial::decode_wrapped(wrapper, buf, LZMA_TRIAL_MAX + 1);
         if matches!(decoded.end, End::Limit | End::Deadline) {
             return Err(deny_unsupported_archive(
                 builtin,
                 root_shown,
                 label,
-                "lzma (.lzma)",
+                lzma_wrapper_name(wrapper),
             ));
         }
-        if decoded.out.len() >= RAW_DEFLATE_TRIAL_MIN && depth < ARCHIVE_SCAN_MAX_DEPTH {
+        if !decoded.all_zero
+            && decoded.out.len() >= RAW_DEFLATE_TRIAL_MIN
+            && depth < ARCHIVE_SCAN_MAX_DEPTH
+        {
             scan_bytes_for_keys(builtin, root_shown, label, &decoded.out, depth + 1, budget)?;
         }
+    }
+    if swf_zlib_head(buf) && depth < ARCHIVE_SCAN_MAX_DEPTH {
+        let Some(out) = swf_zlib_extract(buf, buf, budget.bytes_remaining) else {
+            return Err(budget.size_exceeded(builtin, root_shown));
+        };
+        scan_bytes_for_keys(builtin, root_shown, label, &out, depth + 1, budget)?;
     }
     if !looks_like_archive_bytes(buf) {
         if let Some(fmt) = embedded_unsupported_archive_magic(buf) {
