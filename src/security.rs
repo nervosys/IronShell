@@ -5200,7 +5200,8 @@ impl ProtectedContent {
             ProtectedContent::OpaqueCompressed => {
                 let format = opaque_compressed_format(path).unwrap_or("compressed");
                 format!(
-                    "is {format} compressed data, a format the shell cannot decode in-process, which cannot be inspected for private keys"
+                    "is {}, a format the shell cannot decode in-process, which cannot be inspected for private keys",
+                    opaque_kind_phrase(format)
                 )
             }
             ProtectedContent::OpaqueMember => {
@@ -5223,6 +5224,11 @@ impl ProtectedContent {
             }
             ProtectedContent::OpaqueMember | ProtectedContent::UnjudgedContainer => {
                 let (_, route) = container_kind(path);
+                // A route that already says what is allowed (an OLE2 file,
+                // which no extractor of the shell opens) is the whole hint.
+                if route.starts_with("listing") {
+                    return route.to_string();
+                }
                 format!(
                     "{route}, and read what it holds: each file written is judged when it is read; listing and hashing it are allowed{}",
                     if self == ProtectedContent::UnjudgedContainer {
@@ -7431,10 +7437,15 @@ fn container_kind(path: &str) -> (&'static str, &'static str) {
         ("a tar archive", "extract it with tar_extract")
     } else if head.starts_with(b"PK") || has_zip_signature(&head) {
         ("a zip archive", "extract it with zip_extract")
+    } else if head.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) {
+        (
+            "an installer or Office compound file (OLE2, as .msi, .msp and .doc are) whose streams hold a CAB archive or another format",
+            "listing, hashing and moving it are allowed; a program that names it is refused too, as what it would read cannot be judged: unpack it outside agent mode and give the agent the files it holds, or the operator can lift the rule for a run by setting IRONSHELL_SECRETS to allow",
+        )
     } else if zlib_header(&head) {
         (
             "a zlib stream",
-            "decompress it with a program for zlib data, as an approved command",
+            "listing, hashing and moving it are allowed; a program that names it is refused too, as what it would read cannot be judged: unpack it outside agent mode and give the agent the files it holds, or the operator can lift the rule for a run by setting IRONSHELL_SECRETS to allow",
         )
     } else {
         let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -8977,8 +8988,9 @@ fn opaque_compressed_refusal(builtin: &str, path: &str, format: &str) -> anyhow:
     crate::safety::policy_deny(
         builtin,
         format!(
-            "access denied: {} is {format} compressed data, which cannot be inspected for private keys in agent mode, so its bytes are not printed",
-            shown_for_refusal(path)
+            "access denied: {} is {}, which cannot be inspected for private keys in agent mode, so its bytes are not printed",
+            shown_for_refusal(path),
+            opaque_kind_phrase(format)
         ),
         opaque_compressed_hint(path, format),
     )
@@ -8997,11 +9009,44 @@ fn opaque_compressed_hint(path: &str, format: &str) -> String {
         "bzip2" if lower.ends_with(".bz2") => "decompress it first with bzip2_decompress",
         "zstd" if lower.ends_with(".zst") => "decompress it first with zstd_decompress",
         "xz" | "lzma" | "bzip2" | "zstd" => {
-            "decompress it first with the program for its format, as an approved command (xz_decompress, bzip2_decompress and zstd_decompress take a file named .xz or .lzma, .bz2 and .zst)"
+            "decompress it first with xz_decompress, bzip2_decompress or zstd_decompress, which take a file named .xz or .lzma, .bz2 and .zst (move it to such a name first)"
         }
-        _ => "decompress it first with the program for its format, as an approved command",
+        _ => {
+            return format!(
+                "listing, hashing and moving it are allowed; {OPAQUE_ROUTE}"
+            )
+        }
     };
     format!("{route}, and read what it holds; listing and hashing it are allowed")
+}
+
+/// What can still be done with a file whose content cannot be judged (round
+/// 111 D-M1: the hints named a program that the same rule refuses before
+/// approval, and extractors that cannot open the file).
+const OPAQUE_ROUTE: &str = "a program that names it is refused too, as what it would read cannot be judged: unpack it outside agent mode and give the agent the files it holds, or the operator can lift the rule for a run by setting IRONSHELL_SECRETS to allow";
+
+/// How a refusal names an opaque format: a disk image or file system, an
+/// installer or help file, or compressed data (round 111 D-M1: an empty VHDX
+/// was called "compressed data").
+fn opaque_kind_phrase(format: &str) -> String {
+    match format {
+        "APFS"
+        | "HFS+"
+        | "NTFS"
+        | "CramFS"
+        | "SquashFS"
+        | "QCOW"
+        | "VDI"
+        | "VHD"
+        | "VHDX"
+        | "VMDK"
+        | "Android sparse image" => format!("a {format} disk image"),
+        "UEFI capsule" | "UEFI firmware volume" => format!("a {format}"),
+        "CHM" | "LIT" => format!("a {format} help file"),
+        "NSIS" => "an NSIS installer".to_string(),
+        "WIM" => "a WIM image".to_string(),
+        _ => format!("{format} compressed data"),
+    }
 }
 
 /// Whether in-memory bytes hold a protected secret (binary container / DER key,
@@ -9312,7 +9357,7 @@ fn deny_unsupported_archive(
     crate::safety::policy_deny(
         builtin,
         msg,
-        "unpack or recompress the archive as .tar.gz or .zip so it can be scanned, or set IRONSHELL_SECRETS=allow",
+        "unpack or recompress the archive as .tar.gz or .zip so it can be scanned, or have the operator set IRONSHELL_SECRETS to allow",
     )
 }
 
@@ -10468,8 +10513,9 @@ pub fn explain_key_refusal_excluding(
     if reads {
         if let Some(format) = opaque_compressed_format(&resolved) {
             return Some(format!(
-                "{} is {format} compressed data, which cannot be inspected for private keys, so the run refuses to print it with E_POLICY_DENY",
-                shown_for_refusal(&resolved)
+                "{} is {}, which cannot be inspected for private keys, so the run refuses to print it with E_POLICY_DENY",
+                shown_for_refusal(&resolved),
+                opaque_kind_phrase(format)
             ));
         }
     }
@@ -12617,13 +12663,22 @@ mod tests {
             ("x.zstd", "zstd"),
         ] {
             let hint = opaque_compressed_hint(path, format);
-            assert!(
-                hint.contains("the program for its format"),
-                "{path}: {hint}"
-            );
+            assert!(hint.contains("move it to such a name"), "{path}: {hint}");
             assert!(hint.contains("take a file named"), "{path}: {hint}");
         }
-        assert!(!opaque_compressed_hint("x.7z", "7z").contains("_decompress"));
+        // Round 111 D-M1: no hint offers a program, which the same rule
+        // refuses before approval.
+        for (path, format) in [("x.7z", "7z"), ("a.vhdx", "VHDX"), ("h.chm", "CHM")] {
+            let hint = opaque_compressed_hint(path, format);
+            assert!(!hint.contains("_decompress"), "{path}: {hint}");
+            assert!(!hint.contains("approved command"), "{path}: {hint}");
+            assert!(
+                hint.contains("IRONSHELL_SECRETS to allow"),
+                "{path}: {hint}"
+            );
+        }
+        assert_eq!(opaque_kind_phrase("VHDX"), "a VHDX disk image");
+        assert_eq!(opaque_kind_phrase("lz4"), "lz4 compressed data");
     }
 
     /// Round 108 (D-L2): a verdict is kept within one builtin call and is

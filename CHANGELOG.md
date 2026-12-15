@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Fixed (S-M1 of round 111, pre-existing):** in agent mode a `tar` file list given by the combined option letters (`tar cfT - list`, `tar -cfT - list`, `tar -cTf list -`) was not read, so a list naming a private key reached the approval gate, and approving it archived the key; the separated forms (`-T list`, `--files-from=list`) were already refused. The first word without a dash and each dash cluster are now read as GNU tar and bsdtar read them, every letter that takes an argument taking the next word in order, and each word either reading takes as a list is judged; `--explain` says `deny` for them.
 
+### Data (round 111)
+
+- **Fixed (D-M2 of round 111, security, pre-existing):** in agent mode a name/value secret inside a JSON cell of a CSV (`{"name": "API_KEY", "value": ...}`, also `Name`/`Value` and `key`/`val`) printed under `cat` and in `to_csv` output, and a cell that strict JSON refuses (`NaN`, `Infinity`, a trailing comma) was not read at all. Such a cell is now redacted as the same JSON text in a `.json` file is, which also keeps the rest of the cell as written (D-L1: duplicate keys and number spellings were rewritten); a cell that rule hides nothing in is still read as JSON and redacted by its keys.
+- **Fixed (D-M1 of round 111):** the refusals of the formats round 110a made opaque named routes that do not work: `tar_extract`/`zip_extract` for an `.msi` (an OLE2 file), and "the program for its format, as an approved command", which the same rule refuses before approval. They now say what does work (listing, hashing, moving, unpacking it outside agent mode, or the operator setting `IRONSHELL_SECRETS` to allow), and call a disk image, help file or installer what it is rather than "compressed data". The refusals themselves are unchanged.
+
 ### Shell language (round 111)
 
 - **Fixed (B-H1 of round 111, a round 110c regression):** `/dev/stdin` and `/dev/fd/0` reopened a `<` file by the path as written, so after a `cd` they read another file of that name or failed (`{ cd d; cat < /dev/stdin; } < in.txt`); the file is now held by its absolute path, and one removed since (`{ rm f; cat < /dev/stdin; } < f`) is read from the bytes already held.

@@ -20337,15 +20337,27 @@ fn redact_json_cells(text: &str) -> Option<(String, usize)> {
                 continue;
             }
             let json_text = inner.replace("\"\"", "\"");
-            let Ok(mut json) = serde_json::from_str::<Json>(&json_text) else {
-                continue;
-            };
-            let before_count = take_redaction_count();
-            redact_json(&mut json);
-            let _ = take_redaction_count();
-            add_redactions(before_count);
-            let Ok(written) = serde_json::to_string(&json) else {
-                continue;
+            // The cell's JSON text is redacted as the same text in a `.json`
+            // file is, which keeps it as written and reads a name/value pair
+            // (`{"name": "API_KEY", "value": ...}`) and a cell strict JSON
+            // refuses (`NaN`, a trailing comma) too (round 111 D-M2, D-L1).
+            // Only when that hides nothing is the cell parsed and redacted as
+            // a JSON value, by its keys, and written again.
+            let (by_text, n_text) = redact_str_counted(&json_text);
+            let written = if n_text > 0 {
+                by_text
+            } else {
+                let Ok(mut json) = serde_json::from_str::<Json>(&json_text) else {
+                    continue;
+                };
+                let before_count = take_redaction_count();
+                redact_json(&mut json);
+                let _ = take_redaction_count();
+                add_redactions(before_count);
+                let Ok(written) = serde_json::to_string(&json) else {
+                    continue;
+                };
+                written
             };
             let added = MARKER_RE
                 .find_iter(&written)

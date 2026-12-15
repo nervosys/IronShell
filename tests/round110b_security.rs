@@ -649,3 +649,33 @@ fn sl3_calls_that_cannot_run_are_refused_before_the_gate() {
     );
     assert_eq!(error_code(&out), "E_NEEDS_APPROVAL", "{}", stderr(&out));
 }
+
+// ── Round 111 D-M2 and D-L1: JSON cells read as JSON text ────────────────
+
+/// A name/value pair inside a JSON cell of a CSV, and a cell that strict JSON
+/// refuses (`NaN`, a trailing comma), hide their secret as the same JSON in a
+/// `.json` file does; the rest of the cell is printed as it was written.
+#[test]
+fn r111_dm2_json_cells_hide_name_value_pairs_and_loose_json() {
+    let csv = format!(
+        "id,cfg\n\
+         1,\"{{\"\"name\"\": \"\"API_KEY\"\", \"\"value\"\": \"\"{SECRET}\"\"}}\"\n\
+         2,\"[{{\"\"Name\"\": \"\"DB_PASSWORD\"\", \"\"Value\"\": \"\"{SECRET2}\"\"}}]\"\n\
+         3,\"{{\"\"env\"\": [{{\"\"key\"\": \"\"SECRET_TOKEN\"\", \"\"val\"\": \"\"{SECRET}\"\"}}]}}\"\n\
+         4,\"{{\"\"password\"\": \"\"{SECRET2}\"\", \"\"score\"\": NaN}}\"\n\
+         5,\"{{\"\"password\"\": \"\"{SECRET}\"\", \"\"a\"\": 1,}}\"\n"
+    );
+    let out = redact_str(&csv);
+    assert!(!out.contains(SECRET) && !out.contains(SECRET2), "{out}");
+    assert!(out.contains("NaN"), "{out}");
+    // D-L1: a cell with a secret hidden keeps its other text as written.
+    let cell = format!(
+        "id,ev\n1,\"{{\"\"password\"\": \"\"{SECRET}\"\", \"\"e\"\": 1e5, \"\"a\"\": 1, \"\"a\"\": 2}}\"\n"
+    );
+    let out = redact_str(&cell);
+    assert!(!out.contains(SECRET), "{out}");
+    assert!(
+        out.contains("\"\"e\"\": 1e5, \"\"a\"\": 1, \"\"a\"\": 2"),
+        "{out}"
+    );
+}
