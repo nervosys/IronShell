@@ -15,7 +15,7 @@ src/rename_refactor.rs: 2: checks that a source range lies on character boundari
 src/line_editor.rs: 2: the text before the cursor, for cursor movement; nothing is shown cut
 src/main.rs: 1: the shell's own MCP tool descriptions in `ish mcp tools`; no user data
 src/prompt.rs: 1: the first 7 characters of a git commit id for the prompt
-src/posix.rs: 5: positional work, not previews: a line and column from a character offset, two prefix and one-character tests, printf's `%.Ns` precision (bash's own output), and the bytes of a held character
+src/posix.rs: 6: positional work, not previews: the one-character name of a special parameter in a script the composition walk reads (`$@`, `$#`), a line and column from a character offset, two prefix and one-character tests, printf's `%.Ns` precision (bash's own output), and the bytes of a held character
 src/safety.rs: 8: span bookkeeping inside the redactor (character-boundary checks of match offsets); nothing is shown cut
 src/web_xpath.rs: 1: the 33-byte window an HTML entity name is read from
 src/yaml.rs: 1: the byte offset of the n-th character, for the parser's positions
