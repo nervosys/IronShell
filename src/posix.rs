@@ -3440,7 +3440,7 @@ impl Input {
                             let refusal = crate::safety::budget_exceeded(
                                 "posix",
                                 format!(
-                                    "the shell's standard input passed {} MB; in agent mode ish -b reads it whole before a program is given it, so that the program's approval binds those bytes, and stopped so that memory does not grow without bound (the limit is a quarter of the memory budget)",
+                                    "the shell's standard input passed {} MB; ish -b reads it whole before a program is given it in agent mode, so that the program's approval binds those bytes, and on Windows to a program that may read it by the name /dev/stdin, and stopped so that memory does not grow without bound (the limit is a quarter of the memory budget)",
                                     cap / (1024 * 1024)
                                 ),
                                 "give the script less input, or raise --memory-limit MB",
@@ -4112,6 +4112,9 @@ pub(crate) struct Composed {
     /// file (a name a `sh -c` string reads with `read`, a command an `awk`
     /// program builds), round 104c.
     pub(crate) unknown: Option<String>,
+    /// The files a `<` of the shell string it comes from opens for it, or
+    /// for the compound it ends (round 110c, see [`ScriptCmd::redirs_in`]).
+    pub(crate) redirs_in: Vec<String>,
 }
 
 /// The commands a command line runs, and whether there were more than
@@ -4154,6 +4157,8 @@ struct ComposeItem {
     depth: usize,
     /// See [`Composed::unknown`].
     unknown: Option<String>,
+    /// See [`Composed::redirs_in`].
+    redirs_in: Vec<String>,
 }
 
 /// Every command a command line runs, each with the directory it runs in and
@@ -4184,6 +4189,7 @@ pub(crate) fn composed_commands(argv: &[String], ctx: &ComposeCtx) -> Compositio
         applied: false,
         depth: 0,
         unknown: None,
+        redirs_in: Vec::new(),
     }];
     while let Some(item) = todo.pop() {
         if item.argv.is_empty() && item.unknown.is_none() {
@@ -4193,6 +4199,7 @@ pub(crate) fn composed_commands(argv: &[String], ctx: &ComposeCtx) -> Compositio
             cwd: item.cwd.clone(),
             argv: item.argv.clone(),
             unknown: item.unknown.clone(),
+            redirs_in: item.redirs_in.clone(),
         };
         if out.contains(&c) {
             continue;
@@ -4254,6 +4261,7 @@ fn compose_step(it: &ComposeItem, ctx: &ComposeCtx) -> Vec<ComposeItem> {
             applied,
             depth: it.depth + 1,
             unknown: None,
+            redirs_in: Vec::new(),
         }
     };
     if it.argv.is_empty() {
@@ -4360,6 +4368,7 @@ fn compose_step(it: &ComposeItem, ctx: &ComposeCtx) -> Vec<ComposeItem> {
             };
             let mut c = child(words, sc.cwd.as_deref(), &sc.vars, it.reads_stdin, false);
             c.unknown = sc.unknown;
+            c.redirs_in = sc.redirs_in;
             next.push(c);
         }
     }
@@ -4555,7 +4564,7 @@ fn tool_configs(
     };
     let mut out: Vec<(String, Result<Vec<String>, String>)> = Vec::new();
     for f in named {
-        let got = if curl && f == "-" {
+        let got = if (curl && f == "-") || is_own_stdin_name(&f) {
             match stdin {
                 Some(d) => parse(d),
                 None => Err("read from standard input, which is not known here".to_string()),
@@ -4891,7 +4900,12 @@ fn xargs_runs(it: &ComposeItem, ctx: &ComposeCtx) -> Vec<Vec<String>> {
     };
     let template = argv[k..].to_vec();
     let how = xargs_input(argv);
+    // `-a /dev/stdin` (also `/dev/fd/0`, `/proc/self/fd/0`) reads the
+    // standard input of the command line, as no `-a` does (round 110c:
+    // since a program can open that name on Windows, it read names the
+    // judge had not seen).
     let data: Option<Vec<u8>> = match how.file.as_deref() {
+        Some(f) if is_own_stdin_name(f) => ctx.stdin.filter(|_| it.reads_stdin).map(<[u8]>::to_vec),
         Some(f) => read_list_file(&join_dir(it.cwd.as_deref(), f)),
         None if it.reads_stdin => ctx.stdin.map(<[u8]>::to_vec),
         None => None,
@@ -5359,6 +5373,9 @@ pub(crate) struct ScriptCmd {
     /// What it is given that cannot be known before it runs (a name read
     /// with `read`, the output of a program), when that may be a file name.
     pub(crate) unknown: Option<String>,
+    /// The files its `<` redirections open (round 110c), of the command or
+    /// of the compound it ends (`done < "/dev/stdin"`).
+    pub(crate) redirs_in: Vec<String>,
 }
 
 /// Commands whose words are not names of files they open (round 104c): a
@@ -5402,6 +5419,22 @@ fn script_commands(
     lookup: &dyn Fn(&str) -> Option<String>,
     base: Option<&str>,
 ) -> Vec<ScriptCmd> {
+    let positional: Vec<Option<String>> = positional.iter().map(|p| Some(p.clone())).collect();
+    script_commands_from(script, Vec::new(), positional, lookup, base, None)
+}
+
+/// [`script_commands`] from a state the string's commands start in (round
+/// 110c): its variables and arguments as an enclosing string has them, and
+/// the directory it reached (the command `eval` runs, the action of a
+/// `trap`).
+fn script_commands_from(
+    script: &str,
+    vars: Vec<(String, Option<String>)>,
+    positional: Vec<Option<String>>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    base: Option<&str>,
+    cwd: Option<String>,
+) -> Vec<ScriptCmd> {
     let mut out = Vec::new();
     if script.len() > 64 * 1024 {
         out.push(ScriptCmd {
@@ -5409,24 +5442,29 @@ fn script_commands(
             words: Vec::new(),
             vars: Vec::new(),
             unknown: Some("a script longer than 64 KiB".to_string()),
+            redirs_in: Vec::new(),
         });
         return out;
     }
     let mut cmds = Vec::new();
     lex_script(script, 0, &mut cmds);
     let mut st = ScriptState {
-        vars: Vec::new(),
-        positional: positional.iter().map(|p| Some(p.clone())).collect(),
-        cwd: None,
+        vars,
+        positional,
+        cwd,
         base: base.map(str::to_string),
         lookup,
     };
+    // The actions of `trap`, expanded when they run: at the end, with the
+    // string's state then.
+    let mut traps: Vec<String> = Vec::new();
     if cmds.len() > 64 {
         out.push(ScriptCmd {
             cwd: None,
             words: Vec::new(),
             vars: Vec::new(),
             unknown: Some("a script of more than 64 commands".to_string()),
+            redirs_in: Vec::new(),
         });
         cmds.truncate(64);
     }
@@ -5567,6 +5605,52 @@ fn script_commands(
                     st.vars.push((w.text.clone(), value.clone()));
                 }
             }
+            // Round 110c: the command `eval` runs and the action of `trap`
+            // (run when the signal comes or the shell exits) are commands of
+            // the string too (`trap "cat /dev/stdin" EXIT`, `eval "od k"`),
+            // read with the string's variables, arguments and directory:
+            // `eval`'s now, a `trap`'s at the end, when it runs.
+            "eval" | "trap" => {
+                let body: Vec<&ScriptWord> = if name == "eval" {
+                    words[1..].iter().collect()
+                } else {
+                    let mut rest: Vec<&ScriptWord> = words[1..].iter().collect();
+                    if rest.first().is_some_and(|w| w.text == "--") {
+                        rest.remove(0);
+                    }
+                    match rest.first() {
+                        Some(w) if rest.len() >= 2 && w.text != "-" && !w.text.starts_with('-') => {
+                            vec![*w]
+                        }
+                        _ => Vec::new(),
+                    }
+                };
+                let text = body
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let nested = SCRIPT_DEPTH.with(|d| d.get());
+                if body.iter().any(|w| w.unknown.is_some()) || nested >= 4 {
+                    out.push(unknown_cmd(format!(
+                        "the command of {name}, made when it runs"
+                    )));
+                } else if name == "trap" {
+                    traps.push(text);
+                } else if !text.trim().is_empty() {
+                    SCRIPT_DEPTH.with(|d| d.set(nested + 1));
+                    let inner = script_commands_from(
+                        &text,
+                        st.vars.clone(),
+                        st.positional.clone(),
+                        lookup,
+                        st.base.as_deref(),
+                        st.cwd.clone(),
+                    );
+                    SCRIPT_DEPTH.with(|d| d.set(nested));
+                    out.extend(inner);
+                }
+            }
             // A script read into this one (`. ./x.sh`): its commands, as
             // this string's, from the directory it is read in; one that
             // cannot be read (not there yet: an earlier command may write
@@ -5596,6 +5680,7 @@ fn script_commands(
             words: Vec::new(),
             vars: st.known_vars(),
             unknown: None,
+            redirs_in: Vec::new(),
         };
         // `date -f FILE` (`--file`) prints each line it cannot read as a
         // date, so a `date` that may be given one is judged (round 106c).
@@ -5615,6 +5700,9 @@ fn script_commands(
                         cmd_out.unknown.get_or_insert_with(|| u.clone());
                     }
                 }
+                if w.redir_in && !cmd_out.redirs_in.contains(&p.text) {
+                    cmd_out.redirs_in.push(p.text.clone());
+                }
                 if !cmd_out.words.contains(&p.text) {
                     cmd_out.words.push(p.text);
                 }
@@ -5628,6 +5716,23 @@ fn script_commands(
         if !cmd_out.words.is_empty() {
             out.push(cmd_out);
         }
+    }
+    for text in traps {
+        if text.trim().is_empty() {
+            continue;
+        }
+        let nested = SCRIPT_DEPTH.with(|d| d.get());
+        SCRIPT_DEPTH.with(|d| d.set(nested + 1));
+        let inner = script_commands_from(
+            &text,
+            st.vars.clone(),
+            st.positional.clone(),
+            lookup,
+            st.base.as_deref(),
+            st.cwd.clone(),
+        );
+        SCRIPT_DEPTH.with(|d| d.set(nested));
+        out.extend(inner);
     }
     out
 }
@@ -5862,6 +5967,10 @@ impl ScriptState<'_> {
     /// A file's text, read from the string's directory (at most
     /// [`LIST_BYTES_MAX`] bytes); `None` when it cannot be read.
     fn read_file(&self, name: &str) -> Option<String> {
+        // Standard input is not known from its name (round 110c).
+        if is_own_stdin_name(name) {
+            return None;
+        }
         let path = match self.dir() {
             Some(d) if !absolute_word(name) => join_dir(Some(&d), name),
             _ => name.to_string(),
@@ -5908,10 +6017,14 @@ impl ScriptState<'_> {
             | "tr" | "sed" | "tac" | "awk" => {
                 let mut text = String::new();
                 for f in files.iter().map(|f| f.text.as_str()).chain(operands) {
-                    if f == "-" {
+                    // Standard input, by any name, is not known here; nor is
+                    // a file that is not there yet, which an earlier command
+                    // may write (round 110c: `f=$(cat /dev/stdin)` and `echo k
+                    // > l; od $(cat l)` were read as empty).
+                    if f == "-" || is_own_stdin_name(f) {
                         return None;
                     }
-                    text.push_str(&self.read_file(f).unwrap_or_default());
+                    text.push_str(&self.read_file(f)?);
                     text.push('\n');
                 }
                 if files.is_empty() && args.len() == 1 {
@@ -6007,7 +6120,9 @@ fn interpreter_code(argv: &[String]) -> Option<(CodeLang, String)> {
                 if a.starts_with("-f") || a.starts_with("--file") {
                     return None;
                 }
-                if matches!(a, "-F" | "-v") {
+                // An option whose value is the next word (round 110c:
+                // `--assign VALUE` read VALUE as the program).
+                if matches!(a, "-F" | "-v" | "--assign" | "--field-separator" | "-W") {
                     i += 2;
                     continue;
                 }
@@ -6404,6 +6519,7 @@ fn code_commands(
             words,
             vars: Vec::new(),
             unknown: None,
+            redirs_in: Vec::new(),
         });
     }
     let chars: Vec<char> = code.chars().collect();
@@ -6464,6 +6580,7 @@ fn code_commands(
                         words: many.to_vec(),
                         vars: Vec::new(),
                         unknown: None,
+                        redirs_in: Vec::new(),
                     }),
                 }
             }
@@ -6486,6 +6603,7 @@ fn code_commands(
                         .collect(),
                     vars: Vec::new(),
                     unknown: None,
+                    redirs_in: Vec::new(),
                 }),
                 None => {}
             }
@@ -6676,11 +6794,12 @@ fn awk_pipes(
                 // `awk -v f=a.txt '... getline l < f ...'` was refused as a
                 // name made at run time). It is judged as a word of awk's.
                 match awk_fixed_var(&expr, assigns, &code) {
-                    Some(file) => out.push(ScriptCmd {
+                    Some(files) => out.push(ScriptCmd {
                         cwd: None,
-                        words: vec!["awk".to_string(), file],
+                        words: std::iter::once("awk".to_string()).chain(files).collect(),
                         vars: Vec::new(),
                         unknown: None,
+                        redirs_in: Vec::new(),
                     }),
                     None => out.push(unknown_cmd(
                         "getline < a file named at run time".to_string(),
@@ -6694,31 +6813,152 @@ fn awk_pipes(
 
 /// The `-v NAME=VALUE` (also `-vNAME=VALUE`, `--assign=NAME=VALUE`,
 /// `--assign NAME=VALUE`) assignments of an awk command line, before its
-/// program, in order.
+/// program, and the `NAME=VALUE` operands after it (which awk makes as it
+/// reaches them among its files), in order. Round 110c: awk processes the
+/// escapes of such a value as those of a string (`kk\056der`, `kk\x2eder`
+/// and gawk's `kk\.der` all open `kk.der`), and the awks differ on an escape
+/// they do not know, so each value is given in every reading a known awk
+/// makes of it (see [`awk_value_readings`]), each as one more entry for the
+/// name.
 fn awk_assigns(argv: &[String]) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    let add = |out: &mut Vec<(String, String)>, given: &str| {
+        if let Some((n, v)) = given.split_once('=') {
+            for r in awk_value_readings(v) {
+                out.push((n.to_string(), r));
+            }
+        }
+    };
     let mut i = 1;
+    let mut program_file = false;
     while i < argv.len() {
         let a = argv[i].as_str();
         let given = match a {
-            "--" => break,
+            "--" => {
+                i += 1;
+                break;
+            }
             "-v" | "--assign" => {
                 i += 1;
                 argv.get(i).map(String::as_str)
             }
-            "-F" | "-f" => {
+            "-f" | "--file" => {
+                program_file = true;
+                i += 2;
+                continue;
+            }
+            "-F" => {
                 i += 2;
                 continue;
             }
             _ if a.starts_with("--assign=") => Some(&a["--assign=".len()..]),
+            _ if a.starts_with("--file=") || (a.starts_with("-f") && a.len() > 2) => {
+                program_file = true;
+                None
+            }
             _ if a.starts_with("-v") => Some(&a[2..]),
             _ if a.starts_with('-') && a.len() > 1 => None,
             _ => break,
         };
-        if let Some((n, v)) = given.and_then(|g| g.split_once('=')) {
-            out.push((n.to_string(), v.to_string()));
+        if let Some(g) = given {
+            add(&mut out, g);
         }
         i += 1;
+    }
+    // The program text, unless `-f` gave it; then the operands.
+    if !program_file {
+        i += 1;
+    }
+    for a in argv.iter().skip(i) {
+        let Some((n, _)) = a.split_once('=') else {
+            continue;
+        };
+        let mut it = n.chars();
+        let ident = it
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && it.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if ident {
+            add(&mut out, a);
+        }
+    }
+    out
+}
+
+/// Every reading a known awk makes of the value of a command-line
+/// assignment (round 110c, S-M1): the text as given; with the escapes of an
+/// awk string processed as gawk does (`\\`, `\"`, `\/`, `\a` `\b` `\f` `\n`
+/// `\r` `\t` `\v`, one to three octal digits, `\x` and up to two hex
+/// digits, a backslash before a line break dropped, and any other `\c` read
+/// as `c`); and as mawk and BusyBox do, which keep the backslash of an escape
+/// they do not know. A reading that holds a NUL is also given cut there, as
+/// the C library opens a name.
+fn awk_value_readings(v: &str) -> Vec<String> {
+    let mut out = vec![v.to_string()];
+    if !v.contains('\\') {
+        return out;
+    }
+    for keep_unknown in [false, true] {
+        let mut s = String::new();
+        let cs: Vec<char> = v.chars().collect();
+        let mut k = 0;
+        while k < cs.len() {
+            let c = cs[k];
+            k += 1;
+            if c != '\\' || k >= cs.len() {
+                s.push(c);
+                continue;
+            }
+            let e = cs[k];
+            k += 1;
+            match e {
+                '\\' | '"' | '/' => {
+                    if e == '/' && keep_unknown {
+                        s.push('\\');
+                    }
+                    s.push(e);
+                }
+                'a' => s.push('\u{7}'),
+                'b' => s.push('\u{8}'),
+                'f' => s.push('\u{c}'),
+                'n' => s.push('\n'),
+                'r' => s.push('\r'),
+                't' => s.push('\t'),
+                'v' => s.push('\u{b}'),
+                '\n' => {}
+                '0'..='7' => {
+                    let mut n = e.to_digit(8).unwrap_or(0);
+                    let mut d = 1;
+                    while d < 3 && k < cs.len() && cs[k].is_digit(8) {
+                        n = n * 8 + cs[k].to_digit(8).unwrap_or(0);
+                        k += 1;
+                        d += 1;
+                    }
+                    s.push(char::from_u32(n & 0xff).unwrap_or('\0'));
+                }
+                'x' if k < cs.len() && cs[k].is_ascii_hexdigit() => {
+                    let mut n = 0;
+                    let mut d = 0;
+                    while d < 2 && k < cs.len() && cs[k].is_ascii_hexdigit() {
+                        n = n * 16 + cs[k].to_digit(16).unwrap_or(0);
+                        k += 1;
+                        d += 1;
+                    }
+                    s.push(char::from_u32(n).unwrap_or('\0'));
+                }
+                _ => {
+                    if keep_unknown {
+                        s.push('\\');
+                    }
+                    s.push(e);
+                }
+            }
+        }
+        for r in [s.split('\0').next().unwrap_or_default().to_string(), s] {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
     }
     out
 }
@@ -6732,7 +6972,7 @@ fn awk_fixed_var(
     expr: &str,
     assigns: &[(String, String)],
     code: &[(usize, char)],
-) -> Option<String> {
+) -> Option<Vec<String>> {
     let name = expr.trim();
     let mut it = name.chars();
     let lead = it.next()?;
@@ -6741,7 +6981,14 @@ fn awk_fixed_var(
     {
         return None;
     }
-    let value = assigns.iter().rev().find(|(n, _)| n == name)?.1.clone();
+    let values: Vec<String> = assigns
+        .iter()
+        .filter(|(n, _)| n == name)
+        .map(|(_, v)| v.clone())
+        .collect();
+    if values.is_empty() {
+        return None;
+    }
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     let text: Vec<char> = code.iter().map(|x| x.1).collect();
     let len = name.chars().count();
@@ -6766,7 +7013,7 @@ fn awk_fixed_var(
             k += 1;
         }
     }
-    Some(value)
+    Some(values)
 }
 
 /// Whether awk code ends with `getline` or `getline VAR` before a `<`.
@@ -6784,6 +7031,7 @@ fn unknown_cmd(what: String) -> ScriptCmd {
         words: Vec::new(),
         vars: Vec::new(),
         unknown: Some(what),
+        redirs_in: Vec::new(),
     }
 }
 
@@ -6873,10 +7121,35 @@ fn list_names(
         }
         _ => {}
     }
+    // GNU's `--files0-from=F` (`sort`, `wc`, `du`, `find`'s `-files0-from`):
+    // the names, separated by NULs, of the files it reads (round 110c: `sort
+    // --files0-from=-` printed what a key held).
+    let mut k = 0;
+    while k < words.len() {
+        let w = words[k].as_str();
+        if w == "--" {
+            break;
+        }
+        let bare = w.trim_start_matches('-');
+        if w.starts_with('-') {
+            if let Some(v) = bare.strip_prefix("files0-from=") {
+                lists.push(Some(v.to_string()));
+                nul = true;
+            } else if bare == "files0-from" {
+                lists.push(words.get(k + 1).cloned());
+                nul = true;
+                k += 1;
+            }
+        }
+        k += 1;
+    }
     let mut names = Vec::new();
     for list in lists {
+        // A name of the standard input is it (round 110c: on Windows a
+        // program given its input as a file opens it by that name).
         let data = match list.as_deref() {
             None | Some("-") => stdin.map(<[u8]>::to_vec),
+            Some(f) if is_own_stdin_name(f) => stdin.map(<[u8]>::to_vec),
             Some(f) => read_list_file(&join_dir(cwd, f)),
         };
         let Some(data) = data else { continue };
@@ -10504,7 +10777,11 @@ impl Shell {
             "?" => {
                 if unset_or_null {
                     let given = operand(self, stdin);
-                    let text = if !given.is_empty() {
+                    // A word that is there and expands to nothing (`${u:?$v}`
+                    // with `v` empty, `${u:?""}`) is the message, empty, as
+                    // bash 5.2 writes it (`u: `); only no word at all gives
+                    // bash's own (round 110c).
+                    let text = if !given.is_empty() || !word.is_empty() {
                         given
                     } else if colon {
                         "parameter null or not set".to_string()
@@ -12353,8 +12630,31 @@ impl Shell {
                             return flow;
                         }
                     };
-                    if matches!(path.as_str(), "/dev/stdin" | "/dev/fd/0") {
-                        // Bash's own: standard input as it is.
+                    // A regular file the command's standard input comes from
+                    // (`< f` before this one, or the `< f` of the loop or
+                    // group it runs in) is opened again by this name, from its
+                    // start, as Linux reopens it, and the offset the commands
+                    // around it share does not move (round 110c, B-M4; see
+                    // [`stdin_reopened`]).
+                    let path = if is_own_stdin_name(&path) && !cfg!(target_os = "macos") {
+                        let earlier = if local_in.is_some() {
+                            opens.iter().rev().find_map(|p| match p {
+                                Pending::Read(f, true) => Some(f.clone()),
+                                _ => None,
+                            })
+                        } else {
+                            stdin.src.clone()
+                        };
+                        earlier.unwrap_or(path)
+                    } else {
+                        path
+                    };
+                    if is_own_stdin_name(&path) {
+                        // Bash's own: standard input as it is (a here-string
+                        // before it in this command stays its input).
+                        if local_in.is_some() {
+                            continue;
+                        }
                         for p in opens.iter_mut() {
                             if let Pending::Read(_, used) = p {
                                 *used = false;
@@ -13649,7 +13949,7 @@ impl Shell {
                     args
                 };
                 let prev = TEST_AS_BRACKET.with(|b| b.replace(is_bracket));
-                let code = test(operands, sink, Some(&*self), env);
+                let code = with_test_stdin(stdin, || test(operands, sink, Some(&*self), env));
                 TEST_AS_BRACKET.with(|b| b.set(prev));
                 return Flow::Next(code);
             }
@@ -15170,6 +15470,25 @@ impl Shell {
         if let Some(file) = preset {
             cmd.stdin(file);
         }
+        // Round 110c (B-M6): the shell's own standard input is a pipe (`printf
+        // a | ish -b ...`, an agent framework's, the stream a parent shell
+        // gives a script run as a command). A program of the MSYS runtime
+        // cannot open it by the name `/dev/stdin` either, so one that may
+        // read that name (by the rule below) is given what is left of it as
+        // the file of any other pipe: it is read to its end first, as the
+        // program that reads it by that name reads it to its end.
+        if cfg!(windows)
+            && !preset_given
+            && stdin.real
+            && stdin.live.is_none()
+            && own_stdin_kind() == OwnStdin::Pipe
+            && names_own_stdin(words)
+            && may_read_own_stdin_by_name(words)
+        {
+            if let Err(code) = stdin.buffer_real(sink) {
+                return code;
+            }
+        }
         let mut feed = stdin.is_buffered() && !preset_given;
         // A program that inherits the shell's own standard input starts
         // just after what the shell's commands used of a file.
@@ -15932,12 +16251,14 @@ fn is_own_stdin_name(w: &str) -> bool {
 
 /// Programs that do not read the files their words name (round 106c): a
 /// word `/dev/stdin` of theirs is tested, printed or listed, not read.
+/// Round 110c: not `trap`, whose action is a command the shell runs later
+/// (`trap "cat /dev/stdin" EXIT`).
 const NO_READ_PROGRAMS: &[&str] = &[
     "echo", "printf", "test", "[", "[[", "true", "false", ":", "exit", "return", "shift", "set",
     "unset", "export", "local", "readonly", "declare", "typeset", "sleep", "kill", "wait", "break",
-    "continue", "let", "seq", "expr", "getopts", "trap", "umask", "alias", "type", "basename",
-    "dirname", "ls", "stat", "readlink", "realpath", "touch", "mkdir", "rmdir", "chmod", "pwd",
-    "cd", "command", "which",
+    "continue", "let", "seq", "expr", "getopts", "umask", "alias", "type", "basename", "dirname",
+    "ls", "stat", "readlink", "realpath", "touch", "mkdir", "rmdir", "chmod", "pwd", "cd",
+    "command", "which",
 ];
 
 /// Whether a program that names its own standard input in its words (see
@@ -15949,16 +16270,27 @@ const NO_READ_PROGRAMS: &[&str] = &[
 /// known (see [`composed_commands`]: not truncated, none `unknown`, none
 /// without words), and none of them that has such a name in a word reads
 /// it: each is one of [`NO_READ_PROGRAMS`], `env` or a wrapper (whose
-/// command is judged on its own), or a shell that is not given the name as
-/// its script file; and no `sh -c` string reads it with `<`. A shell's own
+/// command is judged on its own, and whose own options name no such file:
+/// `xargs -a /dev/stdin` reads it), or a shell that is not given the name as
+/// its script file; no command is the name itself, and no `<` in a shell
+/// string opens it, for a command or for the compound it ends (round 110c:
+/// `while ...; done < "/dev/stdin"` was read as a loop that names no file,
+/// as the redirection is the compound's, not a command's). A shell's own
 /// `-c` string and the `$0` after it are not read as files.
 fn may_read_own_stdin_by_name(words: &[String]) -> bool {
     if words.is_empty() {
         return true;
     }
+    let has_name = |w: &str| {
+        ["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"]
+            .iter()
+            .any(|n| w.contains(n))
+    };
     let redirected = |w: &str| {
         w.match_indices('<').any(|(i, _)| {
-            let rest = w[i + 1..].trim_start();
+            let rest = w[i + 1..].trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '&' | '$')
+            });
             ["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"]
                 .iter()
                 .any(|n| rest.starts_with(n))
@@ -15972,18 +16304,22 @@ fn may_read_own_stdin_by_name(words: &[String]) -> bool {
         return true;
     }
     comp.cmds.iter().any(|c| {
-        if c.unknown.is_some() {
+        if c.unknown.is_some() || c.redirs_in.iter().any(|w| has_name(w)) {
             return true;
         }
         let Some(first) = c.argv.first() else {
             return true;
         };
+        if has_name(first) {
+            return true;
+        }
         let prog = program_base(first);
-        if prog == "env"
-            || NO_READ_PROGRAMS.contains(&prog.as_str())
-            || COMMAND_WRAPPERS.iter().any(|(n, _, _)| *n == prog)
-        {
+        if prog == "env" || NO_READ_PROGRAMS.contains(&prog.as_str()) {
             return false;
+        }
+        if COMMAND_WRAPPERS.iter().any(|(n, _, _)| *n == prog) {
+            let end = wrapped_command_index(&c.argv).unwrap_or(c.argv.len());
+            return c.argv[1..end.max(1)].iter().any(|w| has_name(w));
         }
         if matches!(
             prog.as_str(),
@@ -15993,12 +16329,8 @@ fn may_read_own_stdin_by_name(words: &[String]) -> bool {
         }
         // Any other program is taken to read a name of its standard input
         // anywhere in a word (`sed '1r /dev/stdin'`, `awk 'getline <
-        // "/dev/stdin"'`, `--input=/dev/stdin`).
-        c.argv[1..].iter().any(|w| {
-            ["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"]
-                .iter()
-                .any(|n| w.contains(n))
-        })
+        // "/dev/stdin"'`, `--input=/dev/stdin`, `trap "cat /dev/stdin"`).
+        c.argv[1..].iter().any(|w| has_name(w))
     })
 }
 
@@ -20488,6 +20820,27 @@ fn jail_refusal_unread(tool: &str, path: &str) -> Option<String> {
     None
 }
 
+/// The file a name of the standard input (`/dev/stdin`, `/dev/fd/0`,
+/// `/proc/self/fd/0`) opens for an in-process tool, when it is opened again
+/// rather than read where the shell is: a regular file given with `<` is
+/// opened again by this name, as Linux (and the MSYS runtime) reopen it, read
+/// from its start, and the offset of the shell's input does not move (round
+/// 108c, as 106c made it for a program; round 110c: `grep`, `sort`, the file
+/// tests of `test` and `cmd < /dev/stdin` too). macOS opens a copy of the
+/// descriptor, which shares that offset, so there it is `None`, as for a
+/// pipe or a here-string, which are read as they are. Judged again as any
+/// file read is: the name may have been given another file since the shell
+/// opened it.
+fn stdin_reopened(tool: &str, stdin: &Input) -> Option<String> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    stdin
+        .src
+        .clone()
+        .filter(|p| jail_refusal(tool, p).is_none())
+}
+
 fn read_inputs(
     tool: &str,
     files: &[String],
@@ -20504,26 +20857,13 @@ fn read_inputs(
             out.push(("(standard input)".into(), stdin.read_all()));
             continue;
         }
-        if f == "/dev/stdin" || f == "/dev/fd/0" {
-            // A regular file given with `<` is opened again by this name, as
-            // Linux (and the MSYS runtime) reopen it: read from its start,
-            // and the offset of the shell's input does not move (round 108c,
-            // as 106c made it for a program). macOS opens a copy of the
-            // descriptor, which shares that offset.
-            if !cfg!(target_os = "macos") {
-                // Judged again as any file read is: the name may have been
-                // given another file since the shell opened it.
-                let again = stdin
-                    .src
-                    .as_deref()
-                    .filter(|p| jail_refusal(tool, p).is_none())
-                    .and_then(|p| read_file(p).ok());
-                if let Some(d) = again {
-                    out.push((f.clone(), d));
-                    continue;
-                }
+        if is_own_stdin_name(f) {
+            // See [`stdin_reopened`].
+            let again = stdin_reopened(tool, stdin).and_then(|p| read_file(&p).ok());
+            match again {
+                Some(d) => out.push((f.clone(), d)),
+                None => out.push((f.clone(), stdin.read_all())),
             }
-            out.push((f.clone(), stdin.read_all()));
             continue;
         }
         if let Some(refusal) = jail_refusal(tool, f) {
@@ -21569,7 +21909,7 @@ fn utility(name: &str, args: &[String], stdin: &mut Input, sink: &mut Sink) -> U
     match name {
         "echo" => echo(args, sink),
         "printf" => printf(args, sink),
-        "test" => Util::Done(test(args, sink, None, &[])),
+        "test" => Util::Done(with_test_stdin(stdin, || test(args, sink, None, &[]))),
         "[" => {
             if args.last().map(String::as_str) != Some("]") {
                 sink.eline(&format!("{SHELL_NAME}: [: missing `]'"));
@@ -21577,7 +21917,7 @@ fn utility(name: &str, args: &[String], stdin: &mut Input, sink: &mut Sink) -> U
             }
             // Its messages are written as `[: ...`, not `test: ...`.
             TEST_AS_BRACKET.with(|b| b.set(true));
-            let c = test(&args[..args.len() - 1], sink, None, &[]);
+            let c = with_test_stdin(stdin, || test(&args[..args.len() - 1], sink, None, &[]));
             TEST_AS_BRACKET.with(|b| b.set(false));
             Util::Done(c)
         }
@@ -23509,6 +23849,45 @@ fn c_general(v: &LongDouble, precision: usize, upper: bool, alt: bool) -> String
     }
 }
 
+/// What the standard input of a `test` command is, for its file tests of
+/// `/dev/stdin`, `/dev/fd/0` and `/proc/self/fd/0` (round 110c, B-M3: they
+/// were always false on Windows, and on Linux asked of this process's own
+/// descriptor, not of the command's input).
+#[derive(Clone)]
+enum StdinFacts {
+    /// A pipe or a here-string (which bash 5.2 gives as a pipe).
+    Pipe,
+    /// A regular file: the `<` file, or the shell's own (`None`).
+    File(Option<String>),
+    /// A terminal, the null device or another device.
+    Device,
+}
+
+thread_local! {
+    /// The standard input of the `test` command being run (see
+    /// [`StdinFacts`]).
+    static TEST_STDIN: std::cell::RefCell<Option<StdinFacts>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`, a `test`, with what its standard input `stdin` is known.
+fn with_test_stdin<R>(stdin: &Input, f: impl FnOnce() -> R) -> R {
+    let own = || match own_stdin_kind() {
+        OwnStdin::File => StdinFacts::File(None),
+        OwnStdin::Pipe => StdinFacts::Pipe,
+        OwnStdin::Device => StdinFacts::Device,
+    };
+    let facts = match &stdin.src {
+        Some(p) => StdinFacts::File(Some(p.clone())),
+        None if stdin.own || (stdin.real && stdin.live.is_none()) => own(),
+        None => StdinFacts::Pipe,
+    };
+    let prev = TEST_STDIN.with(|t| t.replace(Some(facts)));
+    let r = f();
+    TEST_STDIN.with(|t| *t.borrow_mut() = prev);
+    r
+}
+
 /// `test -b`, `-c`, `-p` and `-S`: a block device, character device, FIFO or
 /// socket. Windows has none of them, so the answer there is no.
 fn special_file(op: &str, md: &std::fs::Metadata) -> bool {
@@ -23583,7 +23962,34 @@ fn test_binary_op(op: &str) -> bool {
 fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>, env: &[(String, String)]) -> i32 {
     fn unary(op: &str, a: &str, shell: Option<&Shell>, env: &[(String, String)]) -> Option<bool> {
         let a = &*fsn(a);
-        let md = std::fs::metadata(a);
+        // A name of the command's standard input is that input (round 110c):
+        // the `<` file's facts, the shell's own file's, or a pipe's (which
+        // exists, can be read and written, is a FIFO and has no size, as
+        // Linux's `stat` of a pipe says), or a terminal's.
+        let facts = if is_own_stdin_name(a) && !matches!(op, "-z" | "-n" | "-v" | "-o" | "-t") {
+            TEST_STDIN.with(|t| t.borrow().clone())
+        } else {
+            None
+        };
+        if facts.is_some() && matches!(op, "-L" | "-h") {
+            // `/dev/stdin`, `/dev/fd/0` and `/proc/self/fd/0` are links.
+            return Some(true);
+        }
+        let src;
+        let (a, md) = match facts {
+            Some(StdinFacts::Pipe) => {
+                return Some(matches!(op, "-e" | "-a" | "-r" | "-w" | "-p"));
+            }
+            Some(StdinFacts::Device) => {
+                return Some(matches!(op, "-e" | "-a" | "-r" | "-w" | "-c"));
+            }
+            Some(StdinFacts::File(Some(p))) => {
+                src = p;
+                (src.as_str(), std::fs::metadata(&src))
+            }
+            Some(StdinFacts::File(None)) => (a, own_stdin_file().metadata()),
+            None => (a, std::fs::metadata(a)),
+        };
         // The devices bash always has, which Windows lacks: they exist, can
         // be read and written, and `/dev/null` and the others are character
         // devices; none holds data or is a regular file.
@@ -25733,9 +26139,11 @@ fn wc(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         rows.first().map_or(1, |r| r[3].to_string().len())
     } else if from_stdin
         || files.iter().any(|f| {
-            (f == "-" && !stdin.file)
+            // A name of standard input is standard input (round 110c).
+            let named_stdin = f == "-" || is_own_stdin_name(f);
+            (named_stdin && !stdin.file)
                 || f == "/dev/null"
-                || (f != "-" && std::fs::metadata(f).is_ok_and(|m| !m.is_file()))
+                || (!named_stdin && std::fs::metadata(f).is_ok_and(|m| !m.is_file()))
         })
     {
         7
@@ -25755,7 +26163,10 @@ fn wc(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             + files
                 .iter()
                 .filter(|f| *f != "-")
-                .filter_map(|f| std::fs::metadata(f).ok())
+                .filter_map(|f| match stdin.src.as_deref() {
+                    Some(src) if is_own_stdin_name(f) => std::fs::metadata(src).ok(),
+                    _ => std::fs::metadata(f).ok(),
+                })
                 .filter(|m| m.is_file())
                 .map(|m| m.len())
                 .sum::<u64>();
@@ -27315,6 +27726,9 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             let p = Path::new(op);
             if op == "-" {
                 targets.push(("(standard input)".into(), None));
+            } else if is_own_stdin_name(op) {
+                // Round 110c: named as given (`/dev/stdin:b` under `-H`).
+                targets.push((op.clone(), stdin_reopened("grep", stdin)));
             } else if let Some(refusal) = jail_refusal("grep", op) {
                 // Refused before the operand is looked at, so an outside directory
                 // is not walked and an outside file is not stat'd.
@@ -28527,6 +28941,14 @@ fn sort(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     for f in &spec.files {
         if f == "-" {
             inputs.push(stdin.read_all());
+            continue;
+        }
+        if is_own_stdin_name(f) {
+            // Round 110c, see [`stdin_reopened`].
+            match stdin_reopened("sort", stdin).and_then(|p| read_file(&p).ok()) {
+                Some(d) => inputs.push(d),
+                None => inputs.push(stdin.read_all()),
+            }
             continue;
         }
         if let Some(refusal) = jail_refusal("sort", f) {
