@@ -2524,7 +2524,20 @@ pub fn explain_posix(src: &str) -> Result<Value> {
             // behind `nice`, `timeout`, `sudo` ...) are judged by the rule the
             // run applies to them, as agent mode decides it.
             for (name, value) in &cmd.assigns {
-                if let Some(reason) = env_change_refusal(name, name, value.as_deref()) {
+                // On a builtin that starts no program (`IFS=, read`) the run
+                // judges only what the shell reads itself (round 104c).
+                let judged = head.is_empty()
+                    || crate::posix::prefix_assign_refusal(
+                        &head,
+                        &cmd.args,
+                        name,
+                        value.as_deref(),
+                        true,
+                    )
+                    .is_some();
+                if let Some(reason) =
+                    env_change_refusal(name, name, value.as_deref()).filter(|_| judged)
+                {
                     decision = "deny";
                     r.insert("reason".to_string(), Value::Str(reason));
                 } else if value.is_none()
