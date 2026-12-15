@@ -12863,8 +12863,6 @@ fn segment_secret_name_exact(name: &str) -> bool {
         "totp",
         "hotp",
         "pin",
-        // Round 106a S-M2: a WPA or IPsec pre-shared key (`psk="..."`).
-        "psk",
         "accesskey",
         "secretkey",
     ];
@@ -17513,6 +17511,20 @@ const POSITIONAL_FORMS: &[(&[&str], &str)] = &[
     (
         &["IDENTIFIED", "identified", "Identified"],
         r#"(?i)(?-u:\b)(?P<kw>IDENTIFIED)[ \t]+BY[ \t]+(?P<v>[A-Za-z0-9_#$!%^*+\-.]+)"#,
+    ),
+    (
+        // JSON `{"api": {"key": "..."}}`: the name is the pair of keys.
+        &["\"key\""],
+        r#"(?i)"(?P<kw>api|secret|access|private|auth|signing|account|shared|client|master|encryption)"[ \t]*:[ \t]*\{[ \t\r\n]*"key"[ \t]*:[ \t]*(?P<q>")"#,
+    ),
+    (
+        // wpa_supplicant and hostapd: `psk="..."`, `wpa_passphrase=...`.
+        &["psk", "wpa_passphrase", "sae_password"],
+        r#"(?m)^[ \t]*(?P<kw>psk|wpa_passphrase|sae_password)[ \t]*=[ \t]*(?P<q>")"#,
+    ),
+    (
+        &["psk", "wpa_passphrase", "sae_password"],
+        r#"(?m)^[ \t]*(?P<kw>psk|wpa_passphrase|sae_password)[ \t]*=[ \t]*(?P<v>[^\s"]\S*)"#,
     ),
     (
         &["PDO"],

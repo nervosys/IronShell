@@ -531,6 +531,9 @@ fn sm2_credential_forms_hide_their_secret() {
         format!("INSERT INTO creds (user, password) VALUES ('bob', '{v}');\n"),
         format!("String password =\n    // the db password\n    \"{v}\";\n"),
         format!("psk=\"{v}\"\n"),
+        format!("network={{\n\tssid=\"home\"\n\tpsk=\"{v}\"\n}}\n"),
+        format!("wpa_passphrase={v}\n"),
+        format!("{{\"api\": {{\"key\": \"{v}\"}}}}\n"),
         format!("password: ${{DB_PASSWORD:-{v}}}\n"),
         format!("machine api.example.com login bob password {v}\n"),
     ];
@@ -565,6 +568,8 @@ fn dl1_code_and_labels_print_as_written() {
         "std::string password{};\n",
         "set(TOKEN_FILE \"path/to/file\")\n",
         "requirepass\n",
+        "$can_client_psk = defined &Net::SSLeay::CTX_set_psk_client_callback;\n",
+        "public const string GrantPassword = \"password\";\n",
     ];
     let mut changed = Vec::new();
     for t in texts {
