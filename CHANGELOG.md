@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security (round 108)
 
 - **Fixed (S-H1 of round 107: a key after another LZMA_Alone stream):** the LZMA_Alone trial decoder of round 106a stopped at the end of the first stream, so a file that held an empty stream or an ordinary compressed log and then the compressed key was judged by the first stream alone: `file.copy` copied it, a program could send it and `--explain` said `allow`, while 7-Zip decodes every stream and gave the key back. Streams written one after another are now all decoded, each with its own header, and what they give together is judged; bytes after a stream that are no stream end the decode with what came before them. Two ordinary streams together are still read.
+- **Documented (S-L2 of round 107):** a zip entry is a link only when its host field is Unix, as Info-ZIP `unzip` and libarchive read it; an entry made by another host (DOS, the default of Python's `zipfile` on Windows) whose attributes hold a link mode is an ordinary file holding the target text, as those extractors write it, and the link rule does not apply because no link is made.
 
 ### Archives and transactions (round 106b)
 
