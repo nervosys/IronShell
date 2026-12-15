@@ -42,6 +42,56 @@ struct Undo {
     /// Set for a metadata-only record (permissions and, on Unix, ownership):
     /// no content is backed up and the content fields above are unused.
     meta: Option<MetaSnap>,
+    /// The prior content of a file kept in memory only, never on disk: its
+    /// path or its content held a secret entered privately (round 103 S-M4).
+    held: Option<zeroize::Zeroizing<Vec<u8>>>,
+    /// Why the record on disk lacks what a rollback needs (see
+    /// [`crate::secret_input::TX_WITHHELD`]). A record read back from disk
+    /// with this set is reported, never replayed.
+    withheld: Option<String>,
+}
+
+/// The largest file whose prior content a transaction holds in memory when
+/// it may not go to disk.
+const HELD_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether the file at `path`, or a file or a name in the tree at `path`,
+/// holds a registered secret.
+fn holds_secret_on_disk(path: &Path) -> bool {
+    if !crate::secret_input::active() {
+        return false;
+    }
+    if crate::secret_input::holds_secret(&path.to_string_lossy()) {
+        return true;
+    }
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if md.is_file() {
+        use std::io::Read;
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut scan = crate::secret_input::SecretScan::new();
+        let mut buf = vec![0u8; 1 << 16];
+        while let Ok(n) = f.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            scan.feed(&buf[..n]);
+            if scan.found() {
+                return true;
+            }
+        }
+        return false;
+    }
+    if md.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return false;
+        };
+        return entries.flatten().any(|e| holds_secret_on_disk(&e.path()));
+    }
+    false
 }
 
 /// Permissions (and on Unix uid/gid) of the path as resolved through symlinks,
@@ -258,11 +308,31 @@ fn restore_one(u: &Undo) -> std::result::Result<bool, String> {
         times?;
         return Ok(true);
     }
+    if u.original.as_os_str().is_empty() {
+        // A record read back from disk whose path was withheld.
+        return Err(format!(
+            "a change in this transaction: {}",
+            u.withheld.as_deref().unwrap_or("its record names no path")
+        ));
+    }
+    if u.existed && !u.is_dir {
+        if let Some(bytes) = &u.held {
+            if let Some(parent) = u.original.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if crate::safety::hard_link_count(&u.original).is_some_and(|n| n > 1) {
+                std::fs::remove_file(&u.original).map_err(|e| format!("`{at}`: {e}"))?;
+            }
+            std::fs::write(&u.original, bytes.as_slice()).map_err(|e| format!("`{at}`: {e}"))?;
+            return Ok(true);
+        }
+    }
     if u.existed {
         let Some(b) = &u.backup else {
-            return Err(format!(
-                "`{at}`: no backup could be taken before it changed"
-            ));
+            return Err(match &u.withheld {
+                Some(why) => format!("`{at}`: {why}"),
+                None => format!("`{at}`: no backup could be taken before it changed"),
+            });
         };
         if u.is_dir {
             // What cannot be cleared stays beside the restored tree, so the
@@ -428,6 +498,20 @@ fn persist_undo(dir: &Path, u: &Undo) {
         "existed": u.existed,
         "is_dir": u.is_dir,
     });
+    // A path that holds a secret entered privately is not written: the record
+    // is kept, and reported on a later rollback, without it.
+    let path_secret =
+        crate::secret_input::touches_secret([u.original.to_string_lossy().as_bytes()]);
+    if path_secret {
+        line["original"] = serde_json::Value::from("");
+    }
+    if u.withheld.is_some() || path_secret {
+        let why = u
+            .withheld
+            .as_deref()
+            .unwrap_or(crate::secret_input::TX_WITHHELD);
+        line["withheld"] = serde_json::Value::from(why);
+    }
     if let Some(m) = &u.meta {
         #[cfg(unix)]
         let mode = {
@@ -463,7 +547,13 @@ fn load_undos(dir: &Path) -> Option<Vec<Undo>> {
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let v: serde_json::Value = serde_json::from_str(line).ok()?;
         let original = PathBuf::from(v.get("original")?.as_str()?);
+        let withheld = v
+            .get("withheld")
+            .and_then(|w| w.as_str())
+            .map(str::to_string);
         let meta = match v.get("meta") {
+            // A record whose path was withheld is reported, never replayed.
+            _ if original.as_os_str().is_empty() => None,
             Some(m) if m.is_object() => {
                 // The permissions object is built from the path's current
                 // metadata, then set to what was recorded.
@@ -498,6 +588,8 @@ fn load_undos(dir: &Path) -> Option<Vec<Undo>> {
             existed: v.get("existed").and_then(|x| x.as_bool()).unwrap_or(false),
             is_dir: v.get("is_dir").and_then(|x| x.as_bool()).unwrap_or(false),
             meta,
+            held: None,
+            withheld,
         });
     }
     Some(out)
@@ -643,6 +735,10 @@ pub fn recover_stale() -> Result<(Vec<String>, usize)> {
 /// followed for a write: one that leads out is refused. A backup must be a
 /// `b<n>` or `d<n>` file directly in `dir`.
 fn record_refusal(u: &Undo, dir: &Path, workspace: &Path) -> Option<String> {
+    // A record whose path was withheld writes nothing: `restore_one` reports it.
+    if u.withheld.is_some() && u.original.as_os_str().is_empty() {
+        return None;
+    }
     let at = u.original.display().to_string();
     let refuse = |why: &str| {
         Some(format!(
@@ -1197,6 +1293,46 @@ pub fn snapshot(path: &str) {
     // follows it and says no.
     let existed = std::fs::symlink_metadata(&abs).is_ok();
     let is_dir = existed && abs.is_dir();
+    // A path, or prior content, that holds a secret entered privately is never
+    // copied into the transaction's directory, where a crash would leave it
+    // (round 103 S-M4): a file's content is held in memory, so this process
+    // can still roll it back, and a tree is not backed up.
+    if holds_secret_on_disk(&abs) {
+        let held = if existed && abs.is_file() {
+            std::fs::metadata(&abs)
+                .ok()
+                .filter(|m| m.len() <= HELD_MAX_BYTES)
+                .and_then(|_| std::fs::read(&abs).ok())
+                .map(zeroize::Zeroizing::new)
+        } else {
+            None
+        };
+        let why = if is_dir {
+            format!(
+                "{}; the folder was not backed up, so a rollback cannot restore it",
+                crate::secret_input::TX_WITHHELD
+            )
+        } else if existed && held.is_none() {
+            format!(
+                "{}; the file could not be held in memory, so a rollback cannot restore it",
+                crate::secret_input::TX_WITHHELD
+            )
+        } else {
+            crate::secret_input::TX_WITHHELD.to_string()
+        };
+        let undo = Undo {
+            original: abs,
+            backup: None,
+            existed,
+            is_dir,
+            meta: None,
+            held,
+            withheld: Some(why),
+        };
+        persist_undo(&tx.dir, &undo);
+        tx.undos.push(undo);
+        return;
+    }
     let backup = if existed && abs.is_file() {
         let bpath = tx.dir.join(format!("b{}", tx.n));
         tx.n += 1;
@@ -1215,6 +1351,8 @@ pub fn snapshot(path: &str) {
         existed,
         is_dir,
         meta: None,
+        held: None,
+        withheld: None,
     };
     persist_undo(&tx.dir, &undo);
     tx.undos.push(undo);
@@ -1266,6 +1404,8 @@ pub fn snapshot_metadata(path: &str) {
             modified: md.modified().ok(),
             accessed: md.accessed().ok(),
         }),
+        held: None,
+        withheld: None,
     };
     persist_undo(&tx.dir, &undo);
     tx.undos.push(undo);

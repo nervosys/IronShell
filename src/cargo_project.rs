@@ -192,7 +192,7 @@ pub(crate) fn cargo_text(builtin: &str, dir: &Path, argv: &[&str], keep: Keep) -
                 said.push('\n');
             }
             said.push_str("stdout tail:\n");
-            said.push_str(out);
+            said.push_str(&out);
         }
         return Err(crate::safety::tool_failed(
             builtin,
@@ -205,15 +205,8 @@ pub(crate) fn cargo_text(builtin: &str, dir: &Path, argv: &[&str], keep: Keep) -
 }
 
 /// The last `max` bytes of `s`, starting on a character boundary.
-fn tail_bytes(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut cut = s.len() - max;
-    while !s.is_char_boundary(cut) {
-        cut += 1;
-    }
-    &s[cut..]
+fn tail_bytes(s: &str, max: usize) -> String {
+    crate::secret_input::tail(s, max).text
 }
 
 /// The diagnostics `cargo <argv> --message-format=json` reports for `dir`, as

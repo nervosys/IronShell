@@ -1919,7 +1919,7 @@ fn parse_scalar(raw: &str, number: usize) -> Result<Value> {
     if s.starts_with(['"', '\'']) && !quote_ok {
         return Err(match quote_end(s) {
             Some(end) => {
-                let after: String = s[end + 1..].chars().take(40).collect();
+                let after = crate::secret_input::head(&s[end + 1..], 40).text;
                 anyhow!(
                     "line {number}: a quoted scalar has text after its closing quote: {after:?}"
                 )

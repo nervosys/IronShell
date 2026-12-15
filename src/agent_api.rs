@@ -610,6 +610,24 @@ fn redact_text_for_agent(s: String) -> String {
 /// Scrub secrets from an [`AgentResponse`] (`error`, `hint`, `result`, and
 /// `metadata`) whenever agent-mode redaction is active.
 fn redact_response_for_agent(resp: &mut AgentResponse) {
+    // A secret entered privately is hidden in every mode, value by value in
+    // the JSON so it stays valid (src/secret_input.rs).
+    if crate::secret_input::active() {
+        for text in [resp.error.as_mut(), resp.hint.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            if let std::borrow::Cow::Owned(t) = crate::secret_input::scrub_text(text) {
+                *text = t;
+            }
+        }
+        for json in [resp.result.as_mut(), resp.metadata.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            crate::secret_input::scrub_json(json);
+        }
+    }
     if !agent_redaction_active() {
         return;
     }
@@ -1044,6 +1062,8 @@ fn run_pipeline_steps_unrecorded(
 /// MCP returned records and scalars as they were, so a password that
 /// `ish --agent -c` hid came back in the clear over HTTP.
 pub fn redact_for_agent(value: Value) -> Value {
+    // A secret entered privately is hidden in every mode, before rendering.
+    let value = crate::secret_input::scrub_value_owned(value);
     if crate::safety::current_mode() == crate::safety::Mode::Agent
         && crate::safety::redaction_enabled()
     {
@@ -1113,9 +1133,9 @@ fn echo_code(code: &str) -> String {
     };
     let chars = code.chars().count();
     if chars < 1000 {
-        code.to_string()
+        crate::secret_input::shown(code).into_owned()
     } else {
-        let head: String = code.chars().take(200).collect();
+        let head = crate::secret_input::head(code, 200).text;
         format!("{head}... ({chars} chars)")
     }
 }
@@ -7152,11 +7172,11 @@ pub mod server {
     /// characters is not a diagnosis.
     pub fn truncate_echo(text: &str, max: usize) -> String {
         let total = text.chars().count();
-        if total <= max {
-            return text.to_string();
+        let cut = crate::secret_input::head(text, max);
+        if !cut.cut {
+            return cut.text;
         }
-        let kept: String = text.chars().take(max).collect();
-        format!("{kept}... ({} more characters)", total - max)
+        format!("{}... ({} more characters)", cut.text, total - max)
     }
 
     async fn handle_websocket(ws: WebSocketUpgrade, state: Arc<OrchestratorState>) -> Response {

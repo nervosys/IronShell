@@ -401,23 +401,16 @@ fn check_run(builtin: &str, tool: &str, run: &Run, max_output: usize) -> Result<
             builtin,
             tool,
             run.code,
-            stderr_tail(&run.stderr),
+            &stderr_tail(&run.stderr),
         ));
     }
     Ok(())
 }
 
 /// The last 2 KiB of a stderr text, cut at a character boundary.
-fn stderr_tail(text: &str) -> &str {
+fn stderr_tail(text: &str) -> String {
     const KEEP: usize = 2048;
-    if text.len() <= KEEP {
-        return text;
-    }
-    let mut at = text.len() - KEEP;
-    while !text.is_char_boundary(at) {
-        at += 1;
-    }
-    &text[at..]
+    crate::secret_input::tail(text, KEEP).text
 }
 
 /// Installed packages from `dpkg-query`, run as an argv with no shell.
@@ -957,7 +950,7 @@ mod tests {
     fn stderr_tail_keeps_the_end_and_respects_characters() {
         let long = "é".repeat(3000);
         let tail = stderr_tail(&long);
-        assert!(tail.len() <= 2048 && long.ends_with(tail));
+        assert!(tail.len() <= 2048 && long.ends_with(tail.as_str()));
         assert_eq!(stderr_tail("short"), "short");
     }
 

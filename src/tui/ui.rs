@@ -715,9 +715,12 @@ fn draw_search(f: &mut Frame, app: &App, area: Rect) {
 
                 let timestamp = msg.timestamp.format("%H:%M:%S");
                 let content_preview = if msg.content.len() > 80 {
-                    format!("{}...", &msg.content[..77])
+                    format!(
+                        "{}...",
+                        crate::secret_input::head_bytes(&msg.content, 77).text
+                    )
                 } else {
-                    msg.content.clone()
+                    crate::secret_input::shown(&msg.content).into_owned()
                 };
 
                 let line_text = format!(

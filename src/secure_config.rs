@@ -90,11 +90,12 @@ impl SecureApiConfig {
             )
         })?;
 
-        eprintln!(
+        crate::seprintln!(
             "[SECURITY WARNING] API key loaded from environment variable '{}'.\n\
              Environment variables are visible to all processes.\n\
              Recommend migrating to OS credential store with: ae keys store {} <key>",
-            env_var, provider
+            env_var,
+            provider
         );
 
         Ok(Self::new(api_key, endpoint, model, provider))
@@ -138,11 +139,11 @@ impl SecureApiConfig {
     ) -> Result<Self> {
         match Self::from_keyring(service, endpoint.clone(), model.clone(), provider.clone()) {
             Ok(config) => {
-                eprintln!("[SECURITY] Using API key from OS credential store");
+                crate::seprintln!("[SECURITY] Using API key from OS credential store");
                 Ok(config)
             }
             Err(_) => {
-                eprintln!(
+                crate::seprintln!(
                     "[SECURITY] OS credential store not available, falling back to environment variable"
                 );
                 Self::from_env(env_var, endpoint, model, provider)
@@ -161,7 +162,7 @@ impl SecureApiConfig {
             .set_password(api_key)
             .context("Failed to store API key in credential store")?;
 
-        eprintln!(
+        crate::seprintln!(
             "[SECURITY] API key securely stored in OS credential store for service '{}'",
             service
         );
@@ -180,7 +181,7 @@ impl SecureApiConfig {
             .delete_password()
             .context("Failed to delete API key from credential store")?;
 
-        eprintln!(
+        crate::seprintln!(
             "[SECURITY] API key deleted from OS credential store for service '{}'",
             service
         );

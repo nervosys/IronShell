@@ -7534,7 +7534,7 @@ fn bi_debug(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let shown = redact_for_stream(&val);
     let pretty =
         crate::value::pretty::display_inline(&shown, &crate::value::pretty::Theme::for_stdout());
-    eprintln!("[DEBUG] {}: {}", type_str, pretty);
+    crate::seprintln!("[DEBUG] {}: {}", type_str, pretty);
 
     // Return the value unchanged for pipeline chaining
     Ok(val)
@@ -7678,13 +7678,15 @@ fn bi_trace(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     // A trace line is not a dump: a large value is cut with an explicit marker
     // instead of flooding stderr.
     const MAX_TRACE_CHARS: usize = 4096;
-    let pretty = if pretty.chars().count() > MAX_TRACE_CHARS {
-        let head: String = pretty.chars().take(MAX_TRACE_CHARS).collect();
-        format!("{head}… [trace truncated]")
-    } else {
-        pretty
+    let pretty = {
+        let cut = crate::secret_input::head(&pretty, MAX_TRACE_CHARS);
+        if cut.cut {
+            format!("{}… [trace truncated]", cut.text)
+        } else {
+            cut.text
+        }
     };
-    eprintln!("[TRACE {}] {}: {}", shown_label, type_str, pretty);
+    crate::seprintln!("[TRACE {}] {}: {}", shown_label, type_str, pretty);
 
     // Return the value unchanged for pipeline chaining
     Ok(val)
@@ -13096,7 +13098,7 @@ pub(crate) fn other_separator_note(
     sep: char,
     path: Option<&str>,
 ) {
-    eprintln!(
+    crate::seprintln!(
         "ish: {builtin}: the header is one column named {header:?} and the text looks {}-separated; {}",
         sep_name(sep),
         delimiter_advice(sep, reader, path)
@@ -16450,7 +16452,7 @@ fn bi_type_fields(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                     // Brief preview of value
                     let preview = match value {
                         Value::Str(s) if s.chars().nth(50).is_some() => {
-                            format!("\"{}…\"", s.chars().take(50).collect::<String>())
+                            format!("\"{}…\"", crate::secret_input::head(s, 50).text)
                         }
                         Value::Array(a) => format!("[…] ({} items)", a.len()),
                         Value::Record(r) => format!("{{…}} ({} fields)", r.len()),
@@ -19720,9 +19722,9 @@ fn quoted_pattern(pattern: &str) -> String {
     const SHOWN: usize = 60;
     let total = pattern.chars().count();
     if total <= SHOWN {
-        return format!("{pattern:?}");
+        return format!("{:?}", crate::secret_input::shown(pattern));
     }
-    let head: String = pattern.chars().take(SHOWN).collect();
+    let head = crate::secret_input::head(pattern, SHOWN).text;
     format!("{head:?}… ({total} characters)")
 }
 
@@ -21118,7 +21120,7 @@ fn bi_from_jsonl(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         }
         let j: serde_json::Value = serde_json::from_str(line).map_err(|e| {
             let (number, column) = (index + 1, e.column());
-            let shown: String = line.chars().take(40).collect();
+            let shown = crate::secret_input::head(line, 40).text;
             crate::safety::value_not_representable(
                 B,
                 format!(
@@ -30150,7 +30152,7 @@ fn bi_digest(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             r.insert("len".to_string(), Value::Int(s.chars().count() as i64));
             r.insert(
                 "preview".to_string(),
-                Value::Str(s.chars().take(60).collect::<String>()),
+                Value::Str(crate::secret_input::head(s, 60).text),
             );
         }
         other => {
@@ -30383,7 +30385,7 @@ fn budget_string_record(s: &str, max: usize) -> Value {
         r.insert("elided_chars".to_string(), Value::Int(0));
     } else {
         let keep = max.saturating_mul(4); // ~4 chars/token heuristic
-        let prefix: String = s.chars().take(keep).collect();
+        let prefix = crate::secret_input::head(s, keep).text;
         let elided = s.chars().count().saturating_sub(keep);
         let page = format!("{}…({} more chars elided)", prefix, elided);
         let page_tokens = est_token_count(&page);
@@ -30436,6 +30438,10 @@ fn bi_budget(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 /// arrays/tables from `cursor` (with metadata) and truncating other values'
 /// AECON rendering losslessly. Public so the REPL can apply `IRONSHELL_TOKEN_BUDGET`.
 pub fn budget_value(value: &Value, max: usize, cursor: usize) -> Value {
+    // A page is AECON text: a secret entered privately is scrubbed from the
+    // value tree before it is rendered, never from the rendered page.
+    let scrubbed = crate::secret_input::scrub_value(value);
+    let value = scrubbed.as_ref().unwrap_or(value);
     let total = match value {
         Value::Table(t) => t.rows.len(),
         Value::Array(a) => a.len(),
@@ -31163,11 +31169,12 @@ fn render_text_handle(v: Value, full_bytes: usize) -> anyhow::Result<String> {
         .lines()
         .take(TEXT_PREVIEW_LINES)
         .map(|l| {
-            let mut cut: String = l.chars().take(TEXT_PREVIEW_CHARS).collect();
-            if cut.len() < l.len() {
-                cut.push('…');
+            let cut = crate::secret_input::head(l, TEXT_PREVIEW_CHARS);
+            let mut text = cut.text;
+            if cut.cut {
+                text.push('…');
             }
-            Value::Str(cut)
+            Value::Str(text)
         })
         .collect();
     let shown = preview.len();
@@ -37095,9 +37102,10 @@ fn bi_proc_spawn(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     crate::safety::guard_exec("proc_spawn", format!("{} {}", cmd, spawn_args.join(" ")))?;
 
     // Security: log the spawn attempt
-    eprintln!(
+    crate::seprintln!(
         "[SECURITY] proc.spawn: cmd='{}', args={:?}",
-        cmd, spawn_args
+        cmd,
+        spawn_args
     );
 
     // Executed directly, never through a shell (CWE-78). The child is not
@@ -37170,7 +37178,7 @@ fn arm_spawn_deadline(pid: i64, start: u64, timeout_ms: i64) -> std::io::Result<
             while spawn_is_ours(pid, start) {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
                 if left.is_zero() {
-                    eprintln!(
+                    crate::seprintln!(
                         "[proc.spawn] pid {pid} passed its {timeout_ms} ms deadline; its tree was stopped"
                     );
                     stop_spawn_tree(pid);
@@ -46069,7 +46077,7 @@ fn link_leaves_tree(path: &std::path::Path, root: &std::path::Path) -> bool {
 /// Say, on stderr, which links an archive call left out and why.
 fn note_skipped_links(builtin: &str, skipped: &[String]) {
     for link in skipped {
-        eprintln!("{builtin}: skipped link '{link}': its target is outside the archived folder or cannot be read");
+        crate::seprintln!("{builtin}: skipped link '{link}': its target is outside the archived folder or cannot be read");
     }
 }
 
@@ -46522,7 +46530,7 @@ fn archive_entry_refusal(builtin: &str, name: &str, target: Option<&str>) -> Opt
     // A name no filesystem keeps (a component over 255) used to fail partway
     // through the write; it is refused up front, as `--explain` predicts.
     if let Some(part) = overlong_component(name) {
-        let shown: String = part.chars().take(24).collect();
+        let shown = crate::secret_input::head(part, 24).text;
         return Some(crate::safety::bad_arg_with_hint(
             builtin,
             &format!("entry names whose components are at most {ARCHIVE_NAME_COMPONENT_MAX} characters"),
@@ -46613,7 +46621,7 @@ fn check_archive_budget(builtin: &str, declared: u64) -> Result<()> {
 /// uncompressed at over `ARCHIVE_RATIO_MAX` times its compressed size.
 fn check_archive_ratio(builtin: &str, name: &str, size: u64, compressed: u64) -> Result<()> {
     if size > ARCHIVE_RATIO_MIN_BYTES && size / compressed.max(1) > ARCHIVE_RATIO_MAX {
-        let shown: String = name.chars().take(60).collect();
+        let shown = crate::secret_input::head(name, 60).text;
         return Err(crate::safety::budget_exceeded(
             builtin,
             format!(
@@ -48762,7 +48770,7 @@ fn tar_extract_in_process(archive: &str, root: &str) -> Result<bool> {
     for (link, target) in &deferred {
         if windows_link_fallback(root, link, target) {
             fallback_made += 1;
-            eprintln!(
+            crate::seprintln!(
                 "tar_extract: made '{}' as a junction or copy of '{target}': this session may not create symbolic links",
                 link.display()
             );
@@ -52284,12 +52292,7 @@ fn gui_size(name: &str, what: &str, value: &Value) -> Result<i64> {
 /// cannot flood the message.
 fn gui_stderr_tail(output: &std::process::Output) -> String {
     let owned = String::from_utf8_lossy(&output.stderr).into_owned();
-    let text = owned.trim();
-    let mut start = text.len().saturating_sub(1024);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].to_string()
+    crate::secret_input::tail(owned.trim(), 1024).text
 }
 
 /// The answer of a desktop action whose tool reports only success or failure:
@@ -57348,20 +57351,38 @@ fn bi_clipboard_set(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
 
     #[cfg(target_os = "windows")]
     {
+        // The text goes to PowerShell on its stdin, as UTF-8 bytes, never on
+        // its command line, which any local process can read from the process
+        // list (round 103 S-L1: a secret entered privately was shown there).
         let mut cmd = crate::safety::child_command("powershell");
-        cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            &crate::ps_script!("Set-Clipboard -Value {}", crate::safety::ps_quote(&text)),
-        ]);
-        let output = bounded_cmd_output(NAME, "powershell", cmd, TOOL_DEADLINE_SECS)?;
-        if !output.status.success() {
+        crate::safety::strip_ironshell_env(&mut cmd);
+        let child = cmd
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$in = [Console]::OpenStandardInput(); $buf = New-Object System.IO.MemoryStream; \
+                 $in.CopyTo($buf); \
+                 Set-Clipboard -Value ([System.Text.Encoding]::UTF8.GetString($buf.ToArray()))",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| crate::safety::spawn_error(NAME, "powershell", &e))?;
+        let status = feed_stdin_and_wait(
+            NAME,
+            "powershell",
+            child,
+            text.as_bytes().to_vec(),
+            TOOL_DEADLINE_SECS,
+        )?;
+        if !status.success() {
             return Err(crate::safety::tool_failed(
                 NAME,
                 "Set-Clipboard",
-                output.status.code(),
-                &gui_stderr_tail(&output),
+                status.code(),
+                "it exited unsuccessfully",
             ));
         }
         Ok(Value::Bool(true))
@@ -57612,7 +57633,7 @@ const INPUT_EDITOR_MAX_BYTES: usize = 1024 * 1024;
 fn read_answer(builtin: &str, prompt: &str) -> Result<String> {
     input_ui_gate(builtin)?;
     if !prompt.is_empty() {
-        eprint!("{}", prompt);
+        crate::seprint!("{}", prompt);
     }
     stdin_lines::read_blocking(builtin)
 }
@@ -57684,11 +57705,11 @@ fn optional_prompt(name: &str, args: &[Value], default: &str) -> Result<String> 
 /// An answer as a refusal shows it: its first 64 characters, quoted.
 fn echo_answer(answer: &str) -> String {
     const SHOWN: usize = 64;
-    if answer.chars().count() <= SHOWN {
-        return format!("{answer:?}");
+    let cut = crate::secret_input::head(answer, SHOWN);
+    if !cut.cut {
+        return format!("{:?}", cut.text);
     }
-    let head: String = answer.chars().take(SHOWN).collect();
-    format!("{head:?}...")
+    format!("{:?}...", cut.text)
 }
 
 /// Asks `question` until `accept` takes the answer. A rejected answer is
@@ -57706,7 +57727,7 @@ fn ask_until<T>(
         if let Some(value) = accept(&answer) {
             return Ok(value);
         }
-        eprintln!("{name}: {} is not {expected}", echo_answer(&answer));
+        crate::seprintln!("{name}: {} is not {expected}", echo_answer(&answer));
     }
     Err(crate::safety::bad_arg(
         name,
@@ -57891,9 +57912,9 @@ fn bi_input_select(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     let prompt = prompt_text(NAME, &args[0])?;
     let options = choice_options(NAME, &args[1])?;
     input_ui_gate(NAME)?;
-    eprintln!("{prompt}");
+    crate::seprintln!("{prompt}");
     for (i, (_, text)) in options.iter().enumerate() {
-        eprintln!("  {}. {text}", i + 1);
+        crate::seprintln!("  {}. {text}", i + 1);
     }
     let count = options.len();
     let index = ask_until(
@@ -57929,9 +57950,9 @@ fn bi_input_multiselect(args: Vec<Value>, input: Option<Value>) -> Result<Value>
     let prompt = prompt_text(NAME, &args[0])?;
     let options = choice_options(NAME, &args[1])?;
     input_ui_gate(NAME)?;
-    eprintln!("{prompt}");
+    crate::seprintln!("{prompt}");
     for (i, (_, text)) in options.iter().enumerate() {
-        eprintln!("  {}. {text}", i + 1);
+        crate::seprintln!("  {}. {text}", i + 1);
     }
     let count = options.len();
     let picks = ask_until(
@@ -58172,7 +58193,7 @@ fn bi_input_timeout(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         }
     };
     input_ui_gate(BUILTIN)?;
-    eprint!("{prompt}");
+    crate::seprint!("{prompt}");
     match stdin_lines::read_line(BUILTIN, Some(std::time::Duration::from_millis(ms as u64)))? {
         Some(line) => Ok(Value::Str(line)),
         None => Ok(Value::Null),
@@ -58259,14 +58280,14 @@ fn bi_input_autocomplete(args: Vec<Value>, input: Option<Value>) -> Result<Value
             .collect();
         match matches.as_slice() {
             [only] => return Ok(Value::Str((*only).to_string())),
-            [] => eprintln!("{NAME}: no match for {answer:?}"),
+            [] => crate::seprintln!("{NAME}: no match for {answer:?}"),
             many => {
-                eprintln!("{NAME}: {} matches for {answer:?}:", many.len());
+                crate::seprintln!("{NAME}: {} matches for {answer:?}:", many.len());
                 for m in many.iter().take(INPUT_AUTOCOMPLETE_LIST) {
-                    eprintln!("  {m}");
+                    crate::seprintln!("  {m}");
                 }
                 if many.len() > INPUT_AUTOCOMPLETE_LIST {
-                    eprintln!("  ... and {} more", many.len() - INPUT_AUTOCOMPLETE_LIST);
+                    crate::seprintln!("  ... and {} more", many.len() - INPUT_AUTOCOMPLETE_LIST);
                 }
             }
         }
@@ -59009,7 +59030,7 @@ fn bi_crypto_hex_decode(args: Vec<Value>, input: Option<Value>) -> Result<Value>
         return Err(crate::safety::bad_arg(
             "crypto_hex_decode",
             "hex digits in pairs",
-            &format!("{:?}", data.chars().take(40).collect::<String>()),
+            &format!("{:?}", crate::secret_input::head(&data, 40).text),
         ));
     }
     let bytes: Vec<u8> = digits
@@ -59068,7 +59089,7 @@ fn bi_url_decode(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             match pair {
                 Some((h, l)) => bytes.push(h * 16 + l),
                 None => {
-                    let shown: String = data[i..].chars().take(3).collect();
+                    let shown = crate::secret_input::head(&data[i..], 3).text;
                     return Err(crate::safety::bad_arg_with_hint(
                         "url_decode",
                         "`%` followed by two hex digits",
@@ -61334,7 +61355,7 @@ fn bi_clipboard_set_image(args: Vec<Value>, input: Option<Value>) -> Result<Valu
 /// BrokenPipe means the helper exited before reading everything. That is not an
 /// error here: the exit status decides, and the caller judges it as before.
 /// Any other write failure is a coded tool error.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
 fn feed_stdin_and_wait(
     builtin: &str,
     tool: &str,
@@ -61698,13 +61719,13 @@ fn bi_input_spinner(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
             break;
         }
         if draw {
-            eprint!("\r{} {}", FRAMES[frame % FRAMES.len()], shown);
+            crate::seprint!("\r{} {}", FRAMES[frame % FRAMES.len()], shown);
         }
         frame += 1;
         std::thread::sleep((total - elapsed).min(std::time::Duration::from_millis(FRAME_MS)));
     }
     if draw {
-        eprint!("\r{}\r", " ".repeat(shown.chars().count() + 2));
+        crate::seprint!("\r{}\r", " ".repeat(shown.chars().count() + 2));
     }
     let mut rec = std::collections::BTreeMap::new();
     rec.insert("label".to_string(), Value::Str(label.clone()));
@@ -61799,9 +61820,9 @@ fn bi_input_progress(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         None => String::new(),
     };
     let finished = current == total;
-    eprint!("\r{prefix}[{bar}] {percent}%");
+    crate::seprint!("\r{prefix}[{bar}] {percent}%");
     if finished {
-        eprintln!();
+        crate::seprintln!();
     }
     let mut record = std::collections::BTreeMap::new();
     record.insert("current".to_string(), current_value.clone());
@@ -61846,12 +61867,7 @@ fn input_table_cell(text: &str) -> String {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    if flat.chars().count() <= INPUT_TABLE_CELL_CHARS {
-        return flat;
-    }
-    let mut cut: String = flat.chars().take(INPUT_TABLE_CELL_CHARS - 3).collect();
-    cut.push_str("...");
-    cut
+    crate::secret_input::clip(&flat, INPUT_TABLE_CELL_CHARS, "...")
 }
 
 /// A form of named fields, asked one line each. Every field is validated
@@ -62000,7 +62016,7 @@ fn bi_input_form(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                     &format!("{empty_answers} empty answers"),
                 ));
             }
-            eprintln!("{NAME}: `{name}` is required");
+            crate::seprintln!("{NAME}: `{name}` is required");
         };
         answers.insert(name.clone(), Value::Str(answer));
     }
@@ -62092,14 +62108,14 @@ fn bi_input_table(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         }
         table.push('\n');
     }
-    eprint!("{table}");
+    crate::seprint!("{table}");
 
     let question = prompt.unwrap_or_else(|| format!("Select a row (1-{}): ", rows.len()));
     for _ in 0..INPUT_MAX_ATTEMPTS {
         let answer = read_answer(NAME, &question)?;
         match answer.trim().parse::<usize>() {
             Ok(n) if (1..=rows.len()).contains(&n) => return Ok(rows[n - 1].clone()),
-            _ => eprintln!(
+            _ => crate::seprintln!(
                 "{NAME}: {answer:?} is not a row number in 1..={}",
                 rows.len()
             ),
@@ -63528,10 +63544,13 @@ fn bi_file_patch(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
                 "patch {} of {}: '{}' not found",
                 i + 1,
                 patches.len(),
-                if find_str.chars().nth(40).is_some() {
-                    format!("{}...", find_str.chars().take(40).collect::<String>())
-                } else {
-                    find_str
+                {
+                    let cut = crate::secret_input::head(&find_str, 40);
+                    if cut.cut {
+                        format!("{}...", cut.text)
+                    } else {
+                        cut.text
+                    }
                 }
             )));
         }
@@ -65990,14 +66009,12 @@ fn git_failure_tail(output: &std::process::Output) -> String {
         &output.stderr
     };
     let text = String::from_utf8_lossy(raw);
-    if text.len() <= TAIL {
-        return text.into_owned();
+    let cut = crate::secret_input::tail(&text, TAIL);
+    if cut.cut {
+        format!("...{}", cut.text)
+    } else {
+        cut.text
     }
-    let mut start = text.len() - TAIL;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    format!("...{}", &text[start..])
 }
 
 /// `git` exited non-zero. Every git builtin read stdout and ignored the
@@ -80850,22 +80867,17 @@ fn tool_ok(
         builtin,
         tool,
         status.code(),
-        stderr_tail(stderr),
+        &stderr_tail(stderr),
     ))
 }
 
 /// The last 4 KiB of a tool's stderr, for an error message.
-fn stderr_tail(text: &str) -> &str {
+fn stderr_tail(text: &str) -> String {
     const KEEP: usize = 4096;
-    let text = text.trim();
-    if text.len() <= KEEP {
-        return text;
-    }
-    let mut start = text.len() - KEEP;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].trim()
+    crate::secret_input::tail(text.trim(), KEEP)
+        .text
+        .trim()
+        .to_string()
 }
 
 /// Runs a tool that answers on stdout. Returns that text and the stderr text
@@ -82367,7 +82379,7 @@ fn monitor_direct_call(
 fn monitor_got(v: Option<&Value>) -> String {
     match v {
         None => "nothing".to_string(),
-        Some(Value::Str(s)) => format!("\"{}\"", s.chars().take(40).collect::<String>()),
+        Some(Value::Str(s)) => format!("\"{}\"", crate::secret_input::head(s, 40).text),
         Some(other) => other.type_name().to_string(),
     }
 }
@@ -82476,7 +82488,7 @@ fn monitor_keyword(builtin: &str, keyword: &str) -> Result<()> {
         return Err(crate::safety::bad_arg(
             builtin,
             "a keyword of 1 to 256 characters with no control character",
-            &format!("{:?}", keyword.chars().take(40).collect::<String>()),
+            &format!("{:?}", crate::secret_input::head(keyword, 40).text),
         ));
     }
     Ok(())
@@ -86215,7 +86227,7 @@ fn bi_marketplace_search(args: Vec<Value>, _input: Option<Value>) -> Result<Valu
             return Err(crate::safety::bad_arg(
                 builtin,
                 "a query of at most 256 bytes with no control characters",
-                &format!("{:?}", s.chars().take(40).collect::<String>()),
+                &format!("{:?}", crate::secret_input::head(s, 40).text),
             ));
         }
         Ok(s.to_lowercase())
@@ -88461,14 +88473,7 @@ fn finished(builtin: &str, run: ToolRun) -> Result<ToolRun> {
 
 /// The last `max` bytes of `text`, cut on a character boundary.
 fn tail_text(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut start = text.len() - max;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].to_string()
+    crate::secret_input::tail(text, max).text
 }
 
 /// The fields every successful dev-tool record carries. The output keys are
@@ -91844,15 +91849,8 @@ fn pkg_shape(builtin: &str, args: &[Value], input: &Option<Value>, max: usize) -
 }
 
 /// The last `max` bytes of `text`, cut on a character boundary.
-fn pkg_tail(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut start = text.len() - max;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    &text[start..]
+fn pkg_tail(text: &str, max: usize) -> String {
+    crate::secret_input::tail(text, max).text
 }
 
 /// The output of a finished call, or its coded failure. A nonzero exit is
@@ -91873,7 +91871,7 @@ fn pkg_failure(builtin: &str, run: ToolRun) -> anyhow::Error {
     let out_tail = pkg_tail(run.stdout.trim(), TOOL_STDERR_TAIL);
     let detail = match (out_tail.is_empty(), run.stderr.is_empty()) {
         (true, _) => run.stderr.clone(),
-        (false, true) => out_tail.to_string(),
+        (false, true) => out_tail.clone(),
         (false, false) => format!("{out_tail}\n{}", run.stderr),
     };
     crate::safety::tool_failed(builtin, &run.command, run.code, &detail)
@@ -94399,7 +94397,7 @@ mod archive_prescan_tests {
             .unwrap_or(false);
         if !made {
             let _ = std::fs::remove_dir_all(&dir);
-            eprintln!("skipped: this tar cannot write xz");
+            crate::seprintln!("skipped: this tar cannot write xz");
             return;
         }
         let names = tar_archive_entries("tar_extract", archive.to_str().unwrap());
@@ -94437,7 +94435,7 @@ mod archive_prescan_tests {
             .spawn();
         let Ok(mut xz) = xz else {
             let _ = std::fs::remove_dir_all(&dir);
-            eprintln!("skipped: no xz on PATH");
+            crate::seprintln!("skipped: no xz on PATH");
             return;
         };
         let mut stdin = xz.stdin.take().unwrap();
@@ -94472,7 +94470,7 @@ mod archive_prescan_tests {
         let listed = tar_archive_entries("tar_extract", archive.to_str().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
         if !have_xz {
-            eprintln!("skipped: no xz on PATH");
+            crate::seprintln!("skipped: no xz on PATH");
             return;
         }
         assert!(listed.is_err());

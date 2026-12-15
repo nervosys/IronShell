@@ -159,9 +159,9 @@ fn describe_text(text: &str) -> String {
     let hide = crate::safety::current_mode() == crate::safety::Mode::Agent
         && crate::safety::redaction_enabled();
     if !hide {
-        let shown: String = text.chars().take(40).collect();
-        let cut = if text.chars().count() > 40 { "..." } else { "" };
-        return format!("the text '{shown}{cut}'");
+        let shown = crate::secret_input::head(text, 40);
+        let cut = if shown.cut { "..." } else { "" };
+        return format!("the text '{}{cut}'", shown.text);
     }
     let kind = match text.trim().chars().next() {
         None => "empty",

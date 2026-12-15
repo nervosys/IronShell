@@ -48,7 +48,7 @@ fn load_at_startup() -> ShellConfig {
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            eprintln!(
+            crate::seprintln!(
                 "ish: config {}: {detail}; using defaults",
                 ShellConfig::config_file().display()
             );

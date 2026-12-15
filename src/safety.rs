@@ -4031,11 +4031,11 @@ fn env_summary(radius: &Json) -> Option<String> {
         } else {
             value.to_string()
         };
-        let shown = if redacted.chars().count() > ENV_SUMMARY_VALUE_CHARS {
-            let head: String = redacted.chars().take(ENV_SUMMARY_VALUE_CHARS).collect();
-            format!("{head}...")
+        let cut = crate::secret_input::head(&redacted, ENV_SUMMARY_VALUE_CHARS);
+        let shown = if cut.cut {
+            format!("{}...", cut.text)
         } else {
-            redacted
+            cut.text
         };
         format!("{name}={shown}")
     };
@@ -4081,10 +4081,19 @@ impl ApprovalDescriptor {
         hasher.update(content.to_string().as_bytes());
         let digest = hasher.finalize()?;
         let token = format!("apv_{}", &hex(&digest)[..16]);
+        // The token binds the real command; what the operator reads names a
+        // secret entered privately by a tag (`[REDACTED:ab12]`), so two
+        // commands that carry different secrets can be told apart (round 103
+        // S-L3).
+        let mut blast_radius = blast_radius;
+        crate::secret_input::tag_json_strings(&mut blast_radius);
         Ok(Self {
-            what: what.to_string(),
+            what: crate::secret_input::scrub_text_tagged(what).into_owned(),
             builtin: builtin.to_string(),
-            targets,
+            targets: targets
+                .into_iter()
+                .map(|t| crate::secret_input::scrub_text_tagged(&t).into_owned())
+                .collect(),
             blast_radius,
             reversible,
             token,
@@ -6659,9 +6668,10 @@ fn load_audit_key() -> Option<Vec<u8>> {
         } else {
             "IRONSHELL_AUDIT_KEY_FILE contents are"
         };
-        eprintln!(
+        crate::seprintln!(
             "{} shorter than {} characters, so the audit chain is not keyed",
-            subject, AUDIT_KEY_MIN_BYTES
+            subject,
+            AUDIT_KEY_MIN_BYTES
         );
         return None;
     }
@@ -11080,7 +11090,7 @@ pub fn share_or_device_refusal(builtin: &str, path: &str, agent: bool) -> Option
         }
         PathSpelling::Device => "a device of the Windows object namespace, not a file of a drive",
     };
-    let shown: String = path.chars().take(120).collect();
+    let shown = crate::secret_input::head(path, 120).text;
     Some(SafetyError {
         code: ErrorCode::PolicyDeny,
         message: format!(
@@ -14138,7 +14148,7 @@ pub fn take_redaction_count() -> usize {
 pub fn note_redactions_on_stderr() {
     let n = take_redaction_count();
     if n > 0 {
-        eprintln!(
+        crate::seprintln!(
             "ish: {n} secret{} redacted from the output as [REDACTED]; IRONSHELL_REDACT=off shows raw values",
             if n == 1 { "" } else { "s" }
         );

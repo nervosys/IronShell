@@ -205,8 +205,7 @@ fn is_word(b: u8) -> bool {
 /// when there is none. A marker already in the text is passed over whole. With
 /// [`Reach::Word`] an occurrence must stand alone between non-word bytes, and
 /// with [`Reach::Line`] between line breaks (or the ends of the text).
-fn replace_in(hay: &[u8], needle: &[u8], reach: Reach) -> Option<Vec<u8>> {
-    let marker = MARKER.as_bytes();
+fn replace_in(hay: &[u8], needle: &[u8], reach: Reach, marker: &[u8]) -> Option<Vec<u8>> {
     if needle.is_empty() || hay.len() < needle.len() {
         return None;
     }
@@ -214,8 +213,8 @@ fn replace_in(hay: &[u8], needle: &[u8], reach: Reach) -> Option<Vec<u8>> {
     let mut last = 0;
     let mut i = 0;
     while i + needle.len() <= hay.len() {
-        if hay[i..].starts_with(marker) {
-            i += marker.len();
+        if let Some(n) = marker_at(hay, i) {
+            i += n;
             continue;
         }
         let end = i + needle.len();
@@ -233,6 +232,26 @@ fn replace_in(hay: &[u8], needle: &[u8], reach: Reach) -> Option<Vec<u8>> {
         o.extend_from_slice(&hay[last..]);
         o
     })
+}
+
+/// The length of the marker that starts at `hay[i]`: `[REDACTED]`, or the
+/// tagged `[REDACTED:ab12]` an approval shows (see [`scrub_text_tagged`]).
+fn marker_at(hay: &[u8], i: usize) -> Option<usize> {
+    let rest = &hay[i..];
+    if rest.starts_with(MARKER.as_bytes()) {
+        return Some(MARKER.len());
+    }
+    let open = b"[REDACTED:";
+    if rest.starts_with(open)
+        && rest.len() > open.len() + TAG_HEX
+        && rest[open.len()..open.len() + TAG_HEX]
+            .iter()
+            .all(u8::is_ascii_hexdigit)
+        && rest[open.len() + TAG_HEX] == b']'
+    {
+        return Some(open.len() + TAG_HEX + 1);
+    }
+    None
 }
 
 /// Whether `hay[start..end]` is bounded as `reach` asks.
@@ -257,11 +276,17 @@ pub fn scrub_bytes(bytes: &[u8]) -> Cow<'_, [u8]> {
     if !active() || bytes.is_empty() {
         return Cow::Borrowed(bytes);
     }
+    scrub_bytes_with(bytes, |_| MARKER.as_bytes().to_vec())
+}
+
+/// [`scrub_bytes`] with the marker for each secret chosen by `marker`.
+fn scrub_bytes_with(bytes: &[u8], marker: impl Fn(&str) -> Vec<u8>) -> Cow<'_, [u8]> {
     let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
     let mut cur: Cow<'_, [u8]> = Cow::Borrowed(bytes);
     for r in reg.iter() {
+        let m = marker(r.value());
         for form in &r.forms {
-            if let Some(next) = replace_in(&cur, form.as_bytes(), r.reach) {
+            if let Some(next) = replace_in(&cur, form.as_bytes(), r.reach, &m) {
                 cur = Cow::Owned(next);
             }
         }
@@ -302,10 +327,38 @@ fn scrub_string(s: &str) -> Option<String> {
     }
 }
 
-/// `v` with every registered secret replaced, or `None` when it holds none. A
-/// String or URI equal to one becomes the marker, one that contains it has it
-/// replaced, and an Int or Float whose text equals one becomes the String
-/// marker. Record keys are scrubbed too.
+/// Whether the text of a scalar that is not a String (a number, a Bool, null,
+/// a lambda as it is shown) holds a registered secret, by the length tiers:
+/// equal to one, or holding one where its tier reaches (a secret of 6 or more
+/// characters anywhere, one of 4 or 5 as a word: `2024` in `2024.5`).
+fn scalar_holds(text: &str) -> bool {
+    is_registered(text) || holds_secret(text)
+}
+
+/// The texts a Float is written as by the renderers: `1.0` / `1e300` (the
+/// canonical JSON and the pretty printer) and Rust's shortest form (`1`,
+/// `1734482913123`), which AECON writes for a Float column.
+fn float_holds(x: f64) -> bool {
+    scalar_holds(&crate::value::float_text(x)) || scalar_holds(&x.to_string())
+}
+
+/// The marker as a String value.
+pub fn marker_value() -> Value {
+    Value::Str(MARKER.to_string())
+}
+
+/// `v` with every registered secret replaced, or `None` when it holds none.
+///
+/// This is the scrub of structured output (`--deterministic` JSON, AECON,
+/// `--budget` pages, handle files, the Agent API): it runs on the Value tree
+/// before it is rendered, so the rendered text is never edited and stays valid
+/// JSON or AECON. A String or URI equal to a secret becomes the marker, one
+/// that contains it has it replaced inside the string; any other scalar (an
+/// Int, a Float, a Bool, null, a lambda) whose text equals or, by the length
+/// tiers, contains a secret becomes the String marker whole, since a number
+/// or a literal cannot hold `[REDACTED]` (`1734[REDACTED]123` and
+/// `{"active":[REDACTED]}` were invalid JSON, round 103 D-M1). Record keys
+/// are scrubbed too.
 pub fn scrub_value(v: &Value) -> Option<Value> {
     if !active() {
         return None;
@@ -314,10 +367,10 @@ pub fn scrub_value(v: &Value) -> Option<Value> {
         Value::Str(s) => scrub_string(s).map(Value::Str),
         Value::Uri(s) => scrub_string(s).map(Value::Uri),
         Value::Error(s) => scrub_string(s).map(Value::Error),
-        Value::Int(n) => is_registered(&n.to_string()).then(|| Value::Str(MARKER.to_string())),
-        Value::Float(x) => {
-            is_registered(&crate::value::float_text(*x)).then(|| Value::Str(MARKER.to_string()))
-        }
+        Value::Null => scalar_holds("null").then(marker_value),
+        Value::Bool(b) => scalar_holds(if *b { "true" } else { "false" }).then(marker_value),
+        Value::Int(n) => scalar_holds(&n.to_string()).then(marker_value),
+        Value::Float(x) => float_holds(*x).then(marker_value),
         Value::Array(items) => {
             let changed: Vec<Option<Value>> = items.iter().map(scrub_value).collect();
             changed.iter().any(Option::is_some).then(|| {
@@ -349,7 +402,9 @@ pub fn scrub_value(v: &Value) -> Option<Value> {
                 Value::Table(t2)
             })
         }
-        _ => None,
+        Value::Lambda(_) | Value::AsyncLambda(_) | Value::Future(_) | Value::Builtin(_) => {
+            holds_secret(&v.to_display_string()).then(marker_value)
+        }
     }
 }
 
@@ -398,8 +453,15 @@ pub fn scrub_json(v: &mut serde_json::Value) -> bool {
             }
             None => false,
         },
-        J::Number(n) => {
-            if is_registered(&n.to_string()) {
+        // A number or a literal cannot hold the marker: the whole scalar
+        // becomes the String marker, so the JSON stays valid (round 103 D-M1).
+        J::Number(_) | J::Bool(_) | J::Null => {
+            let text = match &*v {
+                J::Number(n) => n.to_string(),
+                J::Bool(b) => b.to_string(),
+                _ => "null".to_string(),
+            };
+            if scalar_holds(&text) {
                 *v = J::String(MARKER.to_string());
                 true
             } else {
@@ -429,7 +491,6 @@ pub fn scrub_json(v: &mut serde_json::Value) -> bool {
             }
             changed
         }
-        _ => false,
     }
 }
 
@@ -440,6 +501,16 @@ fn scrub_field(field: &mut String) -> bool {
             true
         }
         None => false,
+    }
+}
+
+fn scrub_field_tagged(field: &mut String) -> bool {
+    match scrub_text_tagged(field) {
+        Cow::Owned(t) => {
+            *field = t;
+            true
+        }
+        Cow::Borrowed(_) => false,
     }
 }
 
@@ -470,9 +541,11 @@ pub fn scrub_error(e: &anyhow::Error) -> Option<anyhow::Error> {
             se.extra = m;
         }
         if let Some(a) = se.approval.as_mut() {
-            changed |= scrub_field(&mut a.what);
+            // What the operator approves names each secret by a tag, so two
+            // commands that carry different secrets do not look the same.
+            changed |= scrub_field_tagged(&mut a.what);
             for t in &mut a.targets {
-                changed |= scrub_field(t);
+                changed |= scrub_field_tagged(t);
             }
             changed |= scrub_json(&mut a.blast_radius);
             if let Some(env) = a.env.as_mut() {
@@ -502,12 +575,370 @@ pub fn scrub_audit(
     (scrub_text(resource), detail)
 }
 
-/// Why a journal step whose earlier contents held a secret was written to
-/// disk without them.
+/// Why a journal step that touched a secret was written to disk without it.
 pub const JOURNAL_WITHHELD: &str =
-    "the file held a secret entered privately (secret_read), so its \
-     earlier contents were not written to the session's journal; only the process that made the \
-     change could undo it";
+    "the step touched a secret entered privately (secret_read): its path, or the file's \
+     contents before or after it, held one, so the step was written to the session's journal \
+     without them; only the process that made the change could undo it";
+
+/// Why a transaction could not keep a backup on disk.
+pub const TX_WITHHELD: &str =
+    "the path, or the file's earlier contents, held a secret entered privately \
+     (secret_read), so no copy was written to the transaction's directory; the process that \
+     made the change kept its copy in memory and could roll it back, and a later process cannot";
+
+// ════════════════════════════════════════════════════════════════════════
+// Text cut short for display
+// ════════════════════════════════════════════════════════════════════════
+//
+// Every preview of user data that the shell cuts short (an error that quotes
+// a value, a handle's first lines, a trace, a table cell) is cut here, and
+// only here: `tests/round104b_secret.rs` fails on a cut anywhere else in
+// `src/` that `tests/display_cut_allowlist.txt` does not list with a reason.
+// A secret cut in two is no longer the text the scrubbers look for, so the
+// cut came first and the start of a secret reached the screen
+// (`hex_decode` showed 40 characters of one, `match` 37, a regex error 60;
+// round 103 S-M2). Here the whole text is scrubbed first, then cut, and a
+// piece of a registered secret left at the cut edge is hidden too.
+
+/// The fewest characters of a registered secret that a cut edge hides.
+pub const CUT_EDGE_MIN_CHARS: usize = 3;
+
+/// `text` as a message may show it: every registered secret replaced (in
+/// every mode), and, in agent mode with redaction on, every secret that
+/// pattern redaction recognises ([`crate::safety::redact_before_cut`]).
+pub fn shown(text: &str) -> Cow<'_, str> {
+    match crate::safety::redact_before_cut(text) {
+        Cow::Borrowed(t) => scrub_text(t),
+        Cow::Owned(t) => Cow::Owned(scrub_text(&t).into_owned()),
+    }
+}
+
+/// A text cut for display: what is kept, and whether anything was left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cut {
+    pub text: String,
+    pub cut: bool,
+}
+
+/// The longest `k` (at least [`CUT_EDGE_MIN_CHARS`], less than the whole
+/// form) for which `edge` holds the first (`at_end`) or last `k` characters
+/// of a registered secret's form at its end (or start), in bytes of `edge`.
+fn secret_piece_at_edge(edge: &str, at_end: bool) -> Option<usize> {
+    if !active() {
+        return None;
+    }
+    let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
+    let mut best: Option<usize> = None;
+    for r in reg.iter() {
+        for form in &r.forms {
+            let chars: Vec<char> = form.chars().collect();
+            let most = chars.len().saturating_sub(1);
+            for k in (CUT_EDGE_MIN_CHARS..=most).rev() {
+                let piece: String = if at_end {
+                    chars[..k].iter().collect()
+                } else {
+                    chars[chars.len() - k..].iter().collect()
+                };
+                let hit = if at_end {
+                    edge.ends_with(piece.as_str())
+                } else {
+                    edge.starts_with(piece.as_str())
+                };
+                if hit {
+                    best = Some(best.map_or(piece.len(), |b| b.max(piece.len())));
+                    break;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// At most the first `max_chars` characters of `text` as a message shows it:
+/// [`shown`] applied to the whole text, then the cut, then the start of a
+/// registered secret left at the cut edge (3 or more of its characters)
+/// replaced with the marker.
+pub fn head(text: &str, max_chars: usize) -> Cut {
+    head_of(shown(text), max_chars)
+}
+
+fn head_of(whole: Cow<'_, str>, max_chars: usize) -> Cut {
+    if whole.chars().count() <= max_chars {
+        return Cut {
+            text: whole.into_owned(),
+            cut: false,
+        };
+    }
+    let mut kept: String = whole.chars().take(max_chars).collect();
+    if let Some(n) = secret_piece_at_edge(&kept, true) {
+        kept.truncate(kept.len() - n);
+        kept.push_str(MARKER);
+    }
+    Cut {
+        text: kept,
+        cut: true,
+    }
+}
+
+/// [`head`] counted in bytes: at most the first `max_bytes` bytes, cut on a
+/// character boundary.
+pub fn head_bytes(text: &str, max_bytes: usize) -> Cut {
+    head_bytes_of(shown(text), max_bytes)
+}
+
+fn head_bytes_of(whole: Cow<'_, str>, max_bytes: usize) -> Cut {
+    let mut end = max_bytes.min(whole.len());
+    while end > 0 && !whole.is_char_boundary(end) {
+        end -= 1;
+    }
+    let chars = whole[..end].chars().count();
+    head_of(whole, chars)
+}
+
+/// The first `max_bytes` bytes of output the caller has already scrubbed
+/// whole (a result printer's text, or a structured rendering that must not be
+/// edited): only the cut, and a piece of a secret left at its edge hidden.
+pub fn output_head_bytes(text: &str, max_bytes: usize) -> Cut {
+    head_bytes_of(Cow::Borrowed(text), max_bytes)
+}
+
+/// At most the last `max_bytes` bytes of `text` (from a character boundary)
+/// as a message shows it: [`shown`] applied to the whole text first, and the
+/// end of a registered secret left at the cut edge replaced with the marker.
+pub fn tail(text: &str, max_bytes: usize) -> Cut {
+    let whole = shown(text);
+    if whole.len() <= max_bytes {
+        return Cut {
+            text: whole.into_owned(),
+            cut: false,
+        };
+    }
+    let mut start = whole.len() - max_bytes;
+    while !whole.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut kept = whole[start..].to_string();
+    if let Some(n) = secret_piece_at_edge(&kept, false) {
+        kept.replace_range(..n, MARKER);
+    }
+    Cut {
+        text: kept,
+        cut: true,
+    }
+}
+
+/// [`head`] at most `max_chars` characters long in all: the text whole when
+/// it fits, else its start and `ellipsis`.
+pub fn clip(text: &str, max_chars: usize, ellipsis: &str) -> String {
+    let all = head(text, max_chars);
+    if !all.cut {
+        return all.text;
+    }
+    let keep = max_chars.saturating_sub(ellipsis.chars().count());
+    format!("{}{ellipsis}", head(text, keep).text)
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// The shell's own messages on stderr
+// ════════════════════════════════════════════════════════════════════════
+//
+// The shell writes its own messages to stderr (a prompt, a menu, a trace, a
+// warning) through `seprint!` and `seprintln!`, which pass the text through
+// [`scrub_text`] in every mode. `tests/round104b_secret.rs` fails on a raw
+// `eprint!`, `eprintln!` or standard-error handle write in `src/` beyond what
+// `tests/stderr_write_allowlist.txt` lists with a reason (round 103 S-M3:
+// `trace(s)`, `prompt(s)` and the prompts, options and rows of the `input_*`
+// builtins printed a secret typed privately).
+
+/// Write `text` to stderr with every registered secret replaced.
+pub fn write_stderr(text: &str) {
+    use std::io::Write;
+    let shown = scrub_text(text);
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(shown.as_bytes());
+    let _ = err.flush();
+}
+
+/// `eprint!` through [`write_stderr`]: a registered secret is never shown.
+#[macro_export]
+macro_rules! seprint {
+    ($($arg:tt)*) => {
+        $crate::secret_input::write_stderr(&::std::format!($($arg)*))
+    };
+}
+
+/// `eprintln!` through [`write_stderr`]: a registered secret is never shown.
+#[macro_export]
+macro_rules! seprintln {
+    () => {
+        $crate::secret_input::write_stderr("\n")
+    };
+    ($($arg:tt)*) => {
+        $crate::secret_input::write_stderr(&{
+            let mut line = ::std::format!($($arg)*);
+            line.push('\n');
+            line
+        })
+    };
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// Records written to disk, and fingerprints
+// ════════════════════════════════════════════════════════════════════════
+//
+// Before the journal, a transaction's record or backup is written to disk,
+// [`touches_secret`] decides whether the record touches a registered secret
+// (its path, the contents before or after, its detail). Such a record keeps
+// no contents and no plain hash on disk: a SHA-256 of a short PIN is
+// reversed offline in moments (round 103 S-M4). A digest of contents that
+// hold a secret is keyed ([`keyed_digest`]) with a key drawn at random for
+// this process and never written anywhere, so it is good for this process's
+// own comparisons and useless to anyone who reads it.
+
+/// Hex digits of the tag an approval shows for a secret (`[REDACTED:ab12]`).
+pub const TAG_HEX: usize = 4;
+
+/// The random key of this process's keyed digests. Never persisted.
+fn process_key() -> &'static [u8; 32] {
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut k = [0u8; 32];
+        if getrandom::getrandom(&mut k).is_err() {
+            use rand::RngCore;
+            rand::thread_rng().fill_bytes(&mut k);
+        }
+        k
+    })
+}
+
+/// HMAC-SHA256 of `bytes` under this process's key, as `k:` and hex.
+pub fn keyed_digest(bytes: &[u8]) -> String {
+    use ironcrypto::core_types::traits::Mac;
+    match ironcrypto::mac::HmacSha256::mac(process_key(), bytes) {
+        Ok(tag) => format!("k:{}", hex::encode(tag)),
+        // HMAC does not fail on a 32-byte key; were it to, a digest that
+        // matches nothing is the safe answer (the comparison says "changed").
+        Err(_) => "k:".to_string(),
+    }
+}
+
+/// Whether `digest` was made by [`keyed_digest`].
+pub fn is_keyed(digest: &str) -> bool {
+    digest.starts_with("k:")
+}
+
+/// A short tag for a secret, the same for the same secret within this process
+/// and different for another: 4 hex digits of its keyed digest.
+pub fn tag_of(secret: &str) -> String {
+    keyed_digest(secret.as_bytes())[2..2 + TAG_HEX].to_string()
+}
+
+/// `text` with every registered secret replaced by `[REDACTED:ab12]`, a tag
+/// that tells two secrets apart without showing either: what an approval
+/// request shows, so the operator can see which secret the command carries.
+pub fn scrub_text_tagged(text: &str) -> Cow<'_, str> {
+    if !active() || text.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    match scrub_bytes_with(text.as_bytes(), |v| {
+        format!("[REDACTED:{}]", tag_of(v)).into_bytes()
+    }) {
+        Cow::Borrowed(_) => Cow::Borrowed(text),
+        Cow::Owned(bytes) => Cow::Owned(
+            String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        ),
+    }
+}
+
+/// Every String in `v`, keys included, through [`scrub_text_tagged`].
+pub fn tag_json_strings(v: &mut serde_json::Value) {
+    use serde_json::Value as J;
+    if !active() {
+        return;
+    }
+    match v {
+        J::String(s) => {
+            if let Cow::Owned(t) = scrub_text_tagged(s) {
+                *s = t;
+            }
+        }
+        J::Array(items) => items.iter_mut().for_each(tag_json_strings),
+        J::Object(map) => {
+            let old = std::mem::take(map);
+            for (k, mut val) in old {
+                tag_json_strings(&mut val);
+                map.insert(scrub_text_tagged(&k).into_owned(), val);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a record about to be written to disk touches a registered secret:
+/// any of its `parts` (a path, the contents before or after, a detail) holds
+/// one. The one decision behind the journal and the transaction record.
+pub fn touches_secret<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> bool {
+    active() && parts.into_iter().any(bytes_hold_secret)
+}
+
+/// A streaming check for a registered secret in data read in chunks: each
+/// chunk is checked with the end of the one before it, so a secret split
+/// between two chunks is found.
+pub struct SecretScan {
+    tail: Vec<u8>,
+    keep: usize,
+    found: bool,
+}
+
+impl SecretScan {
+    pub fn new() -> Self {
+        let keep = if active() {
+            let reg = REGISTRY.read().unwrap_or_else(|e| e.into_inner());
+            reg.iter()
+                .flat_map(|r| r.forms.iter().map(|f| f.len()))
+                .max()
+                .unwrap_or(0)
+                + 2
+        } else {
+            0
+        };
+        SecretScan {
+            tail: Vec::new(),
+            keep,
+            found: false,
+        }
+    }
+
+    /// Check the next chunk.
+    pub fn feed(&mut self, chunk: &[u8]) {
+        if self.found || self.keep == 0 {
+            return;
+        }
+        self.tail.extend_from_slice(chunk);
+        if bytes_hold_secret(&self.tail) {
+            self.found = true;
+            self.tail.clear();
+            return;
+        }
+        if self.tail.len() > self.keep {
+            let cut = self.tail.len() - self.keep;
+            self.tail.drain(..cut);
+        }
+    }
+
+    /// Whether any chunk held a registered secret.
+    pub fn found(&self) -> bool {
+        self.found
+    }
+}
+
+impl Default for SecretScan {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 // ════════════════════════════════════════════════════════════════════════
 // AI prompts
@@ -1311,7 +1742,7 @@ fn read_from_terminal(builtin: &str, prompt: &str, opts: &Options) -> Result<Zer
 fn read_from_stdin(builtin: &str, prompt: &str, opts: &Options) -> Result<Zeroizing<String>> {
     let line = |prompt: &str| -> Result<Zeroizing<String>> {
         if !prompt.is_empty() {
-            eprint!("{}", shown_prompt(prompt));
+            crate::seprint!("{}", shown_prompt(prompt));
         }
         let line = Zeroizing::new(crate::builtins::stdin_lines::read_blocking(builtin)?);
         if line.len() > MAX_SECRET_BYTES {
