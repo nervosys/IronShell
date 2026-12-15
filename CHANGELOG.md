@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security (round 108)
 
 - **Fixed (S-H1 of round 107: a key after another LZMA_Alone stream):** the LZMA_Alone trial decoder of round 106a stopped at the end of the first stream, so a file that held an empty stream or an ordinary compressed log and then the compressed key was judged by the first stream alone: `file.copy` copied it, a program could send it and `--explain` said `allow`, while 7-Zip decodes every stream and gave the key back. Streams written one after another are now all decoded, each with its own header, and what they give together is judged; bytes after a stream that are no stream end the decode with what came before them. Two ordinary streams together are still read.
+- **Fixed (D-M1 of round 107: sparse numeric arrays refused as LZMA data):** the trial decoder took any match distance up to what it had decoded, as no real decoder does, so the raw dump of a sparse array (`numpy.tofile` of a grid with a few values, whose first bytes fit an LZMA_Alone header) decoded as an endless run of zeros and was refused past 64 MiB as "lzma compressed data", by `file.copy`, `cat` and `ish -b`. A distance is now checked as every decoder checks it, against the dictionary (raised to 4 KiB, rounded up to 16, plus 4 KiB, so the check never refuses what liblzma, 7-Zip, the LZMA SDK or xz-java takes) and against what was decoded, with the range normalized before each bit and at each stream's end, as liblzma and the SDK do: such an array stops within a few KiB, in milliseconds. A run of zero literals is decoded in time proportional to its input (the range coder's map is stepped and, once it repeats, whole cycles are skipped) and keeps 4 KiB in the judged output, so a crafted stream of 100 MiB of zeros and then a key is decoded to the key and refused as a key in a few milliseconds; it was refused only as opaque data. An LZMA stream inside a `.gz` larger than 4 MiB is decoded from a second read of the stream to its end (only its first 4 MiB were, and the rest was refused unjudged). Run against xz 5.8.4 (liblzma, which Python's `lzma` uses) and 7-Zip 26.06 on 1,120 random streams (valid with every `lc`/`lp`/`pb`, a known size, a patched dictionary, concatenated, truncated, with trailing bytes, sparse arrays and junk): what each printed is a prefix of what the trial decodes, exactly the data for a valid stream, and the zero-run path decodes the same bytes as decoding literal by literal; 19 cases made the same way are a unit test (`lzma_trial::tests`). The LZMA SDK's `lzma` and xz-java were not run: their header and distance rules were read from their source, and the trial's rules take all of theirs. The refusal's hint names `xz_decompress` only for a file named `.xz` or `.lzma` (and `bzip2_decompress` and `zstd_decompress` only for `.bz2` and `.zst`), which are the names those builtins take.
+- **Fixed (D-L2 of round 107: agent-mode reads 2 to 3 times slower than round 105):** with the verdict cache of round 104a removed, `file.read`, `cat` and `gzip_read` judged a file two or three times in one call (the dispatcher's read jail, then the builtin's own checks). A verdict is now kept for the length of one builtin call, for the same path, length, times and inode: a builtin a lambda calls (`map`, `each`) starts with none kept and leaves none behind, so no script code runs between two judgements that share one, and a file changed between calls is judged afresh (round 105 S-H1 stays fixed). `gzip_read` checks its own cap (`max_file_size_mb`) before the key scan reads the stream. On a 20 MB log in agent mode: `file.read` 1.61 s (round 105 1.59 s, round 107 5.40 s), `cat` 1.44 s (1.61 s, 4.60 s), `gzip_read` of its `.gz` 3.19 to 3.97 s (3.20 to 4.19 s, 7.42 s).
+- **Fixed (D-M2 of round 107: two credential forms printed):** a C++ brace initializer is read as a declaration (a type, the secret name, `{`, then white space, line breaks, comments and an encoding prefix before the literal), so `std::string api_key { "..." };` as clang-format writes it, and one over several lines, is hidden; an SQL `INSERT` is read as a statement (line breaks and comments between any tokens, every row of a multi-row `VALUES`, a literal inside a call such as `crypt('...', ...)` judged under its column), so a seed file's `INSERT` over several lines is hidden too. Both replace a one-line regular expression.
+- **Fixed (D-L1 of round 107: constants and code hidden):** a C `#define` literal is judged as a code literal is, hidden only when it looks like a secret, so system headers print (`#define EVP_PKEY_KEYGEN_ML_DSA "ML-DSA"`, `#define FM_KEY_SBI "SBI\032"`); wpa_supplicant and hostapd lines are read as their parsers read them (`psk=` with no space before `=`, the value to the end of the line), so Go's `psk = make([]byte, hashLen)` is no longer cut to `psk = [REDACTED], hashLen)`. R's right assignment (`"..." -> api_token`) is read as `<-` is.
+- **Fixed (D-L5 of round 107):** `Password: (hidden)` and `password: (none)` print as written (a state word in parentheses is a state; the value was cut inside them and printed `[REDACTED])`), and a `grep -H` line without a line number (`passwd_like.txt:root:x:0:0:...`) is read as a file name and a line whose fields are judged on their own, so every line of a file whose name holds `passwd` is no longer hidden; `token.txt:` followed by a single value that looks like a secret is still hidden.
+- **Fixed (D-L7 of round 107):** `open("file://report.csv")` and `file:report.csv` suggest `report.csv`, and `file://localhost/x` suggests `/x`; they suggested `//report.csv`, a share.
+- **Fixed (D-L4 of round 107):** in human mode on Windows without the symbolic-link privilege, `tar_extract` names a link it could make neither as a link nor as a junction or copy (its target is not in the archive, as `smb/CMakeLists.txt -> ../CMakeLists.txt.shared` in a real source tree), as its help says; it was dropped with no note.
 - **Documented (S-L2 of round 107):** a zip entry is a link only when its host field is Unix, as Info-ZIP `unzip` and libarchive read it; an entry made by another host (DOS, the default of Python's `zipfile` on Windows) whose attributes hold a link mode is an ordinary file holding the target text, as those extractors write it, and the link rule does not apply because no link is made.
 
 ### Archives and transactions (round 106b)
@@ -46,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sed`, `grep`) judge a file once per read (their directory probe judged it
   a second time, which the cache had hidden). A large compressed file is
   still judged on every read (D-L2: about 50 s for a 256 MiB `.gz` log).
+  (Round 108: builtins judged a file two or three times per call; a verdict
+  is now kept for one builtin call, and `gzip_read` checks its cap first.)
 - **Fixed (S-H2, D-M2: formats recognised by their header fields):** LZMA_Alone
   has no magic number. Round 104a judged its header's shape, so a size field of
   exactly 2^38 (which `xz --format=lzma` decodes) passed, and a MATLAB v4
@@ -54,7 +63,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the top level, as a member, inside a gzip, zlib or raw deflate stream and in
   the upload scan: what decodes is judged (also what decodes before the stream
   turns invalid), a file that does not decode is read as its bytes, and a
-  stream that decodes past 64 MiB is refused as opaque. lzip, LZFSE, SquashFS
+  stream that decodes past 64 MiB is refused as opaque. (Round 108: the
+  decoder took any match distance up to what it had decoded, which no real
+  decoder does, so a sparse numeric array decoded as endless zeros and was
+  refused; distances are now checked against the dictionary as the decoders
+  check them, and a run of zeros no longer counts toward the 64 MiB.) lzip, LZFSE, SquashFS
   and XAR are named by the fields their readers require (a version, sizes
   within their limits and within the file), not by four bytes, so a script
   that runs the `sqsh` client, and text that opens with `hsqs`, `xar!`,
@@ -81,7 +94,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declaration after attributes, a multiple assignment paired by position, a
   value below a comment line, wpa_supplicant/hostapd `psk=` and
   `wpa_passphrase=`, and JSON `{"api": {"key": ...}}`. Each form is compiled on first use
-  and only for a text that holds its literal words.
+  and only for a text that holds its literal words. (Round 108: brace
+  initialization and `INSERT` were one-line forms, so a space inside the
+  braces or a statement over several lines printed, and a `#define` hid
+  constants; they are now read as code, see round 108.)
 - **Fixed (CI on round 104; D-L1, S-L4: over-redaction):** a call's second
   argument and a placeholder's default are code literals again, hidden only
   when they look like secrets (`os.environ.get("DB_PASSWORD",
