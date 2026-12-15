@@ -12522,7 +12522,7 @@ lazy_static! {
     /// A bare call has no digit in its name (`hunter2(` is a password); a dotted
     /// one may (`base64.b64decode(`).
     static ref CODE_CALL_RE: regex::Regex = regex::Regex::new(
-        r#"^(?:[A-Za-z_$][A-Za-z_$]*|[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+)[(\[]"#
+        r#"^(?:[A-Za-z_$][A-Za-z_$]*|[A-Za-z_$][A-Za-z0-9_$]*(?:(?:\.|::)[A-Za-z_$][A-Za-z0-9_$]*)+)[(\[]"#
     ).unwrap();
 
     /// A dotted identifier path (`os.environ`, `process.env.API_KEY;`).
@@ -12675,6 +12675,22 @@ fn names_a_descriptor(name: &str) -> bool {
                     | "refs"
                     | "reference"
                     | "references"
+                    // Round 106a D-L1, S-L4: a label, a pattern or a prompt
+                    // for a secret field (`passwordLabel`, `PASSWORD_PATTERN`),
+                    // and Django's lists of classes (`PASSWORD_HASHERS`,
+                    // `AUTH_PASSWORD_VALIDATORS`).
+                    | "label"
+                    | "labels"
+                    | "pattern"
+                    | "patterns"
+                    | "regex"
+                    | "placeholder"
+                    | "prompt"
+                    | "hasher"
+                    | "hashers"
+                    | "validator"
+                    | "validators"
+                    | "backends"
             )
         })
 }
@@ -12847,6 +12863,8 @@ fn segment_secret_name_exact(name: &str) -> bool {
         "totp",
         "hotp",
         "pin",
+        // Round 106a S-M2: a WPA or IPsec pre-shared key (`psk="..."`).
+        "psk",
         "accesskey",
         "secretkey",
     ];
@@ -13453,6 +13471,16 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "XZ_OPT",
         "XZ_DEFAULTS",
         "ZIPOPT",
+        // Round 106a S-L1: Info-ZIP's `zip` reads `ZIP` as `ZIPOPT` (its
+        // `-TT cmd` runs a command), GNU tar's `TAPE` names the archive it
+        // reads or writes, GHC's `GHCRTS` takes RTS options that write
+        // profile and statistics files, and `SEVENZIP_PATH` and
+        // `DUNE_CACHE_ROOT` name a program and a folder that is written.
+        "ZIP",
+        "TAPE",
+        "GHCRTS",
+        "SEVENZIP_PATH",
+        "DUNE_CACHE_ROOT",
         "UNZIP",
         "UNZIPOPT",
         "BZIP2",
@@ -14558,6 +14586,34 @@ fn flow_is_schema(inner: &str) -> bool {
     keys_are_schema(keys.into_iter())
 }
 
+/// Whether a YAML-looking key is the header of a code block: a compound
+/// statement's keyword, then more words (`except TokenError`, `if
+/// self.credentials`, `def token`, `class ApiKey(Base)`).
+fn code_block_header(key: &str) -> bool {
+    let mut words = key.split_whitespace();
+    let first = words.next().unwrap_or("");
+    words.next().is_some()
+        && matches!(
+            first,
+            "except"
+                | "if"
+                | "elif"
+                | "while"
+                | "for"
+                | "with"
+                | "def"
+                | "class"
+                | "async"
+                | "case"
+                | "match"
+                | "lambda"
+                | "return"
+                | "else"
+                | "try"
+                | "finally"
+        )
+}
+
 /// Redact the whole value node under a YAML secret name, as `open` redacts
 /// every string under such a key: a plain or quoted scalar that runs over
 /// several lines, a flow collection (`password: [a, b]`, `{a: x}`, also over
@@ -14592,7 +14648,9 @@ fn redact_yaml_secret_nodes(text: &str) -> (String, usize) {
             i += 1;
             continue;
         };
-        if !is_secret_name(name) {
+        // Round 106a D-L1: a Python block header (`except TokenError:`, `if
+        // self.credentials:`) is code, not a key whose node is below it.
+        if !is_secret_name(name) || code_block_header(name) {
             out.push_str(line);
             i += 1;
             continue;
@@ -16523,10 +16581,36 @@ fn assignment_value_hides(name: &str, value: &str) -> bool {
     if value_is_no_secret_reference(name, word) {
         return false;
     }
+    // Round 106a D-L1: an enum's string, the name's own last word in lower
+    // case after another word (`GrantPassword = "password"`, `AUTH_TYPE_TOKEN
+    // = "token"`); `password = "password"` alone is still a value.
+    {
+        let segs = name_segments(name);
+        if segs.len() >= 2
+            && word.len() >= 4
+            && word.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+            && segs.last().is_some_and(|l| l.eq_ignore_ascii_case(word))
+        {
+            return false;
+        }
+    }
+    // Round 106a D-L1: an object identifier or a version (`SERVER_AUTH =
+    // '1.3.6.1.5.5.7.3.1'`): digits and two or more dots.
+    if word.matches('.').count() >= 2
+        && word.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && !word.contains("..")
+    {
+        return false;
+    }
     // `token: String) -> Record` is a signature, which describes a
     // secret without holding one. The shape cannot tell the two
     // apart, so a value that is a signature type name is left.
     if crate::signature::Ty::is_type_name(word) {
+        return false;
+    }
+    // Round 106a D-L1: a type alias (`type Token = string;`, `typealias
+    // ApiKey = String`) names a type.
+    if is_primitive_type_name(word.trim_end_matches(';')) {
         return false;
     }
     // An approval handle must be echoed back, and is no secret
@@ -16548,6 +16632,11 @@ fn assignment_value_hides(name: &str, value: &str) -> bool {
 /// file writes it.
 fn value_is_code(value: &str) -> bool {
     if value.starts_with('$') {
+        return true;
+    }
+    // Round 106a D-L1: the default of a shell expansion that is itself an
+    // expansion (`${DB_PASSWORD:-${FALLBACK}}`, `:=${X}`).
+    if value.len() > 3 && value.starts_with(['-', '=', '+', '?']) && value[1..].starts_with("${") {
         return true;
     }
     if CODE_CALL_RE.is_match(value) {
@@ -16604,7 +16693,16 @@ fn value_is_code(value: &str) -> bool {
             "local",
             "module",
         ];
-        return ROOTS.contains(&c[1].to_ascii_lowercase().as_str());
+        // Round 106a D-L1: a module's constant (`token.ERRORTOKEN`,
+        // `errno.EACCES`): the last name is an upper-case identifier.
+        let last = c[2].rsplit('.').next().unwrap_or("");
+        let constant = last.len() >= 3
+            && last.starts_with(|ch: char| ch.is_ascii_uppercase())
+            && last
+                .chars()
+                .all(|ch| ch.is_ascii_uppercase() || ch == '_' || ch.is_ascii_digit())
+            && !last.chars().any(|ch| ch.is_ascii_digit());
+        return constant || ROOTS.contains(&c[1].to_ascii_lowercase().as_str());
     }
     false
 }
@@ -16786,6 +16884,18 @@ fn redact_secret_expressions(text: &str) -> (String, usize) {
                     k = e + 1;
                     continue;
                 }
+                // Round 106a D-L1: a literal in a key's place (after `{` or
+                // `,`, before `:`) is the key of a mapping (`{"type":
+                // "string", "minLength": 8}`), not a value.
+                let before = body[..base + lits[k].whole.start].trim_end();
+                let after = body[base + lits[e].whole.end..].trim_start();
+                if before.ends_with(['{', ','])
+                    && after.starts_with(':')
+                    && !after.starts_with("::")
+                {
+                    k = e + 1;
+                    continue;
+                }
                 let joined: String = parts.concat();
                 let secret = if parts.len() > 1 {
                     parts.contains(&REDACTION_MARKER)
@@ -16961,6 +17071,13 @@ fn next_line_continues_value(text: &str, start: usize, head: &str) -> bool {
         return true;
     }
     let line_start = text[..start + nl].rfind('\n').map_or(0, |i| i + 1);
+    // Round 106a D-L1: the line of a Python block header (`except
+    // TokenError:`, `if self.credentials:`) opens a block of code.
+    if let Some(header) = text[line_start..start + nl].trim().strip_suffix(':') {
+        if code_block_header(header) {
+            return false;
+        }
+    }
     let indent = |s: &str| s.len() - s.trim_start_matches([' ', '\t']).len();
     let name_indent = indent(&text[line_start..]);
     let next_at = start + nl + 1;
@@ -17319,48 +17436,135 @@ fn type_annotation_end(text: &str, at: usize) -> Option<usize> {
     }
 }
 
+/// Round 106a S-M2/D-M5: the forms that carry a secret by position, each with
+/// the secret name (`name`, judged by [`is_secret_name`]) and the opening
+/// quote of its literal (`q`) or a bare value (`v`); a form that names no
+/// secret (`kw`) is a keyword whose value is a password. Each is compiled on
+/// first use, and only for a text that holds one of its literal words (the
+/// first list), so ordinary output pays a substring search, not a regex.
+/// C `#define`, `-DNAME=`, C++ brace initialization, CMake `set`/`option`,
+/// make `?=`/`+=`, R `<-`, an Elixir attribute, Erlang `-define`, Kotlin
+/// `to`, an HCL variable's default, redis.conf, Cisco `username`/`enable`,
+/// MySQL `SET PASSWORD FOR`, `CREATE|ALTER USER ... PASSWORD "..."`,
+/// Oracle's unquoted `IDENTIFIED BY`, PHP's `new PDO` and `mysqli_connect`.
+const POSITIONAL_FORMS: &[(&[&str], &str)] = &[
+    (
+        &["define"],
+        r#"(?m)^[ \t]*#[ \t]*define[ \t]+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]+\(?[ \t]*(?:L|u8|u|U)?(?P<q>")"#,
+    ),
+    (
+        &["-D"],
+        r#"(?:^|[ \t'"])-D(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<v>\\?"[^"\s\\]+\\?"|[^\s"'\\]+)"#,
+    ),
+    (
+        &["{\"", "{L\"", "{u", "{U", "{@"],
+        r#"(?-u:\b)[A-Za-z_][A-Za-z0-9_:]*(?:<[^>\n]*>)?[ \t]*[*&]?[ \t]+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]*\{[ \t]*(?:L|u8|u|U|@)?(?P<q>")"#,
+    ),
+    (
+        &["set", "SET", "Set", "option", "OPTION"],
+        r#"(?i)(?-u:\b)(?:set|option)[ \t]*\([ \t]*(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]+(?P<q>")"#,
+    ),
+    (
+        &["?=", "+="],
+        r#"(?m)^[ \t]*(?:export[ \t]+|override[ \t]+)?(?P<name>[A-Z_][A-Z0-9_]*)[ \t]*(?:\?=|\+=)[ \t]*(?P<v>\S+)[ \t]*\r?$"#,
+    ),
+    (
+        &["<-"],
+        r#"(?m)^[ \t]*(?P<name>[A-Za-z_.][A-Za-z0-9_.]*)[ \t]*<<?-[ \t]*(?P<q>["'])"#,
+    ),
+    (
+        &["@"],
+        r#"(?m)^[ \t]*@(?P<name>[a-z_][A-Za-z0-9_]*)[ \t]+(?P<q>")"#,
+    ),
+    (
+        &["-define"],
+        r#"-define[ \t]*\([ \t]*(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]*,[ \t]*(?P<q>")"#,
+    ),
+    (
+        &["\" to \"", "\"\tto\t\""],
+        r#""(?P<name>[A-Za-z_][A-Za-z0-9_.\-]{0,63})"[ \t]+to[ \t]+(?P<q>")"#,
+    ),
+    (
+        &["variable"],
+        r#"(?s)(?-u:\b)variable[ \t]+"(?P<name>[A-Za-z_][A-Za-z0-9_\-]{0,63})"[ \t]*\{[^{}]{0,400}?(?-u:\b)default[ \t]*=[ \t]*(?P<q>")"#,
+    ),
+    (
+        &["requirepass", "masterauth", "masteruser-password"],
+        r#"(?m)^[ \t]*(?P<kw>requirepass|masterauth|masteruser-password)[ \t]+(?P<v>\S+)"#,
+    ),
+    (
+        &["username"],
+        r#"(?m)^[ \t]*username[ \t]+\S+[ \t]+(?:privilege[ \t]+[0-9]+[ \t]+)?(?P<kw>password|secret)[ \t]+(?:[0-9][ \t]+)?(?P<v>\S+)"#,
+    ),
+    (
+        &["enable"],
+        r#"(?m)^[ \t]*enable[ \t]+(?P<kw>password|secret)[ \t]+(?:level[ \t]+[0-9]+[ \t]+)?(?:[0-9][ \t]+)?(?P<v>\S+)"#,
+    ),
+    (
+        &["set", "SET", "Set"],
+        r#"(?i)(?-u:\b)SET[ \t]+(?P<kw>PASSWORD)[ \t]+FOR[ \t]+\S+[ \t]*=[ \t]*(?:PASSWORD[ \t]*\([ \t]*)?(?P<q>['"])"#,
+    ),
+    (
+        &[
+            "USER", "user", "User", "ROLE", "role", "Role", "LOGIN", "login", "Login",
+        ],
+        r#"(?i)(?-u:\b)(?:CREATE|ALTER)[ \t]+(?:USER|ROLE|LOGIN)(?-u:\b)[^;\n]*?(?-u:\b)(?P<kw>PASSWORD|IDENTIFIED[ \t]+BY)[ \t]*(?:=[ \t]*)?N?(?P<q>")"#,
+    ),
+    (
+        &["IDENTIFIED", "identified", "Identified"],
+        r#"(?i)(?-u:\b)(?P<kw>IDENTIFIED)[ \t]+BY[ \t]+(?P<v>[A-Za-z0-9_#$!%^*+\-.]+)"#,
+    ),
+    (
+        &["PDO"],
+        r#"(?-u:\b)new[ \t]+(?P<kw>PDO)[ \t]*\([^,()]+,[ \t]*(?:'[^'\n]*'|"[^"\n]*"|\$[A-Za-z0-9_]+)[ \t]*,[ \t]*(?P<q>['"])"#,
+    ),
+    (
+        &["mysql"],
+        r#"(?-u:\b)(?P<kw>mysqli_connect|mysql_connect|new[ \t]+mysqli)[ \t]*\([^,()]+,[ \t]*(?:'[^'\n]*'|"[^"\n]*"|\$[A-Za-z0-9_]+)[ \t]*,[ \t]*(?P<q>['"])"#,
+    ),
+];
+
+/// The compiled [`POSITIONAL_FORMS`], each built when it is first needed.
+static POSITIONAL_FORM_RES: [std::sync::OnceLock<regex::Regex>; POSITIONAL_FORMS.len()] =
+    [const { std::sync::OnceLock::new() }; POSITIONAL_FORMS.len()];
+
 lazy_static::lazy_static! {
     /// A call whose first argument is a quoted secret name and whose second is
     /// a quoted literal, on its line or the next (round 104a D-M2): PHP's
     /// `define('DB_PASSWORD', '...')`, and every setter of the same shape.
     /// Group 1 is the name, group 2 the opening quote of the value.
     static ref KEYWORD_CALL_RE: regex::Regex = regex::Regex::new(
-        r#"(?:\b[A-Za-z_][\w.:>-]*|\$[A-Za-z_]\w*)[ \t]*\([ \t]*["']([A-Za-z_][\w.\-]{0,63})["'][ \t]*,\s*(?:[rbfuRBFU]{1,2}|@)?(["'`])"#
+        r#"(?:(?-u:\b)[A-Za-z_][A-Za-z0-9_.:>-]*|\$[A-Za-z_][A-Za-z0-9_]*)[ \t]*\([ \t]*["']([A-Za-z_][A-Za-z0-9_.\-]{0,63})["'][ \t]*,\s*(?:[rbfuRBFU]{1,2}|@)?(["'`])"#
     ).unwrap();
     /// PowerShell's `ConvertTo-SecureString "..." -AsPlainText` (also with
     /// `-String`). Group 1 is the opening quote of the value.
     static ref SECURE_STRING_RE: regex::Regex = regex::Regex::new(
-        r#"(?i)\bConvertTo-SecureString[ \t]+(?:-String[ \t]+)?(["'])"#
+        r#"(?i)(?-u:\b)ConvertTo-SecureString[ \t]+(?:-String[ \t]+)?(["'])"#
     ).unwrap();
     /// A placeholder with a default, `${NAME:default}` (Spring, Docker
     /// Compose's `${NAME:-default}`): group 1 is the name, group 2 the
     /// default.
     static ref PLACEHOLDER_DEFAULT_RE: regex::Regex = regex::Regex::new(
-        r#"\$\{([A-Za-z_][\w.\-]{0,63}):-?([^}\s$][^}\r\n]*)\}"#
+        r#"\$\{([A-Za-z_][A-Za-z0-9_.\-]{0,63}):-?([^}\s$-][^}\r\n]*)\}"#
     ).unwrap();
     /// SQL that sets a password: `CREATE USER ... PASSWORD '...'`, `ALTER
     /// ROLE ... WITH PASSWORD '...'`, `IDENTIFIED BY '...'` (also `BY
     /// PASSWORD` and `WITH plugin BY`), `SET PASSWORD ... = '...'` and
     /// `PASSWORD('...')`. Group 1 is the opening quote.
     static ref SQL_PASSWORD_RE: regex::Regex = regex::Regex::new(
-        r#"(?i)(?:\b(?:ENCRYPTED[ \t]+|UNENCRYPTED[ \t]+)?PASSWORD[ \t]*(?:=[ \t]*)?(?:PASSWORD[ \t]*)?(?:\([ \t]*)?|\bIDENTIFIED[ \t]+(?:WITH[ \t]+\w+[ \t]+)?(?:BY|AS)[ \t]+(?:PASSWORD[ \t]+)?)(')"#
+        r#"(?i)(?:(?-u:\b)(?:ENCRYPTED[ \t]+|UNENCRYPTED[ \t]+)?PASSWORD[ \t]*(?:=[ \t]*)?(?:PASSWORD[ \t]*)?(?:\([ \t]*)?|(?-u:\b)IDENTIFIED[ \t]+(?:WITH[ \t]+[A-Za-z0-9_]+[ \t]+)?(?:BY|AS)[ \t]+(?:PASSWORD[ \t]+)?)(')"#
     ).unwrap();
-    /// A `.netrc` entry: `password X` (also `passwd`) after `machine`,
-    /// `default` or `login` on its line, or alone on its line. Group 1 is
-    /// the value.
-    static ref NETRC_RE: regex::Regex = regex::Regex::new(
-        r#"(?m)(?:^|\b(?:machine|default|login|account)\b[^\r\n]*?)[ \t]*\b(?:password|passwd)[ \t]+(\S+)"#
+    /// `INSERT INTO t (cols) VALUES (`: the columns are paired with the values
+    /// by position (round 106a D-M5).
+    static ref SQL_INSERT_RE: regex::Regex = regex::Regex::new(
+        r#"(?i)(?-u:\b)INSERT[ \t]+INTO[ \t]+[A-Za-z0-9_."`\[\]]+[ \t]*\(([^()\n]{1,1000})\)[ \t]*VALUES[ \t]*\("#
     ).unwrap();
-    /// A `.pgpass` line: `host:port:database:user:password`, the port a
-    /// number or `*`. Group 1 is the password.
-    /// A line that is only `user:secret`, as `.htpasswd`, a `user:pass`
-    /// credentials file and `chpasswd` input write it. Group 1 is the user,
-    /// group 2 the secret.
-    static ref USER_PASS_LINE_RE: regex::Regex = regex::Regex::new(
-        r#"(?m)^[ \t]*([A-Za-z_][\w.@-]{0,63}):([^\s:]{8,})[ \t]*\r?$"#
-    ).unwrap();
-    static ref PGPASS_RE: regex::Regex = regex::Regex::new(
-        r#"(?m)^[ \t]*[^\s:#][^\s:]*:(?:\d{1,5}|\*):[^\s:]+:[^\s:]+:(\S+?)[ \t]*\r?$"#
+    /// A password hash in the formats `crypt(3)`, `htpasswd` and LDAP write
+    /// (round 106a B-H4: the marker names what it is; the `user:secret` line
+    /// shape it replaces hid `f.txt:line` grep output and `img:tag` lists).
+    /// Group 1 is the hash after its marker.
+    static ref CRYPT_HASH_RE: regex::Regex = regex::Regex::new(
+        r#"(?:\$(?:apr1|1|5|6|md5)\$[./A-Za-z0-9]{1,16}\$|\$2[abxy]?\$[0-9]{2}\$|\$y\$[./A-Za-z0-9]{1,8}\$[./A-Za-z0-9]{1,64}\$|\{(?:SHA|SSHA|SHA256|SSHA256|SHA512|SSHA512|SMD5|MD5|CRYPT|PBKDF2(?:-SHA256|-SHA512)?)\})([./A-Za-z0-9+=$]{8,})"#
     ).unwrap();
 }
 
@@ -17382,61 +17586,20 @@ fn literal_body_at(text: &str, q: usize) -> Option<std::ops::Range<usize>> {
     None
 }
 
-/// Whether the second field of a `user:secret` line is a secret (round 104a
-/// D-M2): a crypt or htpasswd hash (`$apr1$`, `$2y$`, `$6$`, `{SHA}`), or a
-/// literal with a secret's shape that is no path, digest or URL, under a
-/// user that is no scheme or digest name (`sha256:...`, `https:...`).
-fn user_pass_line_hides(user: &str, value: &str) -> bool {
-    const NOT_USERS: &[&str] = &[
-        "sha1",
-        "sha224",
-        "sha256",
-        "sha384",
-        "sha512",
-        "md5",
-        "blake2b",
-        "blake3",
-        "http",
-        "https",
-        "ftp",
-        "file",
-        "mailto",
-        "urn",
-        "data",
-        "image",
-        "localhost",
-        "tcp",
-        "udp",
-        "unix",
-        "git",
-        "ssh",
-        "s3",
-        "gs",
-        "docker",
-        "oci",
-        "npm",
-        "pkg",
-        "uuid",
-        "id",
-    ];
-    if value.contains(REDACTION_MARKER) || NOT_USERS.contains(&user.to_ascii_lowercase().as_str()) {
-        return false;
-    }
-    let hash = [
-        "$apr1$", "$2y$", "$2a$", "$2b$", "$1$", "$5$", "$6$", "$y$", "{SHA}", "{SSHA}",
-    ]
-    .iter()
-    .any(|p| value.starts_with(p));
-    if hash {
-        return true;
-    }
-    if value.contains(['/', '\\', '=', '(', '[', '{', '<', '"', '\''])
-        || value.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-        || value.starts_with('$')
-    {
-        return false;
-    }
-    literal_looks_secret(value)
+/// Whether a literal that code passes beside a secret name is hidden (round
+/// 106a, CI on round 104: a call's second argument, `define('DB_PASSWORD',
+/// '...')`, `os.environ.get("DB_PASSWORD", "changeit_not_here")`, and a
+/// placeholder's default, `${DB_PASSWORD:-changeme}`): by the documented rule
+/// for the quoted literals of a code value, only when it looks like a secret
+/// (8 or more characters, no white space, letters mixed with digits or case).
+/// A default, a label (`form.addField("password", "Password")`) or a
+/// placeholder word shows.
+fn code_literal_hides(name: &str, body: &str) -> bool {
+    body != REDACTION_MARKER
+        && !body.contains(REDACTION_MARKER)
+        && !is_variable_reference(body)
+        && assignment_value_hides(name, body)
+        && literal_looks_secret(body)
 }
 
 /// Whether a literal found by a keyword form under `name` is hidden: as a
@@ -17450,6 +17613,179 @@ fn keyword_literal_hides(name: &str, body: &str) -> bool {
         && (literal_looks_secret(body) || !body.contains(char::is_whitespace))
 }
 
+/// The literals of [`POSITIONAL_FORMS`] and of the secret columns of an SQL
+/// `INSERT` (round 106a S-M2/D-M5).
+fn positional_spans(text: &str, spans: &mut Vec<std::ops::Range<usize>>) {
+    let bare = |r: std::ops::Range<usize>| {
+        let v = &text[r.clone()];
+        let lead = v.len() - v.trim_start_matches(['"', '\'', '\\']).len();
+        let trail = v.len() - v.trim_end_matches(['"', '\'', '\\', ';', ',']).len();
+        (r.start + lead)..r.end.saturating_sub(trail).max(r.start + lead)
+    };
+    for (k, (words, pattern)) in POSITIONAL_FORMS.iter().enumerate() {
+        if !words.iter().any(|w| text.contains(w)) {
+            continue;
+        }
+        let re = POSITIONAL_FORM_RES[k].get_or_init(|| regex::Regex::new(pattern).unwrap());
+        for c in re.captures_iter(text) {
+            let name = match (c.name("name"), c.name("kw")) {
+                (Some(n), _) => {
+                    if !is_secret_name(n.as_str()) {
+                        continue;
+                    }
+                    n.as_str()
+                }
+                (None, Some(_)) => "password",
+                (None, None) => continue,
+            };
+            let r = if let Some(q) = c.name("q") {
+                match literal_body_at(text, q.start()) {
+                    Some(r) => r,
+                    None => continue,
+                }
+            } else if let Some(v) = c.name("v") {
+                bare(v.range())
+            } else {
+                continue;
+            };
+            let body = &text[r.clone()];
+            if body.is_empty()
+                || body.eq_ignore_ascii_case("values")
+                || body.starts_with([':', '&', '$', '@', '?'])
+            {
+                continue;
+            }
+            if keyword_literal_hides(name, body) {
+                spans.push(r);
+            }
+        }
+    }
+    if text.contains("NSERT") || text.contains("nsert") {
+        for c in SQL_INSERT_RE.captures_iter(text) {
+            let (Some(cols), Some(all)) = (c.get(1), c.get(0)) else {
+                continue;
+            };
+            let cols: Vec<String> = cols
+                .as_str()
+                .split(',')
+                .map(|w| w.trim().trim_matches(['`', '"', '[', ']']).to_string())
+                .collect();
+            if !cols.iter().any(|w| is_secret_name(w)) {
+                continue;
+            }
+            // The values, split at the commas outside quotes, up to `)`.
+            let b = text.as_bytes();
+            let mut i = all.end();
+            let mut k = 0usize;
+            while i < b.len() && b[i] != b')' && b[i] != b'\n' {
+                while i < b.len() && matches!(b[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                let start = i;
+                if i < b.len() && matches!(b[i], b'\'' | b'"') {
+                    let Some(r) = literal_body_at(text, i) else {
+                        break;
+                    };
+                    if cols.get(k).is_some_and(|w| is_secret_name(w))
+                        && keyword_literal_hides("password", &text[r.clone()])
+                    {
+                        spans.push(r.clone());
+                    }
+                    i = r.end + 1;
+                } else {
+                    while i < b.len() && !matches!(b[i], b',' | b')' | b'\n') {
+                        i += 1;
+                    }
+                    let _ = start;
+                }
+                while i < b.len() && matches!(b[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                if i < b.len() && b[i] == b',' {
+                    i += 1;
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// The values of the `password` (also `passwd`) and `account` tokens of the
+/// `.netrc` entries in `text` (round 106a B-H4): an entry is the word
+/// `machine` and a host name, or the word `default`, at the start of a line,
+/// and goes on over the netrc tokens after it (`login X`, `password X`,
+/// `account X`, `port X`, another `machine X`), on that line and the next,
+/// until a word that is none of them. Prose that only names the tokens ("the
+/// netrc file uses machine, login and password tokens", "password expired")
+/// is no entry.
+fn netrc_entry_spans(text: &str, spans: &mut Vec<std::ops::Range<usize>>) {
+    let b = text.as_bytes();
+    // The words of the text, with whether each starts its line.
+    let mut words: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    let mut i = 0usize;
+    let mut line_start = true;
+    while i < b.len() {
+        match b[i] {
+            b'\n' => {
+                line_start = true;
+                i += 1;
+            }
+            c if c.is_ascii_whitespace() => i += 1,
+            _ => {
+                let start = i;
+                while i < b.len() && !b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                words.push((start..i, line_start));
+                line_start = false;
+            }
+        }
+    }
+    let word = |k: usize| words.get(k).map(|(r, _)| &text[r.clone()]);
+    let mut in_entry = false;
+    let mut k = 0usize;
+    while k < words.len() {
+        let w = word(k).unwrap_or("");
+        let at_line_start = words[k].1;
+        if (at_line_start || in_entry) && w == "machine" && k + 1 < words.len() {
+            in_entry = true;
+            k += 2;
+            continue;
+        }
+        if (at_line_start || in_entry) && w == "default" {
+            in_entry = true;
+            k += 1;
+            continue;
+        }
+        if in_entry {
+            match w {
+                "login" | "port" if k + 1 < words.len() => {
+                    k += 2;
+                    continue;
+                }
+                "password" | "passwd" | "account" if k + 1 < words.len() => {
+                    let r = words[k + 1].0.clone();
+                    let v = &text[r.clone()];
+                    let (lead, trail) = (
+                        v.len() - v.trim_start_matches(['"', '\'']).len(),
+                        v.len() - v.trim_end_matches(['"', '\'']).len(),
+                    );
+                    let r = r.start + lead..r.end.saturating_sub(trail).max(r.start + lead);
+                    if !r.is_empty() && !text[r.clone()].contains(REDACTION_MARKER) {
+                        spans.push(r);
+                    }
+                    k += 2;
+                    continue;
+                }
+                _ => in_entry = false,
+            }
+        }
+        k += 1;
+    }
+}
+
 /// Round 104a D-M2: the declarations of every language in one grammar, and
 /// the keyword forms that carry a secret by position. A line is a declaration
 /// when what stands before its `=` (or `:=`) is only modifiers, type words, a
@@ -17461,8 +17797,12 @@ fn keyword_literal_hides(name: &str, body: &str) -> bool {
 /// there (or at `(`), on the next. Then the keyword forms: a call whose first
 /// argument is a quoted secret name and whose second a literal (`define('DB_PASSWORD',
 /// '...')`), `ConvertTo-SecureString "..."`, a placeholder's default
-/// (`${DB_PASSWORD:literal}`), SQL that sets a password, and the `.netrc` and
-/// `.pgpass` formats by shape.
+/// (`${DB_PASSWORD:literal}`), SQL that sets a password, a `.netrc` entry by
+/// its grammar ([`netrc_entry_spans`]) and a password hash by its marker.
+/// Round 106a B-H4: the `.pgpass` and `user:secret` line shapes are gone (they
+/// hid `f.txt:match` grep output, `nginx:1.25-alpine` and MAC addresses); the
+/// text of a file with such a name is read by its format when it is read
+/// ([`crate::security::register_credential_file_secrets`]).
 fn redact_declarations(text: &str) -> (String, usize) {
     let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
     let b = text.as_bytes();
@@ -17474,14 +17814,33 @@ fn redact_declarations(text: &str) -> (String, usize) {
                 .find('\n')
                 .map_or(text.len(), |i| line_start + i);
             let line = &text[line_start..line_end];
+            // Round 106a D-M5: C# attributes before the declaration on its
+            // line (`[JsonProperty("x")] public string Secret { get; set; }`).
+            let attrs = leading_attributes_len(line);
             if line.len() <= 4096 {
-                if let Some((name, value_at)) = declaration_head(line) {
+                if let Some((name, value_at)) = declaration_head(&line[attrs..]) {
+                    let value_at = attrs + value_at;
                     let rest_at = line_start + value_at;
                     let rest = text[rest_at..line_end].trim_start_matches([' ', '\t', '(']);
                     let rest = rest.trim_end_matches(['\r', ' ', '\t']);
                     let q = if rest.is_empty() {
-                        // The value on the next line.
-                        let next = line_end + 1;
+                        // The value on the next line (round 106a D-M5: past
+                        // comment lines).
+                        let mut next = line_end + 1;
+                        while next < text.len() {
+                            let n_end = text[next..].find('\n').map_or(text.len(), |i| next + i);
+                            let t = text[next..n_end].trim();
+                            if t.starts_with("//")
+                                || t.starts_with('#')
+                                || t.starts_with("--")
+                                || t.starts_with("/*")
+                                || t.starts_with('*')
+                            {
+                                next = n_end + 1;
+                            } else {
+                                break;
+                            }
+                        }
                         if next < text.len() {
                             let n_end = text[next..].find('\n').map_or(text.len(), |i| next + i);
                             let body = &text[next..n_end];
@@ -17491,11 +17850,17 @@ fn redact_declarations(text: &str) -> (String, usize) {
                             None
                         }
                     } else {
+                        // Round 106a D-M5: `user, password = "admin", "..."`
+                        // pairs the names and the values by position.
+                        let head = &line[attrs..value_at - 1];
+                        let at = multi_assignment_value(text, &name, head, rest_at, line_end);
                         Some(
-                            line_end
-                                - text[rest_at..line_end]
-                                    .trim_start_matches([' ', '\t', '('])
-                                    .len(),
+                            at.unwrap_or(
+                                line_end
+                                    - text[rest_at..line_end]
+                                        .trim_start_matches([' ', '\t', '('])
+                                        .len(),
+                            ),
                         )
                     };
                     if let Some(mut q) = q {
@@ -17543,7 +17908,7 @@ fn redact_declarations(text: &str) -> (String, usize) {
                 continue;
             }
             if let Some(r) = literal_body_at(text, q.start()) {
-                if keyword_literal_hides(name.as_str(), &text[r.clone()]) {
+                if code_literal_hides(name.as_str(), &text[r.clone()]) {
                     spans.push(r);
                 }
             }
@@ -17566,7 +17931,7 @@ fn redact_declarations(text: &str) -> (String, usize) {
                 continue;
             };
             let body = v.as_str().trim_matches(['"', '\'']);
-            if is_secret_name(name.as_str()) && keyword_literal_hides(name.as_str(), body) {
+            if is_secret_name(name.as_str()) && code_literal_hides(name.as_str(), body) {
                 spans.push(v.range());
             }
         }
@@ -17582,36 +17947,23 @@ fn redact_declarations(text: &str) -> (String, usize) {
             }
         }
     }
-    if text.contains("password") || text.contains("passwd") {
-        for c in NETRC_RE.captures_iter(text) {
-            let Some(v) = c.get(1) else { continue };
-            let whole = c.get(0).map_or("", |m| m.as_str());
-            // Alone on its line, the entry is only `password X`.
-            let line_rest = text[v.end()..].split(['\n', '\r']).next().unwrap_or("");
-            let netrc_line = whole.contains("machine")
-                || whole.contains("default")
-                || whole.contains("login")
-                || whole.contains("account")
-                || line_rest.trim().is_empty();
-            let value = v.as_str().trim_matches(['"', '\'']);
-            if netrc_line && keyword_literal_hides("password", value) && !value.ends_with(':') {
-                spans.push(v.range());
-            }
-        }
+    positional_spans(text, &mut spans);
+    if (text.contains("machine") || text.contains("default"))
+        && (text.contains("password") || text.contains("passwd") || text.contains("account"))
+    {
+        netrc_entry_spans(text, &mut spans);
     }
-    if text.contains(':') {
-        for c in USER_PASS_LINE_RE.captures_iter(text) {
-            let (Some(user), Some(v)) = (c.get(1), c.get(2)) else {
-                continue;
-            };
-            if user_pass_line_hides(user.as_str(), v.as_str()) {
-                spans.push(v.range());
-            }
-        }
-        for c in PGPASS_RE.captures_iter(text) {
-            let Some(v) = c.get(1) else { continue };
-            if keyword_literal_hides("password", v.as_str()) {
-                spans.push(v.range());
+    if [
+        "$apr1$", "$1$", "$2", "$5$", "$6$", "$y$", "$md5$", "{S", "{MD5}", "{CRYPT}", "{PBKDF2",
+    ]
+    .iter()
+    .any(|m| text.contains(m))
+    {
+        for c in CRYPT_HASH_RE.captures_iter(text) {
+            if let Some(v) = c.get(1) {
+                if !v.as_str().contains(REDACTION_MARKER) {
+                    spans.push(v.range());
+                }
             }
         }
     }
@@ -17633,6 +17985,107 @@ fn redact_declarations(text: &str) -> (String, usize) {
     }
     out.push_str(&text[at..]);
     (out, n)
+}
+
+/// The length of the C# attribute lists (`[Required] [JsonProperty("x")] `)
+/// that open `line`, quotes inside them skipped; 0 when there are none.
+fn leading_attributes_len(line: &str) -> usize {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    let mut end = 0usize;
+    loop {
+        while i < b.len() && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i >= b.len() || b[i] != b'[' {
+            return end;
+        }
+        let mut depth = 0i32;
+        let mut quote = 0u8;
+        while i < b.len() {
+            let c = b[i];
+            if quote != 0 {
+                if c == b'\\' {
+                    i += 1;
+                } else if c == quote {
+                    quote = 0;
+                }
+            } else if c == b'"' || c == b'\'' {
+                quote = c;
+            } else if c == b'[' {
+                depth += 1;
+            } else if c == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    i += 1;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            return end;
+        }
+        end = i;
+    }
+}
+
+/// Where the value paired with `name` starts in a multiple assignment
+/// (`a, password = 1, "x"`, Go's `var user, password = "a", "x"`): the
+/// names before the `=` and the values after it, split at their top-level
+/// commas, are paired by position. `None` when `head` names one target.
+fn multi_assignment_value(
+    text: &str,
+    name: &str,
+    head: &str,
+    rest_at: usize,
+    line_end: usize,
+) -> Option<usize> {
+    let names: Vec<&str> = head.split(',').collect();
+    if names.len() < 2 {
+        return None;
+    }
+    let index = names.iter().position(|part| {
+        part.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '@'))
+            .rfind(|w| !w.is_empty())
+            .is_some_and(|w| w.trim_start_matches(['$', '@']) == name)
+    })?;
+    let b = text.as_bytes();
+    let mut i = rest_at;
+    let mut k = 0usize;
+    let mut start = rest_at;
+    let mut quote = 0u8;
+    let mut depth = 0i32;
+    while i < line_end {
+        let c = b[i];
+        if quote != 0 {
+            if c == b'\\' {
+                i += 1;
+            } else if c == quote {
+                quote = 0;
+            }
+        } else {
+            match c {
+                b'"' | b'\'' | b'`' => quote = c,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b',' if depth == 0 => {
+                    if k == index {
+                        break;
+                    }
+                    k += 1;
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if k != index {
+        return None;
+    }
+    let part = &text[start..i.min(line_end)];
+    Some(start + (part.len() - part.trim_start().len()))
 }
 
 /// The secret name a declaration line declares and where its value starts
@@ -17852,6 +18305,19 @@ fn redact_assignments(text: &str) -> (String, usize) {
         // text): the name is a file name, and what follows is a line.
         if !quoted && is_grep_output_prefix(&caps[1], &caps[2], value) {
             pos = val.start();
+            continue;
+        }
+        // Round 106a D-L1: a configuration key path inside a subscript
+        // (`Configuration["Jwt:Secret"]`, `cfg['Auth:Token']`) is a lookup.
+        if !quoted && caps[1].ends_with(':') && {
+            let pre = text[..whole.start()].trim_end_matches(['"', '\'']);
+            let post = &text[val.end()..];
+            pre.ends_with('[')
+                && text[..whole.start()].ends_with(['"', '\''])
+                && (post.starts_with("\"]") || post.starts_with("']"))
+                && !value.contains(char::is_whitespace)
+        } {
+            pos = val.end();
             continue;
         }
         // `outside_secret.txt: outside the workspace` is a filename-prefixed
