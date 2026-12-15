@@ -1627,6 +1627,7 @@ fn terminal_examples_produce_the_results_they_claim() {
         "input_editor",
         "rbac_register",
         "rbac_login",
+        "secret_read",
     ]
     .into_iter()
     .flat_map(|builtin| {

@@ -16141,9 +16141,11 @@ len(input_read_password("Example passphrase: "))"#, r#"13"#),
         doc: "Read a password, token or key privately and answer it as a String; also `input.secret`. With a terminal on stdin the answer is typed at the terminal device itself (/dev/tty, CONIN$) with echo off, never through the line editor or a child process, and the terminal mode is restored on return, on error, on a panic, on Ctrl-C (which cancels with E_NO_UI and cancelled: true) and on a signal or console event; backspace and Ctrl-U edit, paste works, escape sequences are not kept. Without a terminal one line is read from stdin, never echoed, within --timeout; closed stdin, or an empty line unless allow_empty, is E_NO_UI. The answer is registered for the process: every output and persistence path shows it as [REDACTED] in every mode, the human printer and IRONSHELL_REDACT=off included (print, results, errors, --deterministic, AECON, handles and their files, the audit log, the journal, history, the TUI, ish -b output, prompts sent to an AI provider); one of 6 or more characters is also replaced inside longer text, a shorter one where a value equals it or it stands alone as a word. A transformed copy (base64, reversed, split) is not recognised, and what a program does with the secret is outside the shell. secret_forget and secret_clear remove it. E_NO_UI in agent mode; pipeline input, surplus arguments, a non-String prompt and an unknown or mistyped option are E_BAD_ARG before anything is shown or read.",
         examples: &[
             (r#"# At a terminal, type the sample token demo-token and press Enter: nothing is echoed.
-len(secret_read("Token: "))"#, r#"10"#),
-            (r#"# At a terminal, type the same sample passphrase twice; each character shows as *.
-secret_read("Passphrase: ", {confirm: true, mask: "*"})"#, r#"[REDACTED]"#),
+secret_read("Token: ") == "demo-token""#, r#"true"#),
+            (r#"# At a terminal, the default prompt is Secret: ; type demo-token and press Enter.
+secret_read() == "demo-token""#, r#"true"#),
+            (r#"# At a terminal, type demo-pass twice; each character shows as *.
+secret_read("Passphrase: ", {confirm: true, mask: "*"}) == "demo-pass""#, r#"true"#),
             (r#"(try { secret_read(0) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { secret_read("Token: ", {echo: true}) } catch e { e.error.code })"#, "E_BAD_ARG"),
         ],

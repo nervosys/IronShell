@@ -260,12 +260,14 @@ fn read_line_closed_stdin_is_no_ui() {
 #[test]
 fn read_password_answers_the_piped_line_keeping_every_character() {
     let r = run_ae(
-        r#"json.stringify(input_read_password(""))"#,
+        r#"p = input_read_password(""); [p == " s3cret ", len(p), p]"#,
         Input::Piped(" s3cret \n"),
         "password_ok",
     );
     assert!(r.success, "stderr: {}", r.stderr);
-    assert_eq!(r.stdout, r#"" s3cret ""#);
+    // Every character is kept, and the answer is a registered secret, shown
+    // as [REDACTED] (src/secret_input.rs).
+    assert_eq!(r.stdout, r#"[true, 8, "[REDACTED]"]"#);
 }
 
 #[test]
