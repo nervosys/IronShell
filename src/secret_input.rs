@@ -42,10 +42,17 @@ use crate::value::Value;
 pub const MARKER: &str = "[REDACTED]";
 
 /// A registered secret of at least this many characters is replaced wherever
-/// it appears inside a longer text. A shorter one is replaced where a value
-/// equals it, and in text where it stands alone: between characters that are
-/// not letters, digits or `_` (a line, a table cell, a quoted string).
+/// it appears inside a longer text.
 pub const SUBSTRING_MIN_CHARS: usize = 6;
+
+/// A registered secret of at least this many characters (and fewer than
+/// [`SUBSTRING_MIN_CHARS`]) is replaced in text where it stands alone as a
+/// word: between characters that are not letters, digits or `_` (a table
+/// cell, a quoted string, `pin 4321.`). A shorter one (1 to 3 characters) is
+/// replaced only where a value equals it (a whole String or number) or where
+/// it is a whole line of output (`echo "$PIN"`), never inside other text, so a
+/// one-character answer does not hide every `1` a script prints.
+pub const WORD_MIN_CHARS: usize = 4;
 
 /// The most secrets one process keeps.
 pub const MAX_SECRETS: usize = 4096;
@@ -64,8 +71,29 @@ struct Registered {
     /// The secret, and the other spellings the shell writes it in (the body
     /// of its JSON string, of its Rust debug string, of its quoted literal).
     forms: Vec<Zeroizing<String>>,
-    /// Replaced inside longer text too.
-    long: bool,
+    /// Where in text it is replaced.
+    reach: Reach,
+}
+
+/// Where in a text a registered secret is replaced (see [`WORD_MIN_CHARS`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Only as a whole line (or the whole text).
+    Line,
+    /// As a whole word.
+    Word,
+    /// Anywhere, inside longer text too.
+    Inside,
+}
+
+impl Reach {
+    fn of(value: &str) -> Reach {
+        match value.chars().count() {
+            n if n >= SUBSTRING_MIN_CHARS => Reach::Inside,
+            n if n >= WORD_MIN_CHARS => Reach::Word,
+            _ => Reach::Line,
+        }
+    }
 }
 
 impl Registered {
@@ -130,7 +158,7 @@ pub fn register(value: &str) -> bool {
     }
     let entry = Registered {
         forms: forms_of(value),
-        long: value.chars().count() >= SUBSTRING_MIN_CHARS,
+        reach: Reach::of(value),
     };
     let at = reg
         .iter()
@@ -174,9 +202,10 @@ fn is_word(b: u8) -> bool {
 }
 
 /// `hay` with each occurrence of `needle` replaced by the marker, or `None`
-/// when there is none. A marker already in the text is passed over whole, and
-/// with `token` an occurrence must stand alone between non-word bytes.
-fn replace_in(hay: &[u8], needle: &[u8], token: bool) -> Option<Vec<u8>> {
+/// when there is none. A marker already in the text is passed over whole. With
+/// [`Reach::Word`] an occurrence must stand alone between non-word bytes, and
+/// with [`Reach::Line`] between line breaks (or the ends of the text).
+fn replace_in(hay: &[u8], needle: &[u8], reach: Reach) -> Option<Vec<u8>> {
     let marker = MARKER.as_bytes();
     if needle.is_empty() || hay.len() < needle.len() {
         return None;
@@ -190,11 +219,7 @@ fn replace_in(hay: &[u8], needle: &[u8], token: bool) -> Option<Vec<u8>> {
             continue;
         }
         let end = i + needle.len();
-        if hay[i] == needle[0]
-            && &hay[i..end] == needle
-            && (!token
-                || ((i == 0 || !is_word(hay[i - 1])) && (end == hay.len() || !is_word(hay[end]))))
-        {
+        if hay[i] == needle[0] && &hay[i..end] == needle && stands_alone(hay, i, end, reach) {
             let o = out.get_or_insert_with(|| Vec::with_capacity(hay.len()));
             o.extend_from_slice(&hay[last..i]);
             o.extend_from_slice(marker);
@@ -210,6 +235,22 @@ fn replace_in(hay: &[u8], needle: &[u8], token: bool) -> Option<Vec<u8>> {
     })
 }
 
+/// Whether `hay[start..end]` is bounded as `reach` asks.
+fn stands_alone(hay: &[u8], start: usize, end: usize, reach: Reach) -> bool {
+    match reach {
+        Reach::Inside => true,
+        Reach::Word => {
+            (start == 0 || !is_word(hay[start - 1])) && (end == hay.len() || !is_word(hay[end]))
+        }
+        Reach::Line => {
+            (start == 0 || hay[start - 1] == b'\n')
+                && (end == hay.len()
+                    || hay[end] == b'\n'
+                    || (hay[end] == b'\r' && hay.get(end + 1) == Some(&b'\n')))
+        }
+    }
+}
+
 /// `bytes` with every registered secret replaced by `[REDACTED]`. Borrowed when
 /// nothing changed (and at the cost of one atomic load when none is registered).
 pub fn scrub_bytes(bytes: &[u8]) -> Cow<'_, [u8]> {
@@ -220,7 +261,7 @@ pub fn scrub_bytes(bytes: &[u8]) -> Cow<'_, [u8]> {
     let mut cur: Cow<'_, [u8]> = Cow::Borrowed(bytes);
     for r in reg.iter() {
         for form in &r.forms {
-            if let Some(next) = replace_in(&cur, form.as_bytes(), !r.long) {
+            if let Some(next) = replace_in(&cur, form.as_bytes(), r.reach) {
                 cur = Cow::Owned(next);
             }
         }
@@ -1682,6 +1723,15 @@ mod tests {
         // A short one only as a whole word.
         assert_eq!(scrub_text("pin 4321."), "pin [REDACTED].");
         assert_eq!(scrub_text("54321 and 43210"), "54321 and 43210");
+        // One of 1 to 3 characters only as a whole value or a whole line.
+        assert!(register("7"));
+        assert_eq!(scrub_text("step 7 of 9"), "step 7 of 9");
+        assert_eq!(scrub_text("a\n7\r\nb\n7"), "a\n[REDACTED]\r\nb\n[REDACTED]");
+        assert_eq!(scrub_text("7"), "[REDACTED]");
+        assert_eq!(scrub_text("77\n"), "77\n");
+        assert_eq!(scrub_value(&Value::Int(7)), Some(Value::Str(MARKER.into())));
+        assert_eq!(scrub_value(&Value::Str("x 7".into())), None);
+        assert_eq!(forget("7"), 1);
         assert!(matches!(scrub_text("nothing"), Cow::Borrowed(_)));
         assert_eq!(
             &*scrub_bytes(b"\xffs3cr3t-T0ken\xfe"),

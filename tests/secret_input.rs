@@ -282,6 +282,61 @@ fn a_short_secret_is_hidden_as_a_value_and_a_word_only() {
 }
 
 #[test]
+fn a_secret_of_one_to_three_characters_is_hidden_only_as_a_whole_value_or_line() {
+    let dir = scratch("tiny");
+    // A one-character `read -s` answer: its own line is hidden, an unrelated
+    // standalone `1` in later output is not.
+    let out = ish(
+        &dir,
+        &[
+            "-b",
+            "-c",
+            r#"read -s C; echo "$C"; echo "step 1 of 2"; echo "x 1""#,
+        ],
+        "1\n",
+        &[],
+    );
+    assert_eq!(out.code, Some(0), "{}", out.all());
+    assert_eq!(
+        out.stdout.replace("\r\n", "\n"),
+        "[REDACTED]\nstep 1 of 2\nx 1\n",
+        "{}",
+        out.all()
+    );
+    // The same in IronShell: a whole value is hidden, a word inside text is not.
+    let out = c(
+        &dir,
+        r#"p = secret_read(); [p, "step ${p} of 2"]"#,
+        "1\n",
+        &[],
+    );
+    assert_eq!(
+        out.stdout.trim(),
+        r#"["[REDACTED]", "step 1 of 2"]"#,
+        "{}",
+        out.all()
+    );
+    // A 4-digit PIN is still hidden as a word and as its own line.
+    let out = ish(
+        &dir,
+        &[
+            "-b",
+            "-c",
+            r#"read -s PIN; echo "$PIN"; echo "pin $PIN."; echo "x${PIN}y""#,
+        ],
+        "4321\n",
+        &[],
+    );
+    assert_eq!(out.code, Some(0), "{}", out.all());
+    assert_eq!(
+        out.stdout.replace("\r\n", "\n"),
+        "[REDACTED]\npin [REDACTED].\nx4321y\n",
+        "{}",
+        out.all()
+    );
+}
+
+#[test]
 fn forget_and_clear_answer_the_count_removed() {
     let dir = scratch("forget");
     let out = c(
