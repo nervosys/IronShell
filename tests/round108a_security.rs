@@ -453,6 +453,7 @@ fn dm2_brace_initializers_hide_their_literal() {
         "void api_key() { \"call\"; }",
         "struct api_key { \"x\" };",
         "if (password) { \"Wrong\" }",
+        "sub product_tokens {\n    \"libwww-perl-daemon/$HTTP::Daemon::VERSION\";\n}",
     ] {
         assert_eq!(redact_str(c), c);
     }
@@ -507,6 +508,9 @@ fn dl1_define_constants_and_code_print() {
         let r = redact_str(&c);
         assert!(!r.contains(SECRET), "{r}");
     }
+    // A line continuation and a comment before the value.
+    let r = redact_str(&format!("API_KEY = \\\n  # prod key\n  \"{SECRET}\"\n"));
+    assert!(!r.contains(SECRET), "{r}");
     // R's right assignment.
     let r = redact_str(&format!("\"{SECRET}\" -> api_token"));
     assert!(!r.contains(SECRET), "{r}");

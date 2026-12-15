@@ -17764,6 +17764,24 @@ fn brace_init_spans(text: &str, spans: &mut Vec<std::ops::Range<usize>>) {
                 | "operator"
                 | "co_return"
                 | "co_yield"
+                // A function or module header in other languages (Perl's
+                // `sub product_tokens {` then `"libwww-perl/..."`).
+                | "sub"
+                | "fn"
+                | "func"
+                | "function"
+                | "def"
+                | "proc"
+                | "package"
+                | "module"
+                | "interface"
+                | "trait"
+                | "impl"
+                | "mod"
+                | "object"
+                | "record"
+                | "extends"
+                | "implements"
         ) {
             continue;
         }
@@ -18046,6 +18064,36 @@ fn netrc_entry_spans(text: &str, spans: &mut Vec<std::ops::Range<usize>>) {
     }
 }
 
+/// A plain assignment of a secret name whose value is on a later line, past
+/// comment lines (round 108, D-M2 of round 107: `API_KEY = \` or `API_KEY =`,
+/// then `# prod key`, then the literal, printed): the name and where its value
+/// would start. Only a line that ends at its `=` (or `:=`), or at a line
+/// continuation after it, is taken; the value must then be a quoted literal.
+fn bare_head_value_below(line: &str) -> Option<(String, usize)> {
+    let t = line.trim_end_matches(['\r', ' ', '\t']);
+    let t = t
+        .strip_suffix('\\')
+        .unwrap_or(t)
+        .trim_end_matches([' ', '\t']);
+    let body = t.strip_suffix('=')?;
+    let body = body
+        .strip_suffix(':')
+        .unwrap_or(body)
+        .trim_end_matches([' ', '\t']);
+    let start = body.len() - body.trim_start_matches([' ', '\t']).len();
+    let name = &body[start..];
+    let mut chars = name.chars();
+    if !chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        || !is_secret_name(name)
+    {
+        return None;
+    }
+    Some((name.to_string(), t.len()))
+}
+
 /// Round 104a D-M2: the declarations of every language in one grammar, and
 /// the keyword forms that carry a secret by position. A line is a declaration
 /// when what stands before its `=` (or `:=`) is only modifiers, type words, a
@@ -18078,11 +18126,16 @@ fn redact_declarations(text: &str) -> (String, usize) {
             // line (`[JsonProperty("x")] public string Secret { get; set; }`).
             let attrs = leading_attributes_len(line);
             if line.len() <= 4096 {
-                if let Some((name, value_at)) = declaration_head(&line[attrs..]) {
+                let head = declaration_head(&line[attrs..])
+                    .or_else(|| bare_head_value_below(&line[attrs..]));
+                if let Some((name, value_at)) = head {
                     let value_at = attrs + value_at;
                     let rest_at = line_start + value_at;
                     let rest = text[rest_at..line_end].trim_start_matches([' ', '\t', '(']);
                     let rest = rest.trim_end_matches(['\r', ' ', '\t']);
+                    // Round 108 (D-M2 of round 107): a line continuation
+                    // (`API_KEY = \`) puts the value on the next line too.
+                    let rest = if rest == "\\" { "" } else { rest };
                     let q = if rest.is_empty() {
                         // The value on the next line (round 106a D-M5: past
                         // comment lines).
