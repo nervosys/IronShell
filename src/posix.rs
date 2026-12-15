@@ -3754,6 +3754,53 @@ fn refuse_steering(sink: &mut Sink, name: &str, value: Option<&str>) -> bool {
     true
 }
 
+/// [`refuse_steering`] for a prefix assignment (`NAME=value cmd`): judged
+/// when the command may start a program, which gets the variable; on a
+/// shell builtin that starts none (`read`, `set`, `test`, `cd`, `printf -v`,
+/// see [`prefix_reaches_child`]) only a value the shell itself would read as
+/// a path (`TZ=/x`) and an `IRONSHELL_*` name are refused (round 104c:
+/// `IFS=, read` was refused as a steering variable). No refusal for a bare
+/// assignment (`argv` empty).
+fn refuse_prefix_assign(sink: &mut Sink, argv: &[String], name: &str, value: Option<&str>) -> bool {
+    let Some(head) = argv.first() else {
+        return false;
+    };
+    if prefix_assign_refusal(head, &argv[1..], name, value, false).is_none() {
+        return false;
+    }
+    refuse_steering(sink, name, value)
+}
+
+/// Whether the prefix assignments of the command `name args` can reach a
+/// program: not for a builtin that runs in-process with them (see
+/// [`in_process_with_env`]), except `mktemp`, which runs the program of that
+/// name for an option it lacks (round 104c).
+pub(crate) fn prefix_reaches_child(name: &str, args: &[String]) -> bool {
+    !in_process_with_env(name, args) || name == "mktemp"
+}
+
+/// The refusal agent mode gives the prefix assignment `name=value` of the
+/// command `head args` (`as_agent`: judged as agent mode judges, whatever the
+/// mode, for `--explain`). The one rule the run and `--explain -b` apply.
+pub(crate) fn prefix_assign_refusal(
+    head: &str,
+    args: &[String],
+    name: &str,
+    value: Option<&str>,
+    as_agent: bool,
+) -> Option<crate::safety::EnvRefusal> {
+    let r = if as_agent {
+        crate::safety::env_set_refusal_as_agent(name, value)
+    } else {
+        crate::safety::env_set_refusal(name, value)
+    }?;
+    let ours = name.to_ascii_uppercase().starts_with("IRONSHELL_");
+    if r == crate::safety::EnvRefusal::Name && !ours && !prefix_reaches_child(head, args) {
+        return None;
+    }
+    Some(r)
+}
+
 /// The refusal, in agent mode, for `env NAME=value ... program`: the program
 /// `env` starts gets those variables, so each is judged by the rule `set_env`
 /// applies. `None` when `argv` is no `env` command or nothing in it is refused.
@@ -4036,6 +4083,10 @@ pub(crate) struct Composed {
     pub(crate) cwd: Option<String>,
     /// Its words, the program first.
     pub(crate) argv: Vec<String>,
+    /// What it is given that cannot be known before it runs and may name a
+    /// file (a name a `sh -c` string reads with `read`, a command an `awk`
+    /// program builds), round 104c.
+    pub(crate) unknown: Option<String>,
 }
 
 /// The commands a command line runs, and whether there were more than
@@ -4076,6 +4127,8 @@ struct ComposeItem {
     /// Its own directory options and name lists are applied already.
     applied: bool,
     depth: usize,
+    /// See [`Composed::unknown`].
+    unknown: Option<String>,
 }
 
 /// Every command a command line runs, each with the directory it runs in and
@@ -4105,14 +4158,16 @@ pub(crate) fn composed_commands(argv: &[String], ctx: &ComposeCtx) -> Compositio
         reads_stdin: true,
         applied: false,
         depth: 0,
+        unknown: None,
     }];
     while let Some(item) = todo.pop() {
-        if item.argv.is_empty() {
+        if item.argv.is_empty() && item.unknown.is_none() {
             continue;
         }
         let c = Composed {
             cwd: item.cwd.clone(),
             argv: item.argv.clone(),
+            unknown: item.unknown.clone(),
         };
         if out.contains(&c) {
             continue;
@@ -4173,8 +4228,12 @@ fn compose_step(it: &ComposeItem, ctx: &ComposeCtx) -> Vec<ComposeItem> {
             reads_stdin,
             applied,
             depth: it.depth + 1,
+            unknown: None,
         }
     };
+    if it.argv.is_empty() {
+        return next;
+    }
     let argv = &it.argv;
     let first = &argv[0];
     // A command written as one word (`flock f -c "env ..."`): its words.
@@ -4244,7 +4303,22 @@ fn compose_step(it: &ComposeItem, ctx: &ComposeCtx) -> Vec<ComposeItem> {
         }
     }
     // The commands of a `sh -c` string, with what it expands.
-    if let Some((script, positional)) = shell_c_script(argv) {
+    // A script file given to a shell by a command the line composes (`sh
+    // -c 'sh x.sh'`, `xargs sh`): its text, read as a `-c` string is. One
+    // the line runs itself is a script run as a command, which judges its
+    // own commands as it runs them.
+    let file_script = (it.depth > 0)
+        .then(|| shell_file_script(argv))
+        .flatten()
+        .and_then(|(file, positional)| {
+            let path = join_dir(it.cwd.as_deref(), &file);
+            let f = std::fs::File::open(native_operand(&path)).ok()?;
+            let mut data = Vec::new();
+            use std::io::Read;
+            f.take(64 * 1024 + 1).read_to_end(&mut data).ok()?;
+            Some((String::from_utf8_lossy(&data).into_owned(), positional))
+        });
+    if let Some((script, positional)) = shell_c_script(argv).or(file_script) {
         let lookup = |n: &str| -> Option<String> {
             it.vars
                 .iter()
@@ -4253,8 +4327,37 @@ fn compose_step(it: &ComposeItem, ctx: &ComposeCtx) -> Vec<ComposeItem> {
                 .map(|(_, v)| v.clone())
                 .or_else(|| ctx.var.and_then(|f| f(n)))
         };
-        for (cd, words, vars) in script_commands(&script, &positional, &lookup) {
-            next.push(child(words, cd.as_deref(), &vars, it.reads_stdin, false));
+        for sc in script_commands(&script, &positional, &lookup, it.cwd.as_deref()) {
+            let words = if sc.words.is_empty() {
+                vec![first.clone()]
+            } else {
+                sc.words
+            };
+            let mut c = child(words, sc.cwd.as_deref(), &sc.vars, it.reads_stdin, false);
+            c.unknown = sc.unknown;
+            next.push(c);
+        }
+    }
+    // The programs and files of code given to an interpreter (round 104c:
+    // `awk 'BEGIN{system("od k?.der")}'`, `perl -e 'system("od " . $f)'`).
+    if let Some((lang, code)) = interpreter_code(argv) {
+        let lookup = |n: &str| -> Option<String> {
+            it.vars
+                .iter()
+                .rev()
+                .find(|(k, _)| k == n)
+                .map(|(_, v)| v.clone())
+                .or_else(|| ctx.var.and_then(|f| f(n)))
+        };
+        for sc in code_commands(first, lang, &code, &lookup, it.cwd.as_deref()) {
+            let words = if sc.words.is_empty() {
+                vec![first.clone()]
+            } else {
+                sc.words
+            };
+            let mut c = child(words, sc.cwd.as_deref(), &sc.vars, false, true);
+            c.unknown = sc.unknown;
+            next.push(c);
         }
     }
     if !it.applied {
@@ -4540,89 +4643,83 @@ fn shell_c_script(argv: &[String]) -> Option<(String, Vec<String>)> {
 }
 
 /// A piece of a word of a `sh -c` string, as [`script_commands`] reads it.
+#[derive(Clone, Debug)]
 enum ScriptSeg {
     Lit(String),
     Var(String),
+    /// `${NAME:-word}` (`colon`) or `${NAME-word}`: the word when the
+    /// variable is unset (or empty).
+    VarOr(String, String, bool),
+    /// `${NAME:+word}` or `${NAME+word}`: the word when it is set.
+    VarAlt(String, String, bool),
+    /// A command substitution (`$(...)`, `` `...` ``), its text.
+    Sub(String),
+    /// A part whose value cannot be known before it runs (`${x#p}`).
+    Unknown(String),
+    /// The word holds an unquoted `*`, `?` or `[`: a pattern.
+    Glob,
+    /// The word is the file of a `<` redirection.
+    RedirIn,
 }
 
-/// The simple commands of a shell string, as `(words, words that follow a
-/// redirection to a file)`, for [`script_commands`]: split at `;`, `&`, `|`,
-/// newlines and parentheses, with quotes taken off, `$NAME`, `${NAME...}` and
-/// `$1` kept as variables, a `$( )` or backquoted command read as commands of
-/// its own, comments dropped, and the word after `>` left out (the file it
-/// writes is not read).
+/// The simple commands of a shell string, each a list of words, each a list
+/// of [`ScriptSeg`]s, for [`script_commands`]: split at `;`, `&`, `|`,
+/// newlines and parentheses, with quotes taken off, `$NAME`, `${NAME...}`
+/// and `$1` kept as variables, a `$( )` or backquoted command kept as a
+/// substitution and also read as commands of its own (`nested`), comments
+/// dropped, the word after `>` left out (the file it writes is not read) and
+/// the word after `<` marked as the file it reads.
 fn lex_script(s: &str, depth: usize, out: &mut Vec<Vec<Vec<ScriptSeg>>>) {
     let chars: Vec<char> = s.chars().collect();
-    let mut cmd: Vec<Vec<ScriptSeg>> = Vec::new();
-    let mut word: Vec<ScriptSeg> = Vec::new();
-    let mut lit = String::new();
-    let mut in_word = false;
-    let mut skip_next = false;
+    let mut lx = ScriptLexer::default();
     let mut nested: Vec<String> = Vec::new();
-    let flush_lit = |lit: &mut String, word: &mut Vec<ScriptSeg>| {
-        if !lit.is_empty() {
-            word.push(ScriptSeg::Lit(std::mem::take(lit)));
-        }
-    };
-    let end_word = |lit: &mut String,
-                    word: &mut Vec<ScriptSeg>,
-                    in_word: &mut bool,
-                    skip: &mut bool,
-                    cmd: &mut Vec<Vec<ScriptSeg>>| {
-        flush_lit(lit, word);
-        if *in_word {
-            if *skip {
-                *skip = false;
-                word.clear();
-            } else {
-                cmd.push(std::mem::take(word));
+    // The text of a `$( )` or a `${ }` that starts at `chars[from]` (just
+    // inside the opening bracket), and where it ends.
+    let bracket = |from: usize, open: char, close: char| -> (String, usize) {
+        let mut j = from;
+        let mut level = 1;
+        let mut body = String::new();
+        while j < chars.len() {
+            let c = chars[j];
+            if c == open {
+                level += 1;
+            } else if c == close {
+                level -= 1;
+                if level == 0 {
+                    break;
+                }
             }
+            body.push(c);
+            j += 1;
         }
-        *in_word = false;
+        (body, j + 1)
     };
     // `$...` at `chars[i]` (the `$`): the segment and where it ends.
-    let dollar = |i: usize, nested: &mut Vec<String>| -> (Option<ScriptSeg>, usize) {
-        let n = chars.get(i + 1).copied();
-        match n {
+    let dollar = |i: usize, nested: &mut Vec<String>| -> (ScriptSeg, usize) {
+        match chars.get(i + 1).copied() {
             Some('{') => {
-                let mut j = i + 2;
-                let mut body = String::new();
-                while j < chars.len() && chars[j] != '}' {
-                    body.push(chars[j]);
-                    j += 1;
-                }
-                let name: String = body
-                    .trim_start_matches('#')
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | '*'))
-                    .collect();
-                (Some(ScriptSeg::Var(name)), j + 1)
+                let (body, end) = bracket(i + 2, '{', '}');
+                (param_seg(&body), end)
+            }
+            Some('(') if chars.get(i + 2) == Some(&'(') => {
+                // Arithmetic: a number, never a file's name.
+                let (_, end) = bracket(i + 3, '(', ')');
+                let end = if chars.get(end) == Some(&')') {
+                    end + 1
+                } else {
+                    end
+                };
+                (ScriptSeg::Lit("0".to_string()), end)
             }
             Some('(') => {
-                let mut j = i + 2;
-                let mut level = 1;
-                let mut body = String::new();
-                while j < chars.len() {
-                    match chars[j] {
-                        '(' => level += 1,
-                        ')' => {
-                            level -= 1;
-                            if level == 0 {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
-                    body.push(chars[j]);
-                    j += 1;
-                }
-                nested.push(body);
-                (None, j + 1)
+                let (body, end) = bracket(i + 2, '(', ')');
+                nested.push(body.clone());
+                (ScriptSeg::Sub(body), end)
             }
             Some(c)
                 if c.is_ascii_digit() || matches!(c, '@' | '*' | '#' | '?' | '$' | '!' | '-') =>
             {
-                (Some(ScriptSeg::Var(c.to_string())), i + 2)
+                (ScriptSeg::Var(c.to_string()), i + 2)
             }
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
                 let mut j = i + 1;
@@ -4631,69 +4728,130 @@ fn lex_script(s: &str, depth: usize, out: &mut Vec<Vec<Vec<ScriptSeg>>>) {
                     name.push(chars[j]);
                     j += 1;
                 }
-                (Some(ScriptSeg::Var(name)), j)
+                (ScriptSeg::Var(name), j)
             }
-            _ => (Some(ScriptSeg::Lit("$".to_string())), i + 1),
+            Some('\'') => {
+                // `$'...'`: ANSI-C quoting, read as its text.
+                let mut j = i + 2;
+                let mut t = String::new();
+                while j < chars.len() && chars[j] != '\'' {
+                    if chars[j] == '\\' && j + 1 < chars.len() {
+                        j += 1;
+                    }
+                    t.push(chars[j]);
+                    j += 1;
+                }
+                (ScriptSeg::Lit(t), j + 1)
+            }
+            _ => (ScriptSeg::Lit("$".to_string()), i + 1),
         }
+    };
+    let backquote = |i: usize, nested: &mut Vec<String>| -> (ScriptSeg, usize) {
+        let mut j = i + 1;
+        let mut body = String::new();
+        while j < chars.len() && chars[j] != '`' {
+            if chars[j] == '\\' && j + 1 < chars.len() {
+                j += 1;
+            }
+            body.push(chars[j]);
+            j += 1;
+        }
+        nested.push(body.clone());
+        (ScriptSeg::Sub(body), j + 1)
     };
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         match c {
             ' ' | '\t' => {
-                end_word(&mut lit, &mut word, &mut in_word, &mut skip_next, &mut cmd);
+                lx.end_word();
                 i += 1;
             }
             '\n' | ';' | '&' | '|' | '(' | ')' => {
-                end_word(&mut lit, &mut word, &mut in_word, &mut skip_next, &mut cmd);
-                if !cmd.is_empty() {
-                    out.push(std::mem::take(&mut cmd));
-                }
-                skip_next = false;
+                lx.end_word();
+                lx.end_command(out);
                 i += 1;
             }
             '<' => {
-                end_word(&mut lit, &mut word, &mut in_word, &mut skip_next, &mut cmd);
+                // `2<f` reads a file too; `<<` (a here-document's delimiter
+                // follows), `<<<` (a here-string's text) and `<&N` name none.
+                if lx.in_word
+                    && lx.word.is_empty()
+                    && !lx.lit.is_empty()
+                    && lx.lit.chars().all(|d| d.is_ascii_digit())
+                {
+                    lx.lit.clear();
+                    lx.in_word = false;
+                } else {
+                    lx.end_word();
+                }
+                let mut n = 1;
+                while chars.get(i + 1) == Some(&'<') {
+                    n += 1;
+                    i += 1;
+                }
+                match (n, chars.get(i + 1)) {
+                    (1, Some('&')) => {
+                        i += 1;
+                        lx.skip = true;
+                    }
+                    (1, Some('>')) => {
+                        i += 1;
+                        lx.redir_in = true;
+                    }
+                    (1, _) => lx.redir_in = true,
+                    (2, _) => lx.skip = true,
+                    _ => {}
+                }
                 i += 1;
             }
             '>' => {
                 // `2>f`: the descriptor's number is not a word.
-                let digits = !in_word
-                    || (word.is_empty()
-                        && !lit.is_empty()
-                        && lit.chars().all(|d| d.is_ascii_digit()));
-                if digits {
-                    lit.clear();
-                    word.clear();
-                    in_word = false;
+                if lx.in_word
+                    && lx.word.is_empty()
+                    && !lx.lit.is_empty()
+                    && lx.lit.chars().all(|d| d.is_ascii_digit())
+                {
+                    lx.lit.clear();
+                    lx.in_word = false;
                 } else {
-                    end_word(&mut lit, &mut word, &mut in_word, &mut skip_next, &mut cmd);
+                    lx.end_word();
                 }
                 while chars.get(i + 1).is_some_and(|n| matches!(n, '>' | '|')) {
                     i += 1;
                 }
                 // `>&2` names a descriptor, not a file.
                 if chars.get(i + 1) != Some(&'&') {
-                    skip_next = true;
+                    lx.skip = true;
                 }
                 i += 1;
             }
-            '#' if !in_word => {
+            '#' if !lx.in_word => {
                 while i < chars.len() && chars[i] != '\n' {
                     i += 1;
                 }
             }
+            // `~` and `~/...` at the start of a word: the home directory.
+            '~' if !lx.in_word
+                && chars.get(i + 1).is_none_or(|n| {
+                    matches!(n, '/' | ' ' | '\t' | '\n' | ';' | '|' | '&' | ')')
+                }) =>
+            {
+                lx.in_word = true;
+                lx.push_seg(ScriptSeg::Var("HOME".to_string()));
+                i += 1;
+            }
             '\'' => {
-                in_word = true;
+                lx.in_word = true;
                 i += 1;
                 while i < chars.len() && chars[i] != '\'' {
-                    lit.push(chars[i]);
+                    lx.lit.push(chars[i]);
                     i += 1;
                 }
                 i += 1;
             }
             '"' => {
-                in_word = true;
+                lx.in_word = true;
                 i += 1;
                 while i < chars.len() && chars[i] != '"' {
                     match chars[i] {
@@ -4701,29 +4859,21 @@ fn lex_script(s: &str, depth: usize, out: &mut Vec<Vec<Vec<ScriptSeg>>>) {
                             .get(i + 1)
                             .is_some_and(|n| matches!(n, '$' | '"' | '\\' | '`')) =>
                         {
-                            lit.push(chars[i + 1]);
+                            lx.lit.push(chars[i + 1]);
                             i += 2;
                         }
                         '$' => {
                             let (seg, end) = dollar(i, &mut nested);
-                            if let Some(seg) = seg {
-                                flush_lit(&mut lit, &mut word);
-                                word.push(seg);
-                            }
+                            lx.push_seg(seg);
                             i = end;
                         }
                         '`' => {
-                            let mut j = i + 1;
-                            let mut body = String::new();
-                            while j < chars.len() && chars[j] != '`' {
-                                body.push(chars[j]);
-                                j += 1;
-                            }
-                            nested.push(body);
-                            i = j + 1;
+                            let (seg, end) = backquote(i, &mut nested);
+                            lx.push_seg(seg);
+                            i = end;
                         }
                         ch => {
-                            lit.push(ch);
+                            lx.lit.push(ch);
                             i += 1;
                         }
                     }
@@ -4731,45 +4881,38 @@ fn lex_script(s: &str, depth: usize, out: &mut Vec<Vec<Vec<ScriptSeg>>>) {
                 i += 1;
             }
             '\\' => {
-                in_word = true;
+                lx.in_word = true;
                 if let Some(n) = chars.get(i + 1) {
                     if *n != '\n' {
-                        lit.push(*n);
+                        lx.lit.push(*n);
                     }
                 }
                 i += 2;
             }
             '$' => {
-                in_word = true;
+                lx.in_word = true;
                 let (seg, end) = dollar(i, &mut nested);
-                if let Some(seg) = seg {
-                    flush_lit(&mut lit, &mut word);
-                    word.push(seg);
-                }
+                lx.push_seg(seg);
                 i = end;
             }
             '`' => {
-                in_word = true;
-                let mut j = i + 1;
-                let mut body = String::new();
-                while j < chars.len() && chars[j] != '`' {
-                    body.push(chars[j]);
-                    j += 1;
-                }
-                nested.push(body);
-                i = j + 1;
+                lx.in_word = true;
+                let (seg, end) = backquote(i, &mut nested);
+                lx.push_seg(seg);
+                i = end;
             }
             _ => {
-                in_word = true;
-                lit.push(c);
+                if matches!(c, '*' | '?' | '[') {
+                    lx.glob = true;
+                }
+                lx.in_word = true;
+                lx.lit.push(c);
                 i += 1;
             }
         }
     }
-    end_word(&mut lit, &mut word, &mut in_word, &mut skip_next, &mut cmd);
-    if !cmd.is_empty() {
-        out.push(cmd);
-    }
+    lx.end_word();
+    lx.end_command(out);
     if depth < 4 {
         for n in nested {
             lex_script(&n, depth + 1, out);
@@ -4777,94 +4920,1440 @@ fn lex_script(s: &str, depth: usize, out: &mut Vec<Vec<Vec<ScriptSeg>>>) {
     }
 }
 
+/// The state of [`lex_script`] within a command.
+#[derive(Default)]
+struct ScriptLexer {
+    cmd: Vec<Vec<ScriptSeg>>,
+    word: Vec<ScriptSeg>,
+    lit: String,
+    in_word: bool,
+    /// The next word is a file this command writes (not judged).
+    skip: bool,
+    /// The next word is the file of a `<`.
+    redir_in: bool,
+    /// The word holds an unquoted pattern character.
+    glob: bool,
+}
+
+impl ScriptLexer {
+    fn flush_lit(&mut self) {
+        if !self.lit.is_empty() {
+            self.word
+                .push(ScriptSeg::Lit(std::mem::take(&mut self.lit)));
+        }
+    }
+    fn push_seg(&mut self, seg: ScriptSeg) {
+        self.flush_lit();
+        self.word.push(seg);
+    }
+    fn end_word(&mut self) {
+        self.flush_lit();
+        if self.in_word {
+            if self.skip {
+                self.skip = false;
+                self.word.clear();
+            } else {
+                let mut w = std::mem::take(&mut self.word);
+                if self.glob {
+                    w.push(ScriptSeg::Glob);
+                }
+                if std::mem::take(&mut self.redir_in) {
+                    w.insert(0, ScriptSeg::RedirIn);
+                }
+                self.cmd.push(w);
+            }
+        }
+        self.word.clear();
+        self.glob = false;
+        self.in_word = false;
+    }
+    fn end_command(&mut self, out: &mut Vec<Vec<Vec<ScriptSeg>>>) {
+        if !self.cmd.is_empty() {
+            out.push(std::mem::take(&mut self.cmd));
+        }
+        self.skip = false;
+        self.redir_in = false;
+    }
+}
+
+/// The segment of a `${...}` expansion, from its text between the braces.
+fn param_seg(body: &str) -> ScriptSeg {
+    if let Some(rest) = body.strip_prefix('#') {
+        if !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '@' | '*'))
+        {
+            // A length: a number.
+            return ScriptSeg::Lit("0".to_string());
+        }
+    }
+    let name: String = if body.starts_with(|c: char| c.is_ascii_digit()) {
+        body.chars().take_while(char::is_ascii_digit).collect()
+    } else if body.starts_with(|c: char| matches!(c, '@' | '*' | '#' | '?' | '$' | '!' | '-')) {
+        body.chars().take(1).collect()
+    } else {
+        body.chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect()
+    };
+    let rest = &body[name.len()..];
+    if rest.is_empty() {
+        return ScriptSeg::Var(name);
+    }
+    let (colon, op_rest) = match rest.strip_prefix(':') {
+        Some(r) => (true, r),
+        None => (false, rest),
+    };
+    let word = || op_rest[1..].to_string();
+    let plain = |w: &str| !w.contains(['$', '`']);
+    match op_rest.chars().next() {
+        Some('-' | '=') if plain(&op_rest[1..]) => ScriptSeg::VarOr(name, word(), colon),
+        Some('+') if plain(&op_rest[1..]) => ScriptSeg::VarAlt(name, word(), colon),
+        _ => ScriptSeg::Unknown(format!("${{{body}}}")),
+    }
+}
+
+/// A word of a `sh -c` string as [`script_commands`] expands it.
+#[derive(Clone, Default)]
+struct ScriptWord {
+    text: String,
+    /// What in it cannot be known before it runs, if anything.
+    unknown: Option<String>,
+    glob: bool,
+    redir_in: bool,
+}
+
+/// One command of a shell string (see [`script_commands`]).
+pub(crate) struct ScriptCmd {
+    /// The directory a `cd` in the string reached, from where it started.
+    pub(crate) cwd: Option<String>,
+    /// Its words, the names its patterns match and the words its expansions
+    /// split into.
+    pub(crate) words: Vec<String>,
+    pub(crate) vars: Vec<(String, String)>,
+    /// What it is given that cannot be known before it runs (a name read
+    /// with `read`, the output of a program), when that may be a file name.
+    pub(crate) unknown: Option<String>,
+}
+
+/// Commands whose words are not names of files they open (round 104c): a
+/// word of theirs that cannot be known before the string runs is no file it
+/// reads. A `<` file is judged for every command.
+const SCRIPT_NO_FILE_ARGS: &[&str] = &[
+    "echo", "printf", "test", "[", "[[", "true", "false", ":", "exit", "return", "shift", "set",
+    "unset", "export", "local", "readonly", "declare", "typeset", "sleep", "kill", "wait", "break",
+    "continue", "let", "read", "seq", "expr", "getopts", "trap", "umask", "alias", "type",
+    "basename", "dirname", "date",
+];
+
+/// Words that open or continue a compound command, before the command they
+/// run (`do od $f`).
+const SCRIPT_KEYWORDS: &[&str] = &[
+    "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "{", "}", "time",
+];
+
 /// The commands of the shell string `script` run with the arguments
-/// `positional` (`$0` first), as `(directory, words, variables)`: each word
-/// with its variables expanded from the string's own assignments (`X=k;`,
-/// `export X=k`), its arguments and `lookup` (the environment it gets), a
-/// word that expands to several words also split into them, and the
-/// directory each `cd` in it reaches (round 102c). The reading need not be
-/// exact: it names the words a real shell may give a program, so each can be
-/// judged; a variable it cannot know expands to nothing.
+/// `positional` (`$0` first) from the directory `base` (the command line's
+/// own when `None`), each with its words expanded from the string's own
+/// assignments (`X=k;`, `export X=k`, `for f in ...`, `set -- ...`, `read f
+/// < list`), its arguments and `lookup` (the environment it gets; a name
+/// with no value there is empty), the names a pattern in it matches (round
+/// 104c: `od *.der`), a substitution whose output is known here (`$(cat
+/// list)`, `$(< list)`, `$(ls *.der)`, `$(echo x)`), a word that expands to
+/// several words also split into them, and the directory each `cd` in it
+/// reaches (round 102c). A word that cannot be known (a name read from a
+/// program's output or the terminal, `$(prog)`) makes the command
+/// `unknown`, unless the command takes no file names (see
+/// [`SCRIPT_NO_FILE_ARGS`]).
 fn script_commands(
     script: &str,
     positional: &[String],
     lookup: &dyn Fn(&str) -> Option<String>,
-) -> Vec<(Option<String>, Vec<String>, Vec<(String, String)>)> {
+    base: Option<&str>,
+) -> Vec<ScriptCmd> {
     let mut out = Vec::new();
     if script.len() > 64 * 1024 {
+        out.push(ScriptCmd {
+            cwd: None,
+            words: Vec::new(),
+            vars: Vec::new(),
+            unknown: Some("a script longer than 64 KiB".to_string()),
+        });
         return out;
     }
     let mut cmds = Vec::new();
     lex_script(script, 0, &mut cmds);
-    let mut vars: Vec<(String, String)> = Vec::new();
-    let mut cwd: Option<String> = None;
-    for cmd in cmds.into_iter().take(64) {
-        let expand = |seg: &ScriptSeg, vars: &[(String, String)]| -> String {
-            match seg {
-                ScriptSeg::Lit(t) => t.clone(),
-                ScriptSeg::Var(n) => {
-                    if let Some((_, v)) = vars.iter().rev().find(|(k, _)| k == n) {
-                        return v.clone();
-                    }
-                    match n.as_str() {
-                        "@" | "*" => positional.get(1..).unwrap_or_default().join(" "),
-                        "#" => positional.len().saturating_sub(1).to_string(),
-                        d if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) => d
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|k| positional.get(k))
-                            .cloned()
-                            .unwrap_or_default(),
-                        _ => lookup(n).unwrap_or_default(),
-                    }
-                }
-            }
-        };
-        let words: Vec<String> = cmd
-            .iter()
-            .map(|w| w.iter().map(|s| expand(s, &vars)).collect())
-            .collect();
-        let mut k = 0;
-        let mut prefix: Vec<(String, String)> = Vec::new();
-        while let Some((n, v)) = words.get(k).and_then(|w| w.split_once('=')) {
+    let mut st = ScriptState {
+        vars: Vec::new(),
+        positional: positional.iter().map(|p| Some(p.clone())).collect(),
+        cwd: None,
+        base: base.map(str::to_string),
+        lookup,
+    };
+    if cmds.len() > 64 {
+        out.push(ScriptCmd {
+            cwd: None,
+            words: Vec::new(),
+            vars: Vec::new(),
+            unknown: Some("a script of more than 64 commands".to_string()),
+        });
+        cmds.truncate(64);
+    }
+    for (k, cmd) in cmds.iter().enumerate() {
+        let words: Vec<ScriptWord> = cmd.iter().map(|w| st.expand(w, 0)).collect();
+        // Keywords before the command (`do od $f`, `then X=1`).
+        let mut at = 0;
+        while words
+            .get(at)
+            .is_some_and(|w| w.unknown.is_none() && SCRIPT_KEYWORDS.contains(&w.text.as_str()))
+        {
+            at += 1;
+        }
+        // `NAME=value` words before the command.
+        let mut prefix: Vec<(String, Option<String>)> = Vec::new();
+        while let Some((n, v)) = words
+            .get(at)
+            .filter(|w| !w.redir_in)
+            .and_then(|w| w.text.split_once('='))
+        {
             if n.is_empty() || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 break;
             }
-            prefix.push((n.to_string(), v.to_string()));
-            k += 1;
+            let v = match &words[at].unknown {
+                Some(_) => None,
+                None => Some(v.to_string()),
+            };
+            prefix.push((n.to_string(), v));
+            at += 1;
         }
-        let words = &words[k..];
+        let words = &words[at..];
         if words.is_empty() {
-            vars.extend(prefix);
+            st.vars.extend(prefix);
             continue;
         }
-        if matches!(
-            words[0].as_str(),
-            "export" | "local" | "readonly" | "declare"
-        ) {
-            for w in &words[1..] {
-                if let Some((n, v)) = w.split_once('=') {
-                    vars.push((n.to_string(), v.to_string()));
+        let name = words.first().map(|w| w.text.clone()).unwrap_or_default();
+        match name.as_str() {
+            "export" | "local" | "readonly" | "declare" | "typeset" => {
+                for w in &words[1..] {
+                    if let Some((n, v)) = w.text.split_once('=') {
+                        let v = if w.unknown.is_some() {
+                            None
+                        } else {
+                            Some(v.to_string())
+                        };
+                        st.vars.push((n.to_string(), v));
+                    }
+                }
+            }
+            "cd" | "pushd" => {
+                if let Some(d) = words[1..].iter().find(|w| !w.text.starts_with('-')) {
+                    if d.unknown.is_none() {
+                        st.cwd = Some(join_dir(st.cwd.as_deref(), &d.text));
+                        continue;
+                    }
+                }
+            }
+            "set" => {
+                let args: Vec<&ScriptWord> = words[1..]
+                    .iter()
+                    .skip_while(|w| w.text.starts_with(['-', '+']) && w.text != "--")
+                    .collect();
+                let args = match args.first() {
+                    Some(w) if w.text == "--" => &args[1..],
+                    _ => &args[..],
+                };
+                if !args.is_empty() || words[1..].iter().any(|w| w.text == "--") {
+                    let p0 = st.positional.first().cloned().flatten();
+                    st.positional = std::iter::once(p0)
+                        .chain(args.iter().map(|w| match w.unknown {
+                            Some(_) => None,
+                            None => Some(w.text.clone()),
+                        }))
+                        .collect();
+                }
+            }
+            "shift" => {
+                let n = words
+                    .get(1)
+                    .and_then(|w| w.text.parse::<usize>().ok())
+                    .unwrap_or(1);
+                for _ in 0..n {
+                    if st.positional.len() > 1 {
+                        st.positional.remove(1);
+                    }
+                }
+            }
+            "for" => {
+                if let Some(var) = words.get(1) {
+                    let list = match words.get(2) {
+                        Some(w) if w.text == "in" => {
+                            let items: Vec<ScriptWord> =
+                                words[3..].iter().flat_map(|w| st.pieces(w)).collect();
+                            if items.iter().any(|w| w.unknown.is_some()) {
+                                None
+                            } else {
+                                Some(
+                                    items
+                                        .iter()
+                                        .map(|w| w.text.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(" "),
+                                )
+                            }
+                        }
+                        _ => st.positional_text(1),
+                    };
+                    st.vars.push((var.text.clone(), list));
+                }
+            }
+            "read" => {
+                // The names it sets get the lines of its `<` file, or of the
+                // `<` file of the loop it runs in (`while read f; do ...;
+                // done < list`); otherwise what it reads is not known.
+                let file = words.iter().find(|w| w.redir_in).cloned().or_else(|| {
+                    cmds[k + 1..].iter().find_map(|c| {
+                        let ws: Vec<ScriptWord> = c.iter().map(|w| st.expand(w, 0)).collect();
+                        if ws.first().is_some_and(|w| w.text == "done") {
+                            Some(ws.into_iter().find(|w| w.redir_in).unwrap_or_default())
+                        } else {
+                            None
+                        }
+                    })
+                });
+                let value = file
+                    .filter(|f| f.unknown.is_none() && !f.text.is_empty())
+                    .and_then(|f| st.read_file(&f.text));
+                let mut skip_value = false;
+                for w in words[1..].iter().filter(|w| !w.redir_in) {
+                    if skip_value {
+                        skip_value = false;
+                        continue;
+                    }
+                    if w.text.starts_with('-') {
+                        skip_value = w.text.len() == 2 && "adinpstu".contains(&w.text[1..]);
+                        continue;
+                    }
+                    st.vars.push((w.text.clone(), value.clone()));
+                }
+            }
+            // A script read into this one (`. ./x.sh`): its commands, as
+            // this string's, from the directory it is read in; one that
+            // cannot be read (not there yet: an earlier command may write
+            // it) is not known.
+            "." | "source" => {
+                if let Some(f) = words.get(1).filter(|f| f.unknown.is_none()) {
+                    let nested = SCRIPT_DEPTH.with(|d| d.get());
+                    match st.read_file(&f.text).filter(|_| nested < 4) {
+                        Some(text) => {
+                            SCRIPT_DEPTH.with(|d| d.set(nested + 1));
+                            let inner = script_commands(&text, &[], lookup, st.dir().as_deref());
+                            SCRIPT_DEPTH.with(|d| d.set(nested));
+                            out.extend(inner);
+                        }
+                        None => out.push(unknown_cmd(format!(
+                            "{name} {}, a script that cannot be read before it runs",
+                            f.text
+                        ))),
+                    }
+                }
+            }
+            _ => {}
+        }
+        // The command, as a program gets it.
+        let mut cmd_out = ScriptCmd {
+            cwd: st.cwd.clone(),
+            words: Vec::new(),
+            vars: st.known_vars(),
+            unknown: None,
+        };
+        let exempt = SCRIPT_NO_FILE_ARGS.contains(&name.as_str())
+            && words.first().is_some_and(|w| w.unknown.is_none());
+        for (n, w) in words.iter().enumerate() {
+            for p in st.pieces(w) {
+                if let Some(u) = &p.unknown {
+                    if n == 0 || !exempt || w.redir_in {
+                        cmd_out.unknown.get_or_insert_with(|| u.clone());
+                    }
+                }
+                if !cmd_out.words.contains(&p.text) {
+                    cmd_out.words.push(p.text);
                 }
             }
         }
-        if words[0] == "cd" {
-            if let Some(d) = words[1..].iter().find(|w| !w.starts_with('-')) {
-                cwd = Some(join_dir(cwd.as_deref(), d));
+        for (n, v) in prefix.into_iter() {
+            if let Some(v) = v {
+                cmd_out.vars.push((n, v));
+            }
+        }
+        if !cmd_out.words.is_empty() {
+            out.push(cmd_out);
+        }
+    }
+    out
+}
+
+thread_local! {
+    /// How many scripts [`script_commands`] is reading inside each other
+    /// (`. ./a.sh` in `sh -c`, `. ./b.sh` in `a.sh`).
+    static SCRIPT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The script file a shell runs with no `-c` (`sh x.sh a b`, `bash -e
+/// x.sh`), and the arguments it gets (round 104c): its commands are read as
+/// those of a `sh -c` string are.
+fn shell_file_script(argv: &[String]) -> Option<(String, Vec<String>)> {
+    let program = program_base(argv.first()?);
+    if !matches!(
+        program.as_str(),
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" | "mksh" | "yash" | "posh"
+    ) {
+        return None;
+    }
+    let mut i = 1;
+    while let Some(a) = argv.get(i) {
+        if a == "--" {
+            i += 1;
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            i += if matches!(long, "rcfile" | "init-file") {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
+            let flags = &a[1..];
+            if a.starts_with('-') && flags.contains(['c', 's']) {
+                return None;
+            }
+            i += if flags.contains(['o', 'O']) { 2 } else { 1 };
+            continue;
+        }
+        break;
+    }
+    let file = argv.get(i)?.clone();
+    let mut positional = vec![file.clone()];
+    positional.extend(argv[i + 1..].iter().cloned());
+    Some((file, positional))
+}
+
+/// What [`script_commands`] knows as it reads a string.
+struct ScriptState<'a> {
+    /// The string's own variables; `None` when the value is not known.
+    vars: Vec<(String, Option<String>)>,
+    positional: Vec<Option<String>>,
+    cwd: Option<String>,
+    base: Option<String>,
+    lookup: &'a dyn Fn(&str) -> Option<String>,
+}
+
+impl ScriptState<'_> {
+    /// The directory the string's commands run in now, from the command
+    /// line's own.
+    fn dir(&self) -> Option<String> {
+        match (&self.base, &self.cwd) {
+            (None, None) => None,
+            (b, c) => Some(join_dir(b.as_deref(), c.as_deref().unwrap_or("."))),
+        }
+    }
+    fn positional_text(&self, from: usize) -> Option<String> {
+        let ps = self.positional.get(from..).unwrap_or_default();
+        if ps.iter().any(Option::is_none) {
+            return None;
+        }
+        Some(
+            ps.iter()
+                .flatten()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
+    fn known_vars(&self) -> Vec<(String, String)> {
+        self.vars
+            .iter()
+            .filter_map(|(n, v)| v.clone().map(|v| (n.clone(), v)))
+            .collect()
+    }
+    /// A variable's value: `Err` when it cannot be known.
+    fn var(&self, n: &str) -> Result<String, String> {
+        if let Some((_, v)) = self.vars.iter().rev().find(|(k, _)| k == n) {
+            return v.clone().ok_or_else(|| format!("${n}"));
+        }
+        match n {
+            "@" | "*" => self.positional_text(1).ok_or_else(|| format!("${n}")),
+            "#" => Ok(self.positional.len().saturating_sub(1).to_string()),
+            "?" | "$" | "!" | "-" => Ok("0".to_string()),
+            // The directory the string's commands run in, as the child's
+            // shell sets it.
+            "PWD" => {
+                let top = (self.lookup)("PWD");
+                Ok(match self.dir() {
+                    Some(d) if absolute_word(&d) => d,
+                    Some(d) => join_dir(top.as_deref(), &d),
+                    None => top.unwrap_or_default(),
+                })
+            }
+            d if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) => {
+                match d.parse::<usize>().ok().and_then(|k| self.positional.get(k)) {
+                    Some(Some(v)) => Ok(v.clone()),
+                    Some(None) => Err(format!("${d}")),
+                    None => Ok(String::new()),
+                }
+            }
+            _ => Ok((self.lookup)(n).unwrap_or_default()),
+        }
+    }
+    /// A word's text, with what in it cannot be known.
+    fn expand(&self, segs: &[ScriptSeg], depth: usize) -> ScriptWord {
+        let mut w = ScriptWord::default();
+        let unknown = |w: &mut ScriptWord, what: String| {
+            w.unknown.get_or_insert(what);
+        };
+        for seg in segs {
+            match seg {
+                ScriptSeg::Lit(t) => w.text.push_str(t),
+                ScriptSeg::Var(n) => match self.var(n) {
+                    Ok(v) => w.text.push_str(&v),
+                    Err(what) => unknown(&mut w, what),
+                },
+                ScriptSeg::VarOr(n, word, colon) => match self.var(n) {
+                    Ok(v) if !v.is_empty() || (!colon && self.is_set(n)) => w.text.push_str(&v),
+                    Ok(_) => w.text.push_str(word),
+                    Err(what) => unknown(&mut w, what),
+                },
+                ScriptSeg::VarAlt(n, word, colon) => match self.var(n) {
+                    Ok(v) if !v.is_empty() || (!colon && self.is_set(n)) => w.text.push_str(word),
+                    Ok(_) => {}
+                    Err(what) => unknown(&mut w, what),
+                },
+                ScriptSeg::Sub(body) => match self.substitution(body, depth) {
+                    Some(v) => w.text.push_str(v.trim_end_matches('\n')),
+                    None => unknown(&mut w, format!("$({})", body.trim())),
+                },
+                ScriptSeg::Unknown(what) => unknown(&mut w, what.clone()),
+                ScriptSeg::Glob => w.glob = true,
+                ScriptSeg::RedirIn => w.redir_in = true,
+            }
+        }
+        w
+    }
+    fn is_set(&self, n: &str) -> bool {
+        self.vars.iter().any(|(k, _)| k == n) || (self.lookup)(n).is_some()
+    }
+    /// The word and the words it splits into: at white space, at the
+    /// characters of an `IFS` the string sets, and into the names its
+    /// pattern matches. A pattern that matches more names than can be
+    /// judged is not known.
+    fn pieces(&self, w: &ScriptWord) -> Vec<ScriptWord> {
+        let mut out = vec![w.clone()];
+        let ifs: Option<String> = self
+            .vars
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "IFS")
+            .and_then(|(_, v)| v.clone());
+        let split = |s: &str| -> Vec<String> {
+            s.split(|c: char| c.is_whitespace() || ifs.as_deref().is_some_and(|i| i.contains(c)))
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let parts = split(&w.text);
+        if parts.len() > 1 || parts.first().is_some_and(|p| *p != w.text) {
+            for p in parts {
+                out.push(ScriptWord {
+                    text: p,
+                    ..w.clone()
+                });
+            }
+        }
+        if w.glob {
+            let mut matched = Vec::new();
+            for p in out.iter().filter(|p| p.text.contains(['*', '?', '['])) {
+                match self.glob(&p.text) {
+                    Some(names) => matched.extend(names),
+                    None => {
+                        let mut u = p.clone();
+                        u.unknown = Some(format!("{} (too many names to judge)", p.text));
+                        matched.push(u.text.clone());
+                        out.push(u);
+                        break;
+                    }
+                }
+            }
+            for m in matched {
+                if !out.iter().any(|o| o.text == m) {
+                    out.push(ScriptWord {
+                        text: m,
+                        glob: false,
+                        ..w.clone()
+                    });
+                }
+            }
+        }
+        out
+    }
+    /// The names `pattern` matches from the string's directory, as written
+    /// from there; `None` when there are too many.
+    fn glob(&self, pattern: &str) -> Option<Vec<String>> {
+        let dir = self.dir();
+        let full = match &dir {
+            Some(d) if !absolute_word(pattern) => join_dir(Some(d), pattern),
+            _ => pattern.to_string(),
+        };
+        let names = glob_expand(&full)?;
+        let prefix = dir
+            .filter(|_| !absolute_word(pattern))
+            .map(|d| format!("{}/", d.trim_end_matches(['/', '\\'])));
+        Some(
+            names
+                .into_iter()
+                .take(LIST_NAMES_MAX)
+                .map(|n| match &prefix {
+                    Some(p) => n.strip_prefix(p.as_str()).map(str::to_string).unwrap_or(n),
+                    None => n,
+                })
+                .collect(),
+        )
+    }
+    /// A file's text, read from the string's directory (at most
+    /// [`LIST_BYTES_MAX`] bytes); `None` when it cannot be read.
+    fn read_file(&self, name: &str) -> Option<String> {
+        let path = match self.dir() {
+            Some(d) if !absolute_word(name) => join_dir(Some(&d), name),
+            _ => name.to_string(),
+        };
+        let f = std::fs::File::open(native_operand(&path)).ok()?;
+        let mut data = Vec::new();
+        let _ = f.take(LIST_BYTES_MAX).read_to_end(&mut data);
+        Some(String::from_utf8_lossy(&data).into_owned())
+    }
+    /// The output of a command substitution when it is known here: a file
+    /// read (`cat`, `< f`, and the filters that print some of its lines),
+    /// names listed (`ls`), text written (`echo`, `printf`), a path
+    /// (`basename`, `dirname`, `pwd`). `None` otherwise.
+    fn substitution(&self, body: &str, depth: usize) -> Option<String> {
+        if depth > 3 {
+            return None;
+        }
+        let mut cmds = Vec::new();
+        lex_script(body, 4, &mut cmds);
+        let [cmd] = cmds.as_slice() else {
+            return None;
+        };
+        let words: Vec<ScriptWord> = cmd.iter().map(|w| self.expand(w, depth + 1)).collect();
+        let mut all: Vec<ScriptWord> = Vec::new();
+        for w in &words {
+            all.extend(self.pieces(w).into_iter().skip(usize::from(w.glob)));
+        }
+        if all.iter().any(|w| w.unknown.is_some()) {
+            return None;
+        }
+        let (files, args): (Vec<&ScriptWord>, Vec<&ScriptWord>) =
+            all.iter().partition(|w| w.redir_in);
+        let Some(name) = args.first().map(|w| w.text.as_str()) else {
+            // `$(< f)`.
+            return files.iter().map(|f| self.read_file(&f.text)).collect();
+        };
+        let operands: Vec<&str> = args[1..]
+            .iter()
+            .map(|w| w.text.as_str())
+            .filter(|t| !t.starts_with('-') || *t == "-")
+            .collect();
+        match name {
+            "cat" | "head" | "tail" | "sort" | "uniq" | "grep" | "egrep" | "fgrep" | "cut"
+            | "tr" | "sed" | "tac" | "awk" => {
+                let mut text = String::new();
+                for f in files.iter().map(|f| f.text.as_str()).chain(operands) {
+                    if f == "-" {
+                        return None;
+                    }
+                    text.push_str(&self.read_file(f).unwrap_or_default());
+                    text.push('\n');
+                }
+                if files.is_empty() && args.len() == 1 {
+                    // Reads the string's standard input.
+                    return None;
+                }
+                Some(text)
+            }
+            "ls" if operands.is_empty() => {
+                let dir = self.dir().unwrap_or_else(|| ".".to_string());
+                let names: Vec<String> = std::fs::read_dir(native_operand(&dir))
+                    .ok()?
+                    .flatten()
+                    .take(LIST_NAMES_MAX)
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect();
+                Some(names.join("\n"))
+            }
+            "basename" => {
+                let path = operands.first()?.trim_end_matches(['/', '\\']);
+                let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                let base = match operands.get(1) {
+                    Some(suffix) if base.len() > suffix.len() => {
+                        base.strip_suffix(suffix).unwrap_or(base)
+                    }
+                    _ => base,
+                };
+                Some(if base.is_empty() { "/" } else { base }.to_string())
+            }
+            "dirname" => Some(
+                operands
+                    .iter()
+                    .map(|p| {
+                        let p = p.trim_end_matches(['/', '\\']);
+                        match p.rfind(['/', '\\']) {
+                            Some(0) => "/".to_string(),
+                            Some(k) => p[..k].trim_end_matches(['/', '\\']).to_string(),
+                            None => ".".to_string(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            "echo" | "printf" | "ls" => Some(operands.join(" ")),
+            "pwd" => Some(self.dir().unwrap_or_else(|| ".".to_string())),
+            _ => None,
+        }
+    }
+}
+
+/// The language of code given to an interpreter on its command line.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CodeLang {
+    Awk,
+    Perl,
+    Python,
+    Node,
+    Ruby,
+    Php,
+    Lua,
+    Pwsh,
+}
+
+/// The code an interpreter is given in its words (round 104c): the program
+/// text of `awk` (unless `-f`), `perl -e`/`-E` (also in a cluster: `-ne`),
+/// `python -c`, `node -e`/`-p`/`--eval`/`--print`, `ruby -e`, `php -r`,
+/// `lua -e`, `pwsh -c`/`-Command` (the rest of the words). `None` for any
+/// other command.
+fn interpreter_code(argv: &[String]) -> Option<(CodeLang, String)> {
+    let program = program_base(argv.first()?);
+    let lang = match program.as_str() {
+        "awk" | "gawk" | "mawk" | "nawk" | "busybox-awk" => CodeLang::Awk,
+        "perl" | "perl5" => CodeLang::Perl,
+        "python" | "python3" | "python2" | "py" | "pypy" | "pypy3" | "pythonw" => CodeLang::Python,
+        "node" | "nodejs" | "bun" => CodeLang::Node,
+        "ruby" | "jruby" => CodeLang::Ruby,
+        "php" => CodeLang::Php,
+        "lua" | "luajit" => CodeLang::Lua,
+        "pwsh" | "powershell" | "pwsh-preview" => CodeLang::Pwsh,
+        _ => return None,
+    };
+    let args = &argv[1..];
+    let mut code: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match lang {
+            CodeLang::Awk => {
+                if a == "--" {
+                    code.extend(args.get(i + 1).cloned());
+                    break;
+                }
+                if a.starts_with("-f") || a.starts_with("--file") {
+                    return None;
+                }
+                if matches!(a, "-F" | "-v") {
+                    i += 2;
+                    continue;
+                }
+                if a.starts_with('-') && a.len() > 1 {
+                    i += 1;
+                    continue;
+                }
+                code.push(a.to_string());
+                break;
+            }
+            CodeLang::Pwsh => {
+                let l = a.to_ascii_lowercase();
+                if l == "-c" || (l.len() >= 4 && "-command".starts_with(&l)) {
+                    code.push(args[i + 1..].join(" "));
+                    break;
+                }
+                if l.starts_with("-e") && "-encodedcommand".starts_with(&l) && l.len() >= 2 {
+                    // Base64 of code that cannot be read here.
+                    code.push("$encoded".to_string());
+                    break;
+                }
+                i += 1;
+                continue;
+            }
+            _ => {
+                let letters: &[char] = match lang {
+                    CodeLang::Perl | CodeLang::Ruby | CodeLang::Lua => &['e', 'E'],
+                    CodeLang::Python => &['c'],
+                    CodeLang::Node => &['e', 'p'],
+                    CodeLang::Php => &['r'],
+                    _ => &[],
+                };
+                if lang == CodeLang::Node {
+                    if let Some(v) = a
+                        .strip_prefix("--eval=")
+                        .or_else(|| a.strip_prefix("--print="))
+                    {
+                        code.push(v.to_string());
+                        i += 1;
+                        continue;
+                    }
+                    if matches!(a, "--eval" | "--print") {
+                        code.extend(args.get(i + 1).cloned());
+                        i += 2;
+                        continue;
+                    }
+                }
+                if a == "--" || !a.starts_with('-') || a.starts_with("--") {
+                    if a.starts_with("--") && a != "--" {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                // A cluster whose last letter takes the code (`-ne`, `-Ic`).
+                if a[1..].ends_with(letters) {
+                    code.extend(args.get(i + 1).cloned());
+                    i += 2;
+                    continue;
+                }
+                if let Some(k) = a[1..].find(letters) {
+                    // The code attached: `-e'print 1'`.
+                    if lang != CodeLang::Perl || k == a.len() - 2 {
+                        code.push(a[k + 2..].to_string());
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    if code.is_empty() {
+        return None;
+    }
+    Some((lang, code.join("\n")))
+}
+
+/// The calls of code in `lang` that run a shell command, and those that
+/// open a file by name with the argument that is the file (`usize::MAX`:
+/// the last). A name with a dot matches the end of a dotted call; one
+/// without, its last part.
+fn code_calls(lang: CodeLang) -> (&'static [&'static str], &'static [(&'static str, usize)]) {
+    match lang {
+        CodeLang::Awk => (&["system"], &[]),
+        CodeLang::Perl => (
+            &["system", "exec", "qx", "readpipe"],
+            &[("open", usize::MAX), ("sysopen", 1)],
+        ),
+        CodeLang::Python => (
+            &[
+                "os.system",
+                "os.popen",
+                "subprocess.run",
+                "subprocess.call",
+                "subprocess.check_call",
+                "subprocess.check_output",
+                "subprocess.Popen",
+                "subprocess.getoutput",
+                "subprocess.getstatusoutput",
+                "check_output",
+                "check_call",
+                "Popen",
+                "getoutput",
+                "getstatusoutput",
+                "os.execv",
+                "os.execvp",
+                "os.execl",
+                "os.execlp",
+                "os.spawnv",
+                "os.spawnl",
+            ],
+            &[("open", 0), ("Path", 0), ("codecs.open", 0)],
+        ),
+        CodeLang::Node => (
+            &["execSync", "spawnSync", "execFileSync", "execFile", "spawn"],
+            &[
+                ("readFileSync", 0),
+                ("readFile", 0),
+                ("createReadStream", 0),
+                ("openSync", 0),
+            ],
+        ),
+        CodeLang::Ruby => (
+            &[
+                "system",
+                "exec",
+                "spawn",
+                "IO.popen",
+                "Open3.capture2",
+                "Open3.capture3",
+                "Open3.popen3",
+                "%x",
+            ],
+            &[
+                ("File.read", 0),
+                ("File.open", 0),
+                ("IO.read", 0),
+                ("File.readlines", 0),
+                ("IO.readlines", 0),
+                ("File.binread", 0),
+                ("File.foreach", 0),
+                ("IO.foreach", 0),
+            ],
+        ),
+        CodeLang::Php => (
+            &[
+                "system",
+                "exec",
+                "shell_exec",
+                "passthru",
+                "popen",
+                "proc_open",
+            ],
+            &[
+                ("file_get_contents", 0),
+                ("fopen", 0),
+                ("file", 0),
+                ("readfile", 0),
+            ],
+        ),
+        CodeLang::Lua => (
+            &["os.execute", "io.popen"],
+            &[("io.open", 0), ("io.lines", 0)],
+        ),
+        CodeLang::Pwsh => (&[], &[]),
+    }
+}
+
+/// Whether the dotted call `name` is `entry` (see [`code_calls`]).
+fn code_call_is(name: &str, entry: &str) -> bool {
+    if entry.contains('.') {
+        name == entry
+            || name
+                .strip_suffix(entry)
+                .is_some_and(|before| before.ends_with('.'))
+    } else {
+        name.rsplit('.').next() == Some(entry)
+    }
+}
+
+/// One argument of a call in code: its string literals (with no
+/// interpolation) and whether it holds anything else that names a value at
+/// run time (a variable, an interpolation, a call).
+#[derive(Default)]
+struct CodeArg {
+    literals: Vec<String>,
+    dynamic: bool,
+}
+
+/// The arguments of a call in code that start at `chars[from]`, split at
+/// the commas at their own level, and where they end: at the `)` that closes
+/// them (`paren`), or else at a `;`, a newline or a closing bracket of an
+/// outer level (`system "od x";` in Perl). A name followed by `=` or `:` is
+/// a key (`check=True`, `{encoding: "utf8"}`), not a value.
+fn code_call_args(
+    chars: &[char],
+    from: usize,
+    lang: CodeLang,
+    paren: bool,
+) -> (Vec<CodeArg>, usize) {
+    let mut args: Vec<CodeArg> = vec![CodeArg::default()];
+    let mut level = 0usize;
+    let mut i = from;
+    let interpolates = |q: char| {
+        q == '`'
+            || (q == '"'
+                && matches!(
+                    lang,
+                    CodeLang::Perl | CodeLang::Ruby | CodeLang::Php | CodeLang::Pwsh
+                ))
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '"' | '\'' | '`' => {
+                let mut j = i + 1;
+                let mut lit = String::new();
+                let mut dynamic = false;
+                while j < chars.len() && chars[j] != c {
+                    if chars[j] == '\\' && j + 1 < chars.len() {
+                        j += 1;
+                        lit.push(match chars[j] {
+                            'n' => '\n',
+                            't' => '\t',
+                            o => o,
+                        });
+                    } else {
+                        let next = chars.get(j + 1).copied().unwrap_or(' ');
+                        if interpolates(c)
+                            && matches!(chars[j], '$' | '@')
+                            && (next.is_alphanumeric() || matches!(next, '_' | '{' | '('))
+                        {
+                            dynamic = true;
+                        }
+                        if c == '"' && lang == CodeLang::Ruby && chars[j] == '#' && next == '{' {
+                            dynamic = true;
+                        }
+                        lit.push(chars[j]);
+                    }
+                    j += 1;
+                }
+                // A Python f-string.
+                let prefix = if i > 0 { chars[i - 1] } else { ' ' };
+                if lang == CodeLang::Python && matches!(prefix, 'f' | 'F') && lit.contains('{') {
+                    dynamic = true;
+                }
+                let arg = args.last_mut().expect("one argument");
+                arg.literals.push(lit);
+                arg.dynamic |= dynamic;
+                i = j + 1;
+            }
+            '(' | '[' | '{' => {
+                level += 1;
+                i += 1;
+            }
+            ')' | ']' | '}' => {
+                if level == 0 {
+                    return (args, i + 1);
+                }
+                level -= 1;
+                i += 1;
+            }
+            ';' | '\n' if !paren && level == 0 => return (args, i),
+            ',' if level == 0 => {
+                args.push(CodeArg::default());
+                i += 1;
+            }
+            c if c.is_alphabetic() || matches!(c, '_' | '$' | '@') => {
+                let mut j = i;
+                while j < chars.len()
+                    && (chars[j].is_alphanumeric() || matches!(chars[j], '_' | '$' | '@' | '.'))
+                {
+                    j += 1;
+                }
+                let word: String = chars[i..j].iter().collect();
+                let mut k = j;
+                while k < chars.len() && chars[k] == ' ' {
+                    k += 1;
+                }
+                let key = matches!(chars.get(k), Some(':'))
+                    || (chars.get(k) == Some(&'=') && chars.get(k + 1) != Some(&'='));
+                let constant = matches!(
+                    word.as_str(),
+                    "True"
+                        | "False"
+                        | "None"
+                        | "true"
+                        | "false"
+                        | "null"
+                        | "undefined"
+                        | "nil"
+                        | "my"
+                        | "local"
+                        | "our"
+                );
+                // A Python f-string's prefix is read with its literal.
+                let f_prefix = lang == CodeLang::Python
+                    && matches!(word.as_str(), "f" | "F" | "r" | "b" | "rb" | "br")
+                    && matches!(chars.get(j), Some('"' | '\''));
+                if !key && !constant && !f_prefix {
+                    args.last_mut().expect("one argument").dynamic = true;
+                }
+                i = j;
+            }
+            _ => {
+                // An operator joins pieces at run time (`"od " + f`, `"od " . $f`).
+                if matches!(c, '+' | '.' | '%' | '*' | '&' | '|' | '<' | '>') && level == 0 {
+                    let arg = args.last_mut().expect("one argument");
+                    if !arg.literals.is_empty() {
+                        arg.dynamic = true;
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    (args, chars.len())
+}
+
+/// What the code `code` in `lang` gives the programs it starts and the files
+/// it opens (round 104c): each name or pattern written in it, as a word
+/// (`awk 'BEGIN{system("od kk.der")}'`, `perl -e 'system("od k?.der")'`);
+/// the commands of a shell command it writes as a string literal
+/// (`system("od $(cat list)")` is read as `sh -c` reads it); and, as
+/// `unknown`, a shell command or a file name it builds at run time
+/// (`system("od " f)`, `open(my $f, "<", $ARGV[0])`, an interpolated string).
+fn code_commands(
+    program: &str,
+    lang: CodeLang,
+    code: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    base: Option<&str>,
+) -> Vec<ScriptCmd> {
+    let mut out: Vec<ScriptCmd> = Vec::new();
+    if code.len() > 64 * 1024 {
+        out.push(unknown_cmd("code longer than 64 KiB".to_string()));
+        return out;
+    }
+    let st = ScriptState {
+        vars: Vec::new(),
+        positional: Vec::new(),
+        cwd: None,
+        base: base.map(str::to_string),
+        lookup,
+    };
+    // Each name and pattern written in the code, as a word of the
+    // interpreter's.
+    let mut words: Vec<String> = vec![program.to_string()];
+    let token_char = |c: char| {
+        c.is_alphanumeric()
+            || matches!(
+                c,
+                '.' | '_'
+                    | '-'
+                    | '/'
+                    | '\\'
+                    | '~'
+                    | ':'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
+                    | '@'
+                    | '+'
+                    | '%'
+                    | '='
+                    | ','
+                    | '#'
+            )
+    };
+    for tok in code
+        .split(|c: char| !token_char(c))
+        .filter(|t| !t.is_empty())
+    {
+        if words.len() >= LIST_NAMES_MAX {
+            break;
+        }
+        let tok = tok.trim_end_matches([',', ':']);
+        for piece in tok.split("\\n").filter(|p| !p.is_empty()) {
+            if piece.contains(['*', '?']) {
+                match st.glob(piece) {
+                    Some(names) => words.extend(names),
+                    None => out.push(unknown_cmd(format!("{piece} (too many names to judge)"))),
+                }
+            }
+            if !words.iter().any(|w| w == piece) {
+                words.push(piece.to_string());
+            }
+        }
+    }
+    if words.len() > 1 {
+        out.push(ScriptCmd {
+            cwd: None,
+            words,
+            vars: Vec::new(),
+            unknown: None,
+        });
+    }
+    let chars: Vec<char> = code.chars().collect();
+    let (shell_outs, opens) = code_calls(lang);
+    let ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '%' | '.');
+    let mut i = 0;
+    while i < chars.len() {
+        if !ident(chars[i]) || (i > 0 && ident(chars[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < chars.len() && ident(chars[j]) {
+            j += 1;
+        }
+        let name: String = chars[i..j].iter().collect();
+        let mut k = j;
+        while k < chars.len() && chars[k] == ' ' {
+            k += 1;
+        }
+        let shell = shell_outs.iter().any(|e| code_call_is(&name, e));
+        let open = opens
+            .iter()
+            .find(|(e, _)| code_call_is(&name, e))
+            .map(|(_, a)| *a);
+        let paren = chars.get(k) == Some(&'(');
+        // Perl and Ruby call without parentheses too (`system "od x"`).
+        let bare = !paren
+            && k > j
+            && matches!(lang, CodeLang::Perl | CodeLang::Ruby)
+            && chars
+                .get(k)
+                .is_some_and(|c| matches!(c, '"' | '\'' | '$' | '@'));
+        if !(shell || open.is_some()) || !(paren || bare) {
+            i = j;
+            continue;
+        }
+        let (args, end) = code_call_args(&chars, if paren { k + 1 } else { k }, lang, paren);
+        if shell {
+            // The command: every argument in a list form (Perl, Ruby, PHP),
+            // else the first two (`spawn(cmd, [args])`).
+            let judged: Vec<&CodeArg> = match lang {
+                CodeLang::Perl | CodeLang::Ruby | CodeLang::Php => args.iter().collect(),
+                CodeLang::Node => args.iter().take(2).collect(),
+                _ => args.iter().take(1).collect(),
+            };
+            if judged.iter().any(|a| a.dynamic) {
+                out.push(unknown_cmd(format!(
+                    "{name}(...) of a command built at run time"
+                )));
+            } else {
+                let lits: Vec<String> = judged.iter().flat_map(|a| a.literals.clone()).collect();
+                match lits.as_slice() {
+                    [] => {}
+                    [one] => out.extend(script_commands(one, &[], lookup, base)),
+                    many => out.push(ScriptCmd {
+                        cwd: None,
+                        words: many.to_vec(),
+                        vars: Vec::new(),
+                        unknown: None,
+                    }),
+                }
+            }
+        } else if let Some(at) = open {
+            let arg = if at == usize::MAX {
+                args.last()
+            } else {
+                args.get(at)
+            };
+            match arg {
+                Some(a) if a.dynamic || a.literals.is_empty() => {
+                    out.push(unknown_cmd(format!(
+                        "{name}(...) of a file named at run time"
+                    )));
+                }
+                Some(a) => out.push(ScriptCmd {
+                    cwd: None,
+                    words: std::iter::once(program.to_string())
+                        .chain(a.literals.iter().cloned())
+                        .collect(),
+                    vars: Vec::new(),
+                    unknown: None,
+                }),
+                None => {}
+            }
+        }
+        i = end.max(j);
+    }
+    match lang {
+        // Backquotes run a shell command; one that interpolates is built at
+        // run time.
+        CodeLang::Perl | CodeLang::Ruby => {
+            let mut q = 0;
+            while let Some(at) = code[q..].find('`') {
+                let start = q + at + 1;
+                let Some(len) = code[start..].find('`') else {
+                    break;
+                };
+                let body = &code[start..start + len];
+                if body.contains(['$', '@']) || body.contains("#{") {
+                    out.push(unknown_cmd(format!("`{body}`")));
+                } else {
+                    out.extend(script_commands(body, &[], lookup, base));
+                }
+                q = start + len + 1;
+            }
+        }
+        CodeLang::Awk => out.extend(awk_pipes(&chars, lookup, base)),
+        CodeLang::Pwsh => {
+            let lower = code.to_ascii_lowercase();
+            let reader = [
+                "get-content",
+                "gc ",
+                "cat ",
+                "type ",
+                "select-string",
+                "sls ",
+                "import-",
+                "format-hex",
+                "fhx ",
+                "copy-item",
+                "cp ",
+                "copy ",
+                "compress-archive",
+                "start-process",
+                "saps ",
+                "invoke-expression",
+                "iex ",
+                "invoke-command",
+                "icm ",
+                "& ",
+                ". ",
+                "[io.file]",
+                "[system.io.file]",
+                "invoke-webrequest",
+                "iwr ",
+                "invoke-restmethod",
+                "irm ",
+                "curl ",
+                "od ",
+            ]
+            .iter()
+            .any(|r| lower.contains(r));
+            if code.contains("$encoded") || (code.contains('$') && reader) {
+                out.push(unknown_cmd(
+                    "a PowerShell command whose names come from variables".to_string(),
+                ));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// awk's `EXPR | getline`, `print ... | EXPR` and `getline < EXPR` (strings
+/// and regular expressions skipped): a string literal is a shell command
+/// (or a file) written here, anything else one built at run time.
+fn awk_pipes(
+    chars: &[char],
+    lookup: &dyn Fn(&str) -> Option<String>,
+    base: Option<&str>,
+) -> Vec<ScriptCmd> {
+    let mut out = Vec::new();
+    // Each position outside strings and regular expressions.
+    let mut code: Vec<(usize, char)> = Vec::new();
+    let mut i = 0;
+    let mut prev = '(';
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' {
+            code.push((i, '"'));
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                if chars[i] == '\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            prev = '"';
+            continue;
+        }
+        if c == '/'
+            && matches!(
+                prev,
+                '(' | ',' | '{' | '}' | '!' | '~' | '&' | '|' | ';' | '\n'
+            )
+        {
+            i += 1;
+            while i < chars.len() && chars[i] != '/' {
+                if chars[i] == '\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+            prev = '/';
+            continue;
+        }
+        if c == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
             }
             continue;
         }
-        let mut all: Vec<String> = words.to_vec();
-        for w in words {
-            if w.chars().any(char::is_whitespace) {
-                all.extend(w.split_whitespace().map(str::to_string));
+        code.push((i, c));
+        if !c.is_whitespace() {
+            prev = c;
+        }
+        i += 1;
+    }
+    let text: String = chars.iter().collect();
+    // The text of an expression that starts at char `from` and runs to the
+    // end of a statement.
+    let expr_after = |from: usize| -> String {
+        let mut e = String::new();
+        let mut j = from;
+        let mut in_str = false;
+        while j < chars.len() {
+            let c = chars[j];
+            if c == '"' {
+                in_str = !in_str;
+            }
+            if !in_str && matches!(c, ';' | '}' | '\n' | ')') {
+                break;
+            }
+            e.push(c);
+            j += 1;
+        }
+        e.trim().to_string()
+    };
+    let literal = |e: &str| -> Option<String> {
+        let inner = e.strip_prefix('"')?.strip_suffix('"')?;
+        (!inner.contains('"')).then(|| inner.to_string())
+    };
+    for (n, &(at, c)) in code.iter().enumerate() {
+        let next = code.get(n + 1).map(|x| x.1);
+        let before = code[..n]
+            .iter()
+            .rev()
+            .find(|x| !x.1.is_whitespace())
+            .map(|x| x.1);
+        if c == '|' && next != Some('|') && before != Some('|') {
+            let after: String = text.chars().skip(at + 1).collect();
+            let expr = if after.trim_start().starts_with("getline") {
+                // The command before: back to the start of the statement.
+                let mut e = String::new();
+                for &ch in chars[..at].iter().rev() {
+                    if matches!(ch, ';' | '{' | '(' | '\n') {
+                        break;
+                    }
+                    e.insert(0, ch);
+                }
+                e.trim().to_string()
+            } else {
+                expr_after(at + 1)
+            };
+            match literal(&expr) {
+                Some(cmd) => out.extend(script_commands(&cmd, &[], lookup, base)),
+                None => out.push(unknown_cmd(format!("a command piped with | ({expr})"))),
             }
         }
-        let mut env = vars.clone();
-        env.extend(prefix);
-        out.push((cwd.clone(), all, env));
+        if c == '<' {
+            let before: String = chars[..at].iter().collect();
+            if code_before_is_getline(&before) && literal(&expr_after(at + 1)).is_none() {
+                out.push(unknown_cmd(
+                    "getline < a file named at run time".to_string(),
+                ));
+            }
+        }
     }
     out
+}
+
+/// Whether awk code ends with `getline` or `getline VAR` before a `<`.
+fn code_before_is_getline(before: &str) -> bool {
+    let s = before.trim_end();
+    let s2 = s
+        .trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$')
+        .trim_end();
+    s.ends_with("getline") || s2.ends_with("getline")
+}
+
+fn unknown_cmd(what: String) -> ScriptCmd {
+    ScriptCmd {
+        cwd: None,
+        words: Vec::new(),
+        vars: Vec::new(),
+        unknown: Some(what),
+    }
 }
 
 /// The names `program` reads from a list it is given (round 102c): `tar -T
@@ -5116,6 +6605,9 @@ fn composition_key_refusal(
             .to_string(),
         );
     }
+    if let Some(r) = composition_unknown_refusal(comp) {
+        return Some(r);
+    }
     for c in &comp.cmds {
         let words = composed_words(c);
         if let Some(r) = exec_operand_candidates(&words)
@@ -5143,6 +6635,31 @@ fn composition_key_refusal(
         }
     }
     None
+}
+
+/// The refusal of a command line, in agent mode, when a command it runs is
+/// given a name that cannot be known before it runs (round 104c, see
+/// [`Composed::unknown`]): the key check cannot judge the file it reads, and
+/// an approval would let it read whatever the name turns out to be.
+fn composition_unknown_refusal(comp: &Composition) -> Option<String> {
+    let c = comp.cmds.iter().find(|c| c.unknown.is_some())?;
+    let name = comp
+        .cmds
+        .first()
+        .and_then(|c| c.argv.first())
+        .map(|p| program_base(p))
+        .unwrap_or_default();
+    let what = c.unknown.as_deref().unwrap_or_default();
+    Some(
+        crate::safety::policy_deny(
+            &name,
+            format!(
+                "{name}: this command runs code that names files it composes at run time ({what}), which cannot be judged before it runs, so a file that holds a private key could reach the program after approval"
+            ),
+            "this is a security policy, not a malformed call; name the files as words of the command, or run the steps one at a time in ish -b, where each is judged",
+        )
+        .to_string(),
+    )
 }
 
 /// The files the commands of a command line read that its words do not name
@@ -5302,6 +6819,9 @@ pub(crate) fn explain_key_dir_refusal(
     let comp = explain_composition(head, run_args, cmd);
     if comp.truncated {
         return composition_key_refusal(&comp, refuse, false);
+    }
+    if let Some(r) = composition_unknown_refusal(&comp) {
+        return Some(r);
     }
     comp.cmds
         .iter()
@@ -6100,6 +7620,29 @@ pub(crate) fn exec_operand_candidates(args: &[String]) -> Vec<String> {
     out
 }
 
+/// The first 16 hex digits of the SHA-256 of the regular file that is the
+/// shell's own standard input, and its length, read from its start; its
+/// offset is put back. `None` when it cannot be read.
+fn own_stdin_file_digest() -> Option<String> {
+    use ironcrypto::prelude::Digest;
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = own_stdin_file();
+    let at = f.stream_position().ok()?;
+    f.seek(SeekFrom::Start(0)).ok()?;
+    let mut data = Vec::new();
+    let read = (&*f).take(OWN_STDIN_BIND_MAX).read_to_end(&mut data);
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    f.seek(SeekFrom::Start(at)).ok()?;
+    read.ok()?;
+    let digest = ironcrypto::hash::Sha256::digest(&data).ok()?;
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    Some(format!("{hex}:{len}"))
+}
+
+/// The most of the shell's own standard input file read to bind it; a
+/// larger file is bound by that much and its length.
+const OWN_STDIN_BIND_MAX: u64 = 256 << 20;
+
 /// The first 16 hex digits of the SHA-256 of what a pipeline (or a here-string)
 /// gives a program on its standard input, when that is known and not empty;
 /// `None` for the shell's own standard input and a `<` file.
@@ -6591,20 +8134,41 @@ fn resolved_operand_spellings(args: &[String]) -> Vec<String> {
 }
 
 /// The parts of a program's word that may name a file: the word, the value
-/// after its first `=`, the text after a short option letter (`-fk`) and
-/// after a `@` (`@k`).
+/// after its first `=`, the text after a short option letter (`-fk`), and,
+/// in every part, the text after each `@` and `<` (round 104c: a word that
+/// embeds a file name, as curl's `-F f=@k`, `-F "f=<k"`, `-d@k` and
+/// `--data-urlencode n@k`, wget's `--post-file=k`, `@list` of many tools),
+/// with curl's `;type=...` parameters and quotes around the name taken off.
 fn operand_pieces(w: &str) -> Vec<String> {
     let mut out: Vec<String> = vec![w.to_string()];
-    if let Some((_, v)) = w.split_once('=') {
-        out.push(v.to_string());
-    }
+    let add = |out: &mut Vec<String>, p: &str| {
+        if !p.is_empty() && out.len() < 64 && !out.iter().any(|o| o == p) {
+            out.push(p.to_string());
+        }
+    };
     if let Some(rest) = w.strip_prefix('-').filter(|r| !r.starts_with('-')) {
         if rest.len() > 1 && rest.is_char_boundary(1) {
-            out.push(rest[1..].to_string());
+            add(&mut out, &rest[1..]);
         }
     }
-    if let Some(rest) = w.strip_prefix('@') {
-        out.push(rest.to_string());
+    let mut i = 0;
+    while i < out.len() {
+        let p = out[i].clone();
+        if let Some((_, v)) = p.split_once('=') {
+            add(&mut out, v);
+        }
+        for (k, c) in p
+            .char_indices()
+            .filter(|(_, c)| matches!(c, '@' | '<'))
+            .take(8)
+        {
+            let after = &p[k + c.len_utf8()..];
+            add(&mut out, after);
+            let bare = after.split(';').next().unwrap_or(after);
+            add(&mut out, bare);
+            add(&mut out, bare.trim_matches(['"', '\'']));
+        }
+        i += 1;
     }
     // A `file:` URL names a local file as its path does (round 102c: `curl
     // file:///./k.der`, `--url=FILE://localhost/k.der`).
@@ -10855,14 +12419,16 @@ impl Shell {
             };
             let name = &name;
             // A prefix assignment on a command reaches that command's
-            // environment; a bare assignment stays in the shell.
-            if !argv.is_empty() && refuse_steering(sink, name, None) {
+            // environment; a bare assignment stays in the shell, and so does
+            // one on a builtin that starts no program (round 104c: `IFS=,
+            // read`), which is judged only for what the shell reads itself.
+            if refuse_prefix_assign(sink, &argv, name, None) {
                 self.exported.truncate(exported_before);
                 self.restore_scope(scope);
                 return Flow::Next(POLICY_DENY_STATUS);
             }
             let mut v = self.expand_assign(w, stdin);
-            if !argv.is_empty() && refuse_steering(sink, name, Some(&v)) {
+            if refuse_prefix_assign(sink, &argv, name, Some(&v)) {
                 self.exported.truncate(exported_before);
                 self.restore_scope(scope);
                 return Flow::Next(POLICY_DENY_STATUS);
@@ -12302,6 +13868,16 @@ impl Shell {
                     stdin.file = true;
                 }
                 Some(ParentStdin::Stream(binding)) => redirs.push(binding),
+                // A regular file the shell was started with (`ish -b -c
+                // 'env cat' < a`) is bound by its content, read without
+                // moving its offset (round 104c, S-L5): approved with `< a`
+                // it does not approve `< b`. A pipe or a terminal is left
+                // unread, as above.
+                None if own_stdin_kind() == OwnStdin::File => {
+                    if let Some(digest) = own_stdin_file_digest() {
+                        redirs.push(format!("|ownstdin sha256:{digest}"));
+                    }
+                }
                 _ => {}
             }
         }
@@ -12686,11 +14262,14 @@ impl Shell {
         sink: &mut Sink,
     ) -> i32 {
         // One file opened twice (`>f 2>f`, see `Dual`) where the program
-        // cannot be given the two handles (Windows: a program of the MSYS
-        // runtime cannot write to a handle opened for appending, which
+        // cannot simply be given the two handles (Windows: a program of the
+        // MSYS runtime cannot write to a handle opened for appending, which
         // `>>` needs, and a native program's CRLF line ends are read as LF
-        // here): its two streams come through two pipes, each read as it
-        // comes, and are written in the order they came.
+        // here): a program of the MSYS runtime is started by its `sh`, a
+        // native one is given the handles and its line ends are read after
+        // it ends (round 104c), and any other has its two streams come
+        // through two pipes, each read as it comes, written in the order
+        // they came.
         let program = cmd.get_program().to_string_lossy().into_owned();
         let ordered = cfg!(windows)
             && sink
@@ -12716,6 +14295,8 @@ impl Shell {
             {
                 return self.run_piped_inner(wrapped, name, stdin, sink);
             }
+        } else if is_native_pe(&program) {
+            return self.run_native_dual(cmd, name, stdin, sink);
         }
         sink.flush_dual();
         let (Ok((ro, wo)), Ok((re, we))) = (std::io::pipe(), std::io::pipe()) else {
@@ -12752,6 +14333,72 @@ impl Shell {
             } else {
                 sink.out.extend_from_slice(&native_text(&program, chunk));
             }
+        }
+        status
+    }
+
+    /// A native Windows program with one file opened twice (`prog >f
+    /// 2>>f`, round 104c, B-M2): it writes through the two handles itself,
+    /// the `>>` one opened for appending only (`FILE_APPEND_DATA`, so each
+    /// write lands at the end), as a forked program writes through bash's
+    /// two descriptors, so its writes land in the order and at the offsets
+    /// bash's do; two pipes read by two threads lost that order now and then.
+    /// Its CRLF line ends are then read as LF in what it wrote (from where
+    /// the file ended, or its standard output's handle stood, before it ran),
+    /// as they are when its output passes through the shell: when that part
+    /// holds no NUL and every LF in it has a CR before it.
+    #[cfg(windows)]
+    fn run_native_dual(
+        &mut self,
+        cmd: std::process::Command,
+        name: &str,
+        stdin: &mut Input,
+        sink: &mut Sink,
+    ) -> i32 {
+        use std::io::{Seek, SeekFrom};
+        sink.flush_dual();
+        let start = sink
+            .dual
+            .as_mut()
+            .and_then(|d| d.files())
+            .and_then(|(o, _)| {
+                let len = o.metadata().ok()?.len();
+                let at = o.stream_position().ok()?;
+                Some(len.min(at))
+            });
+        let status = self.run_piped_inner(cmd, name, stdin, sink);
+        let (Some(start), Some(d)) = (start, sink.dual.as_mut()) else {
+            return status;
+        };
+        let path = d.out.0.clone();
+        let Some((o, _)) = d.files() else {
+            return status;
+        };
+        let Ok(mut f) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+        else {
+            return status;
+        };
+        let mut data = Vec::new();
+        if f.seek(SeekFrom::Start(start)).is_err() || f.read_to_end(&mut data).is_err() {
+            return status;
+        }
+        let lf = data.iter().filter(|&&b| b == b'\n').count();
+        let crlf = data.windows(2).filter(|w| w == b"\r\n").count();
+        if lf == 0 || lf != crlf || data.contains(&0) {
+            return status;
+        }
+        let text = native_text_crlf(&data);
+        let at = o.stream_position().unwrap_or(start + data.len() as u64);
+        let into = (at.saturating_sub(start) as usize).min(data.len());
+        let dropped = data[..into].windows(2).filter(|w| w == b"\r\n").count() as u64;
+        let ok = f.seek(SeekFrom::Start(start)).is_ok()
+            && f.write_all(&text).is_ok()
+            && f.set_len(start + text.len() as u64).is_ok();
+        if ok {
+            let _ = o.seek(SeekFrom::Start(at.saturating_sub(dropped)));
         }
         status
     }
@@ -12848,16 +14495,21 @@ impl Shell {
         // a pipe that is not one of its own runtime's, which is what any other
         // program makes (Rust's, Python's); it can when it is a file. A
         // program that names its standard input so in its words is given the
-        // bytes in a temporary file, removed when it is done.
-        let mut _stdin_file: Option<TempFile> = None;
+        // bytes in a temporary file, removed when it is done. It shares the
+        // file's offset with this shell, so what it does not read through
+        // its standard input is left for the commands after it (round 104c:
+        // `{ env echo /dev/stdin; cat; } < f` gave `cat` nothing). A program
+        // that opens `/dev/stdin` by its name reads the file from its start
+        // without moving that offset, as Linux reopens a file there.
+        let mut shared_file: Option<(TempFile, std::fs::File)> = None;
         if feed && cfg!(windows) && names_own_stdin(&cmd) {
-            let data = stdin.read_all();
-            if let Some((tmp, file)) = TempFile::with(&data) {
-                cmd.stdin(file);
-                _stdin_file = Some(tmp);
-                feed = false;
-            } else {
-                stdin.unread_any(data.len());
+            let rest = stdin.data.get(stdin.pos..).unwrap_or_default().to_vec();
+            if let Some((tmp, file)) = TempFile::with(&rest) {
+                if let Ok(track) = file.try_clone() {
+                    cmd.stdin(file);
+                    shared_file = Some((tmp, track));
+                    feed = false;
+                }
             }
         }
         // A command of a loop, group or `if` whose input the next command
@@ -12874,9 +14526,8 @@ impl Shell {
         // came as a pipe in human mode, so a reader in the child that stops
         // early took a whole block and the rest was lost); in agent mode its
         // bytes are those the approval bound.
-        let mut shared_file: Option<(TempFile, std::fs::File)> = None;
         let mut shared_pipe: Option<SharedPipe> = None;
-        if feed && (stdin.shared || stdin.file) && _stdin_file.is_none() {
+        if feed && (stdin.shared || stdin.file) && shared_file.is_none() {
             let rest = stdin.data.get(stdin.pos..).unwrap_or_default().to_vec();
             if stdin.file {
                 if let Some((tmp, file)) = TempFile::with(&rest) {
@@ -12899,8 +14550,7 @@ impl Shell {
                 }
             }
         }
-        if !preset_given && _stdin_file.is_none() && shared_file.is_none() && shared_pipe.is_none()
-        {
+        if !preset_given && shared_file.is_none() && shared_pipe.is_none() {
             cmd.stdin(if feed {
                 std::process::Stdio::piped()
             } else {
@@ -18693,6 +20343,8 @@ fn tool_trial_on(
 ///   on each block as it comes.
 /// - Any other (`sort`, `wc`, `tail -n 3`) reads the pipe to its end first.
 fn utility_live(name: &str, args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
+    let plain = end_of_options_dropped(name, args);
+    let args = plain.as_deref().unwrap_or(args);
     let use_ = tool_use(name, args);
     let reads = matches!(
         name,
@@ -19025,6 +20677,8 @@ fn filter_live(
 }
 
 fn utility(name: &str, args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
+    let plain = end_of_options_dropped(name, args);
+    let args = plain.as_deref().unwrap_or(args);
     // The operands of the tools that create, remove or list files name files:
     // a held byte in one is kept as the file system can keep it (see `fsn`).
     let named: Vec<String>;
@@ -20297,17 +21951,32 @@ fn note_int_complaint(
     }
 }
 
-/// `printf`'s output and its complaints, each complaint after the output
-/// that came before it (bash writes a complaint as it reads the argument,
-/// having flushed what it formatted so far).
+/// `printf`'s output and its complaints, each complaint where bash writes
+/// it: bash's standard output is line buffered, so a complaint comes after
+/// the whole lines formatted before it, while a partial line waits in the
+/// 4096-byte buffer (round 104c: `printf 'a\n%d|' x` writes `a`, the
+/// complaint, then `0|`). A partial line longer than the buffer is written
+/// in whole buffers as it fills.
 fn printf_write(sink: &mut Sink, out: &[u8], complaints: &[(String, bool, usize)]) {
+    const STDIO_BUFFER: usize = 4096;
     let mut at = 0;
     for (c, _, pos) in complaints {
         let pos = (*pos).clamp(at, out.len());
-        if pos > at {
-            sink.out.extend_from_slice(&shell_bytes(&out[at..pos]));
+        let line_start = out[..pos]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |i| i + 1);
+        let held = pos - line_start;
+        let mut flush = line_start + held.saturating_sub(1) / STDIO_BUFFER * STDIO_BUFFER;
+        // Not inside a character (a held byte is four here).
+        while flush > line_start && flush < out.len() && out[flush] & 0xC0 == 0x80 {
+            flush -= 1;
         }
-        at = pos;
+        let flush = flush.max(at);
+        if flush > at {
+            sink.out.extend_from_slice(&shell_bytes(&out[at..flush]));
+        }
+        at = flush;
         sink.eline(c);
     }
     sink.out.extend_from_slice(&shell_bytes(&out[at..]));
@@ -24943,6 +26612,10 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         // left (GNU grep seeks back to just after it).
         let mut last_selected: Option<usize> = None;
         let mut first_selected: Option<usize> = None;
+        // How many selected lines follow one another from the first: under
+        // `-v` GNU grep selects such a run in one step (`prtext`).
+        let mut first_run = 0usize;
+        let mut run_open = false;
         for (n, line) in all_lines.iter().copied().enumerate() {
             // `-m N` is reached: only the trailing context of the last
             // selected line is left to print, whatever those lines are.
@@ -24955,6 +26628,10 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 break;
             }
             let hit = !stopped && re.matches_line(line, word_match) != f('v');
+            if first_selected.is_none() || run_open {
+                run_open = hit;
+                first_run += usize::from(hit);
+            }
             if !hit {
                 if with_context && after_left > 0 && !silent {
                     after_left -= 1;
@@ -24994,24 +26671,36 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         if count > 0 {
             any = true;
         }
-        // Output to `/dev/null` makes GNU `grep` stop at its first match, as
-        // `-q` does (its `dev_null_output`), and with `-m N` past 1 it does
-        // not seek back: it leaves its input after the blocks it read, as
-        // `-q` does below (round 102c: `{ grep -m5 7 >/dev/null; wc -l; } <
-        // f` is 0 for a short file).
-        let null_stop =
-            path.is_none() && context.max.is_some_and(|m| m >= 2) && STDOUT_NULL.with(|s| s.get());
-        if null_stop {
-            if let Some(n) = first_selected {
-                let used: usize = all_lines.iter().take(n + 1).map(|l| l.len() + 1).sum();
-                stdin.unread_gnu(data.len().saturating_sub(used), 65536, false);
-            }
-        } else if path.is_none() && context.max.is_some_and(|m| count >= m) {
-            if let Some(n) = last_selected {
-                let used: usize = all_lines.iter().take(n + 1).map(|l| l.len() + 1).sum();
-                // GNU `grep` reads a pipe in large blocks (64 KiB as a
-                // full pipe gives them).
-                stdin.unread_gnu(data.len().saturating_sub(used), 65536, true);
+        // Where the input is left for the commands after this one, as GNU
+        // grep leaves a standard input it shares (round 104c, one rule for
+        // every option; see `grep_leaves`).
+        if path.is_none() {
+            let stop = GrepStop {
+                max: context.max,
+                quiet: f('q'),
+                list: list_with || list_without,
+                list_without,
+                null: STDOUT_NULL.with(|s| s.get()),
+                invert: f('v'),
+                count,
+                first_selected,
+                first_run,
+                last_selected,
+            };
+            let block = if stdin.seekable() {
+                GREP_FILE_BLOCK
+            } else {
+                GREP_PIPE_BLOCK
+            };
+            match grep_leaves(&stop, &all_lines, data.len(), block) {
+                GrepLeave::End => {}
+                GrepLeave::Untouched => stdin.unread_gnu(data.len(), block, true),
+                GrepLeave::After(end) => {
+                    stdin.unread_gnu(data.len().saturating_sub(end), block, true)
+                }
+                GrepLeave::ReadTo(end) => {
+                    stdin.unread_gnu(data.len().saturating_sub(end), block, false)
+                }
             }
         }
         if with_context && !out.is_empty() {
@@ -25023,15 +26712,6 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 // unread, as it is under `-m1`, and a producer that never
                 // ends is done.
                 note_limit();
-                if path.is_none() {
-                    if let Some(n) = first_selected {
-                        let used: usize = all_lines.iter().take(n + 1).map(|l| l.len() + 1).sum();
-                        // GNU `grep -q` exits at once, leaving a regular
-                        // file where its read stopped (round 100c: `{ grep
-                        // -q b; cat; } < f` prints nothing of a short file).
-                        stdin.unread_gnu(data.len().saturating_sub(used), 65536, false);
-                    }
-                }
                 return Util::Done(0);
             }
             continue;
@@ -25070,6 +26750,110 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     } else {
         1
     })
+}
+
+/// How much GNU grep reads of a regular file at a time (its 96 KiB buffer).
+const GREP_FILE_BLOCK: usize = 96 * 1024;
+/// How much it takes from a pipe at a time (a full pipe's 64 KiB).
+const GREP_PIPE_BLOCK: usize = 64 * 1024;
+
+/// What `grep` found in its standard input, for [`grep_leaves`].
+struct GrepStop {
+    /// `-m N`.
+    max: Option<usize>,
+    /// `-q`.
+    quiet: bool,
+    /// `-l` or `-L`.
+    list: bool,
+    /// `-L`.
+    list_without: bool,
+    /// Its standard output is `/dev/null`.
+    null: bool,
+    /// `-v`.
+    invert: bool,
+    /// The lines it selected (at most `max`).
+    count: usize,
+    first_selected: Option<usize>,
+    /// How many selected lines follow one another from the first.
+    first_run: usize,
+    last_selected: Option<usize>,
+}
+
+/// Where GNU grep 3.11 leaves a standard input it shares with the commands
+/// after it (round 104c), from `grep.c`:
+///
+/// - `-m 0` reads nothing, but under `-L` (with output that is not
+///   `/dev/null`) its first buffer.
+/// - `-q` exits at its first selected line, and `-l`/`-L` (unless the output
+///   is `/dev/null`, which turns them off) stop there without seeking: the
+///   input is left where its reads had reached, the end of the buffer (96 KiB
+///   blocks of a file, 64 KiB of a pipe) that held the line.
+/// - Output to `/dev/null` stops at the first selected line too (under `-v`
+///   at the first run of selected lines, at most `-m` of them, within the
+///   buffer that holds its start), and then, as every other form, grep
+///   finishes its input (`finalize_input`): when `-m` is used up it seeks
+///   back to just after the last line it selected (a pipe cannot seek, so it
+///   is left where the reads had reached), and otherwise it seeks a file to
+///   its end and reads a pipe to its end.
+fn grep_leaves(stop: &GrepStop, lines: &[&[u8]], total: usize, block: usize) -> GrepLeave {
+    let end_of = |n: usize| -> usize {
+        lines
+            .iter()
+            .take(n + 1)
+            .map(|l| l.len() + 1)
+            .sum::<usize>()
+            .min(total)
+    };
+    let read_to = |end: usize| end.div_ceil(block).saturating_mul(block).min(total);
+    if stop.max == Some(0) {
+        return if stop.list_without && !stop.null && !stop.quiet {
+            GrepLeave::ReadTo(read_to(1))
+        } else {
+            GrepLeave::Untouched
+        };
+    }
+    let Some(first) = stop.first_selected else {
+        return GrepLeave::End;
+    };
+    if stop.quiet || (stop.list && !stop.null) {
+        return GrepLeave::ReadTo(read_to(end_of(first)));
+    }
+    let used_up = |taken: usize| stop.max.is_some_and(|m| taken >= m);
+    if stop.null || stop.list {
+        // One step of selection: a run of lines under `-v`, only as far as
+        // the buffer that holds its first line reaches.
+        let mut taken = 1;
+        if stop.invert {
+            let limit = read_to(end_of(first));
+            taken = stop.first_run.max(1);
+            while taken > 1 && end_of(first + taken - 1) > limit {
+                taken -= 1;
+            }
+            taken = taken.min(stop.max.unwrap_or(usize::MAX));
+        }
+        return if used_up(taken) {
+            GrepLeave::After(end_of(first + taken - 1))
+        } else {
+            GrepLeave::End
+        };
+    }
+    match stop.last_selected {
+        Some(last) if used_up(stop.count) => GrepLeave::After(end_of(last)),
+        _ => GrepLeave::End,
+    }
+}
+
+/// See [`grep_leaves`].
+enum GrepLeave {
+    /// It read to the end (a file sought to its end, a pipe drained).
+    End,
+    /// It read nothing.
+    Untouched,
+    /// Just after this byte, sought back to (a file) or as far as its
+    /// reads reached (a pipe).
+    After(usize),
+    /// As far as its reads reached: this byte, the end of a buffer.
+    ReadTo(usize),
 }
 
 /// An operand of `grep` that is not searched, reported where the search
@@ -28874,6 +30658,8 @@ pub fn in_process_reads(name: &str) -> Option<bool> {
 /// `printf`, `tr`, `date`, `basename`, `dirname`) are asked directly, with no
 /// input. `false` for a name the subset does not run itself.
 pub fn in_process_declines(name: &str, args: &[String]) -> bool {
+    let plain = end_of_options_dropped(name, args);
+    let args = plain.as_deref().unwrap_or(args);
     match name {
         "find" => find_spec(args).is_err(),
         "sed" => sed_declines(args) || read_operands(name, args).is_none(),
@@ -29270,12 +31056,70 @@ pub fn remove_operands(head: &str, args: &[String]) -> Option<Vec<String>> {
     }
 }
 
+/// GNU's `--`, which ends the options, for the in-process tools whose own
+/// readers of their words do not take it (round 104c: `head -n1 -- f` ran
+/// Git's `head`, a program, which in agent mode needs approval): the words
+/// without it, when none after it could be read as an option (`-x`, and for
+/// `tail` an obsolete `+N`; for `seq` a negative number) and it is not the
+/// value of the option before it. For `find`, the word after it must be a
+/// path. `None` when there is
+/// nothing to drop, or it must stay (then the program runs, as before).
+fn end_of_options_dropped(name: &str, args: &[String]) -> Option<Vec<String>> {
+    if !matches!(
+        name,
+        "head" | "tail" | "cut" | "sed" | "find" | "seq" | "yes" | "date"
+    ) {
+        return None;
+    }
+    let at = args.iter().position(|a| a == "--")?;
+    let before = at.checked_sub(1).map(|k| args[k].as_str());
+    if before.is_some_and(|b| {
+        matches!(
+            b,
+            "-e" | "-f"
+                | "-n"
+                | "-c"
+                | "-d"
+                | "-b"
+                | "-l"
+                | "--expression"
+                | "--file"
+                | "--lines"
+                | "--bytes"
+                | "--delimiter"
+                | "--fields"
+                | "--characters"
+                | "--output-delimiter"
+                | "--line-length"
+        )
+    }) {
+        return None;
+    }
+    let rest = &args[at + 1..];
+    let optionlike = |a: &String| a.starts_with('-') && a != "-";
+    if name == "find" {
+        if rest.first().is_none_or(optionlike) {
+            return None;
+        }
+    } else if rest
+        .iter()
+        .any(|a| optionlike(a) || (name == "tail" && a.starts_with('+')))
+    {
+        return None;
+    }
+    let mut v = args[..at].to_vec();
+    v.extend_from_slice(rest);
+    Some(v)
+}
+
 /// The file operands an in-process utility reads, for `--explain`: each one is
 /// judged by the workspace jail as the run judges it when it opens the file. `-`
 /// (standard input) is among them as given. `None` when the utility's operand
 /// grammar is not modelled here (a flag takes a value, or a pattern comes before
 /// the files), or when it declines its options and runs as a program.
 pub fn read_operands(head: &str, args: &[String]) -> Option<Vec<String>> {
+    let plain = end_of_options_dropped(head, args);
+    let args = plain.as_deref().unwrap_or(args);
     match head {
         "cat" => short_flags(args, "n").map(|(_, ops)| ops),
         "wc" => short_flags(args, "lwcm").map(|(_, ops)| ops),

@@ -1,0 +1,956 @@
+s.txt|1|||null 0 0
+s.txt|1|||o 0 0
+s.txt|1||-m0|null 1 1092
+s.txt|1||-m0|o 1 1092
+s.txt|1||-m1|null 0 1090
+s.txt|1||-m1|o 0 1090
+s.txt|1||-m2|null 0 0
+s.txt|1||-m2|o 0 1071
+s.txt|1||-m5|null 0 0
+s.txt|1||-m5|o 0 1062
+s.txt|1|-v||null 0 0
+s.txt|1|-v||o 0 0
+s.txt|1|-v|-m0|null 1 1092
+s.txt|1|-v|-m0|o 1 1092
+s.txt|1|-v|-m1|null 0 1088
+s.txt|1|-v|-m1|o 0 1088
+s.txt|1|-v|-m2|null 0 1086
+s.txt|1|-v|-m2|o 0 1086
+s.txt|1|-v|-m5|null 0 1080
+s.txt|1|-v|-m5|o 0 1080
+s.txt|1|-c||null 0 0
+s.txt|1|-c||o 0 0
+s.txt|1|-c|-m0|null 1 1092
+s.txt|1|-c|-m0|o 1 1092
+s.txt|1|-c|-m1|null 0 1090
+s.txt|1|-c|-m1|o 0 1090
+s.txt|1|-c|-m2|null 0 0
+s.txt|1|-c|-m2|o 0 1071
+s.txt|1|-c|-m5|null 0 0
+s.txt|1|-c|-m5|o 0 1062
+s.txt|1|-o||null 0 0
+s.txt|1|-o||o 0 0
+s.txt|1|-o|-m0|null 1 1092
+s.txt|1|-o|-m0|o 1 1092
+s.txt|1|-o|-m1|null 0 1090
+s.txt|1|-o|-m1|o 0 1090
+s.txt|1|-o|-m2|null 0 0
+s.txt|1|-o|-m2|o 0 1071
+s.txt|1|-o|-m5|null 0 0
+s.txt|1|-o|-m5|o 0 1062
+s.txt|1|-q||null 0 0
+s.txt|1|-q||o 0 0
+s.txt|1|-q|-m0|null 1 1092
+s.txt|1|-q|-m0|o 1 1092
+s.txt|1|-q|-m1|null 0 0
+s.txt|1|-q|-m1|o 0 0
+s.txt|1|-q|-m2|null 0 0
+s.txt|1|-q|-m2|o 0 0
+s.txt|1|-q|-m5|null 0 0
+s.txt|1|-q|-m5|o 0 0
+s.txt|1|-l||null 0 0
+s.txt|1|-l||o 0 0
+s.txt|1|-l|-m0|null 1 1092
+s.txt|1|-l|-m0|o 1 1092
+s.txt|1|-l|-m1|null 0 1090
+s.txt|1|-l|-m1|o 0 0
+s.txt|1|-l|-m2|null 0 0
+s.txt|1|-l|-m2|o 0 0
+s.txt|1|-l|-m5|null 0 0
+s.txt|1|-l|-m5|o 0 0
+s.txt|1|-L||null 0 0
+s.txt|1|-L||o 0 0
+s.txt|1|-L|-m0|null 1 1092
+s.txt|1|-L|-m0|o 1 0
+s.txt|1|-L|-m1|null 0 1090
+s.txt|1|-L|-m1|o 0 0
+s.txt|1|-L|-m2|null 0 0
+s.txt|1|-L|-m2|o 0 0
+s.txt|1|-L|-m5|null 0 0
+s.txt|1|-L|-m5|o 0 0
+s.txt|1|-n||null 0 0
+s.txt|1|-n||o 0 0
+s.txt|1|-n|-m0|null 1 1092
+s.txt|1|-n|-m0|o 1 1092
+s.txt|1|-n|-m1|null 0 1090
+s.txt|1|-n|-m1|o 0 1090
+s.txt|1|-n|-m2|null 0 0
+s.txt|1|-n|-m2|o 0 1071
+s.txt|1|-n|-m5|null 0 0
+s.txt|1|-n|-m5|o 0 1062
+s.txt|1|-A1||null 0 0
+s.txt|1|-A1||o 0 0
+s.txt|1|-A1|-m0|null 1 1092
+s.txt|1|-A1|-m0|o 1 1092
+s.txt|1|-A1|-m1|null 0 1090
+s.txt|1|-A1|-m1|o 0 1090
+s.txt|1|-A1|-m2|null 0 0
+s.txt|1|-A1|-m2|o 0 1071
+s.txt|1|-A1|-m5|null 0 0
+s.txt|1|-A1|-m5|o 0 1062
+s.txt|1|-B1||null 0 0
+s.txt|1|-B1||o 0 0
+s.txt|1|-B1|-m0|null 1 1092
+s.txt|1|-B1|-m0|o 1 1092
+s.txt|1|-B1|-m1|null 0 1090
+s.txt|1|-B1|-m1|o 0 1090
+s.txt|1|-B1|-m2|null 0 0
+s.txt|1|-B1|-m2|o 0 1071
+s.txt|1|-B1|-m5|null 0 0
+s.txt|1|-B1|-m5|o 0 1062
+s.txt|1|-C1||null 0 0
+s.txt|1|-C1||o 0 0
+s.txt|1|-C1|-m0|null 1 1092
+s.txt|1|-C1|-m0|o 1 1092
+s.txt|1|-C1|-m1|null 0 1090
+s.txt|1|-C1|-m1|o 0 1090
+s.txt|1|-C1|-m2|null 0 0
+s.txt|1|-C1|-m2|o 0 1071
+s.txt|1|-C1|-m5|null 0 0
+s.txt|1|-C1|-m5|o 0 1062
+s.txt|1|-c -v||null 0 0
+s.txt|1|-c -v||o 0 0
+s.txt|1|-c -v|-m0|null 1 1092
+s.txt|1|-c -v|-m0|o 1 1092
+s.txt|1|-c -v|-m1|null 0 1088
+s.txt|1|-c -v|-m1|o 0 1088
+s.txt|1|-c -v|-m2|null 0 1086
+s.txt|1|-c -v|-m2|o 0 1086
+s.txt|1|-c -v|-m5|null 0 1080
+s.txt|1|-c -v|-m5|o 0 1080
+s.txt|1|-o -v||null 0 0
+s.txt|1|-o -v||o 0 0
+s.txt|1|-o -v|-m0|null 1 1092
+s.txt|1|-o -v|-m0|o 1 1092
+s.txt|1|-o -v|-m1|null 0 1088
+s.txt|1|-o -v|-m1|o 0 1088
+s.txt|1|-o -v|-m2|null 0 1086
+s.txt|1|-o -v|-m2|o 0 1086
+s.txt|1|-o -v|-m5|null 0 1080
+s.txt|1|-o -v|-m5|o 0 1080
+s.txt|1|-l -v||null 0 0
+s.txt|1|-l -v||o 0 0
+s.txt|1|-l -v|-m0|null 1 1092
+s.txt|1|-l -v|-m0|o 1 1092
+s.txt|1|-l -v|-m1|null 0 1088
+s.txt|1|-l -v|-m1|o 0 0
+s.txt|1|-l -v|-m2|null 0 1086
+s.txt|1|-l -v|-m2|o 0 0
+s.txt|1|-l -v|-m5|null 0 1080
+s.txt|1|-l -v|-m5|o 0 0
+s.txt|1|-q -v||null 0 0
+s.txt|1|-q -v||o 0 0
+s.txt|1|-q -v|-m0|null 1 1092
+s.txt|1|-q -v|-m0|o 1 1092
+s.txt|1|-q -v|-m1|null 0 0
+s.txt|1|-q -v|-m1|o 0 0
+s.txt|1|-q -v|-m2|null 0 0
+s.txt|1|-q -v|-m2|o 0 0
+s.txt|1|-q -v|-m5|null 0 0
+s.txt|1|-q -v|-m5|o 0 0
+s.txt|-x 11|||null 0 0
+s.txt|-x 11|||o 0 0
+s.txt|-x 11||-m0|null 1 1092
+s.txt|-x 11||-m0|o 1 1092
+s.txt|-x 11||-m1|null 0 1068
+s.txt|-x 11||-m1|o 0 1068
+s.txt|-x 11||-m2|null 0 0
+s.txt|-x 11||-m2|o 0 0
+s.txt|-x 11||-m5|null 0 0
+s.txt|-x 11||-m5|o 0 0
+s.txt|-x 11|-v||null 0 0
+s.txt|-x 11|-v||o 0 0
+s.txt|-x 11|-v|-m0|null 1 1092
+s.txt|-x 11|-v|-m0|o 1 1092
+s.txt|-x 11|-v|-m1|null 0 1090
+s.txt|-x 11|-v|-m1|o 0 1090
+s.txt|-x 11|-v|-m2|null 0 1088
+s.txt|-x 11|-v|-m2|o 0 1088
+s.txt|-x 11|-v|-m5|null 0 1082
+s.txt|-x 11|-v|-m5|o 0 1082
+s.txt|-x 11|-c||null 0 0
+s.txt|-x 11|-c||o 0 0
+s.txt|-x 11|-c|-m0|null 1 1092
+s.txt|-x 11|-c|-m0|o 1 1092
+s.txt|-x 11|-c|-m1|null 0 1068
+s.txt|-x 11|-c|-m1|o 0 1068
+s.txt|-x 11|-c|-m2|null 0 0
+s.txt|-x 11|-c|-m2|o 0 0
+s.txt|-x 11|-c|-m5|null 0 0
+s.txt|-x 11|-c|-m5|o 0 0
+s.txt|-x 11|-o||null 0 0
+s.txt|-x 11|-o||o 0 0
+s.txt|-x 11|-o|-m0|null 1 1092
+s.txt|-x 11|-o|-m0|o 1 1092
+s.txt|-x 11|-o|-m1|null 0 1068
+s.txt|-x 11|-o|-m1|o 0 1068
+s.txt|-x 11|-o|-m2|null 0 0
+s.txt|-x 11|-o|-m2|o 0 0
+s.txt|-x 11|-o|-m5|null 0 0
+s.txt|-x 11|-o|-m5|o 0 0
+s.txt|-x 11|-q||null 0 0
+s.txt|-x 11|-q||o 0 0
+s.txt|-x 11|-q|-m0|null 1 1092
+s.txt|-x 11|-q|-m0|o 1 1092
+s.txt|-x 11|-q|-m1|null 0 0
+s.txt|-x 11|-q|-m1|o 0 0
+s.txt|-x 11|-q|-m2|null 0 0
+s.txt|-x 11|-q|-m2|o 0 0
+s.txt|-x 11|-q|-m5|null 0 0
+s.txt|-x 11|-q|-m5|o 0 0
+s.txt|-x 11|-l||null 0 0
+s.txt|-x 11|-l||o 0 0
+s.txt|-x 11|-l|-m0|null 1 1092
+s.txt|-x 11|-l|-m0|o 1 1092
+s.txt|-x 11|-l|-m1|null 0 1068
+s.txt|-x 11|-l|-m1|o 0 0
+s.txt|-x 11|-l|-m2|null 0 0
+s.txt|-x 11|-l|-m2|o 0 0
+s.txt|-x 11|-l|-m5|null 0 0
+s.txt|-x 11|-l|-m5|o 0 0
+s.txt|-x 11|-L||null 0 0
+s.txt|-x 11|-L||o 0 0
+s.txt|-x 11|-L|-m0|null 1 1092
+s.txt|-x 11|-L|-m0|o 1 0
+s.txt|-x 11|-L|-m1|null 0 1068
+s.txt|-x 11|-L|-m1|o 0 0
+s.txt|-x 11|-L|-m2|null 0 0
+s.txt|-x 11|-L|-m2|o 0 0
+s.txt|-x 11|-L|-m5|null 0 0
+s.txt|-x 11|-L|-m5|o 0 0
+s.txt|-x 11|-n||null 0 0
+s.txt|-x 11|-n||o 0 0
+s.txt|-x 11|-n|-m0|null 1 1092
+s.txt|-x 11|-n|-m0|o 1 1092
+s.txt|-x 11|-n|-m1|null 0 1068
+s.txt|-x 11|-n|-m1|o 0 1068
+s.txt|-x 11|-n|-m2|null 0 0
+s.txt|-x 11|-n|-m2|o 0 0
+s.txt|-x 11|-n|-m5|null 0 0
+s.txt|-x 11|-n|-m5|o 0 0
+s.txt|-x 11|-A1||null 0 0
+s.txt|-x 11|-A1||o 0 0
+s.txt|-x 11|-A1|-m0|null 1 1092
+s.txt|-x 11|-A1|-m0|o 1 1092
+s.txt|-x 11|-A1|-m1|null 0 1068
+s.txt|-x 11|-A1|-m1|o 0 1068
+s.txt|-x 11|-A1|-m2|null 0 0
+s.txt|-x 11|-A1|-m2|o 0 0
+s.txt|-x 11|-A1|-m5|null 0 0
+s.txt|-x 11|-A1|-m5|o 0 0
+s.txt|-x 11|-B1||null 0 0
+s.txt|-x 11|-B1||o 0 0
+s.txt|-x 11|-B1|-m0|null 1 1092
+s.txt|-x 11|-B1|-m0|o 1 1092
+s.txt|-x 11|-B1|-m1|null 0 1068
+s.txt|-x 11|-B1|-m1|o 0 1068
+s.txt|-x 11|-B1|-m2|null 0 0
+s.txt|-x 11|-B1|-m2|o 0 0
+s.txt|-x 11|-B1|-m5|null 0 0
+s.txt|-x 11|-B1|-m5|o 0 0
+s.txt|-x 11|-C1||null 0 0
+s.txt|-x 11|-C1||o 0 0
+s.txt|-x 11|-C1|-m0|null 1 1092
+s.txt|-x 11|-C1|-m0|o 1 1092
+s.txt|-x 11|-C1|-m1|null 0 1068
+s.txt|-x 11|-C1|-m1|o 0 1068
+s.txt|-x 11|-C1|-m2|null 0 0
+s.txt|-x 11|-C1|-m2|o 0 0
+s.txt|-x 11|-C1|-m5|null 0 0
+s.txt|-x 11|-C1|-m5|o 0 0
+s.txt|-x 11|-c -v||null 0 0
+s.txt|-x 11|-c -v||o 0 0
+s.txt|-x 11|-c -v|-m0|null 1 1092
+s.txt|-x 11|-c -v|-m0|o 1 1092
+s.txt|-x 11|-c -v|-m1|null 0 1090
+s.txt|-x 11|-c -v|-m1|o 0 1090
+s.txt|-x 11|-c -v|-m2|null 0 1088
+s.txt|-x 11|-c -v|-m2|o 0 1088
+s.txt|-x 11|-c -v|-m5|null 0 1082
+s.txt|-x 11|-c -v|-m5|o 0 1082
+s.txt|-x 11|-o -v||null 0 0
+s.txt|-x 11|-o -v||o 0 0
+s.txt|-x 11|-o -v|-m0|null 1 1092
+s.txt|-x 11|-o -v|-m0|o 1 1092
+s.txt|-x 11|-o -v|-m1|null 0 1090
+s.txt|-x 11|-o -v|-m1|o 0 1090
+s.txt|-x 11|-o -v|-m2|null 0 1088
+s.txt|-x 11|-o -v|-m2|o 0 1088
+s.txt|-x 11|-o -v|-m5|null 0 1082
+s.txt|-x 11|-o -v|-m5|o 0 1082
+s.txt|-x 11|-l -v||null 0 0
+s.txt|-x 11|-l -v||o 0 0
+s.txt|-x 11|-l -v|-m0|null 1 1092
+s.txt|-x 11|-l -v|-m0|o 1 1092
+s.txt|-x 11|-l -v|-m1|null 0 1090
+s.txt|-x 11|-l -v|-m1|o 0 0
+s.txt|-x 11|-l -v|-m2|null 0 1088
+s.txt|-x 11|-l -v|-m2|o 0 0
+s.txt|-x 11|-l -v|-m5|null 0 1082
+s.txt|-x 11|-l -v|-m5|o 0 0
+s.txt|-x 11|-q -v||null 0 0
+s.txt|-x 11|-q -v||o 0 0
+s.txt|-x 11|-q -v|-m0|null 1 1092
+s.txt|-x 11|-q -v|-m0|o 1 1092
+s.txt|-x 11|-q -v|-m1|null 0 0
+s.txt|-x 11|-q -v|-m1|o 0 0
+s.txt|-x 11|-q -v|-m2|null 0 0
+s.txt|-x 11|-q -v|-m2|o 0 0
+s.txt|-x 11|-q -v|-m5|null 0 0
+s.txt|-x 11|-q -v|-m5|o 0 0
+s.txt|-x 20000|||null 1 0
+s.txt|-x 20000|||o 1 0
+s.txt|-x 20000||-m0|null 1 1092
+s.txt|-x 20000||-m0|o 1 1092
+s.txt|-x 20000||-m1|null 1 0
+s.txt|-x 20000||-m1|o 1 0
+s.txt|-x 20000||-m2|null 1 0
+s.txt|-x 20000||-m2|o 1 0
+s.txt|-x 20000||-m5|null 1 0
+s.txt|-x 20000||-m5|o 1 0
+s.txt|-x 20000|-v||null 0 0
+s.txt|-x 20000|-v||o 0 0
+s.txt|-x 20000|-v|-m0|null 1 1092
+s.txt|-x 20000|-v|-m0|o 1 1092
+s.txt|-x 20000|-v|-m1|null 0 1090
+s.txt|-x 20000|-v|-m1|o 0 1090
+s.txt|-x 20000|-v|-m2|null 0 1088
+s.txt|-x 20000|-v|-m2|o 0 1088
+s.txt|-x 20000|-v|-m5|null 0 1082
+s.txt|-x 20000|-v|-m5|o 0 1082
+s.txt|-x 20000|-c||null 1 0
+s.txt|-x 20000|-c||o 1 0
+s.txt|-x 20000|-c|-m0|null 1 1092
+s.txt|-x 20000|-c|-m0|o 1 1092
+s.txt|-x 20000|-c|-m1|null 1 0
+s.txt|-x 20000|-c|-m1|o 1 0
+s.txt|-x 20000|-c|-m2|null 1 0
+s.txt|-x 20000|-c|-m2|o 1 0
+s.txt|-x 20000|-c|-m5|null 1 0
+s.txt|-x 20000|-c|-m5|o 1 0
+s.txt|-x 20000|-o||null 1 0
+s.txt|-x 20000|-o||o 1 0
+s.txt|-x 20000|-o|-m0|null 1 1092
+s.txt|-x 20000|-o|-m0|o 1 1092
+s.txt|-x 20000|-o|-m1|null 1 0
+s.txt|-x 20000|-o|-m1|o 1 0
+s.txt|-x 20000|-o|-m2|null 1 0
+s.txt|-x 20000|-o|-m2|o 1 0
+s.txt|-x 20000|-o|-m5|null 1 0
+s.txt|-x 20000|-o|-m5|o 1 0
+s.txt|-x 20000|-q||null 1 0
+s.txt|-x 20000|-q||o 1 0
+s.txt|-x 20000|-q|-m0|null 1 1092
+s.txt|-x 20000|-q|-m0|o 1 1092
+s.txt|-x 20000|-q|-m1|null 1 0
+s.txt|-x 20000|-q|-m1|o 1 0
+s.txt|-x 20000|-q|-m2|null 1 0
+s.txt|-x 20000|-q|-m2|o 1 0
+s.txt|-x 20000|-q|-m5|null 1 0
+s.txt|-x 20000|-q|-m5|o 1 0
+s.txt|-x 20000|-l||null 1 0
+s.txt|-x 20000|-l||o 1 0
+s.txt|-x 20000|-l|-m0|null 1 1092
+s.txt|-x 20000|-l|-m0|o 1 1092
+s.txt|-x 20000|-l|-m1|null 1 0
+s.txt|-x 20000|-l|-m1|o 1 0
+s.txt|-x 20000|-l|-m2|null 1 0
+s.txt|-x 20000|-l|-m2|o 1 0
+s.txt|-x 20000|-l|-m5|null 1 0
+s.txt|-x 20000|-l|-m5|o 1 0
+s.txt|-x 20000|-L||null 1 0
+s.txt|-x 20000|-L||o 1 0
+s.txt|-x 20000|-L|-m0|null 1 1092
+s.txt|-x 20000|-L|-m0|o 1 0
+s.txt|-x 20000|-L|-m1|null 1 0
+s.txt|-x 20000|-L|-m1|o 1 0
+s.txt|-x 20000|-L|-m2|null 1 0
+s.txt|-x 20000|-L|-m2|o 1 0
+s.txt|-x 20000|-L|-m5|null 1 0
+s.txt|-x 20000|-L|-m5|o 1 0
+s.txt|-x 20000|-n||null 1 0
+s.txt|-x 20000|-n||o 1 0
+s.txt|-x 20000|-n|-m0|null 1 1092
+s.txt|-x 20000|-n|-m0|o 1 1092
+s.txt|-x 20000|-n|-m1|null 1 0
+s.txt|-x 20000|-n|-m1|o 1 0
+s.txt|-x 20000|-n|-m2|null 1 0
+s.txt|-x 20000|-n|-m2|o 1 0
+s.txt|-x 20000|-n|-m5|null 1 0
+s.txt|-x 20000|-n|-m5|o 1 0
+s.txt|-x 20000|-A1||null 1 0
+s.txt|-x 20000|-A1||o 1 0
+s.txt|-x 20000|-A1|-m0|null 1 1092
+s.txt|-x 20000|-A1|-m0|o 1 1092
+s.txt|-x 20000|-A1|-m1|null 1 0
+s.txt|-x 20000|-A1|-m1|o 1 0
+s.txt|-x 20000|-A1|-m2|null 1 0
+s.txt|-x 20000|-A1|-m2|o 1 0
+s.txt|-x 20000|-A1|-m5|null 1 0
+s.txt|-x 20000|-A1|-m5|o 1 0
+s.txt|-x 20000|-B1||null 1 0
+s.txt|-x 20000|-B1||o 1 0
+s.txt|-x 20000|-B1|-m0|null 1 1092
+s.txt|-x 20000|-B1|-m0|o 1 1092
+s.txt|-x 20000|-B1|-m1|null 1 0
+s.txt|-x 20000|-B1|-m1|o 1 0
+s.txt|-x 20000|-B1|-m2|null 1 0
+s.txt|-x 20000|-B1|-m2|o 1 0
+s.txt|-x 20000|-B1|-m5|null 1 0
+s.txt|-x 20000|-B1|-m5|o 1 0
+s.txt|-x 20000|-C1||null 1 0
+s.txt|-x 20000|-C1||o 1 0
+s.txt|-x 20000|-C1|-m0|null 1 1092
+s.txt|-x 20000|-C1|-m0|o 1 1092
+s.txt|-x 20000|-C1|-m1|null 1 0
+s.txt|-x 20000|-C1|-m1|o 1 0
+s.txt|-x 20000|-C1|-m2|null 1 0
+s.txt|-x 20000|-C1|-m2|o 1 0
+s.txt|-x 20000|-C1|-m5|null 1 0
+s.txt|-x 20000|-C1|-m5|o 1 0
+s.txt|-x 20000|-c -v||null 0 0
+s.txt|-x 20000|-c -v||o 0 0
+s.txt|-x 20000|-c -v|-m0|null 1 1092
+s.txt|-x 20000|-c -v|-m0|o 1 1092
+s.txt|-x 20000|-c -v|-m1|null 0 1090
+s.txt|-x 20000|-c -v|-m1|o 0 1090
+s.txt|-x 20000|-c -v|-m2|null 0 1088
+s.txt|-x 20000|-c -v|-m2|o 0 1088
+s.txt|-x 20000|-c -v|-m5|null 0 1082
+s.txt|-x 20000|-c -v|-m5|o 0 1082
+s.txt|-x 20000|-o -v||null 0 0
+s.txt|-x 20000|-o -v||o 0 0
+s.txt|-x 20000|-o -v|-m0|null 1 1092
+s.txt|-x 20000|-o -v|-m0|o 1 1092
+s.txt|-x 20000|-o -v|-m1|null 0 1090
+s.txt|-x 20000|-o -v|-m1|o 0 1090
+s.txt|-x 20000|-o -v|-m2|null 0 1088
+s.txt|-x 20000|-o -v|-m2|o 0 1088
+s.txt|-x 20000|-o -v|-m5|null 0 1082
+s.txt|-x 20000|-o -v|-m5|o 0 1082
+s.txt|-x 20000|-l -v||null 0 0
+s.txt|-x 20000|-l -v||o 0 0
+s.txt|-x 20000|-l -v|-m0|null 1 1092
+s.txt|-x 20000|-l -v|-m0|o 1 1092
+s.txt|-x 20000|-l -v|-m1|null 0 1090
+s.txt|-x 20000|-l -v|-m1|o 0 0
+s.txt|-x 20000|-l -v|-m2|null 0 1088
+s.txt|-x 20000|-l -v|-m2|o 0 0
+s.txt|-x 20000|-l -v|-m5|null 0 1082
+s.txt|-x 20000|-l -v|-m5|o 0 0
+s.txt|-x 20000|-q -v||null 0 0
+s.txt|-x 20000|-q -v||o 0 0
+s.txt|-x 20000|-q -v|-m0|null 1 1092
+s.txt|-x 20000|-q -v|-m0|o 1 1092
+s.txt|-x 20000|-q -v|-m1|null 0 0
+s.txt|-x 20000|-q -v|-m1|o 0 0
+s.txt|-x 20000|-q -v|-m2|null 0 0
+s.txt|-x 20000|-q -v|-m2|o 0 0
+s.txt|-x 20000|-q -v|-m5|null 0 0
+s.txt|-x 20000|-q -v|-m5|o 0 0
+b.txt|1|||null 0 0
+b.txt|1|||o 0 0
+b.txt|1||-m0|null 1 168894
+b.txt|1||-m0|o 1 168894
+b.txt|1||-m1|null 0 168892
+b.txt|1||-m1|o 0 168892
+b.txt|1||-m2|null 0 0
+b.txt|1||-m2|o 0 168873
+b.txt|1||-m5|null 0 0
+b.txt|1||-m5|o 0 168864
+b.txt|1|-v||null 0 0
+b.txt|1|-v||o 0 0
+b.txt|1|-v|-m0|null 1 168894
+b.txt|1|-v|-m0|o 1 168894
+b.txt|1|-v|-m1|null 0 168890
+b.txt|1|-v|-m1|o 0 168890
+b.txt|1|-v|-m2|null 0 168888
+b.txt|1|-v|-m2|o 0 168888
+b.txt|1|-v|-m5|null 0 168882
+b.txt|1|-v|-m5|o 0 168882
+b.txt|1|-c||null 0 0
+b.txt|1|-c||o 0 0
+b.txt|1|-c|-m0|null 1 168894
+b.txt|1|-c|-m0|o 1 168894
+b.txt|1|-c|-m1|null 0 168892
+b.txt|1|-c|-m1|o 0 168892
+b.txt|1|-c|-m2|null 0 0
+b.txt|1|-c|-m2|o 0 168873
+b.txt|1|-c|-m5|null 0 0
+b.txt|1|-c|-m5|o 0 168864
+b.txt|1|-o||null 0 0
+b.txt|1|-o||o 0 0
+b.txt|1|-o|-m0|null 1 168894
+b.txt|1|-o|-m0|o 1 168894
+b.txt|1|-o|-m1|null 0 168892
+b.txt|1|-o|-m1|o 0 168892
+b.txt|1|-o|-m2|null 0 0
+b.txt|1|-o|-m2|o 0 168873
+b.txt|1|-o|-m5|null 0 0
+b.txt|1|-o|-m5|o 0 168864
+b.txt|1|-q||null 0 70590
+b.txt|1|-q||o 0 70590
+b.txt|1|-q|-m0|null 1 168894
+b.txt|1|-q|-m0|o 1 168894
+b.txt|1|-q|-m1|null 0 70590
+b.txt|1|-q|-m1|o 0 70590
+b.txt|1|-q|-m2|null 0 70590
+b.txt|1|-q|-m2|o 0 70590
+b.txt|1|-q|-m5|null 0 70590
+b.txt|1|-q|-m5|o 0 70590
+b.txt|1|-l||null 0 0
+b.txt|1|-l||o 0 70590
+b.txt|1|-l|-m0|null 1 168894
+b.txt|1|-l|-m0|o 1 168894
+b.txt|1|-l|-m1|null 0 168892
+b.txt|1|-l|-m1|o 0 70590
+b.txt|1|-l|-m2|null 0 0
+b.txt|1|-l|-m2|o 0 70590
+b.txt|1|-l|-m5|null 0 0
+b.txt|1|-l|-m5|o 0 70590
+b.txt|1|-L||null 0 0
+b.txt|1|-L||o 0 70590
+b.txt|1|-L|-m0|null 1 168894
+b.txt|1|-L|-m0|o 1 70590
+b.txt|1|-L|-m1|null 0 168892
+b.txt|1|-L|-m1|o 0 70590
+b.txt|1|-L|-m2|null 0 0
+b.txt|1|-L|-m2|o 0 70590
+b.txt|1|-L|-m5|null 0 0
+b.txt|1|-L|-m5|o 0 70590
+b.txt|1|-n||null 0 0
+b.txt|1|-n||o 0 0
+b.txt|1|-n|-m0|null 1 168894
+b.txt|1|-n|-m0|o 1 168894
+b.txt|1|-n|-m1|null 0 168892
+b.txt|1|-n|-m1|o 0 168892
+b.txt|1|-n|-m2|null 0 0
+b.txt|1|-n|-m2|o 0 168873
+b.txt|1|-n|-m5|null 0 0
+b.txt|1|-n|-m5|o 0 168864
+b.txt|1|-A1||null 0 0
+b.txt|1|-A1||o 0 0
+b.txt|1|-A1|-m0|null 1 168894
+b.txt|1|-A1|-m0|o 1 168894
+b.txt|1|-A1|-m1|null 0 168892
+b.txt|1|-A1|-m1|o 0 168892
+b.txt|1|-A1|-m2|null 0 0
+b.txt|1|-A1|-m2|o 0 168873
+b.txt|1|-A1|-m5|null 0 0
+b.txt|1|-A1|-m5|o 0 168864
+b.txt|1|-B1||null 0 0
+b.txt|1|-B1||o 0 0
+b.txt|1|-B1|-m0|null 1 168894
+b.txt|1|-B1|-m0|o 1 168894
+b.txt|1|-B1|-m1|null 0 168892
+b.txt|1|-B1|-m1|o 0 168892
+b.txt|1|-B1|-m2|null 0 0
+b.txt|1|-B1|-m2|o 0 168873
+b.txt|1|-B1|-m5|null 0 0
+b.txt|1|-B1|-m5|o 0 168864
+b.txt|1|-C1||null 0 0
+b.txt|1|-C1||o 0 0
+b.txt|1|-C1|-m0|null 1 168894
+b.txt|1|-C1|-m0|o 1 168894
+b.txt|1|-C1|-m1|null 0 168892
+b.txt|1|-C1|-m1|o 0 168892
+b.txt|1|-C1|-m2|null 0 0
+b.txt|1|-C1|-m2|o 0 168873
+b.txt|1|-C1|-m5|null 0 0
+b.txt|1|-C1|-m5|o 0 168864
+b.txt|1|-c -v||null 0 0
+b.txt|1|-c -v||o 0 0
+b.txt|1|-c -v|-m0|null 1 168894
+b.txt|1|-c -v|-m0|o 1 168894
+b.txt|1|-c -v|-m1|null 0 168890
+b.txt|1|-c -v|-m1|o 0 168890
+b.txt|1|-c -v|-m2|null 0 168888
+b.txt|1|-c -v|-m2|o 0 168888
+b.txt|1|-c -v|-m5|null 0 168882
+b.txt|1|-c -v|-m5|o 0 168882
+b.txt|1|-o -v||null 0 0
+b.txt|1|-o -v||o 0 0
+b.txt|1|-o -v|-m0|null 1 168894
+b.txt|1|-o -v|-m0|o 1 168894
+b.txt|1|-o -v|-m1|null 0 168890
+b.txt|1|-o -v|-m1|o 0 168890
+b.txt|1|-o -v|-m2|null 0 168888
+b.txt|1|-o -v|-m2|o 0 168888
+b.txt|1|-o -v|-m5|null 0 168882
+b.txt|1|-o -v|-m5|o 0 168882
+b.txt|1|-l -v||null 0 0
+b.txt|1|-l -v||o 0 70590
+b.txt|1|-l -v|-m0|null 1 168894
+b.txt|1|-l -v|-m0|o 1 168894
+b.txt|1|-l -v|-m1|null 0 168890
+b.txt|1|-l -v|-m1|o 0 70590
+b.txt|1|-l -v|-m2|null 0 168888
+b.txt|1|-l -v|-m2|o 0 70590
+b.txt|1|-l -v|-m5|null 0 168882
+b.txt|1|-l -v|-m5|o 0 70590
+b.txt|1|-q -v||null 0 70590
+b.txt|1|-q -v||o 0 70590
+b.txt|1|-q -v|-m0|null 1 168894
+b.txt|1|-q -v|-m0|o 1 168894
+b.txt|1|-q -v|-m1|null 0 70590
+b.txt|1|-q -v|-m1|o 0 70590
+b.txt|1|-q -v|-m2|null 0 70590
+b.txt|1|-q -v|-m2|o 0 70590
+b.txt|1|-q -v|-m5|null 0 70590
+b.txt|1|-q -v|-m5|o 0 70590
+b.txt|-x 11|||null 0 0
+b.txt|-x 11|||o 0 0
+b.txt|-x 11||-m0|null 1 168894
+b.txt|-x 11||-m0|o 1 168894
+b.txt|-x 11||-m1|null 0 168870
+b.txt|-x 11||-m1|o 0 168870
+b.txt|-x 11||-m2|null 0 0
+b.txt|-x 11||-m2|o 0 0
+b.txt|-x 11||-m5|null 0 0
+b.txt|-x 11||-m5|o 0 0
+b.txt|-x 11|-v||null 0 0
+b.txt|-x 11|-v||o 0 0
+b.txt|-x 11|-v|-m0|null 1 168894
+b.txt|-x 11|-v|-m0|o 1 168894
+b.txt|-x 11|-v|-m1|null 0 168892
+b.txt|-x 11|-v|-m1|o 0 168892
+b.txt|-x 11|-v|-m2|null 0 168890
+b.txt|-x 11|-v|-m2|o 0 168890
+b.txt|-x 11|-v|-m5|null 0 168884
+b.txt|-x 11|-v|-m5|o 0 168884
+b.txt|-x 11|-c||null 0 0
+b.txt|-x 11|-c||o 0 0
+b.txt|-x 11|-c|-m0|null 1 168894
+b.txt|-x 11|-c|-m0|o 1 168894
+b.txt|-x 11|-c|-m1|null 0 168870
+b.txt|-x 11|-c|-m1|o 0 168870
+b.txt|-x 11|-c|-m2|null 0 0
+b.txt|-x 11|-c|-m2|o 0 0
+b.txt|-x 11|-c|-m5|null 0 0
+b.txt|-x 11|-c|-m5|o 0 0
+b.txt|-x 11|-o||null 0 0
+b.txt|-x 11|-o||o 0 0
+b.txt|-x 11|-o|-m0|null 1 168894
+b.txt|-x 11|-o|-m0|o 1 168894
+b.txt|-x 11|-o|-m1|null 0 168870
+b.txt|-x 11|-o|-m1|o 0 168870
+b.txt|-x 11|-o|-m2|null 0 0
+b.txt|-x 11|-o|-m2|o 0 0
+b.txt|-x 11|-o|-m5|null 0 0
+b.txt|-x 11|-o|-m5|o 0 0
+b.txt|-x 11|-q||null 0 70590
+b.txt|-x 11|-q||o 0 70590
+b.txt|-x 11|-q|-m0|null 1 168894
+b.txt|-x 11|-q|-m0|o 1 168894
+b.txt|-x 11|-q|-m1|null 0 70590
+b.txt|-x 11|-q|-m1|o 0 70590
+b.txt|-x 11|-q|-m2|null 0 70590
+b.txt|-x 11|-q|-m2|o 0 70590
+b.txt|-x 11|-q|-m5|null 0 70590
+b.txt|-x 11|-q|-m5|o 0 70590
+b.txt|-x 11|-l||null 0 0
+b.txt|-x 11|-l||o 0 70590
+b.txt|-x 11|-l|-m0|null 1 168894
+b.txt|-x 11|-l|-m0|o 1 168894
+b.txt|-x 11|-l|-m1|null 0 168870
+b.txt|-x 11|-l|-m1|o 0 70590
+b.txt|-x 11|-l|-m2|null 0 0
+b.txt|-x 11|-l|-m2|o 0 70590
+b.txt|-x 11|-l|-m5|null 0 0
+b.txt|-x 11|-l|-m5|o 0 70590
+b.txt|-x 11|-L||null 0 0
+b.txt|-x 11|-L||o 0 70590
+b.txt|-x 11|-L|-m0|null 1 168894
+b.txt|-x 11|-L|-m0|o 1 70590
+b.txt|-x 11|-L|-m1|null 0 168870
+b.txt|-x 11|-L|-m1|o 0 70590
+b.txt|-x 11|-L|-m2|null 0 0
+b.txt|-x 11|-L|-m2|o 0 70590
+b.txt|-x 11|-L|-m5|null 0 0
+b.txt|-x 11|-L|-m5|o 0 70590
+b.txt|-x 11|-n||null 0 0
+b.txt|-x 11|-n||o 0 0
+b.txt|-x 11|-n|-m0|null 1 168894
+b.txt|-x 11|-n|-m0|o 1 168894
+b.txt|-x 11|-n|-m1|null 0 168870
+b.txt|-x 11|-n|-m1|o 0 168870
+b.txt|-x 11|-n|-m2|null 0 0
+b.txt|-x 11|-n|-m2|o 0 0
+b.txt|-x 11|-n|-m5|null 0 0
+b.txt|-x 11|-n|-m5|o 0 0
+b.txt|-x 11|-A1||null 0 0
+b.txt|-x 11|-A1||o 0 0
+b.txt|-x 11|-A1|-m0|null 1 168894
+b.txt|-x 11|-A1|-m0|o 1 168894
+b.txt|-x 11|-A1|-m1|null 0 168870
+b.txt|-x 11|-A1|-m1|o 0 168870
+b.txt|-x 11|-A1|-m2|null 0 0
+b.txt|-x 11|-A1|-m2|o 0 0
+b.txt|-x 11|-A1|-m5|null 0 0
+b.txt|-x 11|-A1|-m5|o 0 0
+b.txt|-x 11|-B1||null 0 0
+b.txt|-x 11|-B1||o 0 0
+b.txt|-x 11|-B1|-m0|null 1 168894
+b.txt|-x 11|-B1|-m0|o 1 168894
+b.txt|-x 11|-B1|-m1|null 0 168870
+b.txt|-x 11|-B1|-m1|o 0 168870
+b.txt|-x 11|-B1|-m2|null 0 0
+b.txt|-x 11|-B1|-m2|o 0 0
+b.txt|-x 11|-B1|-m5|null 0 0
+b.txt|-x 11|-B1|-m5|o 0 0
+b.txt|-x 11|-C1||null 0 0
+b.txt|-x 11|-C1||o 0 0
+b.txt|-x 11|-C1|-m0|null 1 168894
+b.txt|-x 11|-C1|-m0|o 1 168894
+b.txt|-x 11|-C1|-m1|null 0 168870
+b.txt|-x 11|-C1|-m1|o 0 168870
+b.txt|-x 11|-C1|-m2|null 0 0
+b.txt|-x 11|-C1|-m2|o 0 0
+b.txt|-x 11|-C1|-m5|null 0 0
+b.txt|-x 11|-C1|-m5|o 0 0
+b.txt|-x 11|-c -v||null 0 0
+b.txt|-x 11|-c -v||o 0 0
+b.txt|-x 11|-c -v|-m0|null 1 168894
+b.txt|-x 11|-c -v|-m0|o 1 168894
+b.txt|-x 11|-c -v|-m1|null 0 168892
+b.txt|-x 11|-c -v|-m1|o 0 168892
+b.txt|-x 11|-c -v|-m2|null 0 168890
+b.txt|-x 11|-c -v|-m2|o 0 168890
+b.txt|-x 11|-c -v|-m5|null 0 168884
+b.txt|-x 11|-c -v|-m5|o 0 168884
+b.txt|-x 11|-o -v||null 0 0
+b.txt|-x 11|-o -v||o 0 0
+b.txt|-x 11|-o -v|-m0|null 1 168894
+b.txt|-x 11|-o -v|-m0|o 1 168894
+b.txt|-x 11|-o -v|-m1|null 0 168892
+b.txt|-x 11|-o -v|-m1|o 0 168892
+b.txt|-x 11|-o -v|-m2|null 0 168890
+b.txt|-x 11|-o -v|-m2|o 0 168890
+b.txt|-x 11|-o -v|-m5|null 0 168884
+b.txt|-x 11|-o -v|-m5|o 0 168884
+b.txt|-x 11|-l -v||null 0 0
+b.txt|-x 11|-l -v||o 0 70590
+b.txt|-x 11|-l -v|-m0|null 1 168894
+b.txt|-x 11|-l -v|-m0|o 1 168894
+b.txt|-x 11|-l -v|-m1|null 0 168892
+b.txt|-x 11|-l -v|-m1|o 0 70590
+b.txt|-x 11|-l -v|-m2|null 0 168890
+b.txt|-x 11|-l -v|-m2|o 0 70590
+b.txt|-x 11|-l -v|-m5|null 0 168884
+b.txt|-x 11|-l -v|-m5|o 0 70590
+b.txt|-x 11|-q -v||null 0 70590
+b.txt|-x 11|-q -v||o 0 70590
+b.txt|-x 11|-q -v|-m0|null 1 168894
+b.txt|-x 11|-q -v|-m0|o 1 168894
+b.txt|-x 11|-q -v|-m1|null 0 70590
+b.txt|-x 11|-q -v|-m1|o 0 70590
+b.txt|-x 11|-q -v|-m2|null 0 70590
+b.txt|-x 11|-q -v|-m2|o 0 70590
+b.txt|-x 11|-q -v|-m5|null 0 70590
+b.txt|-x 11|-q -v|-m5|o 0 70590
+b.txt|-x 20000|||null 0 0
+b.txt|-x 20000|||o 0 0
+b.txt|-x 20000||-m0|null 1 168894
+b.txt|-x 20000||-m0|o 1 168894
+b.txt|-x 20000||-m1|null 0 60000
+b.txt|-x 20000||-m1|o 0 60000
+b.txt|-x 20000||-m2|null 0 0
+b.txt|-x 20000||-m2|o 0 0
+b.txt|-x 20000||-m5|null 0 0
+b.txt|-x 20000||-m5|o 0 0
+b.txt|-x 20000|-v||null 0 0
+b.txt|-x 20000|-v||o 0 0
+b.txt|-x 20000|-v|-m0|null 1 168894
+b.txt|-x 20000|-v|-m0|o 1 168894
+b.txt|-x 20000|-v|-m1|null 0 168892
+b.txt|-x 20000|-v|-m1|o 0 168892
+b.txt|-x 20000|-v|-m2|null 0 168890
+b.txt|-x 20000|-v|-m2|o 0 168890
+b.txt|-x 20000|-v|-m5|null 0 168884
+b.txt|-x 20000|-v|-m5|o 0 168884
+b.txt|-x 20000|-c||null 0 0
+b.txt|-x 20000|-c||o 0 0
+b.txt|-x 20000|-c|-m0|null 1 168894
+b.txt|-x 20000|-c|-m0|o 1 168894
+b.txt|-x 20000|-c|-m1|null 0 60000
+b.txt|-x 20000|-c|-m1|o 0 60000
+b.txt|-x 20000|-c|-m2|null 0 0
+b.txt|-x 20000|-c|-m2|o 0 0
+b.txt|-x 20000|-c|-m5|null 0 0
+b.txt|-x 20000|-c|-m5|o 0 0
+b.txt|-x 20000|-o||null 0 0
+b.txt|-x 20000|-o||o 0 0
+b.txt|-x 20000|-o|-m0|null 1 168894
+b.txt|-x 20000|-o|-m0|o 1 168894
+b.txt|-x 20000|-o|-m1|null 0 60000
+b.txt|-x 20000|-o|-m1|o 0 60000
+b.txt|-x 20000|-o|-m2|null 0 0
+b.txt|-x 20000|-o|-m2|o 0 0
+b.txt|-x 20000|-o|-m5|null 0 0
+b.txt|-x 20000|-o|-m5|o 0 0
+b.txt|-x 20000|-q||null 0 0
+b.txt|-x 20000|-q||o 0 0
+b.txt|-x 20000|-q|-m0|null 1 168894
+b.txt|-x 20000|-q|-m0|o 1 168894
+b.txt|-x 20000|-q|-m1|null 0 0
+b.txt|-x 20000|-q|-m1|o 0 0
+b.txt|-x 20000|-q|-m2|null 0 0
+b.txt|-x 20000|-q|-m2|o 0 0
+b.txt|-x 20000|-q|-m5|null 0 0
+b.txt|-x 20000|-q|-m5|o 0 0
+b.txt|-x 20000|-l||null 0 0
+b.txt|-x 20000|-l||o 0 0
+b.txt|-x 20000|-l|-m0|null 1 168894
+b.txt|-x 20000|-l|-m0|o 1 168894
+b.txt|-x 20000|-l|-m1|null 0 60000
+b.txt|-x 20000|-l|-m1|o 0 0
+b.txt|-x 20000|-l|-m2|null 0 0
+b.txt|-x 20000|-l|-m2|o 0 0
+b.txt|-x 20000|-l|-m5|null 0 0
+b.txt|-x 20000|-l|-m5|o 0 0
+b.txt|-x 20000|-L||null 0 0
+b.txt|-x 20000|-L||o 0 0
+b.txt|-x 20000|-L|-m0|null 1 168894
+b.txt|-x 20000|-L|-m0|o 1 70590
+b.txt|-x 20000|-L|-m1|null 0 60000
+b.txt|-x 20000|-L|-m1|o 0 0
+b.txt|-x 20000|-L|-m2|null 0 0
+b.txt|-x 20000|-L|-m2|o 0 0
+b.txt|-x 20000|-L|-m5|null 0 0
+b.txt|-x 20000|-L|-m5|o 0 0
+b.txt|-x 20000|-n||null 0 0
+b.txt|-x 20000|-n||o 0 0
+b.txt|-x 20000|-n|-m0|null 1 168894
+b.txt|-x 20000|-n|-m0|o 1 168894
+b.txt|-x 20000|-n|-m1|null 0 60000
+b.txt|-x 20000|-n|-m1|o 0 60000
+b.txt|-x 20000|-n|-m2|null 0 0
+b.txt|-x 20000|-n|-m2|o 0 0
+b.txt|-x 20000|-n|-m5|null 0 0
+b.txt|-x 20000|-n|-m5|o 0 0
+b.txt|-x 20000|-A1||null 0 0
+b.txt|-x 20000|-A1||o 0 0
+b.txt|-x 20000|-A1|-m0|null 1 168894
+b.txt|-x 20000|-A1|-m0|o 1 168894
+b.txt|-x 20000|-A1|-m1|null 0 60000
+b.txt|-x 20000|-A1|-m1|o 0 60000
+b.txt|-x 20000|-A1|-m2|null 0 0
+b.txt|-x 20000|-A1|-m2|o 0 0
+b.txt|-x 20000|-A1|-m5|null 0 0
+b.txt|-x 20000|-A1|-m5|o 0 0
+b.txt|-x 20000|-B1||null 0 0
+b.txt|-x 20000|-B1||o 0 0
+b.txt|-x 20000|-B1|-m0|null 1 168894
+b.txt|-x 20000|-B1|-m0|o 1 168894
+b.txt|-x 20000|-B1|-m1|null 0 60000
+b.txt|-x 20000|-B1|-m1|o 0 60000
+b.txt|-x 20000|-B1|-m2|null 0 0
+b.txt|-x 20000|-B1|-m2|o 0 0
+b.txt|-x 20000|-B1|-m5|null 0 0
+b.txt|-x 20000|-B1|-m5|o 0 0
+b.txt|-x 20000|-C1||null 0 0
+b.txt|-x 20000|-C1||o 0 0
+b.txt|-x 20000|-C1|-m0|null 1 168894
+b.txt|-x 20000|-C1|-m0|o 1 168894
+b.txt|-x 20000|-C1|-m1|null 0 60000
+b.txt|-x 20000|-C1|-m1|o 0 60000
+b.txt|-x 20000|-C1|-m2|null 0 0
+b.txt|-x 20000|-C1|-m2|o 0 0
+b.txt|-x 20000|-C1|-m5|null 0 0
+b.txt|-x 20000|-C1|-m5|o 0 0
+b.txt|-x 20000|-c -v||null 0 0
+b.txt|-x 20000|-c -v||o 0 0
+b.txt|-x 20000|-c -v|-m0|null 1 168894
+b.txt|-x 20000|-c -v|-m0|o 1 168894
+b.txt|-x 20000|-c -v|-m1|null 0 168892
+b.txt|-x 20000|-c -v|-m1|o 0 168892
+b.txt|-x 20000|-c -v|-m2|null 0 168890
+b.txt|-x 20000|-c -v|-m2|o 0 168890
+b.txt|-x 20000|-c -v|-m5|null 0 168884
+b.txt|-x 20000|-c -v|-m5|o 0 168884
+b.txt|-x 20000|-o -v||null 0 0
+b.txt|-x 20000|-o -v||o 0 0
+b.txt|-x 20000|-o -v|-m0|null 1 168894
+b.txt|-x 20000|-o -v|-m0|o 1 168894
+b.txt|-x 20000|-o -v|-m1|null 0 168892
+b.txt|-x 20000|-o -v|-m1|o 0 168892
+b.txt|-x 20000|-o -v|-m2|null 0 168890
+b.txt|-x 20000|-o -v|-m2|o 0 168890
+b.txt|-x 20000|-o -v|-m5|null 0 168884
+b.txt|-x 20000|-o -v|-m5|o 0 168884
+b.txt|-x 20000|-l -v||null 0 0
+b.txt|-x 20000|-l -v||o 0 70590
+b.txt|-x 20000|-l -v|-m0|null 1 168894
+b.txt|-x 20000|-l -v|-m0|o 1 168894
+b.txt|-x 20000|-l -v|-m1|null 0 168892
+b.txt|-x 20000|-l -v|-m1|o 0 70590
+b.txt|-x 20000|-l -v|-m2|null 0 168890
+b.txt|-x 20000|-l -v|-m2|o 0 70590
+b.txt|-x 20000|-l -v|-m5|null 0 168884
+b.txt|-x 20000|-l -v|-m5|o 0 70590
+b.txt|-x 20000|-q -v||null 0 70590
+b.txt|-x 20000|-q -v||o 0 70590
+b.txt|-x 20000|-q -v|-m0|null 1 168894
+b.txt|-x 20000|-q -v|-m0|o 1 168894
+b.txt|-x 20000|-q -v|-m1|null 0 70590
+b.txt|-x 20000|-q -v|-m1|o 0 70590
+b.txt|-x 20000|-q -v|-m2|null 0 70590
+b.txt|-x 20000|-q -v|-m2|o 0 70590
+b.txt|-x 20000|-q -v|-m5|null 0 70590
+b.txt|-x 20000|-q -v|-m5|o 0 70590
+pipe|||null 0 0
+pipe|||o 0 0
+pipe||-m1|null 0 103358
+pipe||-m1|o 0 103358
+pipe||-m2|null 0 0
+pipe||-m2|o 0 103358
+pipe||-m5|null 0 0
+pipe||-m5|o 0 103358
+pipe|-v||null 0 0
+pipe|-v||o 0 0
+pipe|-v|-m1|null 0 103358
+pipe|-v|-m1|o 0 103358
+pipe|-v|-m2|null 0 103358
+pipe|-v|-m2|o 0 103358
+pipe|-v|-m5|null 0 103358
+pipe|-v|-m5|o 0 103358
+pipe|-c||null 0 0
+pipe|-c||o 0 0
+pipe|-c|-m1|null 0 103358
+pipe|-c|-m1|o 0 103358
+pipe|-c|-m2|null 0 0
+pipe|-c|-m2|o 0 103358
+pipe|-c|-m5|null 0 0
+pipe|-c|-m5|o 0 103358
+pipe|-q||null 0 103358
+pipe|-q||o 0 103358
+pipe|-q|-m1|null 0 103358
+pipe|-q|-m1|o 0 103358
+pipe|-q|-m2|null 0 103358
+pipe|-q|-m2|o 0 103358
+pipe|-q|-m5|null 0 103358
+pipe|-q|-m5|o 0 103358
+pipe|-l||null 0 0
+pipe|-l||o 0 103358
+pipe|-l|-m1|null 0 103358
+pipe|-l|-m1|o 0 103358
+pipe|-l|-m2|null 0 0
+pipe|-l|-m2|o 0 103358
+pipe|-l|-m5|null 0 0
+pipe|-l|-m5|o 0 103358
+pipe|-L||null 0 0
+pipe|-L||o 0 103358
+pipe|-L|-m1|null 0 103358
+pipe|-L|-m1|o 0 103358
+pipe|-L|-m2|null 0 0
+pipe|-L|-m2|o 0 103358
+pipe|-L|-m5|null 0 0
+pipe|-L|-m5|o 0 103358
+pipe|-c -v||null 0 0
+pipe|-c -v||o 0 0
+pipe|-c -v|-m1|null 0 103358
+pipe|-c -v|-m1|o 0 103358
+pipe|-c -v|-m2|null 0 103358
+pipe|-c -v|-m2|o 0 103358
+pipe|-c -v|-m5|null 0 103358
+pipe|-c -v|-m5|o 0 103358

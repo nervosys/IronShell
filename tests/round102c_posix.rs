@@ -538,7 +538,9 @@ fn bl3_printf_complaints_come_where_bash_writes_them() {
             ),
             (
                 "printf '%d %d|' 1 y 2 z 2>&1; echo \" rc=$?\"",
-                "1 printf: y: invalid number\n0|2 printf: z: invalid number\n0| rc=1\n",
+                // Round 104c: bash's standard output is line buffered, so a
+                // partial line waits until after the complaints.
+                "printf: y: invalid number\nprintf: z: invalid number\n1 0|2 0| rc=1\n",
             ),
         ],
     );
