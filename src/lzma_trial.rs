@@ -67,6 +67,25 @@ struct Input<R: Read> {
 }
 
 impl<R: Read> Input<R> {
+    /// Whether every byte has been read (a read error counts as the end).
+    fn at_end(&mut self) -> bool {
+        if self.pos < self.len {
+            return false;
+        }
+        loop {
+            match self.inner.read(&mut self.buf[..]) {
+                Ok(0) => return true,
+                Ok(n) => {
+                    self.len = n;
+                    self.pos = 0;
+                    return false;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return true,
+            }
+        }
+    }
+
     fn byte(&mut self) -> Option<u8> {
         if self.pos == self.len {
             loop {
@@ -213,6 +232,14 @@ impl LenDecoder {
 /// Decode the LZMA_Alone stream that `input` holds, up to `max_out` bytes of
 /// output (a stream still going at that point ends with [`End::Limit`]).
 /// What decoded before an error is returned with it: `xz -dc` prints it too.
+///
+/// Streams written one after another are all decoded, as 7-Zip and the LZMA
+/// SDK decode them (round 107 S-H1: the first stream ended the decode, so an
+/// empty or harmless stream in front of a key hid the key). Each stream
+/// starts afresh (its own header, probabilities and positions), and its output
+/// follows the one before. A stream that ends cleanly with more bytes after it
+/// is followed by the next; bytes after it that are no stream end the decode
+/// as [`End::DataError`], with everything decoded before them.
 pub(crate) fn decode<R: Read>(input: R, max_out: usize) -> Decoded {
     let mut input = Input {
         inner: input,
@@ -220,25 +247,44 @@ pub(crate) fn decode<R: Read>(input: R, max_out: usize) -> Decoded {
         pos: 0,
         len: 0,
     };
+    let mut all = Vec::new();
+    loop {
+        let (out, end, rest) = decode_one(input, max_out.saturating_sub(all.len()));
+        input = rest;
+        all.extend_from_slice(&out);
+        if end != End::Clean {
+            all.truncate(max_out);
+            return Decoded { out: all, end };
+        }
+        if input.at_end() {
+            return Decoded {
+                out: all,
+                end: End::Clean,
+            };
+        }
+        if all.len() >= max_out {
+            all.truncate(max_out);
+            return Decoded {
+                out: all,
+                end: End::Limit,
+            };
+        }
+    }
+}
+
+/// One stream of [`decode`]: its output, how it ended, and the input after it.
+fn decode_one<R: Read>(mut input: Input<R>, max_out: usize) -> (Vec<u8>, End, Input<R>) {
     let mut out = Vec::new();
     let mut header = [0u8; 13];
     for slot in header.iter_mut() {
         match input.byte() {
             Some(b) => *slot = b,
-            None => {
-                return Decoded {
-                    out,
-                    end: End::Truncated,
-                }
-            }
+            None => return (out, End::Truncated, input),
         }
     }
     let props = header[0];
     if props >= 225 {
-        return Decoded {
-            out,
-            end: End::DataError,
-        };
+        return (out, End::DataError, input);
     }
     let lc = u32::from(props % 9);
     let lp = u32::from((props / 9) % 5);
@@ -258,7 +304,7 @@ pub(crate) fn decode<R: Read>(input: R, max_out: usize) -> Decoded {
         Err(Stop::Input) => End::Truncated,
     };
     out.truncate(max_out);
-    Decoded { out, end }
+    (out, end, rc.input)
 }
 
 fn run<R: Read>(
@@ -466,6 +512,36 @@ mod tests {
         assert_eq!(d.out, b"hello");
         let d = decode(&HELLO[..20], 1 << 20);
         assert_eq!(d.end, End::Truncated);
+    }
+
+    /// Round 107 S-H1: a stream after the first is decoded too, after an
+    /// empty stream as after a harmless one; a decode bound reached between
+    /// streams is a limit, and bytes after a stream that are no stream end it.
+    #[test]
+    fn concatenated_streams_are_all_decoded() {
+        // An empty stream: a stated size of 0 and the range coder's 5 bytes.
+        let mut empty = vec![0x5d, 0x00, 0x00, 0x80, 0x00];
+        empty.extend_from_slice(&[0u8; 8]);
+        empty.extend_from_slice(&[0u8; 5]);
+        let mut two = empty.clone();
+        two.extend_from_slice(HELLO);
+        let d = decode(&two[..], 1 << 20);
+        assert_eq!(d.end, End::Clean);
+        assert_eq!(d.out, b"hello hello hello hello\n");
+        let mut three = HELLO.to_vec();
+        three.extend_from_slice(HELLO);
+        three.extend_from_slice(&empty);
+        let d = decode(&three[..], 1 << 20);
+        assert_eq!(d.end, End::Clean);
+        assert_eq!(d.out, b"hello hello hello hello\nhello hello hello hello\n");
+        let d = decode(&three[..], 24);
+        assert_eq!(d.end, End::Limit);
+        assert_eq!(d.out.len(), 24);
+        let mut junk = HELLO.to_vec();
+        junk.extend_from_slice(&[0xffu8; 32]);
+        let d = decode(&junk[..], 1 << 20);
+        assert_eq!(d.end, End::DataError);
+        assert_eq!(d.out, b"hello hello hello hello\n");
     }
 
     #[test]

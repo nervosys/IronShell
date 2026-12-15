@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (round 108)
+
+- **Fixed (S-H1 of round 107: a key after another LZMA_Alone stream):** the LZMA_Alone trial decoder of round 106a stopped at the end of the first stream, so a file that held an empty stream or an ordinary compressed log and then the compressed key was judged by the first stream alone: `file.copy` copied it, a program could send it and `--explain` said `allow`, while 7-Zip decodes every stream and gave the key back. Streams written one after another are now all decoded, each with its own header, and what they give together is judged; bytes after a stream that are no stream end the decode with what came before them. Two ordinary streams together are still read.
+
 ### Archives and transactions (round 106b)
 
 - **Fixed (D-M3, D-L3: `tar_list` of ar and cpio):** `tar_list` reads `ar` (GNU with its long-name table, BSD `#1/`) and cpio (`newc`, `crc`, `odc`) through the member reader `tar_extract` checks and writes, so both see the same names, sizes and kinds; round 104a's note said it did, but it failed with a tar checksum error. The format is found from the bytes (a gzip tar named `.bin` is listed), rows carry `kind` `file`, `dir`, `link` (with `target`) or `other`, and a file that is no tar, ar or cpio archive is E_BAD_ARG naming what it is (a 7z, RAR, lz4 or OLE file, a PDF, an empty file, or "not a tar, ar or cpio archive"), from `tar_list` and `tar_extract` alike.

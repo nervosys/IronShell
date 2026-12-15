@@ -330,6 +330,64 @@ fn sh2_lzma_key_with_any_header_a_decoder_takes_is_refused() {
     assert!(!out.status.success(), "ish -b cat of the key ran");
 }
 
+/// Round 107 S-H1: LZMA_Alone streams written one after another are all
+/// decoded, as 7-Zip and the LZMA SDK decode them. The first stream ended the
+/// decode, so an empty stream or an ordinary log in front of the key hid it;
+/// two ordinary streams together are still read.
+#[test]
+fn round107_sh1_a_key_after_another_lzma_stream_is_refused() {
+    let d = Dirs::new("lzcat");
+    let key = unhex(LZMA_ALONE_TEST_KEY_HEX);
+    let log = unhex(LZMA_ALONE_LOG_HEX);
+    // An empty stream: a stated size of 0, then the range coder's 5 bytes.
+    let mut empty = vec![0x5d, 0x00, 0x00, 0x80, 0x00];
+    empty.extend_from_slice(&[0u8; 13]);
+    let mut wrong = Vec::new();
+    for (name, front) in [("empty", &empty), ("log", &log)] {
+        for count in [1, 3] {
+            let mut cat = Vec::new();
+            for _ in 0..count {
+                cat.extend_from_slice(front);
+            }
+            cat.extend_from_slice(&key);
+            for (place, wrapped) in places(&cat) {
+                let p = d.write(&format!("{name}{count}.{place}"), &wrapped);
+                if protected_content(&p) != Some(ProtectedContent::PrivateKey) {
+                    wrong.push(format!(
+                        "{name}x{count} {place}: {:?}",
+                        protected_content(&p)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    let mut logs = log.clone();
+    logs.extend_from_slice(&empty);
+    logs.extend_from_slice(&log);
+    let p = d.write("logs.lzma", &logs);
+    assert_eq!(protected_content(&p), None, "two ordinary streams");
+
+    let mut cat = empty.clone();
+    cat.extend_from_slice(&key);
+    d.write("cat.lzma", &cat);
+    let out = d.run(
+        true,
+        &["--deterministic", "-c", r#"file.copy("cat.lzma", "c.bin")"#],
+    );
+    assert_eq!(error_code(&out), "E_POLICY_DENY");
+    let out = d.run(
+        true,
+        &[
+            "--explain",
+            "--deterministic",
+            "-c",
+            r#"file.copy("cat.lzma", "c.bin")"#,
+        ],
+    );
+    assert!(stdout(&out).contains("deny"), "{}", stdout(&out));
+}
+
 /// A MATLAB v4 matrix, an ordinary LZMA_Alone log, text that opens with a
 /// format's four bytes (a script that runs the `sqsh` client), headers whose
 /// fields a reader refuses, and random bytes are read.
