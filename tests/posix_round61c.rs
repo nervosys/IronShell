@@ -548,8 +548,10 @@ fn read_takes_n_d_and_p_with_r() {
                 0,
             ),
             (
-                "printf 'hello\\n' | { read -r -s v; echo \"[$v] rc=$?\"; }",
-                b"[hello] rc=0\n",
+                // A `read -s` value is registered as a secret and hidden in output
+                // (round 102 private entry), so it is checked, not printed.
+                "printf 'hello\\n' | { read -r -s v; rc=$?; [ \"$v\" = hello ] && echo \"ok rc=$rc\"; }",
+                b"ok rc=0\n",
                 0,
             ),
             (

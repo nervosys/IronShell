@@ -57844,7 +57844,9 @@ fn bi_input_read_password(args: Vec<Value>, input: Option<Value>) -> Result<Valu
     )?;
     let prompt = optional_prompt(NAME, &args, "Password: ")?;
     input_ui_gate(NAME)?;
-    Ok(Value::Str(crate::secret_input::read_password(NAME, &prompt)?))
+    Ok(Value::Str(crate::secret_input::read_password(
+        NAME, &prompt,
+    )?))
 }
 
 /// `input_confirm(prompt?)`: `y` or `yes` answers true; `n`, `no` or an empty

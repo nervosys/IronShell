@@ -248,13 +248,13 @@ pub mod rlm;
 /// Safety core — effect taxonomy, policy/approval engine, hash-chained audit.
 #[cfg(feature = "native")]
 pub mod safety;
-/// Secure configuration — encrypted secrets and credential storage.
-#[cfg(feature = "native")]
-pub mod secure_config;
 /// Private entry of passwords, tokens and keys, and the registry that keeps
 /// what was typed out of every output and persistence path.
 #[cfg(feature = "native")]
 pub mod secret_input;
+/// Secure configuration — encrypted secrets and credential storage.
+#[cfg(feature = "native")]
+pub mod secure_config;
 /// Security — RBAC, audit logging, SSO integration.
 #[cfg(feature = "native")]
 pub mod security;
