@@ -1118,10 +1118,8 @@ mod sys {
                 }
             }
             let before = out.len();
-            for c in char::decode_utf16(units.iter().copied()) {
-                if let Ok(c) = c {
-                    out.push(c);
-                }
+            for c in char::decode_utf16(units.iter().copied()).flatten() {
+                out.push(c);
             }
             // A read that returned only key events with no character (an
             // arrow, a modifier) is not end of input.
