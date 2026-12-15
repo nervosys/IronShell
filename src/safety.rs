@@ -16956,13 +16956,24 @@ fn secret_literals_in(rest: &str) -> Vec<std::ops::Range<usize>> {
 fn is_grep_output_prefix(lead: &str, name: &str, value: &str) -> bool {
     let digits = value.bytes().take_while(u8::is_ascii_digit).count();
     let ext = name.rsplit_once('.').map(|(_, e)| e);
-    lead.len() == name.len() + 1
+    let file_name = lead.len() == name.len() + 1
         && lead.ends_with(':')
-        && digits > 0
-        && value.as_bytes().get(digits) == Some(&b':')
         && ext.is_some_and(|e| {
             (1..=6).contains(&e.len()) && e.bytes().all(|c| c.is_ascii_alphanumeric())
-        })
+        });
+    if !file_name {
+        return false;
+    }
+    if digits > 0 && value.as_bytes().get(digits) == Some(&b':') {
+        return true;
+    }
+    // Round 108 D-L5: `grep -H` without `-n` writes the file name and the
+    // line (`passwd_like.txt:root:x:0:0:root:/root:/bin/bash`), and every
+    // line of a file whose name held `passwd` was hidden. A line whose text
+    // has fields of its own (a `:` or white space in it) is a line, judged on
+    // its own as the scan goes on; a single word after the name is still read
+    // as its value (`token.txt:abc123def456`).
+    value.contains([':', ' ', '\t'])
 }
 
 /// Whether `name: value ...` is a filename-prefixed diagnostic or error message
@@ -17455,10 +17466,6 @@ const POSITIONAL_FORMS: &[(&[&str], &str)] = &[
         r#"(?:^|[ \t'"])-D(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<v>\\?"[^"\s\\]+\\?"|[^\s"'\\]+)"#,
     ),
     (
-        &["{\"", "{L\"", "{u", "{U", "{@"],
-        r#"(?-u:\b)[A-Za-z_][A-Za-z0-9_:]*(?:<[^>\n]*>)?[ \t]*[*&]?[ \t]+(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]*\{[ \t]*(?:L|u8|u|U|@)?(?P<q>")"#,
-    ),
-    (
         &["set", "SET", "Set", "option", "OPTION"],
         r#"(?i)(?-u:\b)(?:set|option)[ \t]*\([ \t]*(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]+(?P<q>")"#,
     ),
@@ -17518,13 +17525,24 @@ const POSITIONAL_FORMS: &[(&[&str], &str)] = &[
         r#"(?i)"(?P<kw>api|secret|access|private|auth|signing|account|shared|client|master|encryption)"[ \t]*:[ \t]*\{[ \t\r\n]*"key"[ \t]*:[ \t]*(?P<q>")"#,
     ),
     (
-        // wpa_supplicant and hostapd: `psk="..."`, `wpa_passphrase=...`.
-        &["psk", "wpa_passphrase", "sae_password"],
-        r#"(?m)^[ \t]*(?P<kw>psk|wpa_passphrase|sae_password)[ \t]*=[ \t]*(?P<q>")"#,
+        // wpa_supplicant and hostapd: `psk="..."`, `wpa_passphrase=...`,
+        // written as their parsers read them: the name, `=` with no space
+        // before it, and the value. Round 108 D-L1: a statement of code
+        // (`psk = make([]byte, hashLen)` in Go) is none, and was cut at its
+        // first space.
+        &["psk=", "wpa_passphrase=", "sae_password="],
+        r#"(?m)^[ \t]*(?P<kw>psk|wpa_passphrase|sae_password)=(?P<q>")"#,
     ),
     (
-        &["psk", "wpa_passphrase", "sae_password"],
-        r#"(?m)^[ \t]*(?P<kw>psk|wpa_passphrase|sae_password)[ \t]*=[ \t]*(?P<v>[^\s"]\S*)"#,
+        // A bare value is the rest of the line (a raw PSK is 64 hex digits;
+        // a hostapd passphrase may hold spaces).
+        &["psk=", "wpa_passphrase=", "sae_password="],
+        r#"(?m)^[ \t]*(?P<kw>psk|wpa_passphrase|sae_password)=(?P<line>[^\s"][^\r\n]*?)[ \t]*\r?$"#,
+    ),
+    (
+        // R's right assignment: `"..." -> api_token`.
+        &["->"],
+        r#"(?P<q>["'])(?:[^"'\\\r\n]|\\.)*["'][ \t]*->>?[ \t]*(?P<name>[A-Za-z_.][A-Za-z0-9_.]*)"#,
     ),
     (
         &["PDO"],
@@ -17566,11 +17584,9 @@ lazy_static::lazy_static! {
     static ref SQL_PASSWORD_RE: regex::Regex = regex::Regex::new(
         r#"(?i)(?:(?-u:\b)(?:ENCRYPTED[ \t]+|UNENCRYPTED[ \t]+)?PASSWORD[ \t]*(?:=[ \t]*)?(?:PASSWORD[ \t]*)?(?:\([ \t]*)?|(?-u:\b)IDENTIFIED[ \t]+(?:WITH[ \t]+[A-Za-z0-9_]+[ \t]+)?(?:BY|AS)[ \t]+(?:PASSWORD[ \t]+)?)(')"#
     ).unwrap();
-    /// `INSERT INTO t (cols) VALUES (`: the columns are paired with the values
-    /// by position (round 106a D-M5).
-    static ref SQL_INSERT_RE: regex::Regex = regex::Regex::new(
-        r#"(?i)(?-u:\b)INSERT[ \t]+INTO[ \t]+[A-Za-z0-9_."`\[\]]+[ \t]*\(([^()\n]{1,1000})\)[ \t]*VALUES[ \t]*\("#
-    ).unwrap();
+    /// The word `INSERT`, where [`sql_insert_spans`] reads a statement.
+    static ref SQL_INSERT_WORD_RE: regex::Regex =
+        regex::Regex::new(r#"(?i)(?-u:\b)INSERT(?-u:\b)"#).unwrap();
     /// A password hash in the formats `crypt(3)`, `htpasswd` and LDAP write
     /// (round 106a B-H4: the marker names what it is; the `user:secret` line
     /// shape it replaces hid `f.txt:line` grep output and `img:tag` lists).
@@ -17657,6 +17673,12 @@ fn positional_spans(text: &str, spans: &mut Vec<std::ops::Range<usize>>) {
                 }
             } else if let Some(v) = c.name("v") {
                 bare(v.range())
+            } else if let Some(line) = c.name("line") {
+                // A value that is code is no literal (round 108 D-L1).
+                if value_is_code(line.as_str()) {
+                    continue;
+                }
+                line.range()
             } else {
                 continue;
             };
@@ -17667,58 +17689,284 @@ fn positional_spans(text: &str, spans: &mut Vec<std::ops::Range<usize>>) {
             {
                 continue;
             }
-            if keyword_literal_hides(name, body) {
+            // Round 108 D-L1: a C `#define` is judged as a literal that code
+            // passes is (`#define FM_KEY_SBI "SBI\032"` and `#define
+            // X_KEYGEN_ML_DSA "ML-DSA"` in system headers are constants, not
+            // secrets); a value that looks like a secret is hidden.
+            let hides = if k == DEFINE_FORM {
+                code_literal_hides(name, body)
+            } else {
+                keyword_literal_hides(name, body)
+            };
+            if hides {
                 spans.push(r);
             }
         }
     }
-    if text.contains("NSERT") || text.contains("nsert") {
-        for c in SQL_INSERT_RE.captures_iter(text) {
-            let (Some(cols), Some(all)) = (c.get(1), c.get(0)) else {
-                continue;
-            };
-            let cols: Vec<String> = cols
-                .as_str()
-                .split(',')
-                .map(|w| w.trim().trim_matches(['`', '"', '[', ']']).to_string())
-                .collect();
-            if !cols.iter().any(|w| is_secret_name(w)) {
-                continue;
+    brace_init_spans(text, spans);
+    sql_insert_spans(text, spans);
+}
+
+/// The index of the C `#define` form in [`POSITIONAL_FORMS`].
+const DEFINE_FORM: usize = 0;
+
+/// C++ brace initialization of a secret name with a literal (round 106a
+/// S-M2), read as a declaration is (round 108 D-M2: the form fit one line's
+/// shape, so `api_key { "..." }`, with a space inside the braces as
+/// clang-format writes it, printed): the name is the word before `{`, after
+/// a type (a word or `>`, then white space, `*` or `&`), and the literal is
+/// the first token inside the braces, after white space, line breaks,
+/// comments and an encoding prefix (`L`, `u8`, `u`, `U`, `@`).
+fn brace_init_spans(text: &str, spans: &mut Vec<std::ops::Range<usize>>) {
+    let b = text.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    for open in memchr::memchr_iter(b'{', b) {
+        let mut i = open;
+        while i > 0 && matches!(b[i - 1], b' ' | b'\t') {
+            i -= 1;
+        }
+        let name_end = i;
+        while i > 0 && word(b[i - 1]) {
+            i -= 1;
+        }
+        let name_start = i;
+        if name_start == name_end || b[name_start].is_ascii_digit() {
+            continue;
+        }
+        let mut j = name_start;
+        while j > 0 && matches!(b[j - 1], b' ' | b'\t' | b'*' | b'&') {
+            j -= 1;
+        }
+        if j == name_start || j == 0 || !(word(b[j - 1]) || b[j - 1] == b'>') {
+            continue;
+        }
+        let mut t = j;
+        while t > 0 && word(b[t - 1]) {
+            t -= 1;
+        }
+        // A keyword before the word makes no declaration.
+        if matches!(
+            &text[t..j],
+            "return"
+                | "else"
+                | "do"
+                | "case"
+                | "namespace"
+                | "struct"
+                | "class"
+                | "enum"
+                | "union"
+                | "throw"
+                | "new"
+                | "goto"
+                | "typedef"
+                | "using"
+                | "operator"
+                | "co_return"
+                | "co_yield"
+        ) {
+            continue;
+        }
+        let name = &text[name_start..name_end];
+        if !is_secret_name(name) {
+            continue;
+        }
+        let Some(q) = next_code_token(b, open + 1) else {
+            continue;
+        };
+        let mut q = q;
+        for prefix in ["u8", "L", "u", "U", "@"] {
+            if text[q..].starts_with(prefix) && b.get(q + prefix.len()) == Some(&b'"') {
+                q += prefix.len();
+                break;
             }
-            // The values, split at the commas outside quotes, up to `)`.
-            let b = text.as_bytes();
-            let mut i = all.end();
-            let mut k = 0usize;
-            while i < b.len() && b[i] != b')' && b[i] != b'\n' {
-                while i < b.len() && matches!(b[i], b' ' | b'\t') {
-                    i += 1;
-                }
-                let start = i;
-                if i < b.len() && matches!(b[i], b'\'' | b'"') {
-                    let Some(r) = literal_body_at(text, i) else {
-                        break;
-                    };
-                    if cols.get(k).is_some_and(|w| is_secret_name(w))
-                        && keyword_literal_hides("password", &text[r.clone()])
-                    {
-                        spans.push(r.clone());
+        }
+        if b.get(q) != Some(&b'"') {
+            continue;
+        }
+        let Some(r) = literal_body_at(text, q) else {
+            continue;
+        };
+        if keyword_literal_hides(name, &text[r.clone()]) {
+            spans.push(r);
+        }
+    }
+}
+
+/// Where the next token of C-like or SQL code starts at or after `i`: white
+/// space, line breaks and comments (`/* */`, `//` and `--` to the end of the
+/// line) are passed over, for at most 4 KiB.
+fn next_code_token(b: &[u8], mut i: usize) -> Option<usize> {
+    let limit = i.saturating_add(4096).min(b.len());
+    while i < limit {
+        match b[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i = memchr::memmem::find(&b[i + 2..], b"*/").map(|e| i + 2 + e + 2)?;
+            }
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                i = memchr::memchr(b'\n', &b[i..]).map_or(b.len(), |e| i + e);
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                i = memchr::memchr(b'\n', &b[i..]).map_or(b.len(), |e| i + e);
+            }
+            _ => return Some(i),
+        }
+    }
+    None
+}
+
+/// The body of the SQL string literal whose opening quote is at `b[q]` (`'`
+/// or `"`; a doubled quote or a backslash escapes), as a byte range; `None`
+/// when it is not closed within 4 KiB.
+fn sql_literal_at(b: &[u8], q: usize) -> Option<std::ops::Range<usize>> {
+    let quote = *b.get(q)?;
+    let limit = q.saturating_add(4096).min(b.len());
+    let mut j = q + 1;
+    while j < limit {
+        match b[j] {
+            b'\\' => j += 2,
+            c if c == quote && b.get(j + 1) == Some(&quote) => j += 2,
+            c if c == quote => return Some(q + 1..j),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// The secret columns of an SQL `INSERT INTO t (cols) VALUES (...), (...)`,
+/// paired with each row by position (round 106a D-M5), read as a statement
+/// is (round 108 D-M2: the form had to fit one line, so a seed file's
+/// `INSERT` over several lines printed): line breaks and comments may come
+/// between any two tokens, every row is read, and a value that is an
+/// expression (`crypt('...', gen_salt('bf'))`) has each of its literals
+/// judged under its column.
+fn sql_insert_spans(text: &str, spans: &mut Vec<std::ops::Range<usize>>) {
+    if !(text.contains("NSERT") || text.contains("nsert")) {
+        return;
+    }
+    let b = text.as_bytes();
+    let keyword_at = |i: usize, kw: &str| -> bool {
+        b.len() >= i + kw.len()
+            && b[i..i + kw.len()].eq_ignore_ascii_case(kw.as_bytes())
+            && !b
+                .get(i + kw.len())
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    };
+    for m in SQL_INSERT_WORD_RE.find_iter(text) {
+        let Some(mut i) = next_code_token(b, m.end()) else {
+            continue;
+        };
+        if !keyword_at(i, "into") {
+            continue;
+        }
+        let Some(t) = next_code_token(b, i + 4) else {
+            continue;
+        };
+        i = t;
+        let table = i;
+        while i < b.len()
+            && (b[i].is_ascii_alphanumeric()
+                || matches!(b[i], b'_' | b'.' | b'$' | b'"' | b'`' | b'[' | b']'))
+        {
+            i += 1;
+        }
+        if i == table {
+            continue;
+        }
+        let Some(open) = next_code_token(b, i) else {
+            continue;
+        };
+        if b[open] != b'(' {
+            continue;
+        }
+        let Some(close) = b[open + 1..b.len().min(open + 1 + 4096)]
+            .iter()
+            .position(|&c| c == b')' || c == b'(')
+            .map(|e| open + 1 + e)
+        else {
+            continue;
+        };
+        if b[close] != b')' {
+            continue;
+        }
+        let cols: Vec<&str> = text[open + 1..close]
+            .split(',')
+            .map(|w| w.trim().trim_matches(['`', '"', '[', ']']))
+            .collect();
+        if !cols.iter().any(|w| is_secret_name(w)) {
+            continue;
+        }
+        let Some(v) = next_code_token(b, close + 1) else {
+            continue;
+        };
+        i = if keyword_at(v, "values") {
+            v + 6
+        } else if keyword_at(v, "value") {
+            v + 5
+        } else {
+            continue;
+        };
+        // Each row.
+        for _ in 0..100_000 {
+            let Some(row) = next_code_token(b, i) else {
+                break;
+            };
+            if b[row] != b'(' {
+                break;
+            }
+            i = row + 1;
+            let mut col = 0usize;
+            let mut depth = 0usize;
+            let mut closed = false;
+            while i < b.len() {
+                match b[i] {
+                    b'\'' | b'"' => {
+                        let quote_at = i;
+                        let Some(r) = sql_literal_at(b, quote_at) else {
+                            break;
+                        };
+                        if let Some(name) = cols.get(col).filter(|w| is_secret_name(w)) {
+                            if keyword_literal_hides(name, &text[r.clone()]) {
+                                spans.push(r.clone());
+                            }
+                        }
+                        i = r.end + 1;
                     }
-                    i = r.end + 1;
-                } else {
-                    while i < b.len() && !matches!(b[i], b',' | b')' | b'\n') {
+                    b'(' => {
+                        depth += 1;
                         i += 1;
                     }
-                    let _ = start;
+                    b')' if depth > 0 => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    b',' if depth == 0 => {
+                        col += 1;
+                        i += 1;
+                    }
+                    b'-' if b.get(i + 1) == Some(&b'-') => {
+                        i = memchr::memchr(b'\n', &b[i..]).map_or(b.len(), |e| i + e);
+                    }
+                    b'/' if b.get(i + 1) == Some(&b'*') => {
+                        i = memchr::memmem::find(&b[i + 2..], b"*/")
+                            .map_or(b.len(), |e| i + 2 + e + 2);
+                    }
+                    b';' => break,
+                    _ => i += 1,
                 }
-                while i < b.len() && matches!(b[i], b' ' | b'\t') {
-                    i += 1;
-                }
-                if i < b.len() && b[i] == b',' {
-                    i += 1;
-                    k += 1;
-                } else {
-                    break;
-                }
+            }
+            if !closed {
+                break;
+            }
+            match next_code_token(b, i) {
+                Some(c) if b[c] == b',' => i = c + 1,
+                _ => break,
             }
         }
     }
@@ -18960,7 +19208,14 @@ fn text_assignment_hides(name: &str, word: &str) -> bool {
     // `password: required`, `password: <your-password>`, `password: ******`
     // describe a setting; they hold no secret. `changeme` is a real password
     // and is not on the list.
+    // Round 108 D-L5: also in parentheses (`Password: (hidden)`), which the
+    // value was cut inside, leaving a stray `)`.
+    let bracketed = word
+        .trim_start_matches(['(', '['])
+        .trim_end_matches([')', ']']);
     if PLACEHOLDER_WORDS.contains(&word.to_ascii_lowercase().as_str())
+        || (bracketed.len() < word.len()
+            && PLACEHOLDER_WORDS.contains(&bracketed.to_ascii_lowercase().as_str()))
         || angle_placeholder(word)
         || word
             .chars()
