@@ -3571,6 +3571,16 @@ thread_local! {
     /// `/dev/null` by a redirection of its own (`grep -m5 x >/dev/null`):
     /// GNU `grep` then stops at its first match, as `-q` does (round 102c).
     static STDOUT_NULL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set for the next `Shell::expand` only: its fields are split but not
+    /// matched against file names (the message of `${x:?word}`, round 108c).
+    /// Read and cleared as that expansion starts, so the substitutions inside
+    /// the word glob as ever.
+    static EXPAND_NO_GLOB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The offset in [`STDOUT_FILE`] at which the command now running started
+    /// writing, when it was opened with `>` (round 108c): `cat` compares it
+    /// with the offset it reads from, as GNU cat 9 does. `None` for `>>`,
+    /// whose writes go to the end.
+    static STDOUT_BASE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// The files the stages of the streaming pipelines now running have opened
@@ -4364,7 +4374,12 @@ fn compose_step(it: &ComposeItem, ctx: &ComposeCtx) -> Vec<ComposeItem> {
                 .map(|(_, v)| v.clone())
                 .or_else(|| ctx.var.and_then(|f| f(n)))
         };
-        for sc in code_commands(first, lang, &code, &lookup, it.cwd.as_deref()) {
+        let assigns = if lang == CodeLang::Awk {
+            awk_assigns(argv)
+        } else {
+            Vec::new()
+        };
+        for sc in code_commands(first, lang, &code, &lookup, &assigns, it.cwd.as_deref()) {
             let words = if sc.words.is_empty() {
                 vec![first.clone()]
             } else {
@@ -6323,6 +6338,7 @@ fn code_commands(
     lang: CodeLang,
     code: &str,
     lookup: &dyn Fn(&str) -> Option<String>,
+    assigns: &[(String, String)],
     base: Option<&str>,
 ) -> Vec<ScriptCmd> {
     let mut out: Vec<ScriptCmd> = Vec::new();
@@ -6495,7 +6511,7 @@ fn code_commands(
                 q = start + len + 1;
             }
         }
-        CodeLang::Awk => out.extend(awk_pipes(&chars, lookup, base)),
+        CodeLang::Awk => out.extend(awk_pipes(&chars, lookup, assigns, base)),
         CodeLang::Pwsh => {
             let lower = code.to_ascii_lowercase();
             let reader = [
@@ -6548,6 +6564,7 @@ fn code_commands(
 fn awk_pipes(
     chars: &[char],
     lookup: &dyn Fn(&str) -> Option<String>,
+    assigns: &[(String, String)],
     base: Option<&str>,
 ) -> Vec<ScriptCmd> {
     let mut out = Vec::new();
@@ -6652,14 +6669,104 @@ fn awk_pipes(
         }
         if c == '<' {
             let before: String = chars[..at].iter().collect();
-            if code_before_is_getline(&before) && literal(&expr_after(at + 1)).is_none() {
-                out.push(unknown_cmd(
-                    "getline < a file named at run time".to_string(),
-                ));
+            let expr = expr_after(at + 1);
+            if code_before_is_getline(&before) && literal(&expr).is_none() {
+                // A variable the command line sets with `-v NAME=FILE`, which
+                // the program itself never sets, names that file (round 108c:
+                // `awk -v f=a.txt '... getline l < f ...'` was refused as a
+                // name made at run time). It is judged as a word of awk's.
+                match awk_fixed_var(&expr, assigns, &code) {
+                    Some(file) => out.push(ScriptCmd {
+                        cwd: None,
+                        words: vec!["awk".to_string(), file],
+                        vars: Vec::new(),
+                        unknown: None,
+                    }),
+                    None => out.push(unknown_cmd(
+                        "getline < a file named at run time".to_string(),
+                    )),
+                }
             }
         }
     }
     out
+}
+
+/// The `-v NAME=VALUE` (also `-vNAME=VALUE`, `--assign=NAME=VALUE`,
+/// `--assign NAME=VALUE`) assignments of an awk command line, before its
+/// program, in order.
+fn awk_assigns(argv: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        let given = match a {
+            "--" => break,
+            "-v" | "--assign" => {
+                i += 1;
+                argv.get(i).map(String::as_str)
+            }
+            "-F" | "-f" => {
+                i += 2;
+                continue;
+            }
+            _ if a.starts_with("--assign=") => Some(&a["--assign=".len()..]),
+            _ if a.starts_with("-v") => Some(&a[2..]),
+            _ if a.starts_with('-') && a.len() > 1 => None,
+            _ => break,
+        };
+        if let Some((n, v)) = given.and_then(|g| g.split_once('=')) {
+            out.push((n.to_string(), v.to_string()));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The value of the awk variable `expr` when it is a name the command line
+/// assigns with `-v` (see [`awk_assigns`]) and the program `code` (its
+/// characters outside strings and regular expressions, with their places)
+/// uses only as a file: after `<`, or in `close(...)`. Any other use might
+/// set it (`f = $1`, `getline f`, `sub(/x/, "y", f)`), so it is not known.
+fn awk_fixed_var(
+    expr: &str,
+    assigns: &[(String, String)],
+    code: &[(usize, char)],
+) -> Option<String> {
+    let name = expr.trim();
+    let mut it = name.chars();
+    let lead = it.next()?;
+    if !(lead.is_ascii_alphabetic() || lead == '_')
+        || !it.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let value = assigns.iter().rev().find(|(n, _)| n == name)?.1.clone();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let text: Vec<char> = code.iter().map(|x| x.1).collect();
+    let len = name.chars().count();
+    let target: Vec<char> = name.chars().collect();
+    let mut k = 0;
+    while k + len <= text.len() {
+        let hit = text[k..k + len] == target[..]
+            && (k == 0 || !word(text[k - 1]))
+            && text.get(k + len).is_none_or(|&c| !word(c));
+        if hit {
+            let before: String = text[..k].iter().collect();
+            let before = before.trim_end();
+            let ok = (before.ends_with('<') && !before.ends_with("<<"))
+                || before
+                    .strip_suffix('(')
+                    .is_some_and(|b| b.trim_end().ends_with("close"));
+            if !ok {
+                return None;
+            }
+            k += len;
+        } else {
+            k += 1;
+        }
+    }
+    Some(value)
 }
 
 /// Whether awk code ends with `getline` or `getline VAR` before a `<`.
@@ -9357,6 +9464,15 @@ impl Sink {
             self.eline(s);
         }
     }
+    /// Bytes for the standard error the command's expansion would write to
+    /// (see [`Sink::expansion_eline`]).
+    fn expansion_write(&mut self, b: &[u8]) {
+        if self.before_redirs {
+            self.parent_err.extend_from_slice(b);
+        } else {
+            self.ewrite(b);
+        }
+    }
     fn ewrite(&mut self, b: &[u8]) {
         match self.err_mode {
             ErrMode::Real => write_real_stderr(b),
@@ -9623,6 +9739,15 @@ struct Shell {
     /// Whether a command has finished: bash sets `PIPESTATUS` then, so
     /// `test -v PIPESTATUS` is false before it.
     ran_any: bool,
+    /// Where the standard error of a command substitution goes (round 108c):
+    /// that of the command whose words are being expanded, as the mode of
+    /// its sink (`{ v=$(ls x); } 2>/dev/null` hides the error, and `2>&1`
+    /// puts it among the output in the order it came).
+    expand_err: ErrMode,
+    /// What command substitutions wrote to a standard error that is not the
+    /// shell's own (see `expand_err`), not yet written into the sink of the
+    /// command they were expanded for.
+    subst_err: Vec<u8>,
 }
 
 const SHELL_NAME: &str = "ish";
@@ -9839,6 +9964,7 @@ impl Shell {
     /// the message goes to stderr, and the script ends with status 1 (127 in a `-c` string).
     fn unbound_refusal(&mut self, sink: &mut Sink) -> Option<Flow> {
         let msg = self.unbound.take()?;
+        self.take_subst_err(sink);
         sink.expansion_eline(&msg);
         // bash 5.2 ends a `-c` string with 127 for a failed `${x:?}` or an
         // unbound variable, and a script file (or stdin) with 1; a failed
@@ -9864,6 +9990,7 @@ impl Shell {
     /// Expand a word into fields: parameter and command substitution, field
     /// splitting of unquoted results, then pathname expansion.
     fn expand(&mut self, w: &Word, stdin: &mut Input) -> Vec<String> {
+        let no_glob = EXPAND_NO_GLOB.with(|f| f.replace(false));
         // Each field is built as (text, glob-eligible mask per char).
         let mut fields: Vec<(String, Vec<bool>)> = Vec::new();
         let mut cur = String::new();
@@ -10062,20 +10189,21 @@ impl Shell {
             // `[` command itself) cannot match anything but itself, and the
             // directory is not read for it.
             let mut open = false;
-            let globby = text.chars().zip(mask.iter()).any(|(c, &m)| {
-                if !m {
-                    return false;
-                }
-                match c {
-                    '*' | '?' => true,
-                    '[' => {
-                        open = true;
-                        false
+            let globby = !no_glob
+                && text.chars().zip(mask.iter()).any(|(c, &m)| {
+                    if !m {
+                        return false;
                     }
-                    ']' => open,
-                    _ => false,
-                }
-            });
+                    match c {
+                        '*' | '?' => true,
+                        '[' => {
+                            open = true;
+                            false
+                        }
+                        ']' => open,
+                        _ => false,
+                    }
+                });
             if globby {
                 // Escape quoted/backslash-escaped glob characters (`\-`, `\*`,
                 // `\]`, etc.) inside any path component that goes through
@@ -10299,10 +10427,27 @@ impl Shell {
             Some(v) => colon && v.is_empty(),
         };
         let kind = op.trim_start_matches(':');
-        let as_text = assign || matches!(kind, "=" | "?");
+        // The message of `${x:?word}` is split and joined with spaces in
+        // every context, quoted or an assignment too, and not globbed, as
+        // bash 5.2 writes it (`v='a  b'; x=${u:?$v}` says `u: a b`; round
+        // 108c, where 106c had kept it whole).
+        let as_text = (assign && kind != "?") || kind == "=";
         let operand = |sh: &mut Shell, stdin: &mut Input| {
             if as_text {
                 sh.expand_assign(word, stdin)
+            } else if kind == "?" {
+                // Inside double quotes too: what its expansions give is split.
+                let unquoted: Word = word
+                    .iter()
+                    .map(|p| match p {
+                        Part::Var(n, o, true) => Part::Var(n.clone(), o.clone(), false),
+                        Part::Cmd(b, true) => Part::Cmd(b.clone(), false),
+                        Part::Arith(e, true) => Part::Arith(e.clone(), false),
+                        other => other.clone(),
+                    })
+                    .collect();
+                EXPAND_NO_GLOB.with(|f| f.set(true));
+                sh.expand(&unquoted, stdin).join(" ")
             } else {
                 sh.expand(word, stdin).join(" ")
             }
@@ -10582,7 +10727,7 @@ impl Shell {
         let mut input = Input::buf(Vec::new());
         let fields = self.expand(w, &mut input);
         let fail = |this: &mut Self, msg: String| {
-            write_real_stderr(&name_bytes(&format!("{msg}\n")));
+            this.subst_ewrite(&name_bytes(&format!("{msg}\n")));
             this.last = 1;
             String::new()
         };
@@ -10597,7 +10742,7 @@ impl Shell {
                 self.last = 0;
                 if d.contains(&0) {
                     d.retain(|&b| b != 0);
-                    write_real_stderr(
+                    self.subst_ewrite(
                         format!(
                             "{SHELL_NAME}: warning: command substitution: ignored null byte in input\n"
                         )
@@ -10615,6 +10760,27 @@ impl Shell {
     }
 
     /// `$(…)`: run the body and take its stdout, less trailing newlines.
+    /// Write what command substitutions sent to standard error (see
+    /// [`Shell::subst_err`]) into `sink`, as the expansion of its command
+    /// writes (round 108c).
+    fn take_subst_err(&mut self, sink: &mut Sink) {
+        if !self.subst_err.is_empty() {
+            let err = std::mem::take(&mut self.subst_err);
+            sink.expansion_write(&err);
+        }
+    }
+
+    /// Bytes a command substitution writes to its standard error itself (a
+    /// warning, a file `$(< f)` cannot read): where [`Shell::expand_err`]
+    /// says that goes.
+    fn subst_ewrite(&mut self, b: &[u8]) {
+        match self.expand_err {
+            ErrMode::Real => write_real_stderr(b),
+            ErrMode::Null => {}
+            ErrMode::Merge | ErrMode::Capture => self.subst_err.extend_from_slice(b),
+        }
+    }
+
     fn substitute(&mut self, body: &str, stdin: &mut Input) -> String {
         // Bash forks for a command substitution while the later stages of
         // the pipeline start: they have opened their files when it runs, but
@@ -10633,7 +10799,7 @@ impl Shell {
         let list = match parse(body) {
             Ok(l) => l,
             Err(Unsupported { what, .. }) => {
-                write_real_stderr(&name_bytes(&format!(
+                self.subst_ewrite(&name_bytes(&format!(
                     "{SHELL_NAME}: command substitution uses {what}, which this shell does not run\n"
                 )));
                 self.last = 2;
@@ -10645,7 +10811,19 @@ impl Shell {
         if let Some(Redir::In(w)) = bare_input_redirect(&list) {
             return self.substitute_file(&w.clone());
         }
-        let mut sink = Sink::new(ErrMode::Real);
+        // Its standard error is that of the command it is in (round 108c:
+        // it was always the shell's own, so `{ v=$(ls x); } 2>/dev/null`
+        // showed the error): written at once when that is the shell's own or
+        // nowhere, else held and written into that command's sink when the
+        // expansion is done, in the order it came. What other substitutions
+        // of the command held is kept apart from the commands run here.
+        let outer_err = self.expand_err;
+        let pending_err = std::mem::take(&mut self.subst_err);
+        let mut sink = Sink::new(match outer_err {
+            ErrMode::Real => ErrMode::Real,
+            ErrMode::Null => ErrMode::Null,
+            ErrMode::Merge | ErrMode::Capture => ErrMode::Capture,
+        });
         // The substitution reads the standard input its command has, through
         // the same offset (`x=$(cat)` in `while read l; do ...; done < f` takes
         // the rest of `f`), the shell's own standard input included, as bash's
@@ -10678,6 +10856,11 @@ impl Shell {
         self.subst_depth += 1;
         let outer_external = EXTERNAL_RAN.with(|f| f.replace(false));
         let flow = self.run_list(&list, input, &mut sink);
+        self.take_subst_err(&mut sink);
+        self.expand_err = outer_err;
+        let mut held = pending_err;
+        held.append(&mut sink.err);
+        self.subst_err = held;
         STDOUT_FILE.with(|s| *s.borrow_mut() = stdout_file);
         let ran_external = EXTERNAL_RAN.with(|f| f.replace(outer_external));
         EXTERNAL_RAN.with(|f| f.set(outer_external || ran_external));
@@ -10697,7 +10880,7 @@ impl Shell {
         let mut out = std::mem::take(&mut sink.out);
         if out.contains(&0) {
             out.retain(|&b| b != 0);
-            write_real_stderr(
+            self.subst_ewrite(
                 format!(
                     "{SHELL_NAME}: warning: command substitution: ignored null byte in input\n"
                 )
@@ -10869,6 +11052,7 @@ impl Shell {
     fn run_list(&mut self, list: &List, stdin: &mut Input, sink: &mut Sink) -> Flow {
         let mut status = 0;
         for ao in list.iter() {
+            self.take_subst_err(sink);
             // The reader of this stage has what it will take: a command that
             // writes now gets SIGPIPE in bash, after it did its other work.
             // A stage that runs programs is timed: its write gets SIGPIPE
@@ -10904,6 +11088,12 @@ impl Shell {
                 other => return other,
             }
             sink.flush_stream();
+            // The file of this compound's `>` now stands where its writes
+            // reached: the next command starts writing there (see
+            // `STDOUT_BASE`).
+            if let Some(st) = sink.stream.as_ref().filter(|st| !st.append) {
+                STDOUT_BASE.with(|b| b.set(Some(st.pos)));
+            }
             sink.pump();
             if sink.broken {
                 return Flow::Exit(141);
@@ -10981,6 +11171,7 @@ impl Shell {
         }
         // The shell's state, which the stages may change.
         let state = self.subshell_state();
+        let held_err = std::mem::take(&mut self.subst_err);
         let scalars = (
             self.last,
             self.line,
@@ -11080,6 +11271,7 @@ impl Shell {
         EXEC_REDIRS.with(|r| *r.borrow_mut() = lists.8);
         bash_time::set(clock);
         self.restore_subshell(state);
+        self.subst_err = held_err;
         (
             self.last,
             self.line,
@@ -11715,6 +11907,9 @@ impl Shell {
         // so that the writer can tell a write made after that (see
         // `wait_streaming`).
         let orphans: Vec<Orphan> = (0..n).map(|_| Orphan::default()).collect();
+        // Each stage runs on a copy of this shell: what substitutions held
+        // for the command around goes out first, once (round 108c).
+        self.take_subst_err(sink);
         let err_mode = sink.err_mode;
         let merge_up = err_mode == ErrMode::Merge;
         let remaining = crate::safety::remaining_deadline();
@@ -11977,7 +12172,13 @@ impl Shell {
         let opened = OPENED.with(|o| o.borrow().len());
         let mark = crate::journal::mark();
         let entered_before = std::mem::replace(&mut self.body_entered, false);
+        // What a substitution of the command around this one wrote to its
+        // standard error came before this command (round 108c); this
+        // command's own words are expanded for the standard error it has.
+        self.take_subst_err(sink);
+        let outer_err = std::mem::replace(&mut self.expand_err, sink.err_mode);
         let flow = self.run_cmd_body(cmd, stdin, sink);
+        self.expand_err = outer_err;
         self.ran_any = true;
         let entered = std::mem::replace(&mut self.body_entered, entered_before);
         if !entered && !matches!(cmd, Cmd::Simple { .. }) && matches!(flow, Flow::Next(c) if c != 0)
@@ -12007,6 +12208,7 @@ impl Shell {
                     let special = path == "/dev/null" || endless_device(&path).is_some();
                     if !special {
                         if let Err(e) = std::fs::File::open(&path) {
+                            self.take_subst_err(sink);
                             sink.expansion_eline(&format!(
                                 "{SHELL_NAME}: {path}: {}",
                                 io_reason(&e)
@@ -12029,6 +12231,7 @@ impl Shell {
                 continue;
             }
             if let Err(msg) = open_target(&path, append) {
+                self.take_subst_err(sink);
                 sink.expansion_eline(&msg);
                 self.last = 1;
                 return Some(Flow::Next(1));
@@ -12048,6 +12251,7 @@ impl Shell {
                     }
                 }
                 Err(e) => {
+                    self.take_subst_err(sink);
                     sink.expansion_eline(&format!("{SHELL_NAME}: {path}: {}", io_reason(&e)));
                     self.last = 1;
                     return Some(Flow::Next(1));
@@ -12345,13 +12549,18 @@ impl Shell {
         };
         let split = dual.is_some();
         // Both descriptors going to one place keep their order (merged); else
-        // standard error is captured to be sent on its own.
+        // standard error is captured to be sent on its own. A command that
+        // leaves both where they were (`< f`, `<<< w`, `> /dev/stdout`, `2>
+        // /dev/stderr`) writes its errors as the command around it does
+        // (round 108c): inside a merged one (`{ while ...; done < list; } >
+        // log 2>&1`) they stay in the order they were written among its
+        // output, where a capture wrote them all before it.
         let err_mode = if d1 == d2 && !split {
             ErrMode::Merge
         } else if d2 == Dest::Null {
             ErrMode::Null
-        } else if d2 == Dest::Err && sink.err_mode == ErrMode::Real {
-            ErrMode::Real
+        } else if d2 == Dest::Err && (d1 == Dest::Out || sink.err_mode == ErrMode::Real) {
+            sink.err_mode
         } else {
             ErrMode::Capture
         };
@@ -12409,13 +12618,36 @@ impl Shell {
             _ => None,
         };
         STDOUT_FILE.with(|s| *s.borrow_mut() = own_file);
+        let own_base = match &d1 {
+            Dest::File(_, append) => (!*append).then_some(0),
+            Dest::Out => match &sink.stream {
+                Some(st) => (!st.append).then(|| st.pos + sink.out.len() as u64),
+                None => STDOUT_BASE
+                    .with(|b| b.get())
+                    .map(|b| b + sink.out.len() as u64),
+            },
+            _ => None,
+        };
+        let outer_base = STDOUT_BASE.with(|b| b.replace(own_base));
         let outer_null = STDOUT_NULL.with(|s| s.replace(d1 == Dest::Null));
         self.body_entered = true;
+        // A compound command's own words (a `for` list) are expanded after its
+        // redirections apply; a simple command's before (round 108c).
+        self.take_subst_err(sink);
+        let expand_err = if matches!(cmd, Cmd::Simple { .. }) {
+            sink.err_mode
+        } else {
+            local.err_mode
+        };
+        let outer_expand_err = std::mem::replace(&mut self.expand_err, expand_err);
         let flow = match local_in.as_mut() {
             Some(i) => self.run_cmd_inner(cmd, i, &mut local),
             None => self.run_cmd_inner(cmd, stdin, &mut local),
         };
+        self.expand_err = outer_expand_err;
+        self.take_subst_err(&mut local);
         STDOUT_NULL.with(|s| s.set(outer_null));
+        STDOUT_BASE.with(|b| b.set(outer_base));
         STDOUT_FILE.with(|s| *s.borrow_mut() = outer_file);
         local.flush_stream();
         if local.pipe.is_some() {
@@ -12508,6 +12740,7 @@ impl Shell {
             return self.unbound_refusal(sink);
         }
         let msg = self.unbound.take()?;
+        self.take_subst_err(sink);
         sink.expansion_eline(&msg);
         let status = if self.subst_depth > 0 || self.errexit {
             1
@@ -12871,6 +13104,7 @@ impl Shell {
                     continue;
                 }
                 if is_readonly_var(name) {
+                    self.take_subst_err(sink);
                     sink.expansion_eline(&self.expansion_message(name, "readonly variable"));
                     self.last = 1;
                     if !self.errexit || self.errexit_off > 0 {
@@ -12884,6 +13118,7 @@ impl Shell {
                 }
             } else {
                 if is_readonly_var(name) {
+                    self.take_subst_err(sink);
                     sink.expansion_eline(&self.expansion_message(name, "readonly variable"));
                     if self.errexit {
                         self.exported.truncate(exported_before);
@@ -14474,7 +14709,7 @@ impl Shell {
                 }
             }
         }
-        let status = self.run_piped(cmd, &argv[0], stdin, sink);
+        let status = self.run_piped(cmd, argv, &argv[0], stdin, sink);
         if crate::safety::current_mode() == crate::safety::Mode::Agent {
             crate::safety::note_exec_products(argv, &redirs, started);
         }
@@ -14628,7 +14863,11 @@ impl Shell {
             }
         }
         crate::safety::strip_ironshell_env(&mut cmd);
-        let status = self.run_piped(cmd, script, stdin, sink);
+        let words: Vec<String> = std::iter::once(cmd.get_program())
+            .chain(cmd.get_args())
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let status = self.run_piped(cmd, &words, script, stdin, sink);
         CHILD_STDIN.with(|c| c.borrow_mut().take());
         // What the script did not read is the next command's: the file's
         // offset, which the child shares, says how much it used.
@@ -14697,6 +14936,7 @@ impl Shell {
     fn run_piped(
         &mut self,
         mut cmd: std::process::Command,
+        words: &[String],
         name: &str,
         stdin: &mut Input,
         sink: &mut Sink,
@@ -14717,7 +14957,7 @@ impl Shell {
                 .as_ref()
                 .is_some_and(|d| d.out.1 || d.err.1 || is_native_pe(&program));
         if !ordered {
-            return self.run_piped_inner(cmd, name, stdin, sink);
+            return self.run_piped_inner(cmd, words, name, stdin, sink);
         }
         // A program of the MSYS runtime with a `>>` among the two (`prog >f
         // 2>>f`): the runtime's own `sh` opens the appended file for it and
@@ -14733,14 +14973,14 @@ impl Shell {
                 .as_ref()
                 .and_then(|d| msys_append_wrapper(&cmd, d))
             {
-                return self.run_piped_inner(wrapped, name, stdin, sink);
+                return self.run_piped_inner(wrapped, words, name, stdin, sink);
             }
         } else if is_native_pe(&program) {
-            return self.run_native_dual(cmd, name, stdin, sink);
+            return self.run_native_dual(cmd, words, name, stdin, sink);
         }
         sink.flush_dual();
         let (Ok((ro, wo)), Ok((re, we))) = (std::io::pipe(), std::io::pipe()) else {
-            return self.run_piped_inner(cmd, name, stdin, sink);
+            return self.run_piped_inner(cmd, words, name, stdin, sink);
         };
         cmd.stdout(wo);
         cmd.stderr(we);
@@ -14762,7 +15002,7 @@ impl Shell {
         let (to, te) = (reader(ro, false), reader(re, true));
         KEEP_STDIO.with(|k| k.set(true));
         let dual = sink.dual.take();
-        let status = self.run_piped_inner(cmd, name, stdin, sink);
+        let status = self.run_piped_inner(cmd, words, name, stdin, sink);
         sink.dual = dual;
         KEEP_STDIO.with(|k| k.set(false));
         let _ = (to.join(), te.join());
@@ -14791,6 +15031,7 @@ impl Shell {
     fn run_native_dual(
         &mut self,
         cmd: std::process::Command,
+        words: &[String],
         name: &str,
         stdin: &mut Input,
         sink: &mut Sink,
@@ -14806,7 +15047,7 @@ impl Shell {
                 let at = o.stream_position().ok()?;
                 Some(len.min(at))
             });
-        let status = self.run_piped_inner(cmd, name, stdin, sink);
+        let status = self.run_piped_inner(cmd, words, name, stdin, sink);
         let (Some(start), Some(d)) = (start, sink.dual.as_mut()) else {
             return status;
         };
@@ -14848,6 +15089,7 @@ impl Shell {
     fn run_piped_inner(
         &mut self,
         mut cmd: std::process::Command,
+        words: &[String],
         name: &str,
         stdin: &mut Input,
         sink: &mut Sink,
@@ -14950,6 +15192,15 @@ impl Shell {
         // not read it (`[ -p /dev/stdin ]`, `echo /dev/stdin`) is given a
         // pipe, which it can test, and what it does not read through it is
         // left for the commands after it.
+        // Round 108c: a pipe is given only to a program proven not to read
+        // that name (see [`may_read_own_stdin_by_name`]), judged from the
+        // words it is given, not from the text this shell writes on its
+        // command line (a word with a quote is written quoted for the MSYS
+        // runtime, which hid `sh -c 'cat "/dev/stdin"'` from the judge). Any
+        // other program that names it, one the judge cannot read through
+        // included, is given the file and takes the rest: an MSYS program
+        // cannot open the name on any pipe this shell can make, so a pipe
+        // there fails as `No such file or directory`.
         // A file named with `<` is given whole, at the shell's offset in it,
         // so a program that reopens it by `/dev/stdin` reads it from its
         // start, as Linux reopens the file itself (round 106c: `while read l;
@@ -14960,8 +15211,8 @@ impl Shell {
         let mut shared_base = stdin.pos;
         let mut shared_file: Option<(TempFile, std::fs::File)> = None;
         let mut consumes_all = false;
-        if feed && cfg!(windows) && names_own_stdin(&cmd) {
-            let pipe_reader = !stdin.file && reads_own_stdin_by_name(&cmd);
+        if feed && cfg!(windows) && names_own_stdin(words) {
+            let pipe_reader = !stdin.file && may_read_own_stdin_by_name(words);
             if stdin.file || pipe_reader {
                 if let Some((tmp, track, base)) = stdin_temp_file(stdin, whole) {
                     if let Ok(file) = track.try_clone() {
@@ -15661,10 +15912,10 @@ fn relay_crlf(src: &mut dyn Read, to: &mut std::io::PipeWriter) {
 
 /// Whether a program's words name its own standard input by a path
 /// (`/dev/stdin`, `/dev/fd/0`, `/proc/self/fd/0`), as `sh -c 'cat /dev/stdin'`
-/// and `sed '1r /dev/stdin' f` do.
-fn names_own_stdin(cmd: &std::process::Command) -> bool {
-    cmd.get_args().any(|a| {
-        let a = a.to_string_lossy();
+/// and `sed '1r /dev/stdin' f` do. `words` are the program and its arguments
+/// as it receives them.
+fn names_own_stdin(words: &[String]) -> bool {
+    words.iter().skip(1).any(|a| {
         a.contains("/dev/stdin") || a.contains("/dev/fd/0") || a.contains("/proc/self/fd/0")
     })
 }
@@ -15686,17 +15937,21 @@ const NO_READ_PROGRAMS: &[&str] = &[
 ];
 
 /// Whether a program that names its own standard input in its words (see
-/// [`names_own_stdin`]) reads it by that name (round 106c): a command it
-/// runs (itself, the command `env` or a wrapper runs, a command of a `sh -c`
-/// string, a script a shell reads) has such a name in a word and is not
-/// one of [`NO_READ_PROGRAMS`], or a `sh -c` string reads it with `<`. A
-/// shell's own `-c` string and the `$0` after it are not read as files; a
-/// command line too large to read through is taken to read it.
-fn reads_own_stdin_by_name(cmd: &std::process::Command) -> bool {
-    let argv: Vec<String> = std::iter::once(cmd.get_program())
-        .chain(cmd.get_args())
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
+/// [`names_own_stdin`]) may read it by that name: false only when that is
+/// proven (round 108c; round 106c asked the opposite question, and a
+/// command it could not read through counted as not reading, which gave a
+/// reader a pipe it cannot open). `words` are the program and its arguments
+/// as it receives them. It is proven when every command the line runs is
+/// known (see [`composed_commands`]: not truncated, none `unknown`, none
+/// without words), and none of them that has such a name in a word reads
+/// it: each is one of [`NO_READ_PROGRAMS`], `env` or a wrapper (whose
+/// command is judged on its own), or a shell that is not given the name as
+/// its script file; and no `sh -c` string reads it with `<`. A shell's own
+/// `-c` string and the `$0` after it are not read as files.
+fn may_read_own_stdin_by_name(words: &[String]) -> bool {
+    if words.is_empty() {
+        return true;
+    }
     let redirected = |w: &str| {
         w.match_indices('<').any(|(i, _)| {
             let rest = w[i + 1..].trim_start();
@@ -15705,16 +15960,19 @@ fn reads_own_stdin_by_name(cmd: &std::process::Command) -> bool {
                 .any(|n| rest.starts_with(n))
         })
     };
-    if argv[1..].iter().any(|w| redirected(w)) {
+    if words[1..].iter().any(|w| redirected(w)) {
         return true;
     }
-    let comp = composed_commands(&argv, &ComposeCtx::default());
+    let comp = composed_commands(words, &ComposeCtx::default());
     if comp.truncated {
         return true;
     }
     comp.cmds.iter().any(|c| {
+        if c.unknown.is_some() {
+            return true;
+        }
         let Some(first) = c.argv.first() else {
-            return false;
+            return true;
         };
         let prog = program_base(first);
         if prog == "env"
@@ -20192,7 +20450,8 @@ fn jail_refusal(tool: &str, path: &str) -> Option<String> {
 fn jail_refusal_unread(tool: &str, path: &str) -> Option<String> {
     // `/dev/null` is no file of the workspace's or anyone's: it holds nothing.
     // Nor is `/dev/stdin`: it is this command's own input, which `read_inputs`
-    // takes from the stream and never opens.
+    // takes from the stream, or reads again from the `<` file it came from,
+    // which is judged by its own name.
     if matches!(
         path,
         "/dev/null" | "/dev/stdin" | "/dev/fd/0" | "/dev/zero" | "/dev/urandom" | "/dev/random"
@@ -20242,6 +20501,24 @@ fn read_inputs(
             continue;
         }
         if f == "/dev/stdin" || f == "/dev/fd/0" {
+            // A regular file given with `<` is opened again by this name, as
+            // Linux (and the MSYS runtime) reopen it: read from its start,
+            // and the offset of the shell's input does not move (round 108c,
+            // as 106c made it for a program). macOS opens a copy of the
+            // descriptor, which shares that offset.
+            if !cfg!(target_os = "macos") {
+                // Judged again as any file read is: the name may have been
+                // given another file since the shell opened it.
+                let again = stdin
+                    .src
+                    .as_deref()
+                    .filter(|p| jail_refusal(tool, p).is_none())
+                    .and_then(|p| read_file(p).ok());
+                if let Some(d) = again {
+                    out.push((f.clone(), d));
+                    continue;
+                }
+            }
             out.push((f.clone(), stdin.read_all()));
             continue;
         }
@@ -23694,26 +23971,38 @@ fn cat(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         inputs.push(Vec::new());
     }
     let out_file = STDOUT_FILE.with(|s| s.borrow().clone());
+    // GNU cat 9 will not copy a file onto itself when it would read from
+    // before where it writes (round 108c; the size alone was asked before):
+    // where standard output stands is its offset after a `>` (where the
+    // command started writing, and what it wrote since), the end of the file
+    // after a `>>`.
+    let base = STDOUT_BASE.with(|b| b.get());
+    let out_at = |sink: &Sink, out: &str| -> u64 {
+        let pending = sink.out.len() as u64;
+        match base {
+            Some(b) => b + pending,
+            None => std::fs::metadata(out).map_or(0, |m| m.len()) + pending,
+        }
+    };
     for one in &inputs {
         // Standard input is the output file too (`cat < f >> f`).
         if let (Some(out), Some(src)) = (&out_file, &stdin.src) {
             if (one.is_empty() || one.as_slice() == ["-"])
                 && same_file(src, out)
-                && std::fs::metadata(src).is_ok_and(|m| m.len() > 0)
+                && (stdin.pos as u64) < out_at(sink, out)
             {
                 sink.eline("cat: -: input file is output file");
                 status = 1;
                 continue;
             }
         }
-        // GNU cat will not copy a file onto itself: when standard output is the
-        // file it is about to read, and the file holds something.
+        // A file named: read from its start.
         if let (Some(out), [name]) = (&out_file, one.as_slice()) {
             let same = name != "-"
                 && std::fs::canonicalize(name)
                     .ok()
                     .is_some_and(|a| std::fs::canonicalize(out).ok().is_some_and(|b| a == b))
-                && std::fs::metadata(name).is_ok_and(|m| m.len() > 0);
+                && 0 < out_at(sink, out);
             if same {
                 sink.eline(&format!("cat: {name}: input file is output file"));
                 status = 1;
@@ -24470,7 +24759,18 @@ fn touch(args: &[String], sink: &mut Sink) -> Util {
                 continue;
             }
         };
-        let res = if Path::new(&resolved).exists() {
+        let res = if Path::new(&resolved).is_dir() {
+            // A directory gets the current time, as GNU touch gives it (round
+            // 108c: it was opened for writing, which a directory refuses).
+            crate::safety::note_in_place_open(&resolved);
+            touch_dir(Path::new(&resolved)).map_err(|e| {
+                format!(
+                    "touch: cannot touch {}: {}",
+                    gnu_quote_always(f),
+                    io_reason(&e)
+                )
+            })
+        } else if Path::new(&resolved).exists() {
             crate::safety::open_in_place("posix", Path::new(&resolved), true)
                 .and_then(|file| {
                     file.set_modified(std::time::SystemTime::now())
@@ -24504,6 +24804,30 @@ fn touch(args: &[String], sink: &mut Sink) -> Util {
         }
     }
     Util::Done(status)
+}
+
+/// Give the directory `path` the current access and modification time, as
+/// `touch DIR` does. Windows opens a directory only with backup semantics, and
+/// for its attributes only.
+fn touch_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let dir = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+    };
+    #[cfg(not(windows))]
+    let dir = std::fs::File::open(path)?;
+    let now = std::time::SystemTime::now();
+    dir.set_times(
+        std::fs::FileTimes::new()
+            .set_accessed(now)
+            .set_modified(now),
+    )
 }
 
 /// Run a builtin by name, as the jailed `rm` and `rmdir` of the language run, so
@@ -31138,6 +31462,8 @@ fn run_named(src: &str, script_name: &str, args: &[String]) -> Option<i32> {
         loop_depth: 0,
         cmd_sub_status: None,
         ran_any: false,
+        expand_err: ErrMode::Real,
+        subst_err: Vec::new(),
     };
     let mut stdin = Input::own();
     let mut sink = Sink::new(ErrMode::Real);
@@ -33011,6 +33337,8 @@ mod tests {
             loop_depth: 0,
             cmd_sub_status: None,
             ran_any: false,
+            expand_err: ErrMode::Null,
+            subst_err: Vec::new(),
         };
         let mut stdin = Input::buf(Vec::new());
         let mut sink = Sink::new(ErrMode::Null);
