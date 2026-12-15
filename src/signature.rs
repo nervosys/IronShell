@@ -12571,9 +12571,9 @@ rmdir(work_dir)
         subject_required: false,
         aliases: &[],
         subject: None,
-        params: &[req("path", Ty::Str, "a .tar, .tar.gz or .tgz file")],
+        params: &[req("path", Ty::Str, "a tar archive (plain, gzip, bzip2, xz or zstd), an ar archive such as a .deb, or a cpio archive")],
         returns: "Array",
-        doc: "Entries of a tar archive as {path, size, kind}.",
+        doc: "Entries of a tar, ar or cpio archive as {path, size, kind}, the members tar_extract reads; kind is file, dir, link (with its target) or other (a device or FIFO). The format is found from the bytes, not the name; a file that is none of them is E_BAD_ARG naming what it is.",
         examples: &[
             (r#"tar_list("tests/fixtures/archives/sample.tar.gz") | map(fn(e) => e.path)"#, r#"["README.txt", "src/files.rs"]"#),
         ],
@@ -13362,7 +13362,7 @@ from_json(gh_repo_cmd("view", "octo/example", "--json", "name,description").stdo
         subject: None,
         params: &[req("archive", Ty::Str, "a tar archive (also an ar archive such as a .deb, or a cpio archive)"), opt("dest", Ty::Str, "directory to extract into; default the current one")],
         returns: "Bool",
-        doc: "Extract a tar archive, or an ar archive (a .deb package, a static library) or a cpio archive (newc, crc, odc), whose link and device entries are skipped with a note. Entries that would land outside the destination (absolute names, `..` components, and symlinks or hard links with such targets) are refused with E_POLICY_DENY before anything is written, and so is an entry that would land outside the destination through a link or junction already there (E_OUTSIDE_WORKSPACE when it also leaves the workspace). A bzip2, xz or zstd archive has its member names checked through tar -tf; its link targets are left to tar's own protection. A failure is E_TOOL_FAILED with the reason. Limits, each E_BUDGET_EXCEEDED with the partial extraction removed: 1 GiB of uncompressed bytes (IRONSHELL_EXTRACT_MAX_BYTES), 100000 entries (IRONSHELL_EXTRACT_MAX_ENTRIES); the byte count of a bzip2, xz or zstd archive is the size its headers declare.",
+        doc: "Extract a tar archive, or an ar archive (a .deb package, a static library) or a cpio archive (newc, crc, odc), whose device entries are skipped with a note. Entries that would land outside the destination (absolute names, `..` components, and symlinks or hard links with such targets), and an entry that goes through an earlier link entry of the archive, are refused with E_POLICY_DENY before anything is written, and so is an entry that would land outside the destination through a link or junction already there (E_OUTSIDE_WORKSPACE when it also leaves the workspace). A link that stays inside is created only for a plain or gzip tar in human mode, and is otherwise skipped with a note naming it; in agent mode a bzip2, xz or zstd tar with a link is refused, as the system tar would create it. A bzip2, xz or zstd archive has its member names checked through tar -tf; its link targets are left to tar's own protection. A failure is E_TOOL_FAILED with the reason. Limits, each E_BUDGET_EXCEEDED with the partial extraction removed: 1 GiB of uncompressed bytes (IRONSHELL_EXTRACT_MAX_BYTES), 100000 entries (IRONSHELL_EXTRACT_MAX_ENTRIES); the byte count of a bzip2, xz or zstd archive is the size its headers declare.",
         examples: &[
             (r#"tar_extract("tests/fixtures/archives/sample.tar.gz", fs_tempdir("ae_tar"))"#, r#"true"#),
             (r#"tar_extract("no-such.tar")"#, r#"error: E_TOOL_FAILED"#),
@@ -13460,7 +13460,7 @@ rmdir(work_dir)
         subject: None,
         params: &[req("archive", Ty::Str, "a .zip file"), opt("dest", Ty::Str, "directory to extract into; default the current one")],
         returns: "Bool",
-        doc: "Extract a zip archive. Entries that would land outside the destination (absolute names, drive or UNC paths, `..` components) are refused with E_POLICY_DENY before anything is written, and so is an entry that would land outside the destination through a link or junction already there (E_OUTSIDE_WORKSPACE when it also leaves the workspace). Extracted in-process: files and empty folders are written under the destination (created if missing), symbolic-link entries are not created, and true is returned only after the entries were written. A file that is not a zip is E_BAD_ARG; a missing one is E_NOT_FOUND. Limits, each E_BUDGET_EXCEEDED with the partial extraction removed: 1 GiB of uncompressed bytes counted as written (IRONSHELL_EXTRACT_MAX_BYTES), 100000 entries (IRONSHELL_EXTRACT_MAX_ENTRIES), and an entry over 100 MB that expands more than 1000:1.",
+        doc: "Extract a zip archive. Entries that would land outside the destination (absolute names, drive or UNC paths, `..` components) are refused with E_POLICY_DENY before anything is written, and so is an entry that would land outside the destination through a link or junction already there (E_OUTSIDE_WORKSPACE when it also leaves the workspace). A symbolic link that leaves the destination, and an entry that goes through an earlier link entry, are refused the same way. Extracted in-process: files and empty folders are written under the destination (created if missing), symbolic-link entries are not created and are named in a note on stderr, and true is returned only after the entries were written. A file that is not a zip is E_BAD_ARG; a missing one is E_NOT_FOUND. Limits, each E_BUDGET_EXCEEDED with the partial extraction removed: 1 GiB of uncompressed bytes counted as written (IRONSHELL_EXTRACT_MAX_BYTES), 100000 entries (IRONSHELL_EXTRACT_MAX_ENTRIES), and an entry over 100 MB that expands more than 1000:1.",
         examples: &[
             (r#"unzip("tests/fixtures/archives/sample.zip", fs_tempdir("ae_zip"))"#, r#"true"#),
             (r#"unzip("no-such.zip")"#, r#"error: E_NOT_FOUND"#),

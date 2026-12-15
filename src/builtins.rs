@@ -4746,6 +4746,124 @@ pub fn alias_groups() -> Vec<Vec<&'static str>> {
     out
 }
 
+/// Refuse a path parameter written as a `file://` URL or with a
+/// percent-escaped separator, in every mode, before any other check (round
+/// 106b S-L5; see [`path_spelling_refusal`]). Only the parameters a builtin's
+/// signature calls paths are judged, as the read jail judges them; a builtin
+/// that takes a remote location (`rsync_sync`, `wget_download`) is given its
+/// URL as it is.
+fn path_spelling_dispatch(name: &str, args: &[Value], input: Option<&Value>) -> Result<()> {
+    let Some(sig) = crate::signature::signature_of(name) else {
+        return Ok(());
+    };
+    let offset = usize::from(sig.subject.is_some() && input.is_none());
+    for (i, arg) in args.iter().enumerate() {
+        let Some(param) = i.checked_sub(offset).and_then(|slot| sig.param_at(slot)) else {
+            continue;
+        };
+        if !crate::security::is_path_param(name, param.name) {
+            continue;
+        }
+        let items: Vec<&str> = match arg {
+            Value::Str(s) => vec![s.as_str()],
+            Value::Array(items) => items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Str(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        for s in items {
+            if let Some(e) = path_spelling_refusal(name, s) {
+                return Err(e.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The refusal of a path written as a `file://` URL (`file:///C:/x/y`) or with
+/// a separator written as its URL escape (`..%2fx`, `a%5Cb`): E_BAD_ARG naming
+/// the path to write instead. Such a text is not a path to the OS; it was taken
+/// as a literal name, so `mkdir("file:///C:/ws/out")` made the folders
+/// `file:`, `C:` and `ws` under the working directory (round 105 S-L5). A
+/// name that exists as written (a file a crawler saved as `a%2Fb.html`) is
+/// left alone, when it lies where the read jail allows. A builtin that takes a
+/// remote location is not judged.
+pub(crate) fn path_spelling_refusal(builtin: &str, s: &str) -> Option<crate::safety::SafetyError> {
+    if crate::security::is_remote_arg(builtin, s) {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let is_file_url = lower.starts_with("file:");
+    let escaped_separator = ["%2f", "%5c"].iter().any(|e| lower.contains(e));
+    if !is_file_url && !escaped_separator {
+        return None;
+    }
+    let resolved = crate::safety::resolve_path_str(s);
+    if !crate::safety::names_a_remote_share(&resolved)
+        && !crate::security::outside_read_jail(&resolved)
+        && std::path::Path::new(&resolved).exists()
+    {
+        return None;
+    }
+    let (what, instead) = if is_file_url {
+        let rest = &s["file:".len()..];
+        let rest = rest.strip_prefix("//").unwrap_or(rest);
+        // `file:///C:/x` names `C:/x`; `file:///x` names `/x`; `file://host/s`
+        // names the share `//host/s`.
+        let path = if rest.starts_with('/') {
+            let b = rest.as_bytes();
+            if b.len() >= 3 && b[1].is_ascii_alphabetic() && b[2] == b':' {
+                rest[1..].to_string()
+            } else {
+                rest.to_string()
+            }
+        } else {
+            format!("//{rest}")
+        };
+        ("a `file://` URL", percent_decode_lossy(&path))
+    } else {
+        (
+            "a separator written as its URL escape (`%2f` or `%5c`)",
+            percent_decode_lossy(s),
+        )
+    };
+    Some(crate::safety::SafetyError {
+        code: crate::safety::ErrorCode::BadArg,
+        message: format!("{builtin}: `{s}` is {what}, not a path"),
+        builtin: builtin.to_string(),
+        hint: format!("write the path itself: `{instead}`"),
+        approval: None,
+        did_you_mean: vec![instead],
+        expected: "a path".to_string(),
+        got: s.to_string(),
+        extra: serde_json::Map::new(),
+    })
+}
+
+/// `s` with each `%XX` escape decoded, read as UTF-8 (lossy).
+fn percent_decode_lossy(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn call_with_input_inner(
     name: &str,
     args: Vec<Value>,
@@ -4772,6 +4890,7 @@ fn call_with_input_inner(
     // `rm` removes a link itself and never follows it, so for its duration a
     // link is judged by where it sits (see `safety::within_workspace`).
     let _link_scope = (name == "rm").then(crate::safety::link_leaf_scope);
+    path_spelling_dispatch(name, &args, input.as_ref())?;
     crate::security::read_jail_dispatch(name, &args, input.as_ref())?;
     crate::security::refuse_key_edit_dispatch(name, &args, input.as_ref())?;
     crate::safety::guard_dispatch(name, &args)?;
@@ -21756,12 +21875,26 @@ fn bi_env(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
 /// `[REDACTED:NAME]` handle instead of the value, so the credential never enters
 /// the program's value space — unless `IRONSHELL_SECRETS=allow`. Human mode and
 /// non-secret names return the value unchanged.
+///
+/// The operator's approval list (`IRONSHELL_APPROVE`, `IRONSHELL_APPROVE_ALL`)
+/// is hidden the same way in agent mode, whatever `IRONSHELL_SECRETS` says
+/// (round 106b): it says which actions were approved ahead of time, which is
+/// the operator's to know, and `$IRONSHELL_APPROVE` under `ish -b` is unset
+/// in agent mode for the same reason.
 fn gate_env_secret(key: &str, val: String) -> Value {
-    if crate::safety::env_secret_gated(key) {
+    if crate::safety::env_secret_gated(key) || operator_env_hidden(key) {
         Value::Str(format!("[REDACTED:{}]", key))
     } else {
         Value::Str(val)
     }
+}
+
+/// Whether the variable `key` is the operator's approval list, which an agent
+/// does not read (see [`gate_env_secret`]). Names are matched without regard
+/// to case, as Windows matches them.
+fn operator_env_hidden(key: &str) -> bool {
+    crate::safety::current_mode() == crate::safety::Mode::Agent
+        && key.to_ascii_uppercase().starts_with("IRONSHELL_APPROVE")
 }
 
 /// set_env(key, value) - Set environment variable
@@ -32384,14 +32517,23 @@ fn bi_tx_rollback(_args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     // process that is gone left open (killed, or crashed before the end of its
     // run), newest first.
     if !crate::tx::is_active() && crate::tx::stale().iter().any(|s| s.operations.is_some()) {
-        let (ids, n) = crate::tx::recover_stale()?;
+        let done = crate::tx::recover_stale()?;
         let mut r = BTreeMap::new();
         r.insert("rolled_back".to_string(), Value::Bool(true));
-        r.insert("restored".to_string(), Value::Int(n as i64));
+        r.insert("restored".to_string(), Value::Int(done.restored as i64));
         r.insert(
             "recovered".to_string(),
-            Value::Array(ids.into_iter().map(Value::Str).collect()),
+            Value::Array(done.ids.into_iter().map(Value::Str).collect()),
         );
+        // A change recorded without a copy of what it replaced (it held a
+        // secret entered privately) cannot be put back by this process: it is
+        // named with why, and the rest was rolled back (round 106b S-L2).
+        if !done.not_restored.is_empty() {
+            r.insert(
+                "not_restored".to_string(),
+                Value::Array(done.not_restored.into_iter().map(Value::Str).collect()),
+            );
+        }
         return Ok(Value::Record(r));
     }
     let n = crate::tx::rollback()?;
@@ -32433,9 +32575,16 @@ fn bi_tx_status(_args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
                     "operations".to_string(),
                     s.operations.map_or(Value::Null, |n| Value::Int(n as i64)),
                 );
+                // Recoverable only when every change can be put back: a
+                // change whose record kept no copy of what it replaced (it
+                // held a secret) cannot be, and is named with why.
                 row.insert(
                     "recoverable".to_string(),
-                    Value::Bool(s.operations.is_some()),
+                    Value::Bool(s.operations.is_some() && s.not_restorable.is_empty()),
+                );
+                row.insert(
+                    "not_restorable".to_string(),
+                    Value::Array(s.not_restorable.into_iter().map(Value::Str).collect()),
                 );
                 Value::Record(row)
             })
@@ -40677,6 +40826,11 @@ fn net_refuse_in_transaction(name: &str) -> Result<()> {
 /// wall-clock bound. A missing tool is E_TOOL_MISSING; no answer in time is a
 /// coded budget stop.
 fn net_run(name: &str, tool: &str, argv: &[&str], secs: u64) -> Result<std::process::Output> {
+    // A PowerShell script goes on stdin (see `ps_script_on_stdin`).
+    if let Some((flags, script)) = ps_script_on_stdin(tool, argv) {
+        let flags = &flags[..flags.len() - 2];
+        return powershell_stdin(name, flags, &String::from_utf8_lossy(&script), secs);
+    }
     let mut cmd = crate::safety::child_command(tool);
     cmd.args(argv);
     crate::safety::output_with_timeout(cmd, secs).map_err(|e| {
@@ -44519,17 +44673,18 @@ fn bi_svc_status(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     crate::safety::reject_option_like("svc_status", std::slice::from_ref(&name))?;
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = crate::safety::child_command("powershell");
-        cmd
-            .args([
-                "-Command",
-                // A missing service exits 3, distinct from every other failure.
-                &crate::ps_script!(
-                    "try {{ Get-Service -Name {} -ErrorAction Stop | Select-Object Name,Status | ConvertTo-Json }} catch {{ if ($_.FullyQualifiedErrorId -like 'NoServiceFoundForGivenName*') {{ exit 3 }} else {{ throw }} }}",
-                    crate::safety::ps_quote(&name)
-                ),
-            ]);
-        let output = bounded_cmd_output("svc_status", "powershell", cmd, PROBE_DEADLINE_SECS)?;
+        // A missing service exits 3, distinct from every other failure.
+        let script = crate::ps_script!(
+                "try {{ Get-Service -Name {} -ErrorAction Stop | Select-Object Name,Status | ConvertTo-Json }} catch {{ if ($_.FullyQualifiedErrorId -like 'NoServiceFoundForGivenName*') {{ exit 3 }} else {{ throw }} }}",
+                crate::safety::ps_quote(&name)
+            );
+        // The script, with the name in it, goes on stdin (see `ps_script_on_stdin`).
+        let output = powershell_stdin(
+            "svc_status",
+            &["-NoProfile", "-NonInteractive"],
+            &script,
+            PROBE_DEADLINE_SECS,
+        )?;
         if output.status.success() {
             let json_str = String::from_utf8_lossy(&output.stdout);
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&json_str) {
@@ -44562,7 +44717,7 @@ fn bi_svc_status(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             "svc_status",
             "Get-Service",
             output.status.code(),
-            &String::from_utf8_lossy(&output.stderr),
+            &stderr_tail(&String::from_utf8_lossy(&output.stderr)),
         ));
     }
     #[cfg(target_os = "linux")]
@@ -44587,7 +44742,7 @@ fn bi_svc_status(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
                 "svc_status",
                 "systemctl show",
                 output.status.code(),
-                &String::from_utf8_lossy(&output.stderr),
+                &stderr_tail(&String::from_utf8_lossy(&output.stderr)),
             ));
         }
         let text = String::from_utf8_lossy(&output.stdout).to_string();
@@ -44799,18 +44954,19 @@ fn bi_svc_logs(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
 
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = crate::safety::child_command("powershell");
-        cmd
-            .args([
-                "-Command",
-                &crate::ps_script!(
-                    // Get-EventLog exits 1 when there are no entries; an empty
-                    // log is [], not a failure.
-                    "ConvertTo-Json -InputObject @(Get-EventLog -LogName Application -Source {} -Newest {} -ErrorAction SilentlyContinue | Select-Object TimeGenerated,EntryType,Message)",
-                    crate::safety::ps_quote(&name), lines
-                ),
-            ]);
-        let output = bounded_cmd_output("svc_logs", "powershell", cmd, TOOL_DEADLINE_SECS)?;
+        let script = crate::ps_script!(
+                // Get-EventLog exits 1 when there are no entries; an empty
+                // log is [], not a failure.
+                "ConvertTo-Json -InputObject @(Get-EventLog -LogName Application -Source {} -Newest {} -ErrorAction SilentlyContinue | Select-Object TimeGenerated,EntryType,Message)",
+                crate::safety::ps_quote(&name), lines
+            );
+        // The script, with the name in it, goes on stdin (see `ps_script_on_stdin`).
+        let output = powershell_stdin(
+            "svc_logs",
+            &["-NoProfile", "-NonInteractive"],
+            &script,
+            TOOL_DEADLINE_SECS,
+        )?;
         if output.status.success() {
             let json_str = String::from_utf8_lossy(&output.stdout);
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&json_str) {
@@ -44844,7 +45000,7 @@ fn bi_svc_logs(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             "svc_logs",
             "Get-EventLog",
             output.status.code(),
-            &String::from_utf8_lossy(&output.stderr),
+            &stderr_tail(&String::from_utf8_lossy(&output.stderr)),
         ));
     }
     #[cfg(target_os = "linux")]
@@ -46682,13 +46838,62 @@ fn normalize_archive_rel(name: &str) -> String {
     parts.join("/")
 }
 
-/// Reject archives that chain a later entry through an earlier link entry in
-/// the same archive (all modes), and refuse extracting link entries altogether
-/// in agent mode (M-2). Runs after `check_archive_landing` so links pointing
-/// outside the workspace still report `E_OUTSIDE_WORKSPACE`.
-fn check_archive_symlink_policy(builtin: &str, entries: &[(String, Option<String>)]) -> Result<()> {
-    let mut seen_links: std::collections::HashSet<String> = std::collections::HashSet::new();
+/// The link rules of every extraction (round 106b D-M4), after the checks
+/// that refuse a member or a link target that would land outside the
+/// destination (`check_archive_entries`, `check_archive_landing`), so a link
+/// pointing outside the workspace still reports `E_OUTSIDE_WORKSPACE`:
+///
+/// - an entry that goes through an earlier link entry of the same archive
+///   (`l -> sub`, then `l/x`) is refused, in every mode and format (M-2);
+/// - a link that stays inside is made only by `tar_extract` of a plain or
+///   gzip tar in human mode; everywhere else (agent mode, a zip, an `ar` or
+///   cpio archive) it is not created, and each one is named in a note
+///   (`note_links_not_created`);
+/// - a bzip2, xz or zstd tar is extracted by the system tar, which would make
+///   its links, so in agent mode an archive of that kind with a link entry is
+///   refused before anything is written (`external_tar`).
+fn check_archive_symlink_policy(
+    builtin: &str,
+    entries: &[(String, Option<String>)],
+    external_tar: bool,
+) -> Result<()> {
     let agent_mode = crate::safety::current_mode() == crate::safety::Mode::Agent;
+    archive_link_policy(builtin, entries, external_tar, agent_mode)
+}
+
+/// [`check_archive_symlink_policy`] for a mode given, so `--explain` judges
+/// as agent mode's run does.
+fn archive_link_policy(
+    builtin: &str,
+    entries: &[(String, Option<String>)],
+    external_tar: bool,
+    agent_mode: bool,
+) -> Result<()> {
+    if let Some(refusal) = archive_link_chain_refusal(builtin, entries) {
+        return Err(refusal);
+    }
+    if agent_mode && external_tar {
+        if let Some((name, _)) = entries.iter().find(|(_, t)| t.is_some()) {
+            return Err(crate::safety::policy_deny(
+                builtin,
+                format!(
+                    "{builtin}: entry `{name}` is a link, and the system tar that extracts a bzip2, xz or zstd archive would create it, which agent mode does not do"
+                ),
+                "nothing was extracted; decompress it first (xz_decompress, bzip2_decompress or zstd_decompress) and extract the .tar, whose links are then skipped with a note",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The refusal of an archive whose entry goes through an earlier link entry
+/// of the same archive, or `None`. Shared by the extractions, `archive_test`
+/// and `--explain`.
+fn archive_link_chain_refusal(
+    builtin: &str,
+    entries: &[(String, Option<String>)],
+) -> Option<anyhow::Error> {
+    let mut seen_links: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (name, target) in entries {
         let norm = normalize_archive_rel(name);
         if !norm.is_empty() {
@@ -46700,32 +46905,65 @@ fn check_archive_symlink_policy(builtin: &str, entries: &[(String, Option<String
                 }
                 prefix.push_str(seg);
                 if seen_links.contains(&prefix) {
-                    return Err(crate::safety::policy_deny(
+                    return Some(crate::safety::policy_deny(
                         builtin,
                         format!(
-                            "{builtin}: entry `{name}` traverses a symbolic or hard link `{prefix}` created earlier in the same archive"
+                            "{builtin}: entry `{name}` goes through `{prefix}`, a symbolic link or hard link entry earlier in the same archive"
                         ),
                         "nothing was extracted; remove chained link entries from the archive",
                     ));
                 }
             }
         }
-        if target.is_some() {
-            if agent_mode {
-                return Err(crate::safety::policy_deny(
-                    builtin,
-                    format!(
-                        "{builtin}: entry `{name}` is a link, which agent mode refuses to extract"
-                    ),
-                    "nothing was extracted; remove link entries from the archive or extract outside agent mode",
-                ));
-            }
-            if !norm.is_empty() {
-                seen_links.insert(norm);
-            }
+        if target.is_some() && !norm.is_empty() {
+            seen_links.insert(norm);
         }
     }
-    Ok(())
+    None
+}
+
+/// The note for the link entries an extraction did not create (see
+/// `check_archive_symlink_policy`), naming each, up to 20, on stderr:
+/// `tar_extract: 2 link entries were not created (agent mode does not create
+/// links): `l1`, `l2``. Devices, FIFOs and sockets of an `ar` or cpio archive
+/// are named the same way. Nothing is printed when the list is empty.
+fn note_links_not_created(builtin: &str, names: &[String], why: &str) {
+    const SHOWN: usize = 20;
+    if names.is_empty() {
+        return;
+    }
+    let mut list = names
+        .iter()
+        .take(SHOWN)
+        .map(|n| format!("`{n}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > SHOWN {
+        list.push_str(&format!(" and {} more", names.len() - SHOWN));
+    }
+    let count = names.len();
+    let noun = if count == 1 {
+        "entry was"
+    } else {
+        "entries were"
+    };
+    crate::seprintln!("{builtin}: {count} {noun} not created ({why}): {list}");
+}
+
+/// Whether link entries are created by this extraction of a plain or gzip
+/// tar: only in human mode (see `check_archive_symlink_policy`).
+fn archive_links_created() -> bool {
+    crate::safety::current_mode() != crate::safety::Mode::Agent
+}
+
+/// Whether `archive` is a bzip2, xz or zstd stream, which `tar_extract`
+/// hands to the system tar.
+fn tar_needs_system_tar(archive: &str) -> bool {
+    use std::io::Read as _;
+    let mut magic = [0u8; 2];
+    std::fs::File::open(archive)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok_and(|_| tar_stream_decompressor(magic).is_some())
 }
 
 /// Prefix a relative archive path containing `:` (like `host:file.tar`) with
@@ -46843,21 +47081,17 @@ pub fn explain_extraction_refusal(builtin: &str, archive: &str, dest: &str) -> O
                 .map(|s| s.message.clone())
         }
     };
-    if builtin != "tar_extract" {
-        if let Some(refusal) = zip_link_refusal("zip_extract", &members) {
-            return refusal
-                .downcast_ref::<crate::safety::SafetyError>()
-                .map(|s| s.message.clone());
-        }
-    }
     let canonical = if builtin == "tar_extract" {
         "tar_extract"
     } else {
         "zip_extract"
     };
+    let external_tar = canonical == "tar_extract" && tar_needs_system_tar(archive);
     let dest = crate::safety::resolve_path_str(dest);
     check_archive_entries(canonical, members.iter().cloned())
         .and_then(|_| check_archive_landing(canonical, &dest, &members, true))
+        // As agent mode's run judges the links (see `check_archive_symlink_policy`).
+        .and_then(|_| archive_link_policy(canonical, &members, external_tar, true))
         .err()
         .map(|e| match e.downcast_ref::<crate::safety::SafetyError>() {
             Some(s) => s.message.clone(),
@@ -47071,20 +47305,6 @@ fn refuse_archive_entry(builtin: &str, name: &str) -> anyhow::Error {
     )
 }
 
-/// The refusal of a zip that holds a symbolic link entry: `E_POLICY_DENY`, as a
-/// tar link entry is refused. A zip link is a member whose content is its
-/// target; written as a file it is no link, and a later member could be written
-/// through it where links are made, so the archive is refused before anything is
-/// written. `None` when the listing holds none.
-fn zip_link_refusal(builtin: &str, entries: &[(String, Option<String>)]) -> Option<anyhow::Error> {
-    let (name, _) = entries.iter().find(|(_, target)| target.is_some())?;
-    Some(crate::safety::policy_deny(
-        builtin,
-        format!("{builtin}: entry `{name}` is a symbolic link, and a zip's links are not extracted"),
-        "nothing was extracted; remove the link entries, or put the files in a .tar.gz, whose links are checked before anything is written",
-    ))
-}
-
 /// Largest symlink target read from a zip entry. Longer targets are not read in
 /// full; they are refused as if absolute.
 const ARCHIVE_LINK_TARGET_MAX: u64 = 4096;
@@ -47282,11 +47502,11 @@ fn tar_stream_decompressor(magic: [u8; 2]) -> Option<&'static str> {
 /// are for gzip. `None` when the decompressor is not installed: bsdtar has
 /// these formats built in and needs no separate program. Past the tool deadline
 /// the decompressor is killed and the call is a budget error.
-fn tar_decompressed_entries(
+fn tar_decompressed_members(
     builtin: &str,
     archive: &str,
     tool: &str,
-) -> Result<Option<(Vec<(String, Option<String>)>, u64)>> {
+) -> Result<Option<Vec<ListedMember>>> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     crate::safety::reject_option_like(builtin, &[archive.to_string()])?;
@@ -47327,7 +47547,7 @@ fn tar_decompressed_entries(
     // bomb is stopped immediately at `tar_inflate_cap()` instead of exhausting
     // CPU/memory (M-2).
     let mut limited = LimitedReader::new(stdout, tar_inflate_cap());
-    let listed = read_tar_entries(builtin, &mut limited).and_then(|v| {
+    let listed = read_tar_members(builtin, archive, &mut limited).and_then(|v| {
         std::io::copy(&mut limited, &mut std::io::sink())
             .map(|_| v)
             .map_err(|e| {
@@ -47383,10 +47603,10 @@ fn tar_archive_entries(builtin: &str, archive: &str) -> Result<Vec<(String, Opti
 /// A tar or zip archive the shell read itself and could not: `E_TOOL_FAILED`
 /// without a status, since no program ran and nothing was killed.
 fn archive_read_error(builtin: &str, kind: &str, detail: &str) -> anyhow::Error {
-    let hint = if kind == "zip" {
-        "the zip archive is damaged or truncated; re-create it, or check it with zip_test"
-    } else {
-        "the tar archive is damaged or truncated (or is not a tar file); re-create it, or check it with archive_test"
+    let hint = match kind {
+        "zip" => "the zip archive is damaged or truncated; re-create it, or check it with zip_test",
+        "ar" | "cpio" => "the archive is damaged or truncated; re-create it, or see what is readable with tar_list",
+        _ => "the tar archive is damaged or truncated; re-create it, or check it with archive_test",
     };
     crate::safety::tool_failed_in_process(
         builtin,
@@ -47649,6 +47869,79 @@ fn tar_archive_listing(
     builtin: &str,
     archive: &str,
 ) -> Result<(Vec<(String, Option<String>)>, u64)> {
+    let Some(members) = archive_members(builtin, archive)? else {
+        // No decompressor on PATH, so the names come from the tar that will
+        // extract them. Link targets are not listed this way, so an archive
+        // with any link entry is refused (see `tar_tool_entry_names`).
+        return tar_tool_entry_names(builtin, archive);
+    };
+    let declared = members
+        .iter()
+        .map(|m| m.size)
+        .fold(0u64, u64::saturating_add);
+    Ok((
+        members.into_iter().map(ListedMember::checked).collect(),
+        declared,
+    ))
+}
+
+/// What a member of a tar, ar or cpio archive is, as `tar_list` names it and
+/// the extraction checks judge it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemberKind {
+    File,
+    Dir,
+    Symlink,
+    HardLink,
+    /// A device, FIFO or socket: never written.
+    Other,
+}
+
+impl MemberKind {
+    /// The `kind` of a `tar_list` row.
+    fn label(self) -> &'static str {
+        match self {
+            MemberKind::File => "file",
+            MemberKind::Dir => "dir",
+            MemberKind::Symlink | MemberKind::HardLink => "link",
+            MemberKind::Other => "other",
+        }
+    }
+}
+
+/// One member of a tar, ar or cpio archive, from the one member reader that
+/// `tar_list` and `tar_extract` share (round 106b D-M3): its name, kind, the
+/// size its header declares, and a link's target as the archive stores it.
+struct ListedMember {
+    name: String,
+    kind: MemberKind,
+    size: u64,
+    link: Option<String>,
+}
+
+impl ListedMember {
+    /// The name, and for a link the target as the extraction checks judge it
+    /// (see `archive_link_check_target`).
+    fn checked(self) -> (String, Option<String>) {
+        let target = match (self.kind, self.link) {
+            (MemberKind::Symlink, Some(t)) => Some(archive_link_check_target(&self.name, true, t)),
+            (MemberKind::HardLink, Some(t)) => {
+                Some(archive_link_check_target(&self.name, false, t))
+            }
+            _ => None,
+        };
+        (self.name, target)
+    }
+}
+
+/// The members of a tar archive (plain, or compressed with gzip, bzip2, xz or
+/// zstd), an `ar` archive (a `.deb`, a static library) or a cpio archive
+/// (`newc`, `crc`, `odc`), read in-process, each format by what its bytes
+/// are, never by the file's name. `None` for a bzip2, xz or zstd stream whose
+/// decompressor is not installed. A zip is refused naming `zip_list` or
+/// `zip_extract`; a file that is none of these is E_BAD_ARG naming what it is
+/// (see `not_a_tar_archive`).
+fn archive_members(builtin: &str, archive: &str) -> Result<Option<Vec<ListedMember>>> {
     use std::io::{Read, Seek, SeekFrom};
     archive_source_jail(builtin, archive)?;
     let mut file =
@@ -47659,42 +47952,103 @@ fn tar_archive_listing(
         .map_err(|e| crate::safety::fs_error(builtin, archive, &e))?;
     file.seek(SeekFrom::Start(0))
         .map_err(|e| crate::safety::fs_error(builtin, archive, &e))?;
-    let reader: Box<dyn Read> = if n == 2 && magic == [0x1f, 0x8b] {
-        Box::new(LimitedReader::new(
-            flate2::read::MultiGzDecoder::new(file),
-            tar_inflate_cap(),
-        ))
-    } else if let Some(tool) = tar_stream_decompressor(magic).filter(|_| n == 2) {
+    if n == 2 && magic == [0x1f, 0x8b] {
+        let gz = LimitedReader::new(flate2::read::MultiGzDecoder::new(file), tar_inflate_cap());
+        return read_tar_members(builtin, archive, gz).map(Some);
+    }
+    if let Some(tool) = tar_stream_decompressor(magic).filter(|_| n == 2) {
         drop(file);
-        if let Some(listed) = tar_decompressed_entries(builtin, archive, tool)? {
-            return Ok(listed);
-        }
-        // No decompressor on PATH, so the names come from the tar that will
-        // extract them. Link targets are not listed this way, so an archive
-        // with any link entry is refused (see `tar_tool_entry_names`).
-        return tar_tool_entry_names(builtin, archive);
-    } else if n == 2 && &magic == b"PK" {
+        return tar_decompressed_members(builtin, archive, tool);
+    }
+    if n == 2 && &magic == b"PK" {
         return Err(tar_given_a_zip(builtin, archive));
-    } else if let Some(kind) = flat_archive_kind(&mut file) {
-        // Round 104a D-M3: an `ar` archive (a `.deb`) or a cpio archive is
-        // listed and extracted in-process too.
+    }
+    if let Some(kind) = flat_archive_kind(&mut file) {
+        // Round 104a D-M3: an `ar` archive (a `.deb`) or a cpio archive.
         let members = flat_archive_members(builtin, archive, kind)?;
-        let declared = members.iter().map(|m| m.size).sum();
-        let listing = members
-            .into_iter()
-            .map(|m| {
-                let target = match m.kind {
-                    FlatKind::Link(t) => Some(archive_link_check_target(&m.name, true, t)),
-                    _ => None,
-                };
-                (m.name, target)
-            })
-            .collect();
-        return Ok((listing, declared));
-    } else {
-        Box::new(file)
+        return Ok(Some(
+            members
+                .into_iter()
+                .map(|m| {
+                    let (kind, link) = match m.kind {
+                        FlatKind::File => (MemberKind::File, None),
+                        FlatKind::Dir => (MemberKind::Dir, None),
+                        FlatKind::Link(t) => (MemberKind::Symlink, Some(t)),
+                        FlatKind::Other => (MemberKind::Other, None),
+                    };
+                    ListedMember {
+                        name: m.name,
+                        kind,
+                        size: m.size,
+                        link,
+                    }
+                })
+                .collect(),
+        ));
+    }
+    read_tar_members(builtin, archive, file).map(Some)
+}
+
+/// Whether the first 512 bytes of a stream are a tar header: an all-zero
+/// block (the end of an empty archive) or a header whose checksum field
+/// holds the sum of its bytes, as POSIX defines it (with the field itself
+/// read as spaces; the old signed sum is accepted too).
+fn tar_header_checks_out(block: &[u8]) -> bool {
+    if block.len() < 512 {
+        return false;
+    }
+    if block[..512].iter().all(|&b| b == 0) {
+        return true;
+    }
+    let field: String = block[148..156]
+        .iter()
+        .take_while(|&&b| b != 0)
+        .map(|&b| b as char)
+        .collect();
+    let Ok(stored) = i64::from_str_radix(field.trim(), 8) else {
+        return false;
     };
-    read_tar_entries(builtin, reader)
+    let in_field = |i: usize| (148..156).contains(&i);
+    let unsigned: i64 = block[..512]
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| if in_field(i) { 32 } else { i64::from(b) })
+        .sum();
+    let signed: i64 = block[..512]
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| if in_field(i) { 32 } else { i64::from(b as i8) })
+        .sum();
+    stored == unsigned || stored == signed
+}
+
+/// The refusal of a file given to `tar_list` or `tar_extract` that is not an
+/// archive they read: E_BAD_ARG naming what its first bytes say it is, where
+/// the tar reader's own error ("numeric field was not a number", "checksum
+/// mismatch") made a file of another kind look like a damaged tar (round
+/// 106b D-L3).
+fn not_a_tar_archive(builtin: &str, archive: &str, head: &[u8]) -> anyhow::Error {
+    let what = if head.starts_with(b"7z\xbc\xaf\x27\x1c") {
+        "a 7z archive, which the shell does not read"
+    } else if head.starts_with(b"Rar!") {
+        "a RAR archive, which the shell does not read"
+    } else if head.starts_with(b"%PDF") {
+        "a PDF document"
+    } else if head.starts_with(&[0x04, 0x22, 0x4d, 0x18]) {
+        "an lz4 stream, which the shell does not decompress"
+    } else if head.starts_with(&[0xd0, 0xcf, 0x11, 0xe0]) {
+        "an OLE compound file (an MSI or an old Office document)"
+    } else if head.is_empty() {
+        "an empty file"
+    } else {
+        "not a tar, ar or cpio archive: its first header is none of those formats"
+    };
+    crate::safety::bad_arg_with_hint(
+        builtin,
+        "a tar archive (plain, or compressed with gzip, bzip2, xz or zstd), an ar archive or a cpio archive",
+        &format!("`{archive}`, which is {what}"),
+        "check the path; zip_list and zip_extract read a zip, and gzip_decompress a .gz that holds no tar",
+    )
 }
 
 /// The kind of a flat archive the in-process `tar_extract` also reads (round
@@ -47936,9 +48290,10 @@ fn flat_archive_members(
 /// Extracts an `ar` or cpio archive into `root` (round 104a D-M3), after the
 /// checks `tar_extract` made on its listing: each regular file is written in
 /// a staging folder and the folders are made, then all are committed into
-/// `root` as a tar's are. Links were refused or judged by the listing's
-/// checks; a link that reaches this point is made as a copy of nothing, so it
-/// is skipped with a note, as are devices and FIFOs.
+/// `root` as a tar's are. Links were judged by the listing's checks (one
+/// that would leave the destination, or that a later entry goes through, was
+/// refused); none is created: each is named in a note, as devices and FIFOs
+/// are (round 106b D-M4).
 fn flat_extract_in_process(archive: &str, root: &str, kind: FlatArchive) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     const B: &str = "tar_extract";
@@ -47950,7 +48305,7 @@ fn flat_extract_in_process(archive: &str, root: &str, kind: FlatArchive) -> Resu
     let stage = StagedExtractDir::new(B, root_path)?;
     let mut file =
         std::fs::File::open(archive).map_err(|e| crate::safety::fs_error(B, archive, &e))?;
-    let mut skipped = 0usize;
+    let mut skipped: Vec<String> = Vec::new();
     for m in &members {
         crate::safety::check_deadline_now()?;
         let rel = normalize_archive_rel(&m.name);
@@ -47980,31 +48335,51 @@ fn flat_extract_in_process(archive: &str, root: &str, kind: FlatArchive) -> Resu
                     return Err(archive_read_error(B, "tar", "a member is cut short"));
                 }
             }
-            FlatKind::Link(_) | FlatKind::Other => skipped += 1,
+            FlatKind::Link(_) | FlatKind::Other => skipped.push(m.name.clone()),
         }
     }
     stage.commit_into(B, root_path)?;
-    if skipped > 0 {
-        crate::seprintln!(
-            "tar_extract: skipped {skipped} link, device or FIFO entr{} of the archive",
-            if skipped == 1 { "y" } else { "ies" }
-        );
-    }
+    note_links_not_created(
+        B,
+        &skipped,
+        "the links, devices and FIFOs of an ar or cpio archive are not created",
+    );
     Ok(())
 }
 
-/// Every entry of an uncompressed tar stream, with the target of each symlink
-/// and hard link. Enforces both the entry-count and byte budgets while reading
-/// so a decompression bomb stops at the first oversized header or stream cap.
-fn read_tar_entries<R: std::io::Read>(
+/// Every member of an uncompressed tar stream (see [`ListedMember`]). The
+/// first header is checked first: a stream that does not start with one is
+/// not a tar, and is refused naming what it is (`not_a_tar_archive`).
+/// Enforces both the entry-count and byte budgets while reading so a
+/// decompression bomb stops at the first oversized header or stream cap.
+fn read_tar_members<R: std::io::Read>(
     builtin: &str,
-    reader: R,
-) -> Result<(Vec<(String, Option<String>)>, u64)> {
-    let mut ar = tar::Archive::new(reader);
+    archive: &str,
+    mut reader: R,
+) -> Result<Vec<ListedMember>> {
+    use std::io::Read as _;
+    let cap_error =
+        || check_archive_budget(builtin, archive_max_bytes().saturating_add(1)).unwrap_err();
+    let mut head = Vec::with_capacity(512);
+    (&mut reader)
+        .take(512)
+        .read_to_end(&mut head)
+        .map_err(|e| {
+            if is_inflate_cap_error(&e) {
+                return cap_error();
+            }
+            archive_read_error(builtin, "tar", &format!("unreadable stream: {e}"))
+        })?;
+    if head.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !tar_header_checks_out(&head) {
+        return Err(not_a_tar_archive(builtin, archive, &head));
+    }
+    let mut ar = tar::Archive::new(std::io::Cursor::new(head).chain(reader));
     let entries = ar.entries().map_err(|e| {
         if is_inflate_cap_error(&e) {
-            return check_archive_budget(builtin, archive_max_bytes().saturating_add(1))
-                .unwrap_err();
+            return cap_error();
         }
         archive_read_error(builtin, "tar", &format!("not a tar archive: {e}"))
     })?;
@@ -48027,27 +48402,40 @@ fn read_tar_entries<R: std::io::Read>(
         check_archive_budget(builtin, declared)?;
         let name = entry
             .path()
-            .map_err(|e| crate::safety::tool_failed(builtin, "tar", None, &e.to_string()))?
+            .map_err(|e| archive_read_error(builtin, "tar", &format!("unreadable name: {e}")))?
             .to_string_lossy()
             .into_owned();
         let ty = entry.header().entry_type();
-        let target = if ty.is_symlink() || ty.is_hard_link() {
+        let kind = if ty.is_symlink() {
+            MemberKind::Symlink
+        } else if ty.is_hard_link() {
+            MemberKind::HardLink
+        } else if ty.is_dir() {
+            MemberKind::Dir
+        } else if matches!(
+            ty,
+            tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo
+        ) {
+            MemberKind::Other
+        } else {
+            MemberKind::File
+        };
+        let link = if matches!(kind, MemberKind::Symlink | MemberKind::HardLink) {
             entry
                 .link_name()
-                .map_err(|e| crate::safety::tool_failed(builtin, "tar", None, &e.to_string()))?
-                .map(|p| {
-                    archive_link_check_target(
-                        &name,
-                        ty.is_symlink(),
-                        p.to_string_lossy().into_owned(),
-                    )
-                })
+                .map_err(|e| archive_read_error(builtin, "tar", &format!("unreadable link: {e}")))?
+                .map(|p| p.to_string_lossy().into_owned())
         } else {
             None
         };
-        out.push((name, target));
+        out.push(ListedMember {
+            name,
+            kind,
+            size: entry.size(),
+            link,
+        });
     }
-    Ok((out, declared))
+    Ok(out)
 }
 
 fn bi_zip_extract(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
@@ -48074,9 +48462,6 @@ fn bi_zip_extract(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     // Refuse a member that would land outside the destination before anything
     // is written.
     let (members, declared) = zip_archive_entries("zip_extract", &archive)?;
-    if let Some(refusal) = zip_link_refusal("zip_extract", &members) {
-        return Err(refusal);
-    }
     check_archive_entries("zip_extract", members.iter().cloned())?;
     check_archive_entry_count("zip_extract", members.len())?;
     check_archive_budget("zip_extract", declared)?;
@@ -48085,6 +48470,10 @@ fn bi_zip_extract(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     let dest = guard_extract_dest("zip_extract", &dest)?;
     check_archive_protected("zip_extract", &dest, &members)?;
     check_archive_landing("zip_extract", &dest, &members, archive_jail_enforced())?;
+    // A zip's symbolic link entries are not created (round 106b D-M4: they were
+    // refused, the whole archive with them), but one a later member would be
+    // written through is still refused, before anything is written.
+    check_archive_symlink_policy("zip_extract", &members, false)?;
     // Symlink entries are not created, so they are not planned. A failed
     // extraction removes what it made (see `ExtractTrail`).
     let trail = ExtractTrail::plan(
@@ -48151,8 +48540,7 @@ fn zip_extract_in_process(archive: &str, dest: &str) -> Result<()> {
     let stage = StagedExtractDir::new(B, root)?;
     {
         let stage_root = stage.stage_dir();
-        let mut written: usize = 0;
-        let mut links: usize = 0;
+        let mut links: Vec<String> = Vec::new();
         let mut total: u64 = 0;
         for i in 0..zip.len() {
             crate::safety::check_deadline_now()?;
@@ -48183,11 +48571,10 @@ fn zip_extract_in_process(archive: &str, dest: &str) -> Result<()> {
             if entry.is_dir() || name.ends_with('/') || name.ends_with('\\') {
                 std::fs::create_dir_all(&target)
                     .map_err(|e| crate::safety::fs_write_error(B, &target, &e))?;
-                written += 1;
                 continue;
             }
             if entry.is_symlink() {
-                links += 1;
+                links.push(name);
                 continue;
             }
             if let Some(parent) = target.parent() {
@@ -48213,18 +48600,11 @@ fn zip_extract_in_process(archive: &str, dest: &str) -> Result<()> {
             if let Some(t) = entry.last_modified().and_then(zip_stored_time) {
                 let _ = out.set_modified(t);
             }
-            written += 1;
         }
-        if written == 0 && links > 0 {
-            return Err(crate::safety::bad_state_with_hint(
-                B,
-                "the archive holds only symbolic links, which are not extracted",
-                "nothing was written; extract it with tar or unzip if links are wanted",
-            ));
-        }
+        drop(zip);
+        stage.commit_into(B, root)?;
+        note_links_not_created(B, &links, "a zip's symbolic links are not created");
     }
-    drop(zip);
-    stage.commit_into(B, root)?;
     Ok(())
 }
 
@@ -48860,6 +49240,7 @@ fn bi_tar_extract(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     // Refuse a member, or a link, that would land outside the destination before
     // tar writes anything.
     let (members, declared) = tar_archive_listing("tar_extract", &archive)?;
+    let external_tar = tar_needs_system_tar(&archive);
     check_archive_entries("tar_extract", members.iter().cloned())?;
     check_archive_entry_count("tar_extract", members.len())?;
     check_archive_budget("tar_extract", declared)?;
@@ -48901,7 +49282,7 @@ fn bi_tar_extract(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
         let d = guard_extract_dest("tar_extract", &d)?;
         check_archive_protected("tar_extract", &d, &members)?;
         check_archive_landing("tar_extract", &d, &members, archive_jail_enforced())?;
-        check_archive_symlink_policy("tar_extract", &members)?;
+        check_archive_symlink_policy("tar_extract", &members, external_tar)?;
         // unzip and Expand-Archive create a missing destination; `tar -C` fails
         // on one ("could not chdir"), so it is created here, after the jail.
         journal_step(&d);
@@ -48914,7 +49295,7 @@ fn bi_tar_extract(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     } else {
         check_archive_protected("tar_extract", ".", &members)?;
         check_archive_landing("tar_extract", ".", &members, archive_jail_enforced())?;
-        check_archive_symlink_policy("tar_extract", &members)?;
+        check_archive_symlink_policy("tar_extract", &members, external_tar)?;
         journal_step(".");
         trail = ExtractTrail::plan(std::path::Path::new("."), trail_names().into_iter());
     }
@@ -49009,6 +49390,8 @@ fn tar_extract_in_process(archive: &str, root: &str) -> Result<bool> {
     let stage = StagedExtractDir::new(B, root_path)?;
     let mut extracted: usize = 0;
     let mut skipped_links: usize = 0;
+    // Link entries agent mode does not create (see `check_archive_symlink_policy`).
+    let mut not_created: Vec<String> = Vec::new();
     // Links Windows would not create as symbolic links: made as junctions or
     // copies inside `root` once staged entries are committed.
     let mut deferred: Vec<(std::path::PathBuf, String)> = Vec::new();
@@ -49041,6 +49424,12 @@ fn tar_extract_in_process(archive: &str, root: &str) -> Result<bool> {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let is_symlink = entry.header().entry_type().is_symlink();
+            if !archive_links_created()
+                && (is_symlink || entry.header().entry_type().is_hard_link())
+            {
+                not_created.push(name);
+                continue;
+            }
             let link_text = if is_symlink {
                 entry
                     .link_name()
@@ -49073,7 +49462,7 @@ fn tar_extract_in_process(archive: &str, root: &str) -> Result<bool> {
             extracted += 1;
         }
     }
-    if extracted == 0 && deferred.is_empty() && skipped_links > 0 {
+    if extracted == 0 && deferred.is_empty() && skipped_links > 0 && not_created.is_empty() {
         return Err(crate::safety::bad_state_with_hint(
             B,
             "the archive holds only symbolic links, which this session may not create",
@@ -49094,13 +49483,14 @@ fn tar_extract_in_process(archive: &str, root: &str) -> Result<bool> {
         }
     }
     extracted += fallback_made;
-    if extracted == 0 && skipped_links > 0 {
+    if extracted == 0 && skipped_links > 0 && not_created.is_empty() {
         return Err(crate::safety::bad_state_with_hint(
             B,
             "the archive holds only symbolic links, which this session may not create",
             "nothing was written; enable Developer Mode or the symbolic-link privilege, or extract it elsewhere",
         ));
     }
+    note_links_not_created(B, &not_created, "agent mode does not create links");
     Ok(true)
 }
 
@@ -49188,56 +49578,39 @@ fn archive_corrupt(builtin: &str, path: &str, e: impl std::fmt::Display) -> anyh
     crate::safety::bad_arg(builtin, "a readable archive", &format!("{path}: {e}"))
 }
 
-/// The entries of a tar or tar.gz archive, as {path, size, kind}.
-fn tar_entries(builtin: &str, path: &str, gz: bool) -> Result<Vec<Value>> {
-    let f = archive_open(builtin, path)?;
-    let reader: Box<dyn std::io::Read> = if gz {
-        Box::new(LimitedReader::new(
-            flate2::read::MultiGzDecoder::new(f),
-            tar_inflate_cap(),
-        ))
-    } else {
-        Box::new(f)
+/// The members of a tar, ar or cpio archive as `tar_list` rows: {path, size,
+/// kind} (`file`, `dir`, `link` or `other`), and `target` for a link. Read by
+/// the member reader `tar_extract` uses (`archive_members`), so the two see
+/// the same members, sizes and kinds.
+fn tar_entries(builtin: &str, path: &str) -> Result<Vec<Value>> {
+    let Some(members) = archive_members(builtin, path)? else {
+        let tool = {
+            use std::io::Read as _;
+            let mut magic = [0u8; 2];
+            std::fs::File::open(path)
+                .and_then(|mut f| f.read_exact(&mut magic))
+                .ok()
+                .and_then(|_| tar_stream_decompressor(magic))
+                .unwrap_or("its decompressor")
+        };
+        return Err(crate::safety::bad_state_with_hint(
+            builtin,
+            &format!("`{path}` is a {tool}-compressed tar, and no `{tool}` program is installed to read it"),
+            &format!("install {tool}, or decompress it with {tool}_decompress and list the .tar"),
+        ));
     };
-    let mut ar = tar::Archive::new(reader);
-    let mut out = Vec::new();
     let mut declared: u64 = 0;
-    for entry in ar.entries().map_err(|e| {
-        if is_inflate_cap_error(&e) {
-            return check_archive_budget(builtin, archive_max_bytes().saturating_add(1))
-                .unwrap_err();
-        }
-        archive_corrupt(builtin, path, e)
-    })? {
-        crate::safety::check_deadline_now()?;
-        let entry = entry.map_err(|e| {
-            if is_inflate_cap_error(&e) {
-                return check_archive_budget(builtin, archive_max_bytes().saturating_add(1))
-                    .unwrap_err();
-            }
-            archive_corrupt(builtin, path, e)
-        })?;
-        check_archive_entry_count(builtin, out.len() + 1)?;
-        let h = entry.header();
-        // A header or name that cannot be read used to become an entry with an
-        // empty path and size 0. The archive is refused instead.
-        let entry_path = entry
-            .path()
-            .map_err(|e| archive_corrupt(builtin, path, e))?
-            .to_string_lossy()
-            .to_string();
-        let size = h.size().map_err(|e| archive_corrupt(builtin, path, e))?;
-        declared = declared.saturating_add(size);
+    let mut out = Vec::with_capacity(members.len());
+    for m in members {
+        declared = declared.saturating_add(m.size);
         check_archive_budget(builtin, declared)?;
         let mut r = BTreeMap::new();
-        r.insert("path".to_string(), Value::Str(entry_path));
-        r.insert("size".to_string(), Value::Int(size as i64));
-        let kind = match h.entry_type() {
-            tar::EntryType::Directory => "dir",
-            tar::EntryType::Symlink | tar::EntryType::Link => "link",
-            _ => "file",
-        };
-        r.insert("kind".to_string(), Value::Str(kind.to_string()));
+        r.insert("path".to_string(), Value::Str(m.name));
+        r.insert("size".to_string(), Value::Int(m.size as i64));
+        r.insert("kind".to_string(), Value::Str(m.kind.label().to_string()));
+        if let Some(t) = m.link {
+            r.insert("target".to_string(), Value::Str(t));
+        }
         out.push(Value::Record(r));
     }
     Ok(out)
@@ -49247,8 +49620,7 @@ fn bi_tar_list(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     // In-process. This returned `tar -tvf`'s text verbatim and ignored its
     // exit status, so a missing or damaged archive answered "".
     let path = archive_path_arg("tar_list", &args)?;
-    let gz = matches!(archive_kind(&path), Some("tar.gz"));
-    Ok(Value::Array(tar_entries("tar_list", &path, gz)?))
+    Ok(Value::Array(tar_entries("tar_list", &path)?))
 }
 
 fn bi_zip_list(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
@@ -49427,9 +49799,12 @@ fn archive_test_local(path: &str, kind: LocalArchive, cap: u64) -> Result<bool> 
             // the archive unsafe, so it does not test clean: the same
             // per-entry check, over the same listing, as `zip_extract`.
             let unsafe_name = match zip_archive_entries("archive_test", path) {
-                Ok((entries, _)) => entries.iter().any(|(n, t)| {
-                    t.is_some() || archive_entry_refusal("archive_test", n, t.as_deref()).is_some()
-                }),
+                Ok((entries, _)) => {
+                    archive_link_chain_refusal("archive_test", &entries).is_some()
+                        || entries.iter().any(|(n, t)| {
+                            archive_entry_refusal("archive_test", n, t.as_deref()).is_some()
+                        })
+                }
                 Err(_) => true,
             };
             if unsafe_name {
@@ -50136,15 +50511,26 @@ fn bi_group_members(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     crate::safety::reject_option_like("group_members", std::slice::from_ref(&group))?;
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = crate::safety::child_command("powershell");
-        cmd.args([
-            "-Command",
-            &crate::ps_script!(
-                "Get-LocalGroupMember {} | Select-Object Name | ConvertTo-Json",
-                crate::safety::ps_quote(&group)
-            ),
-        ]);
-        let output = bounded_cmd_output("group_members", "powershell", cmd, PROBE_DEADLINE_SECS)?;
+        // The name goes to PowerShell on its stdin, as UTF-8, never on its
+        // command line, which any local process can read and which PowerShell
+        // repeats in an error record (round 106b S-L3); the script is fixed.
+        // Its output is UTF-8 too, so a name outside the OEM code page comes
+        // back as it is, and its stderr is scrubbed of registered secrets.
+        const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
+             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             $in = [Console]::OpenStandardInput(); $buf = New-Object System.IO.MemoryStream; \
+             $in.CopyTo($buf); $group = [System.Text.Encoding]::UTF8.GetString($buf.ToArray()); \
+             ConvertTo-Json -InputObject @(Get-LocalGroupMember -Name $group | Select-Object Name)";
+        let output = run_output(
+            "group_members",
+            "powershell",
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", SCRIPT],
+            crate::safety::strip_ironshell_env,
+            Some(group.as_bytes().to_vec()),
+            PROBE_DEADLINE_SECS,
+            1 << 20,
+        )?;
         if output.status.success() {
             let json_str = String::from_utf8_lossy(&output.stdout);
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&json_str) {
@@ -50169,7 +50555,7 @@ fn bi_group_members(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             "group_members",
             "Get-LocalGroupMember",
             output.status.code(),
-            &String::from_utf8_lossy(&output.stderr),
+            &stderr_tail(&String::from_utf8_lossy(&output.stderr)),
         ));
     }
     #[cfg(not(target_os = "windows"))]
@@ -50198,7 +50584,7 @@ fn bi_group_members(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             "group_members",
             "getent",
             output.status.code(),
-            &String::from_utf8_lossy(&output.stderr),
+            &stderr_tail(&String::from_utf8_lossy(&output.stderr)),
         ))
     }
 }
@@ -52723,9 +53109,12 @@ fn gui_json_answer(name: &str, tool: &str, output: &std::process::Output) -> Res
 #[cfg(target_os = "windows")]
 fn gui_powershell(name: &str, script: &str) -> Result<std::process::Output> {
     let full = format!("$ErrorActionPreference = 'Stop'\n{script}");
-    let mut cmd = crate::safety::child_command("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &full]);
-    bounded_cmd_output(name, "powershell", cmd, TOOL_DEADLINE_SECS)
+    powershell_stdin(
+        name,
+        &["-NoProfile", "-NonInteractive"],
+        &full,
+        TOOL_DEADLINE_SECS,
+    )
 }
 
 /// A key named by a key call: its modifiers, then one key.
@@ -76571,6 +76960,60 @@ fn tool_run_stderr(
     Ok(run)
 }
 
+/// The command line PowerShell is given when its script goes on stdin (see
+/// [`ps_script_on_stdin`]): a fixed text that reads stdin as UTF-8 and runs it
+/// as a script block, so `exit N` in the script is PowerShell's exit status
+/// and an error that stops the script is status 1, as with `-Command SCRIPT`.
+const PS_STDIN_BOOTSTRAP: &str = "$b = New-Object IO.MemoryStream; \
+     [Console]::OpenStandardInput().CopyTo($b); \
+     & ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString($b.ToArray())))";
+
+/// The most output [`powershell_stdin`] keeps of either stream: 64 MiB.
+const PS_MAX_OUTPUT: usize = 64 << 20;
+
+/// For a PowerShell argv whose last two words are `-Command SCRIPT`: the argv
+/// with the script replaced by [`PS_STDIN_BOOTSTRAP`], and the script's bytes
+/// to write on stdin. `None` for any other program or argv.
+///
+/// Round 106b S-L3: a builtin's script holds the caller's values (a group, a
+/// service, a window title, the text `gui_type_text` types), quoted by
+/// `ps_quote` so they cannot change the script; on the command line they were
+/// still readable by any local process and written to process-creation logs.
+/// Every PowerShell runner that takes a script passes it here, so no value is
+/// on a command line.
+fn ps_script_on_stdin<'a>(program: &str, args: &[&'a str]) -> Option<(Vec<&'a str>, Vec<u8>)> {
+    if program != "powershell" || args.len() < 2 || args[args.len() - 2] != "-Command" {
+        return None;
+    }
+    let script = args[args.len() - 1];
+    let mut argv = args[..args.len() - 1].to_vec();
+    argv.push(PS_STDIN_BOOTSTRAP);
+    Some((argv, script.as_bytes().to_vec()))
+}
+
+/// Run PowerShell with `flags` and `script`, the script on stdin (see
+/// [`ps_script_on_stdin`]), within `deadline_secs`.
+fn powershell_stdin(
+    builtin: &str,
+    flags: &[&str],
+    script: &str,
+    deadline_secs: u64,
+) -> Result<std::process::Output> {
+    let mut argv = flags.to_vec();
+    argv.push("-Command");
+    argv.push(PS_STDIN_BOOTSTRAP);
+    run_output(
+        builtin,
+        "powershell",
+        "powershell",
+        &argv,
+        |_| {},
+        Some(script.as_bytes().to_vec()),
+        deadline_secs,
+        PS_MAX_OUTPUT,
+    )
+}
+
 /// The bounded runner behind [`tool_run_stderr`], with stderr left as the
 /// program wrote it. Stdout keeps `keep` and stderr its last `stderr_keep`
 /// bytes. Past `deadline_secs` the whole process tree is killed and the call is
@@ -76584,10 +77027,20 @@ pub(crate) fn run_bounded(
     stderr_keep: usize,
     deadline_secs: u64,
 ) -> Result<ToolRun> {
-    let command = format!("{program} {}", args.join(" "));
+    // A PowerShell script goes on stdin, and the error names the program, not
+    // the script (see `ps_script_on_stdin`).
+    let on_stdin = ps_script_on_stdin(program, args);
+    let command = match &on_stdin {
+        Some(_) => format!("{program} {}", args[..args.len() - 1].join(" ")),
+        None => format!("{program} {}", args.join(" ")),
+    };
+    let (args, stdin): (Vec<&str>, Option<Vec<u8>>) = match on_stdin {
+        Some((argv, script)) => (argv, Some(script)),
+        None => (args.to_vec(), None),
+    };
     let run = run_tree(
         program,
-        args,
+        &args,
         |cmd| {
             if let Some(dir) = dir {
                 cmd.current_dir(dir);
@@ -76604,7 +77057,7 @@ pub(crate) fn run_bounded(
                 cmd.env("GLAB_SEND_TELEMETRY", "false");
             }
         },
-        None,
+        stdin,
         std::time::Duration::from_secs(deadline_secs),
         keep,
         Keep::Tail(stderr_keep),
@@ -80431,16 +80884,14 @@ const WIN_PKG_HISTORY_SCRIPT: &str = r#"$ErrorActionPreference='Stop'; $OutputEn
 /// an empty one.
 #[cfg(windows)]
 fn win_event_rows(builtin: &str, script: &str) -> Result<Vec<Value>> {
-    let mut cmd = crate::safety::child_command("powershell");
-    cmd.args([
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
+    // The script quotes the caller's filter, so it goes on stdin, not on the
+    // command line (round 106b).
+    let output = powershell_stdin(
+        builtin,
+        &["-NoLogo", "-NoProfile", "-NonInteractive"],
         script,
-    ])
-    .stdin(std::process::Stdio::null());
-    let output = bounded_cmd_output(builtin, "powershell", cmd, TOOL_DEADLINE_SECS)?;
+        TOOL_DEADLINE_SECS,
+    )?;
     let text = probe_stdout(builtin, "powershell", output)?;
     let items = match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(serde_json::Value::Array(items)) => items,

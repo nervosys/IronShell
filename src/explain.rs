@@ -1335,15 +1335,14 @@ fn protected_write_refusal(
 /// E_BAD_ARG before it consults the jail, so `a<b` is that and not an
 /// outside-the-workspace path. Only on Windows, and only for an argument
 /// written out as a literal in a position the builtin's signature calls a path;
+/// a `file://` URL or a percent-escaped separator is refused on every platform
+/// (`path_spelling_refusal`);
 /// a builtin that takes a piped subject is not predicted, as its arguments shift.
 fn name_refusal(
     builtin: &str,
     effect: Effect,
     positional: Option<&Vec<Option<String>>>,
 ) -> Option<String> {
-    if !cfg!(windows) {
-        return None;
-    }
     let writes = matches!(effect, Effect::WriteLocal | Effect::Destructive);
     if !writes && !matches!(effect, Effect::ReadLocal | Effect::Exec) {
         return None;
@@ -1373,6 +1372,14 @@ fn name_refusal(
         } else {
             s.as_str()
         };
+        // A `file://` URL or a `%2f` separator, refused on every platform
+        // (round 106b S-L5), as the run refuses it.
+        if let Some(e) = crate::builtins::path_spelling_refusal(builtin, s) {
+            return Some(e.message);
+        }
+        if !cfg!(windows) {
+            continue;
+        }
         if let Some(e) = crate::safety::windows_param_name_refusal(builtin, s, writes) {
             return Some(e.message);
         }

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Archives and transactions (round 106b)
+
+- **Fixed (D-M3, D-L3: `tar_list` of ar and cpio):** `tar_list` reads `ar` (GNU with its long-name table, BSD `#1/`) and cpio (`newc`, `crc`, `odc`) through the member reader `tar_extract` checks and writes, so both see the same names, sizes and kinds; round 104a's note said it did, but it failed with a tar checksum error. The format is found from the bytes (a gzip tar named `.bin` is listed), rows carry `kind` `file`, `dir`, `link` (with `target`) or `other`, and a file that is no tar, ar or cpio archive is E_BAD_ARG naming what it is (a 7z, RAR, lz4 or OLE file, a PDF, an empty file, or "not a tar, ar or cpio archive"), from `tar_list` and `tar_extract` alike.
+- **Changed (D-M4: one link rule for every archive):** a link that leaves the destination or lands on a protected file, and an entry that goes through an earlier link entry, are refused before anything is written, for tar, zip, ar and cpio in both modes. Any other link is created only by `tar_extract` of a plain or gzip tar in human mode; agent-mode tar, every zip, ar and cpio archive write their other members and name each link not created in a note on stderr. One link refused the whole archive in agent mode, and any symbolic link refused a zip in both modes, which AGENTS.md did not say. A bzip2, xz or zstd tar with a link is still refused in agent mode, since the system tar would create it. `archive_test` and `--explain` judge links by the same rule.
+- **Fixed (S-L2: stale transactions):** `tx_status().stale` says `recoverable: false` and lists `not_restorable` reasons for a transaction left by a killed process whose change was recorded without a backup because it held a secret; `tx_rollback()` restores the rest, lists what it could not restore in `not_restored`, and no longer fails with E_IO.
+- **Fixed (S-L3: secrets on PowerShell command lines and in child errors):** every builtin that ran a PowerShell script holding a caller's value on the command line (`group_members`, `svc_status`, `svc_logs`, the service actions, the `gui_*` window, dialog, typing and notification builtins, `net_dns_lookup`, `net_dns_reverse`, `blkid`, `monitor_ethtool`, `monitor_syslog`) now sends the script on stdin behind a fixed loader, and `group_members` passes the group name as data, never as script text. A registered non-ASCII secret is also matched in the forms a child's ANSI or OEM code page leaves it in, so `openssl_cert_info` and `group_members` errors no longer show it mangled; their stderr goes through the scrubbed tail.
+- **Fixed (S-L5):** a `file://` URL or a `%2f`/`%5c` separator in a path argument is E_BAD_ARG naming the path to write, where it made folders named `file:` or `..%2f`; a file that really has the escape in its name is read as it is, and `--explain` says `deny`.
+- **Changed:** in agent mode `env("IRONSHELL_APPROVE")` and the other environment readers show `[REDACTED:IRONSHELL_APPROVE]`, as for `IRONSHELL_API_TOKEN`.
+
 ### Private secret entry (round 104b)
 
 - S-M2: a preview cut short for display no longer shows the start of a secret entered privately. `hex_decode` quoted 40 characters of one, `match` 37 and a regex error 60, because the text was cut before the scrubber saw it. Every cut of user data for display now goes through one function (`secret_input::head`, `head_bytes`, `tail`, `clip`), which scrubs the whole text first (the registry in every mode, and the shaped secrets in agent mode), then cuts, then hides 3 or more characters of a secret left at the cut edge. About forty sites were moved onto it (error quotes, handle previews, `trace`, `input_table` cells, archive entry names, tool stderr tails, the Agent API echoes, the TUI chat titles). `tests/round104b_secret.rs` fails on a cut anywhere else in `src/` that `tests/display_cut_allowlist.txt` does not list with a reason, and checks every cut position of secrets of every tier.
@@ -55,10 +64,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   opaque wording; E_BUDGET_EXCEEDED is kept for an archive past the scan's
   bounds or the deadline. The message names what the archive is and the hint
   only the route that works for it.
-- **Fixed (D-M3: `.deb` and cpio):** `tar_extract` and `tar_list` read `ar`
+- **Fixed (D-M3: `.deb` and cpio):** `tar_extract` reads `ar`
   archives (GNU, BSD and long-name tables) and cpio (`newc`, `crc`, `odc`)
   under the jail, budget and entry checks of a tar; link and device entries
-  are skipped with a note.
+  are skipped with a note. (Corrected in round 106b: `tar_list` did not read
+  them in this round; it does since round 106b. In agent mode one link entry
+  refused the whole archive.)
 - **Fixed (D-M2, D-L1, D-L2, D-L3, D-L6: redaction):** one declaration grammar
   (modifiers, a type before or after the name, generics, `?`, `|`, `&'static`,
   C#'s `{ get; set; }`, `=` or `:=`, the value on the line or the next) hides
