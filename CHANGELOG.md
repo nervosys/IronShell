@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Shell language (round 102c)
+
+- **Security (`ish -b`, agent mode):**
+  - S-M4: file names a command line composes were neither judged nor bound. One walk (`composed_commands`, which `wrapper_chain` now uses too) gives each command a line runs its directory and its words as the program gets them: `env -C DIR` / `--chdir`, `sudo -D`, `git -C`, `make -C`, `tar -C` set the directory the words are read from (`env -C sub od ../k.der`); `xargs -I R`, `-i`, `--replace` fill the template from the input the run holds (a pipe from an earlier stage, a `<` file, `-a FILE`); `sh -c` (and `bash`, `dash`, `zsh`, `ksh`) is read as a script, with its prefix, exported and `env` variables, positional arguments and `cd` expanded (`X=k.der sh -c 'od $X'`); list files (`tar -T`/`--files-from`, `rsync --files-from`, `zip -@`, `cpio -o`, `7z @list`) are read and each name is judged; and a `file:` URL in any case (`file:///C:/x`, `FILE://localhost/x`, percent escapes) is judged as the local path it names. Each such name is refused when it holds a key (E_POLICY_DENY) and bound by its content when it exists, so a rewritten `p.py` after `echo p | xargs -I@ python @.py` was approved needs a new approval. A line that composes more than 128 commands is refused.
+  - S-L5: `--explain -b` follows the same walk and knows the values the script gives (`x=k.der; od $x`, `export`, `$PWD`, and the output of `echo`, `printf` and `cat FILE` piped into `xargs`), so it says `deny` where the run does; a script outside the subset is `deny` when the `sh` fallback is off (`command od k.der`, `exec od k.der`: the run refuses the whole script), not `unknown`.
+  - S-L6: a script run as a command no longer sees the operator's approvals: they reach its child shell as `IRONSHELL_SCRIPT_APPROVALS`, which that shell takes out of its environment before anything runs, and `$IRONSHELL_APPROVE` expands to nothing in agent mode.
+- **Fixed (`ish -b`):**
+  - B-M1: in human mode a `< file` given to a program or to a script run as a command arrived as a pipe, so `sh -c 'head -n1; cat' < f` lost the rest of the file. It is given a regular file holding the rest, whose offset the shell takes back, in both modes.
+  - B-M2: `prog >f 2>>f` lost or moved a line now and then on Windows: the two streams came through two pipes. A program of the MSYS runtime is now started by that runtime's `sh`, which opens the `>>` file itself with O_APPEND, so the program writes through both descriptors as under bash (50 of 50 runs give `1 333 4`). A native Windows program still goes through the two pipes.
+  - B-L1: `grep -m N >/dev/null` with N of 2 or more stops at the first match, as GNU's does for output to the null device, and leaves the input where its read stopped (`{ grep -m5 7 >/dev/null; wc -l; } < f` is 0 for a short file).
+  - B-L2: file names in `cat`, `wc`, `cut`, `uniq`, `sort`, `head`, `tail`, `ls`, `rm`, `rmdir`, `touch` and `tee` messages are quoted as coreutils' shell-escape style does (`"it's"`, `'a=b'`, `':c'`, `'a'$'\n''b'`; `a]` and `+x` bare); `grep` names a file as it is.
+  - B-L3: `printf` writes each `invalid number` complaint after the output before it (`printf '%d\n' 5 x 2>&1` is `5`, the complaint, `0`).
+  - B-L4: an empty argument for a `*` width or precision is 0, status 0 (`printf '%*d|' '' 5`).
+
 ### Shell language (round 100c)
 
 - **Security (`ish -b`, agent mode):**

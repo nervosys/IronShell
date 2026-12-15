@@ -2543,7 +2543,7 @@ pub fn explain_posix(src: &str) -> Result<Value> {
             // before the approval gate (round 88c), as the run refuses it.
             if matches!(effect, Effect::Exec) {
                 let run_args = x.run_args();
-                for f in crate::posix::exec_operand_candidates(&run_args) {
+                for f in crate::posix::explain_exec_candidates(&head, &run_args, cmd) {
                     if let Some(reason) =
                         crate::security::explain_key_refusal("cat", Effect::ReadLocal, &f)
                     {
@@ -2567,7 +2567,7 @@ pub fn explain_posix(src: &str) -> Result<Value> {
                 let refuse =
                     |f: &str| crate::security::explain_key_refusal("cat", Effect::ReadLocal, f);
                 if let Some(reason) =
-                    crate::posix::key_dir_operand_refusal(&head, &run_args, &refuse)
+                    crate::posix::explain_key_dir_refusal(&head, &run_args, cmd, &refuse)
                 {
                     let mut fr = BTreeMap::new();
                     fr.insert("call".to_string(), Value::Str(head.clone()));
@@ -2595,6 +2595,18 @@ pub fn explain_posix(src: &str) -> Result<Value> {
         calls.push(Value::Record(r));
     }
 
+    // Outside the subset, with the `sh` fallback off, the run refuses the
+    // whole script before any of it runs (E_POLICY_DENY): that is what it
+    // does with `command od k` or `exec od k` (round 102c).
+    if !in_subset && crate::security::validate_sh_allowed().is_err() {
+        if let Some(r) = crate::posix::refusal(src).filter(|r| !r.syntax) {
+            verdict = "deny";
+            notes.push(format!(
+                "{} at line {} is not in the in-process POSIX subset: the run refuses the whole script before any of it runs",
+                r.construct, r.line
+            ));
+        }
+    }
     let mut out = BTreeMap::new();
     out.insert("calls".to_string(), Value::Array(calls));
     if !notes.is_empty() {
