@@ -14141,6 +14141,14 @@ fn semver_of(builtin: &str, v: &Value) -> Result<crate::semver_ops::Semver> {
         ));
     }
     crate::semver_ops::parse(s).map_err(|why| {
+        // Round 106a S-L6: the reason quotes a piece of the text (`eyJhbGci...`
+        // of a JWT), which the scrub of the whole cannot recognise; a text
+        // that holds a secret is named, its pieces are not.
+        let why = if crate::safety::text_holds_secret(s) || crate::secret_input::holds_secret(s) {
+            "it is not a semantic version".to_string()
+        } else {
+            why
+        };
         crate::safety::bad_arg_with_hint(
             builtin,
             "a semantic version (major.minor.patch with optional -prerelease and +build; a leading v is allowed)",

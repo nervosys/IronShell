@@ -411,25 +411,43 @@ fn ar_of(members: &[(&str, &[u8])], style: &str) -> Vec<u8> {
 /// Every compression and archive format the shell cannot decode, each with
 /// the header its own decoder requires and an extension, and with a body
 /// that is no key (a format that is not recognised would be read, so a raw
-/// key here would prove nothing). `lzma` is the real test key.
+/// key here would prove nothing). Round 106a: LZMA_Alone is decoded, so the
+/// `.lzma` test key is in [`decodable_forms`]; lzip, LZFSE, SquashFS and XAR
+/// carry the header fields their readers require (four bytes are no longer
+/// enough).
 fn opaque_formats() -> Vec<(&'static str, &'static str, Vec<u8>)> {
     let with = |head: &[u8], seed: u32| {
         let mut v = head.to_vec();
         v.extend(filler(240, seed));
         v
     };
-    let lzma = unhex(LZMA_ALONE_TEST_KEY_HEX);
-    // The LZMA SDK's `lzma e` writes the size, and a 64 KiB dictionary.
-    let mut lzma_sdk = lzma.clone();
-    lzma_sdk[1..5].copy_from_slice(&65536u32.to_le_bytes());
-    lzma_sdk[5..13].copy_from_slice(&(key_der().len() as u64).to_le_bytes());
-    // A dictionary of 2^n + 2^(n-1) (12 MiB), as `xz --format=lzma -6e` may.
-    let mut lzma_3 = lzma.clone();
-    lzma_3[1..5].copy_from_slice(&(3u32 << 22).to_le_bytes());
+    // A SquashFS 4 superblock: block size 128 KiB and its log, zlib, bytes
+    // used within the file.
+    let mut squashfs = with(b"hsqs", 21);
+    squashfs[12..16].copy_from_slice(&(128u32 << 10).to_le_bytes());
+    squashfs[20..22].copy_from_slice(&1u16.to_le_bytes());
+    squashfs[22..24].copy_from_slice(&17u16.to_le_bytes());
+    squashfs[28..30].copy_from_slice(&4u16.to_le_bytes());
+    squashfs[30..32].copy_from_slice(&0u16.to_le_bytes());
+    squashfs[40..48].copy_from_slice(&200u64.to_le_bytes());
+    // An LZFSE `bvx2` block: 100 literals in 50 bytes, 10 matches in 40,
+    // a header of 64 bytes.
+    let mut lzfse = with(b"bvx2", 18);
+    lzfse[4..8].copy_from_slice(&1000u32.to_le_bytes());
+    let v0: u64 = 100 | (50 << 20) | (10 << 40);
+    lzfse[8..16].copy_from_slice(&v0.to_le_bytes());
+    let v1: u64 = 40 << 40;
+    lzfse[16..24].copy_from_slice(&v1.to_le_bytes());
+    lzfse[24..32].copy_from_slice(&64u64.to_le_bytes());
+    // A XAR header: 28 bytes, version 1, a table of contents of 100 bytes,
+    // SHA-1 checksums.
+    let mut xar = with(b"xar!", 22);
+    xar[4..6].copy_from_slice(&28u16.to_be_bytes());
+    xar[6..8].copy_from_slice(&1u16.to_be_bytes());
+    xar[8..16].copy_from_slice(&100u64.to_be_bytes());
+    xar[16..24].copy_from_slice(&120u64.to_be_bytes());
+    xar[24..28].copy_from_slice(&1u32.to_be_bytes());
     vec![
-        ("lzma", "lzma", lzma),
-        ("lzma-sdk", "lzma", lzma_sdk),
-        ("lzma-3x2n", "lzma", lzma_3),
         ("xz", "xz", with(b"\xfd7zXZ\x00", 1)),
         ("bzip2", "bz2", with(b"BZh91AY&SY", 2)),
         ("zstd", "zst", with(&[0x28, 0xb5, 0x2f, 0xfd], 3)),
@@ -442,7 +460,7 @@ fn opaque_formats() -> Vec<(&'static str, &'static str, Vec<u8>)> {
         ("lz4", "lz4", with(&[0x04, 0x22, 0x4d, 0x18], 6)),
         ("lz4-legacy", "lz4", with(&[0x02, 0x21, 0x4c, 0x18], 7)),
         ("rar", "rar", with(b"Rar!\x1a\x07\x01\x00", 8)),
-        ("lzip", "lz", with(b"LZIP\x01", 9)),
+        ("lzip", "lz", with(b"LZIP\x01\x14", 9)),
         ("lzop", "lzo", with(b"\x89LZO\x00\r\n\x1a\n", 10)),
         ("compress", "Z", with(&[0x1f, 0x9d, 0x90], 11)),
         ("pack", "z", with(&[0x1f, 0x1e], 12)),
@@ -451,11 +469,11 @@ fn opaque_formats() -> Vec<(&'static str, &'static str, Vec<u8>)> {
         ("szdd", "ex_", with(b"SZDD\x88\xf0\x27\x33A\x00", 15)),
         ("kwaj", "ex_", with(b"KWAJ\x88\xf0\x27\xd1", 16)),
         ("snappy", "sz", with(b"\xff\x06\x00\x00sNaPpY", 17)),
-        ("lzfse", "lzfse", with(b"bvx2", 18)),
+        ("lzfse", "lzfse", lzfse),
         ("cab", "cab", with(b"MSCF\x00\x00\x00\x00", 19)),
         ("wim", "wim", with(b"MSWIM\x00\x00\x00", 20)),
-        ("squashfs", "sqfs", with(b"hsqs", 21)),
-        ("xar", "xar", with(b"xar!\x00\x1c", 22)),
+        ("squashfs", "sqfs", squashfs),
+        ("xar", "xar", xar),
         ("arj", "arj", with(&[0x60, 0xea, 0x22, 0x00, 0x1e], 23)),
         ("lha", "lzh", {
             let mut v = with(b"\x22\x1f-lh5-", 24);
@@ -468,10 +486,21 @@ fn opaque_formats() -> Vec<(&'static str, &'static str, Vec<u8>)> {
 
 /// The key in the forms the shell decodes and judges: a zlib stream and a
 /// raw deflate stream of its PEM text (compressed, so its bytes are not
-/// there to find), and a gzip stream of it.
+/// there to find), and a gzip stream of it. Round 106a: also LZMA_Alone, as
+/// `xz --format=lzma`, the LZMA SDK (its size and a 64 KiB dictionary) and
+/// `-6e` (a 12 MiB dictionary) write it, decoded and judged.
 fn decodable_forms() -> Vec<(&'static str, &'static str, Vec<u8>)> {
     let pem = key_pem();
+    let lzma = unhex(LZMA_ALONE_TEST_KEY_HEX);
+    let mut lzma_sdk = lzma.clone();
+    lzma_sdk[1..5].copy_from_slice(&65536u32.to_le_bytes());
+    lzma_sdk[5..13].copy_from_slice(&(key_der().len() as u64).to_le_bytes());
+    let mut lzma_3 = lzma.clone();
+    lzma_3[1..5].copy_from_slice(&(3u32 << 22).to_le_bytes());
     vec![
+        ("lzma", "lzma", lzma),
+        ("lzma-sdk", "lzma", lzma_sdk),
+        ("lzma-3x2n", "lzma", lzma_3),
         ("zlib", "zz", zlib_of(&pem)),
         ("raw-deflate", "deflate", raw_deflate_of(&pem)),
         ("gzip", "gz", gzip_of(&pem)),
@@ -859,11 +888,11 @@ fn ci_an_undecodable_member_is_policy_deny_and_names_its_container() {
         ProtectedContent::UnjudgedContainer.code_name(),
         "E_BUDGET_EXCEEDED"
     );
-    // `.lzma` is decompressed by xz_decompress's route, which takes it.
+    // Round 106a: `.lzma` is decoded and judged, so the key is a key.
     write(&d.ws, "k.lzma", &unhex(LZMA_ALONE_TEST_KEY_HEX));
-    let (c, _, h) = d.agent_error(r#"cat("k.lzma")"#);
+    let (c, m, _) = d.agent_error(r#"cat("k.lzma")"#);
     assert_eq!(c, "E_POLICY_DENY");
-    assert!(h.contains("xz_decompress"), "{h}");
+    assert!(m.contains("private key"), "{m}");
 }
 
 // ── D-M3: ar and cpio archives are extracted ──────────────────────────────
@@ -1040,8 +1069,9 @@ fn dm2_keyword_calls_and_credential_files_hide_their_secret() {
         format!("password: ${{DB_PASSWORD:-{v}}}\n"),
         format!("machine api.example.com login bob password {v}\n"),
         format!("machine api.example.com\n  login bob\n  password {v}\n"),
-        format!("db.example.com:5432:app:bob:{v}\n"),
-        format!("*:*:*:bob:{v}\n"),
+        // Round 106a B-H4: a `.pgpass` line is read by its file's format
+        // when the file is read (tests/round106a_security.rs), not by the
+        // shape of a line in any output.
         format!("CREATE USER app WITH PASSWORD '{v}';\n"),
         format!("ALTER ROLE app WITH ENCRYPTED PASSWORD '{v}';\n"),
         format!("ALTER USER app IDENTIFIED BY '{v}';\n"),

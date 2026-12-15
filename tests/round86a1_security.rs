@@ -952,6 +952,22 @@ fn h12_archive_scanner_blocks_opaque_formats_sfx_and_zip_regions() {
     let d = Dirs::new("h12_archives");
 
     // 1. Opaque formats must fail closed with E_POLICY_DENY on upload.
+    // Round 106a: SquashFS and XAR are named by the header fields their
+    // readers require (a version, a block size, sizes within the file), so
+    // the fixtures carry them; four bytes and `dummy` are ordinary data.
+    let mut sqfs = b"hsqs".to_vec();
+    sqfs.resize(96, 0);
+    sqfs[12..16].copy_from_slice(&(128u32 << 10).to_le_bytes());
+    sqfs[20..22].copy_from_slice(&1u16.to_le_bytes());
+    sqfs[22..24].copy_from_slice(&17u16.to_le_bytes());
+    sqfs[28..30].copy_from_slice(&4u16.to_le_bytes());
+    sqfs[40..48].copy_from_slice(&96u64.to_le_bytes());
+    let mut xar = b"xar!".to_vec();
+    xar.resize(64, 0);
+    xar[4..6].copy_from_slice(&28u16.to_be_bytes());
+    xar[6..8].copy_from_slice(&1u16.to_be_bytes());
+    xar[8..16].copy_from_slice(&20u64.to_be_bytes());
+    xar[24..28].copy_from_slice(&1u32.to_be_bytes());
     let cases: &[(&str, &[u8])] = &[
         (
             "zst_skip.bin",
@@ -966,8 +982,8 @@ fn h12_archive_scanner_blocks_opaque_formats_sfx_and_zip_regions() {
         ("lzip.bin", b"LZIP\x01\x0cdummy"),
         ("lzop.bin", b"\x89LZO\x00\x0d\x0a\x1a\x0a"),
         ("compress.bin", &[0x1f, 0x9d, 0x90, 0x00]),
-        ("sqfs.bin", b"hsqs\x00\x00\x00\x00dummy"),
-        ("xar.bin", b"xar!\x00\x1c\x00\x01dummy"),
+        ("sqfs.bin", &sqfs),
+        ("xar.bin", &xar),
     ];
     for (name, bytes) in cases {
         std::fs::write(d.ws.join(name), bytes).unwrap();

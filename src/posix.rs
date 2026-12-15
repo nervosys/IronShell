@@ -20174,6 +20174,22 @@ fn read_file(path: &str) -> std::io::Result<Vec<u8>> {
 }
 
 fn jail_refusal(tool: &str, path: &str) -> Option<String> {
+    if matches!(
+        path,
+        "/dev/null" | "/dev/stdin" | "/dev/fd/0" | "/dev/zero" | "/dev/urandom" | "/dev/random"
+    ) {
+        return None;
+    }
+    // In agent mode, a file that holds a private key is not read.
+    jail_refusal_unread(tool, path)
+        .or_else(|| crate::security::private_key_refusal_for_tool(tool, path))
+}
+
+/// [`jail_refusal`] without the judgement of the file's content: for a probe
+/// (is it a directory?) before a read that [`jail_refusal`] judges, so a file is
+/// judged once per read (round 106a: the verdict is no longer kept, and the
+/// probe and the read judged a large file twice).
+fn jail_refusal_unread(tool: &str, path: &str) -> Option<String> {
     // `/dev/null` is no file of the workspace's or anyone's: it holds nothing.
     // Nor is `/dev/stdin`: it is this command's own input, which `read_inputs`
     // takes from the stream and never opens.
@@ -20206,8 +20222,7 @@ fn jail_refusal(tool: &str, path: &str) -> Option<String> {
     {
         return Some(e);
     }
-    // In agent mode, a file that holds a private key is not read.
-    crate::security::private_key_refusal_for_tool(tool, path)
+    None
 }
 
 fn read_inputs(
@@ -25005,7 +25020,8 @@ fn read_inputs_dirs(
 ) -> Vec<(String, Vec<u8>)> {
     let mut ok = Vec::new();
     for f in files {
-        if let Some(refusal) = jail_refusal(tool, f) {
+        // The content is judged by `read_inputs`, once.
+        if let Some(refusal) = jail_refusal_unread(tool, f) {
             sink.eline(&refusal);
             *status = 1;
         } else if Path::new(f).is_dir() {
@@ -25157,7 +25173,7 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
     for one in &groups {
         // A directory has its header, then `error reading 'd'`.
         if let [f] = one.as_slice() {
-            if f != "-" && jail_refusal(tool, f).is_none() && Path::new(f).is_dir() {
+            if f != "-" && jail_refusal_unread(tool, f).is_none() && Path::new(f).is_dir() {
                 if many {
                     if headed {
                         sink.out.push(b'\n');
@@ -25327,7 +25343,7 @@ fn wc(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 items.push(Item::Row(Some("-".into()), count(&stdin.read_all())));
                 continue;
             }
-            if jail_refusal("wc", f).is_none() && Path::new(f).is_dir() {
+            if jail_refusal_unread("wc", f).is_none() && Path::new(f).is_dir() {
                 items.push(Item::Row(Some(f.clone()), [0; 5]));
                 items.push(Item::Msg(format!("wc: {f}: Is a directory")));
                 status = 1;
@@ -26953,6 +26969,8 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     // target it comes before).
     let mut status_err = false;
     let mut targets: Vec<(String, Option<String>)> = Vec::new();
+    // The operands `jail_refusal` judged, content included: not judged again.
+    let mut judged: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut notes: Vec<(usize, GrepNote)> = Vec::new();
     if ops.is_empty() {
         if recursive {
@@ -26989,6 +27007,7 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 // `--include` and `--exclude` judge a file named on the command
                 // line as well, by its name, before it is opened.
             } else if p.exists() || op == "/dev/null" {
+                judged.insert(op.clone());
                 targets.push((op.clone(), Some(op.clone())));
             } else {
                 // GNU `grep` names a file as it is, unquoted (round 102c).
@@ -27084,10 +27103,10 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         // A file found by walking a directory is not an operand the jail judged:
         // in agent mode one that holds a private key is skipped, as it is when
         // named (see `jail_refusal`).
-        if path
-            .as_ref()
-            .is_some_and(|p| crate::security::private_key_refusal_for_tool("grep", p).is_some())
-        {
+        if path.as_ref().is_some_and(|p| {
+            !judged.contains(p)
+                && crate::security::private_key_refusal_for_tool("grep", p).is_some()
+        }) {
             continue;
         }
         let data = match path {
@@ -30055,7 +30074,7 @@ fn sed(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     for one in &groups {
         let before = data.split_inclusive(|&b| b == b'\n').count();
         if let [f] = one.as_slice() {
-            if f != "-" && jail_refusal("sed", f).is_none() && Path::new(f).is_dir() {
+            if f != "-" && jail_refusal_unread("sed", f).is_none() && Path::new(f).is_dir() {
                 if uses_last && before > 0 {
                     continue;
                 }

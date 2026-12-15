@@ -30,6 +30,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - S-M1: curl's key refusal was evaded by a file list (`-F "f=@kk.der,a.txt"` sends both) and by a configuration file (`-K cfg` with `data = "@kk.der"` in `cfg`), and approving sent the key. The text after `@` or `<` in a word is also read as curl's comma-separated list (outside double quotes, each with its `;type=`), and the options of curl's `-K`/`--config` files (in a cluster too, `-sK cfg`; nested `config =` lines; `-K -` from a known standard input) and of the `.curlrc`/`_curlrc` it reads by default (`CURL_HOME`, `XDG_CONFIG_HOME`, `HOME`, `USERPROFILE`, `APPDATA`, the directory it runs in; not after a first `-q`) are judged as words of a command of their own, so every file they name is refused when it holds a key and bound by its content in the approval otherwise. wget's `--config` file and default `.wgetrc` (`WGETRC`, `HOME`, `USERPROFILE`; not with `--no-config`) are read the same way. A named configuration that cannot be read or parsed (missing, a directory, larger than 1 MiB, an unclosed quote) is refused in agent mode. `--explain -b` says `deny` for each.
   - B-M1 (false refusal from 104c): `sh -c 'for i in $(seq 3); do echo $i; done'` was refused as composing names at run time, whatever the loop body ran. The list of `for` (and `select`) is the values its variable takes, not files: the variable is not known, so a command of the body that names a file with it (`do od $i`) is still refused, and one that names none runs after approval. Programs that name files but never show what they hold (`touch f$i`, `mkdir -p "out$d"`, `ls`, `stat`, `rmdir`) are no longer refused for a name composed at run time. `date` with `-f`/`--file` (which prints each line of the file it cannot read as a date) is no longer exempt, as 104c had it.
 
+### Security (round 106a)
+
+- **Fixed (S-H1: a stale verdict let a key be read):** round 104a kept the
+  key gate's verdict on a file of 1 MiB or more for 10 seconds, keyed by its
+  path, length and modification time, so a key renamed over a judged file of
+  the same length and time was read under the other file's verdict. The cache
+  is removed: every gate judges the bytes that are there. The scan stays
+  linear, and the in-process `ish -b` tools (`cat`, `head`, `tail`, `wc`,
+  `sed`, `grep`) judge a file once per read (their directory probe judged it
+  a second time, which the cache had hidden). A large compressed file is
+  still judged on every read (D-L2: about 50 s for a 256 MiB `.gz` log).
+- **Fixed (S-H2, D-M2: formats recognised by their header fields):** LZMA_Alone
+  has no magic number. Round 104a judged its header's shape, so a size field of
+  exactly 2^38 (which `xz --format=lzma` decodes) passed, and a MATLAB v4
+  `.mat` file was refused. The stream is now decoded (an in-process decoder
+  that takes every header `xz` and the LZMA SDK take, `src/lzma_trial.rs`), at
+  the top level, as a member, inside a gzip, zlib or raw deflate stream and in
+  the upload scan: what decodes is judged (also what decodes before the stream
+  turns invalid), a file that does not decode is read as its bytes, and a
+  stream that decodes past 64 MiB is refused as opaque. lzip, LZFSE, SquashFS
+  and XAR are named by the fields their readers require (a version, sizes
+  within their limits and within the file), not by four bytes, so a script
+  that runs the `sqsh` client, and text that opens with `hsqs`, `xar!`,
+  `bvx2` or `LZIP`, are read.
+- **Fixed (B-H4, D-M1: ordinary `name:value` output hidden in every mode):**
+  the `user:secret` and `.pgpass` line-shape rules, and the `.netrc` rule's
+  `password X` alone on a line, are removed (`grep -H foo f.txt` printed
+  `f.txt:[REDACTED]`, also in human `ish -b`; pod states, image tags, MAC
+  addresses, `region:us-east-1a` and "password expired" were hidden). A
+  `.netrc` entry is read by its grammar (a line that opens with `machine NAME`
+  or `default`), a password hash by its marker (`$apr1$`, `$2y$`, `{SHA}`,
+  ...), and a credential file by its format when the shell reads it in agent
+  mode: a `.netrc`, `_netrc`, `.pgpass`, `pgpass.conf`, `.htpasswd` or
+  `.htdigest` (or the file `NETRC` or `PGPASSFILE` names) has its passwords
+  and hashes registered for the process, as a `secret_read` answer is, and
+  `secret_forget`/`secret_clear` do not remove them.
+- **Fixed (S-M2, D-M5: credential forms printed):** C/C++ `#define` and `-D`,
+  brace initialization, CMake `set`/`option`, make `?=`/`+=`, R `<-`, Elixir
+  and Erlang attributes, Kotlin `to`, an HCL variable's default, redis.conf
+  `requirepass`/`masterauth`, Cisco `username ... password|secret` and `enable
+  secret`, MySQL `SET PASSWORD FOR 'u'@'h' =`, `CREATE|ALTER USER ... PASSWORD
+  "..."`, Oracle's unquoted `IDENTIFIED BY`, PHP's `new PDO` and
+  `mysqli_connect` by position, the secret columns of an SQL `INSERT`, a C#
+  declaration after attributes, a multiple assignment paired by position, a
+  value below a comment line, wpa_supplicant/hostapd `psk=` and
+  `wpa_passphrase=`, and JSON `{"api": {"key": ...}}`. Each form is compiled on first use
+  and only for a text that holds its literal words.
+- **Fixed (CI on round 104; D-L1, S-L4: over-redaction):** a call's second
+  argument and a placeholder's default are code literals again, hidden only
+  when they look like secrets (`os.environ.get("DB_PASSWORD",
+  "changeit_not_here")` and `${DB_PASSWORD:-changeme}` print as written, as
+  rounds 65 to 67 documented); `${DB_PASSWORD:-${FALLBACK}}` is no longer
+  mangled; a Python block header (`except TokenError:` then `return None`), a
+  module constant (`token.ERRORTOKEN`), `std::env::var(...)`, a type alias, an
+  object identifier, `form.addField("password", "Password")` and names that
+  end in `label`, `pattern`, `regex`, `prompt`, `placeholder`, `hashers` or
+  `validators` (Django's `PASSWORD_HASHERS`) print as written.
+- **Fixed (first-use cost):** the redaction grammar's patterns use ASCII
+  classes and are compiled only for a text that holds their words; agent mode's
+  first redaction no longer costs a Unicode regex compile per pattern.
+- **Fixed (S-L1):** `ZIP`, `TAPE`, `GHCRTS`, `SEVENZIP_PATH` and
+  `DUNE_CACHE_ROOT` are steering names; `ZSTD_CLEVEL`, `MAKELEVEL`,
+  `POSIXLY_CORRECT`, `LS_COLORS` and `DUNE_CACHE` stay settable (documented).
+- **Fixed (S-L6):** `semver_parse` of text that holds a secret no longer
+  quotes a piece of it (the JWT header) in its reason.
+
 ### Private secret entry (round 104b)
 
 - S-M2: a preview cut short for display no longer shows the start of a secret entered privately. `hex_decode` quoted 40 characters of one, `match` 37 and a regex error 60, because the text was cut before the scrubber saw it. Every cut of user data for display now goes through one function (`secret_input::head`, `head_bytes`, `tail`, `clip`), which scrubs the whole text first (the registry in every mode, and the shaped secrets in agent mode), then cuts, then hides 3 or more characters of a secret left at the cut edge. About forty sites were moved onto it (error quotes, handle previews, `trace`, `input_table` cells, archive entry names, tool stderr tails, the Agent API echoes, the TUI chat titles). `tests/round104b_secret.rs` fails on a cut anywhere else in `src/` that `tests/display_cut_allowlist.txt` does not list with a reason, and checks every cut position of secrets of every tier.
@@ -91,7 +157,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declarations, and a type annotation with no value hides nothing; keyword
   forms (`define('NAME', '...')`, `ConvertTo-SecureString "..."`,
   `${NAME:default}`, SQL `PASSWORD '...'` and `IDENTIFIED BY '...'`) and the
-  `.netrc`, `.pgpass` and `user:secret` formats are read by position. A schema
+  `.netrc`, `.pgpass` and `user:secret` formats are read by position (the
+  last two by line shape, removed in round 106a: see there). A schema
   of a secret field (OpenAPI, JSON Schema), a reference (`secretKeyRef`), a
   date column (`password_changed_at`) and a statement after `password;` print
   as written. `password= abcdefgh=xyz...`, `api_key := ...`, `token=&&...`,
@@ -103,9 +170,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SQLPLUS`, `SQLPATH`, `PSQL`, ...) are steering names.
 - **Fixed (S-L7, D-L4: scan cost):** a run of base64 joined across separators
   ends at a gap of more than 192 bytes, so a file of escaped line breaks is
-  scanned in linear time (2.3 MB of `\n` took minutes in agent mode); the
-  verdict on a file of 1 MiB or more is kept for 10 seconds while its length
-  and time are unchanged, so the gates of one read judge it once.
+  scanned in linear time (2.3 MB of `\n` took minutes in agent mode). (The
+  10-second verdict cache this round added was removed in round 106a.)
 - **Fixed (D-L5):** the opaque refusal says its reason once, and
   `web_rest_api(method, url, null, headers)` sends no body.
 

@@ -182,6 +182,7 @@ pub mod line_editor;
 /// Local inference — Candle and ONNX Runtime backends for in-process model inference.
 #[cfg(feature = "native")]
 pub mod local_inference;
+pub(crate) mod lzma_trial;
 /// Marketplace — community plugin and agent marketplace.
 #[cfg(feature = "native")]
 pub mod marketplace;
