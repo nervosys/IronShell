@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Fixed (S-M1 of round 111, pre-existing):** in agent mode a `tar` file list given by the combined option letters (`tar cfT - list`, `tar -cfT - list`, `tar -cTf list -`) was not read, so a list naming a private key reached the approval gate, and approving it archived the key; the separated forms (`-T list`, `--files-from=list`) were already refused. The first word without a dash and each dash cluster are now read as GNU tar and bsdtar read them, every letter that takes an argument taking the next word in order, and each word either reading takes as a list is judged; `--explain` says `deny` for them.
 
+### Shell language (round 111)
+
+- **Fixed (B-H1 of round 111, a round 110c regression):** `/dev/stdin` and `/dev/fd/0` reopened a `<` file by the path as written, so after a `cd` they read another file of that name or failed (`{ cd d; cat < /dev/stdin; } < in.txt`); the file is now held by its absolute path, and one removed since (`{ rm f; cat < /dev/stdin; } < f`) is read from the bytes already held.
+- **Fixed (B-H2 of round 111, a round 110c regression):** `[ -p /dev/stdin ] < /dev/null` was true; an input redirected from a device is a character device to `test` (`-c` true, `-p` false).
+- **Fixed in part (B-M1 of round 111):** on Windows, `test -e`, `-a`, `-r`, `-w`, `-L` and `-h` of `/dev/stdout`, `/dev/stderr` and `/dev/fd/1`/`2` were false; they are true, as in bash. `-p` and `-c` of them, which depend on what the output is, stay false.
+
 ### Data (round 110)
 
 - **Fixed (D-M1 of round 109: a size cap no setting raises):** the errors of a whole-file read past 100 MiB (`file.read`, `cat`, `gzip_read`, `open` and the other whole-file readers) said to "raise max_file_size_mb", which no flag, variable or file sets; they now name the limit and point to `head`, `tail`, `line_read` or `gzip_decompress`, and no longer repeat the builtin's name (`gzip_read: gzip_read:`).

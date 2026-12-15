@@ -2724,6 +2724,9 @@ struct Input {
     /// Where the last [`Input::read_all`] began: a reader of a pipe that
     /// stops early took whole blocks from here (see [`Input::unread_gnu`]).
     read_from: usize,
+    /// The input was opened from a device that is not a regular file
+    /// (`< /dev/null`, `< /dev/zero`), which `test -p` and `-c` ask about.
+    device: bool,
 }
 
 /// What the shell's own standard input is.
@@ -3079,6 +3082,7 @@ impl Input {
             own: false,
             seek: false,
             read_from: 0,
+            device: false,
         }
     }
     /// A pipe from the stage before (see [`Live`]).
@@ -3163,6 +3167,7 @@ impl Input {
             own: false,
             seek: false,
             read_from: 0,
+            device: false,
         }
     }
     /// The shell's own standard input, as the run starts with it.
@@ -7068,12 +7073,11 @@ fn list_names(
                 // letter that takes an argument takes the next word, in order.
                 if i == 0 && !w.is_empty() && !w.starts_with('-') {
                     for (takes, list) in TAR_ARG_LETTERS {
-                        let mut next = 1;
-                        for ch in w.chars().filter(|c| takes.contains(*c)) {
+                        let takers = w.chars().filter(|c| takes.contains(*c));
+                        for (k, ch) in takers.enumerate() {
                             if list.contains(ch) {
-                                lists.push(words.get(next).cloned());
+                                lists.push(words.get(1 + k).cloned());
                             }
-                            next += 1;
                         }
                     }
                     i += 1;
@@ -7100,12 +7104,11 @@ fn list_names(
                     // read (`-cfT - list`, `-cTf list -`): each letter that
                     // takes an argument takes the next word, in order.
                     for (takes, list) in TAR_ARG_LETTERS {
-                        let mut next = i + 1;
-                        for ch in cluster.chars().filter(|c| takes.contains(*c)) {
+                        let takers = cluster.chars().filter(|c| takes.contains(*c));
+                        for (k, ch) in takers.enumerate() {
                             if list.contains(ch) {
-                                lists.push(words.get(next).cloned());
+                                lists.push(words.get(i + 1 + k).cloned());
                             }
-                            next += 1;
                         }
                     }
                 } else if let Some(l) = w.strip_prefix("--") {
@@ -12564,7 +12567,16 @@ impl Shell {
                         Input::buf(d)
                     };
                     if regular {
-                        stdin.src = Some(path);
+                        // Held as an absolute path, so that `/dev/stdin` reopens
+                        // this file after a `cd` (round 111 B-H1: `{ cd d; cat
+                        // /dev/stdin; } < in.txt` read `d/in.txt` or failed).
+                        stdin.src = Some(
+                            std::path::absolute(&path)
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or(path),
+                        );
+                    } else if is_device_path(&path) {
+                        stdin.device = true;
                     }
                 }
                 Err(e) => {
@@ -12683,7 +12695,10 @@ impl Shell {
                                 _ => None,
                             })
                         } else {
-                            stdin.src.clone()
+                            // A file removed since (`{ rm f; cat < /dev/stdin;
+                            // } < f`) is still the input bash's descriptor
+                            // reads: the bytes held stand for it.
+                            stdin.src.clone().filter(|p| Path::new(p).exists())
                         };
                         earlier.unwrap_or(path)
                     } else {
@@ -16854,6 +16869,27 @@ fn note_limit() {
     LIMIT_HIT.with(|f| f.set(true));
 }
 
+/// A `<` source that is a device rather than a regular file or a pipe: the
+/// null and endless devices (which Windows has under no such names), the
+/// terminal, `NUL`, and on Unix any character or block device.
+fn is_device_path(path: &str) -> bool {
+    if matches!(path, "/dev/null" | "/dev/tty") || endless_device(path).is_some() {
+        return true;
+    }
+    if cfg!(windows) && path.eq_ignore_ascii_case("NUL") {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(m) = std::fs::metadata(path) {
+            let t = m.file_type();
+            return t.is_char_device() || t.is_block_device();
+        }
+    }
+    false
+}
+
 /// A device that never ends: `Some(true)` for the random ones, `Some(false)`
 /// for `/dev/zero`.
 fn endless_device(path: &str) -> Option<bool> {
@@ -20878,6 +20914,7 @@ fn stdin_reopened(tool: &str, stdin: &Input) -> Option<String> {
     stdin
         .src
         .clone()
+        .filter(|p| Path::new(p).exists())
         .filter(|p| jail_refusal(tool, p).is_none())
 }
 
@@ -23919,6 +23956,8 @@ fn with_test_stdin<R>(stdin: &Input, f: impl FnOnce() -> R) -> R {
     };
     let facts = match &stdin.src {
         Some(p) => StdinFacts::File(Some(p.clone())),
+        // Round 111 B-H2: `[ -p /dev/stdin ] < /dev/null` was true.
+        None if stdin.device => StdinFacts::Device,
         None if stdin.own || (stdin.real && stdin.live.is_none()) => own(),
         None => StdinFacts::Pipe,
     };
@@ -24042,6 +24081,27 @@ fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>, env: &[(String,
             match op {
                 "-e" | "-a" | "-c" | "-r" | "-w" => return Some(true),
                 "-f" | "-d" | "-s" | "-b" | "-p" | "-S" | "-x" => return Some(false),
+                _ => {}
+            }
+        }
+        // The names of standard output and error, which Windows lacks too:
+        // they exist and can be read and written, as bash's do (round 111
+        // B-M1: every test of them was false). What they are (a pipe, a
+        // terminal) is not known here, so `-p` and `-c` stay false.
+        if md.is_err()
+            && matches!(
+                a,
+                "/dev/stdout"
+                    | "/dev/stderr"
+                    | "/dev/fd/1"
+                    | "/dev/fd/2"
+                    | "/proc/self/fd/1"
+                    | "/proc/self/fd/2"
+            )
+        {
+            match op {
+                "-e" | "-a" | "-r" | "-w" | "-L" | "-h" => return Some(true),
+                "-f" | "-d" | "-s" | "-b" | "-S" | "-x" => return Some(false),
                 _ => {}
             }
         }

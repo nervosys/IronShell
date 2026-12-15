@@ -324,6 +324,74 @@ fn tar_combined_letters_name_a_list() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A `<` file that `/dev/stdin` reopens is the one the redirection opened,
+/// after a `cd` too, and one removed since is still read (round 111 B-H1:
+/// the path was kept as written and read against the new directory).
+#[test]
+fn stdin_reopen_survives_cd_and_rm() {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let dir = scratch("reopen");
+    let w = dir.join("w");
+    std::fs::create_dir_all(w.join("d").join("sub")).unwrap();
+    std::fs::write(w.join("d").join("in.txt"), "other\n").unwrap();
+    for (script, want) in [
+        ("{ cd d; cat < /dev/stdin; } < in.txt", "l1\nl2\nl3\n"),
+        (
+            "{ cd d; cat < /dev/stdin; grep -c . /dev/stdin; } < in.txt",
+            "l1\nl2\nl3\n3\n",
+        ),
+        ("{ cd d/sub; wc -l < /dev/stdin; } < in.txt", "3\n"),
+        (
+            "{ cd d; read x < /dev/stdin; echo \"[$x]\"; } < in.txt",
+            "[l1]\n",
+        ),
+        (
+            "while read l; do cd d; tr a-z A-Z < /dev/stdin; cd ..; done < in.txt",
+            "L1\nL2\nL3\nL1\nL2\nL3\nL1\nL2\nL3\n",
+        ),
+    ] {
+        let (out, err, rc) = ish(script, &dir);
+        assert_eq!((out.as_str(), rc), (want, 0), "{script}: {err}");
+    }
+    std::fs::write(w.join("gone.txt"), "g1\ng2\n").unwrap();
+    let (out, err, rc) = ish("{ rm gone.txt; cat < /dev/stdin; } < gone.txt", &dir);
+    assert_eq!((out.as_str(), rc), ("g1\ng2\n", 0), "rm: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `<` of a device is a character device to `test`, not a pipe (round 111
+/// B-H2: `[ -p /dev/stdin ] < /dev/null` was true).
+#[test]
+fn stdin_from_a_device_is_no_pipe() {
+    let dir = scratch("devstdin");
+    for (script, want) in [
+        ("[ -p /dev/stdin ] < /dev/null && echo p || echo np", "np\n"),
+        (
+            "{ [ -p /dev/stdin ] && echo p || echo np; } < /dev/null",
+            "np\n",
+        ),
+        ("[ -c /dev/stdin ] < /dev/null && echo c || echo nc", "c\n"),
+        ("[ -c /dev/fd/0 ] < /dev/null && echo c || echo nc", "c\n"),
+        (
+            "echo x | { [ -p /dev/stdin ] && echo p || echo np; }",
+            "p\n",
+        ),
+        ("[ -p /dev/stdin ] < in.txt && echo p || echo np", "np\n"),
+        // Round 111 B-M1: the names of standard output and error exist.
+        (
+            "[ -e /dev/stdout ] && [ -w /dev/stderr ] && [ -e /dev/fd/1 ] && [ -e /dev/fd/2 ] && echo y || echo n",
+            "y\n",
+        ),
+        ("[ -f /dev/stdout ] && echo f || echo nf", "nf\n"),
+    ] {
+        let (out, err, rc) = ish(script, &dir);
+        assert_eq!((out.as_str(), rc), (want, 0), "{script}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ── The /dev/stdin family against bash 5.2 ──────────────────────────────────
 
 /// The readers of the grid: in-process tools and tests (`i*`, `t*`) and
