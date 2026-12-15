@@ -13140,6 +13140,10 @@ impl Shell {
         }
         self.exported.truncate(exported_before);
         self.restore_scope(scope);
+        // What the substitutions of the words wrote to standard error comes
+        // before anything the command writes (`echo "$(ls x | wc -l)"` in a
+        // `2>&1` group prints the error first; round 108c).
+        self.take_subst_err(sink);
         if let Some(flow) = self.unbound_refusal(sink) {
             return flow;
         }

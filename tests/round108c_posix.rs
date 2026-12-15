@@ -514,6 +514,62 @@ fn bm1_a_substitution_writes_errors_where_its_command_does() {
     assert_none(bad);
 }
 
+/// A substitution in the words of a command that writes: its errors come
+/// before the command's output, and the command's own `2>` does not take
+/// them.
+#[test]
+fn bm1_a_substitution_in_a_commands_words_writes_before_it() {
+    let subs: &[(&str, &str)] = &[
+        ("ls", "ls nosuch"),
+        ("envls", "env ls nosuch"),
+        ("catsort", "cat nosuch | sort"),
+        ("oe", "echo out; echo err >&2"),
+        ("lt", "< nosuch"),
+        ("lswc", "ls nosuch | wc -l"),
+    ];
+    let contexts: &[(&str, &str)] = &[
+        ("echo21", "{ echo \"<$(%s)>\"; } 2>&1"),
+        (
+            "echopipe",
+            "{ echo \"<$(%s)>\"; echo z; } 2>&1 | sed 's/^/O:/'",
+        ),
+        ("echonull", "{ echo \"<$(%s)>\" 2>/dev/null; } 2>&1"),
+        ("prefix", "{ X=$(%s) env true; echo \"<$X>\"; } 2>&1"),
+    ];
+    let env_ls = have("env") && have("ls");
+    let mut cases = Vec::new();
+    for (sk, sb) in subs {
+        for (ck, c) in contexts {
+            cases.push((
+                format!("m1b_{sk}_{ck}"),
+                format!(
+                    "printf 'l1\\n' > in.txt; {}; echo \"rc=$?\"",
+                    c.replace("%s", sb)
+                ),
+            ));
+        }
+    }
+    let bad = in_parallel(&cases, |(id, script)| {
+        if id.starts_with("m1b_envls_") && (!env_ls || cfg!(target_os = "macos")) {
+            return None;
+        }
+        let (want_out, want_err) = BASH_M1B
+            .iter()
+            .find(|(k, _, _)| k == id)
+            .map(|(_, o, e)| (*o, *e))?;
+        let dir = scratch(id);
+        let (out, err, _) = ish(script, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = err.replace("\r\n", "\n");
+        (norm(&out) != want_out || norm(&err) != want_err).then(|| {
+            format!(
+                "{id}: {script}\n  want: {want_out:?} / {want_err:?}\n  got : {out:?} / {err:?}"
+            )
+        })
+    });
+    assert_none(bad);
+}
+
 // ── B-M2: touch of a directory ──────────────────────────────────────────────
 
 #[test]
@@ -1233,4 +1289,111 @@ const BASH_M1: &[(&str, &str, &str)] = &[
         "",
     ),
     ("m1_arith", "[1]\n", ""),
+];
+
+const BASH_M1B: &[(&str, &str, &str)] = &[
+    (
+        "m1b_ls_echo21",
+        "ls: cannot access 'nosuch': No such file or directory\n<>\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_ls_echopipe",
+        "O:ls: cannot access 'nosuch': No such file or directory\nO:<>\nO:z\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_ls_echonull",
+        "ls: cannot access 'nosuch': No such file or directory\n<>\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_ls_prefix",
+        "ls: cannot access 'nosuch': No such file or directory\n<>\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_envls_echo21",
+        "ls: cannot access 'nosuch': No such file or directory\n<>\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_envls_echopipe",
+        "O:ls: cannot access 'nosuch': No such file or directory\nO:<>\nO:z\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_envls_echonull",
+        "ls: cannot access 'nosuch': No such file or directory\n<>\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_envls_prefix",
+        "ls: cannot access 'nosuch': No such file or directory\n<>\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_catsort_echo21",
+        "cat: nosuch: No such file or directory\n<>\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_catsort_echopipe",
+        "O:cat: nosuch: No such file or directory\nO:<>\nO:z\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_catsort_echonull",
+        "cat: nosuch: No such file or directory\n<>\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_catsort_prefix",
+        "cat: nosuch: No such file or directory\n<>\nrc=0\n",
+        "",
+    ),
+    ("m1b_oe_echo21", "err\n<out>\nrc=0\n", ""),
+    ("m1b_oe_echopipe", "O:err\nO:<out>\nO:z\nrc=0\n", ""),
+    ("m1b_oe_echonull", "err\n<out>\nrc=0\n", ""),
+    ("m1b_oe_prefix", "err\n<>\nrc=0\n", ""),
+    (
+        "m1b_lt_echo21",
+        "SH: nosuch: No such file or directory\n<>\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_lt_echopipe",
+        "O:SH: nosuch: No such file or directory\nO:<>\nO:z\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_lt_echonull",
+        "SH: nosuch: No such file or directory\n<>\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_lt_prefix",
+        "SH: nosuch: No such file or directory\n<>\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_lswc_echo21",
+        "ls: cannot access 'nosuch': No such file or directory\n<0>\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_lswc_echopipe",
+        "O:ls: cannot access 'nosuch': No such file or directory\nO:<0>\nO:z\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_lswc_echonull",
+        "ls: cannot access 'nosuch': No such file or directory\n<0>\nrc=0\n",
+        "",
+    ),
+    (
+        "m1b_lswc_prefix",
+        "ls: cannot access 'nosuch': No such file or directory\n<>\nrc=0\n",
+        "",
+    ),
 ];
