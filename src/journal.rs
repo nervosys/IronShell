@@ -458,7 +458,19 @@ fn persist_in(dir: Option<PathBuf>, e: &Entry) {
     let Some(dir) = dir else { return };
     let path = dir.join(format!("{:08}.json", e.seq));
     let written = make_private_dir(&dir).and_then(|()| {
-        let json = serde_json::to_vec(&StoredEntry::from(e))
+        let mut stored = StoredEntry::from(e);
+        // A file that held a secret entered privately is not copied into the
+        // session directory (src/secret_input.rs): the step is kept on disk as
+        // irreversible, and only this process can undo it.
+        if stored
+            .contents
+            .as_deref()
+            .is_some_and(crate::secret_input::bytes_hold_secret)
+        {
+            stored.contents = None;
+            stored.irreversible = Some(crate::secret_input::JOURNAL_WITHHELD.to_string());
+        }
+        let json = serde_json::to_vec(&stored)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
         write_private(&path, &json)
     });

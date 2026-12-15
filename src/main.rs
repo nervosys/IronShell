@@ -312,6 +312,10 @@ enum AgentApiCommands {
 /// reader is a program and the whitespace is tokens.
 fn explain_text(report: &serde_json::Value) -> Result<String> {
     use std::io::IsTerminal as _;
+    // A secret entered privately is never shown (src/secret_input.rs).
+    let mut report = report.clone();
+    ironshell::secret_input::scrub_json(&mut report);
+    let report = &report;
     let agent = ironshell::safety::current_mode() == ironshell::safety::Mode::Agent;
     if agent || !io::stdout().is_terminal() {
         Ok(serde_json::to_string(report)?)

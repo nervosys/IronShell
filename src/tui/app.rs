@@ -270,6 +270,9 @@ impl App {
     }
 
     pub fn add_message(&mut self, role: MessageRole, content: String) {
+        // A secret entered privately is never shown in a pane, the scrollback
+        // or an export (src/secret_input.rs).
+        let content = crate::secret_input::scrub_text(&content).into_owned();
         let message = ChatMessage {
             id: Uuid::new_v4(),
             timestamp: crate::clock::UtcTime::now(),
