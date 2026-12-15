@@ -538,7 +538,18 @@ fn sh2_a_container_past_the_scan_bounds_fails_closed() {
         .expect("central directory");
     odd[cd + 10] = 12;
     std::fs::write(d.ws.join("odd.zip"), &odd).unwrap();
-    unjudged("odd.zip");
+    // Round 104a: a member the shell cannot read is no bound: it is refused
+    // as opaque (E_POLICY_DENY), naming the zip and `zip_extract`.
+    assert_eq!(
+        protected_content(d.ws.join("odd.zip").to_str().unwrap()),
+        Some(ProtectedContent::OpaqueMember)
+    );
+    {
+        let s = combined(&d.agent(r#"head("odd.zip")"#));
+        assert!(s.contains("E_POLICY_DENY"), "{s}");
+        assert!(s.contains("zip_extract"), "{s}");
+        assert_eq!(d.explain(r#"head("odd.zip")"#), "deny");
+    }
     // Within the bounds an ordinary archive is judged, and read.
     write_tar(
         &d.ws.join("ok.tar"),
@@ -558,7 +569,6 @@ fn sh2_a_container_past_the_scan_bounds_fails_closed() {
         r#"gzip_compress("many.tar")"#,
         r#"tar_create("x.tar", ["deep.gz"])"#,
         r#"gzip_read("bomb.gz")"#,
-        r#"head("odd.zip")"#,
     ]
     .into_iter()
     .enumerate()
