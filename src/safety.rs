@@ -10251,6 +10251,13 @@ fn commit_deferred_write_audit(path: &str) {
     }
 }
 
+/// Write the held `allow` entries for `path`, which a guarded writer changes
+/// in place without [`open_in_place`] (`touch DIR` sets a directory's times;
+/// round 108c).
+pub(crate) fn note_in_place_open(path: &str) {
+    commit_deferred_write_audit(path);
+}
+
 /// Forget the held entries: the command they belong to was refused.
 fn drop_deferred_write_audits() {
     DEFERRED_WRITE_AUDITS.with(|d| d.borrow_mut().clear());
