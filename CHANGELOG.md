@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (round 104a)
+
+- **Fixed (S-H1: an LZMA_Alone `.lzma` wrapper of a DER key passed every gate):**
+  LZMA_Alone is recognised by the header shape `xz` itself requires
+  (properties under 225, a dictionary of 2^n or 2^n + 2^(n-1) bytes of at
+  least 4 KiB, a size unknown or under 256 GiB, a first byte of 0) and refused
+  as an opaque format at the top level, without an extension and as a member;
+  `xz_decompress` takes a `.lzma` file. The audit of the formats without a
+  fixed magic: zlib (a git object, `pigz -z`) is decoded and judged at the
+  top level and as a member; raw deflate is trial-decoded and judged when it
+  yields 48 bytes or more; lz4's legacy frame, snappy's framed format, `pack`,
+  old gzip, LZH, SZDD, KWAJ, LZFSE, WIM, SquashFS, XAR, ARJ and LHA are opaque
+  and refused; raw LZMA/LZMA2, raw Brotli, raw snappy and a deflate stream at
+  an offset carry no header and are not recognised (documented in AGENTS.md,
+  with uuencode, base85, quoted-printable and yEnc, which are not decoded).
+  One table (`opaque_compressed_format_of`) now serves the key gate and the
+  upload scanner.
+- **Fixed (CI: round 84a `high9`):** a member the shell cannot decode or read
+  (an opaque format, a zip method other than stored or deflated, headers that
+  do not parse) is its own verdict, `OpaqueMember`, E_POLICY_DENY with the
+  opaque wording; E_BUDGET_EXCEEDED is kept for an archive past the scan's
+  bounds or the deadline. The message names what the archive is and the hint
+  only the route that works for it.
+- **Fixed (D-M3: `.deb` and cpio):** `tar_extract` and `tar_list` read `ar`
+  archives (GNU, BSD and long-name tables) and cpio (`newc`, `crc`, `odc`)
+  under the jail, budget and entry checks of a tar; link and device entries
+  are skipped with a note.
+- **Fixed (D-M2, D-L1, D-L2, D-L3, D-L6: redaction):** one declaration grammar
+  (modifiers, a type before or after the name, generics, `?`, `|`, `&'static`,
+  C#'s `{ get; set; }`, `=` or `:=`, the value on the line or the next) hides
+  the literal of Go, C#, Java, Rust, TypeScript, Kotlin, Swift and Python
+  declarations, and a type annotation with no value hides nothing; keyword
+  forms (`define('NAME', '...')`, `ConvertTo-SecureString "..."`,
+  `${NAME:default}`, SQL `PASSWORD '...'` and `IDENTIFIED BY '...'`) and the
+  `.netrc`, `.pgpass` and `user:secret` formats are read by position. A schema
+  of a secret field (OpenAPI, JSON Schema), a reference (`secretKeyRef`), a
+  date column (`password_changed_at`) and a statement after `password;` print
+  as written. `password= abcdefgh=xyz...`, `api_key := ...`, `token=&&...`,
+  `totp_seed` and `.env` `bearer=` are hidden; TypeScript's non-null `!` after
+  a path is code.
+- **Fixed (S-L4):** `KSH_ENV`, the TeX search paths (`*INPUTS`, `*FONTS`,
+  `TEXMF*`, `KPATHSEA_*`, `SELFAUTO*`, `shell_escape`, `openout_any`) and the
+  program names TeX, BibTeX and the SQL clients read (`PDFLATEX`, `BIBTEX`,
+  `SQLPLUS`, `SQLPATH`, `PSQL`, ...) are steering names.
+- **Fixed (S-L7, D-L4: scan cost):** a run of base64 joined across separators
+  ends at a gap of more than 192 bytes, so a file of escaped line breaks is
+  scanned in linear time (2.3 MB of `\n` took minutes in agent mode); the
+  verdict on a file of 1 MiB or more is kept for 10 seconds while its length
+  and time are unchanged, so the gates of one read judge it once.
+- **Fixed (D-L5):** the opaque refusal says its reason once, and
+  `web_rest_api(method, url, null, headers)` sends no body.
+
 ### Added: private secret entry
 
 - `secret_read(prompt?, options?)` (also `input.secret`) reads a password, token or key with nothing echoed. At a terminal it reads the terminal device itself (`/dev/tty` with termios on Unix, `CONIN$` with the console mode on Windows), in-process, never through the line editor or a child program; a guard restores the terminal on return, on an error, on a panic, on Ctrl-C (which cancels with `E_NO_UI` and `cancelled: true`) and on SIGINT, SIGTERM, SIGHUP or a console control event. Backspace and Ctrl-U edit, paste works, and escape sequences (arrows, bracketed-paste markers) are not kept as text. Options: `confirm` (ask twice, `Again: `), `mask` (one character shown per character typed; none by default, since a mask shows the length) and `allow_empty`. Without a terminal one line is read from stdin, never echoed, within `--timeout`; a closed stdin is `E_NO_UI`, and so is every call in agent mode.
