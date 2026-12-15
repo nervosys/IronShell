@@ -182,6 +182,8 @@ pub mod line_editor;
 /// Local inference — Candle and ONNX Runtime backends for in-process model inference.
 #[cfg(feature = "native")]
 pub mod local_inference;
+// Used only by the private-key gate in `security`, which is native-only.
+#[cfg(feature = "native")]
 pub(crate) mod lzma_trial;
 /// Marketplace — community plugin and agent marketplace.
 #[cfg(feature = "native")]

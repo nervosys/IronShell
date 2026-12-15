@@ -694,6 +694,10 @@ fn the_approval_list_is_hidden_from_an_agent() {
             .unwrap();
         let text = combined(&out);
         assert!(!text.contains(token), "{code}: {text}");
+        // A lower-case name names the variable only where names ignore case.
+        if code.contains("ironshell_approve") && !cfg!(windows) {
+            continue;
+        }
         let out = d
             .cmd(false, &["-c", code])
             .env("IRONSHELL_APPROVE", token)
