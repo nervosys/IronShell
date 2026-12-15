@@ -347,6 +347,10 @@ fn classified_effect(name: &str) -> Option<Effect> {
         // In-memory base64 of a String: neither reads a file nor touches the
         // environment (it was listed ReadLocal with the neighbouring crypto reads).
         "crypto_base64_decode" | "crypto_base64_encode" => Some(Effect::Pure),
+        // Private secret entry (src/secret_input.rs): reads the terminal, and
+        // keeps or drops the process's registry of typed secrets. No file or
+        // network effect.
+        "secret_read" | "secret_forget" | "secret_clear" => Some(Effect::ReadLocal),
         // Stated Pure until pure-audit-3, which read each body. ReadLocal: reads
         // mutable in-process state (a lock, an atomic, a registry), walks a
         // directory tree, reads the cwd or an environment variable, or stats a
@@ -7037,6 +7041,9 @@ pub fn audit(
     if decision == "needs_approval" || decision.starts_with("deny") {
         drop_deferred_write_audits();
     }
+    // A secret entered privately never reaches the log (src/secret_input.rs).
+    let (resource, detail) = crate::secret_input::scrub_audit(resource, detail);
+    let resource: &str = &resource;
     let path = match audit_path() {
         Some(p) => p,
         None => return Ok(()),

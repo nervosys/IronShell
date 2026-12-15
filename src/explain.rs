@@ -1076,6 +1076,11 @@ fn agent_decision(effect: Effect) -> &'static str {
 /// not the `approve` its effect would get. `None` for any other builtin, and
 /// for `sh` once the opt-in is set.
 fn refused_outright(builtin: &str) -> Option<String> {
+    // Private secret entry reads the terminal, which agent mode refuses with
+    // E_NO_UI (src/secret_input.rs).
+    if let Some(why) = crate::secret_input::explain_refusal(builtin) {
+        return Some(why);
+    }
     // `approve` is refused in agent mode whatever the token: an agent may not
     // spend the token it was refused with (round 90a S-H1).
     if builtin == "approve" {

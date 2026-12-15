@@ -16121,7 +16121,7 @@ input_read_line("Project name: ")"#, r#"Garden bench"#),
         name: "input_read_password", category: None, subject_required: false, aliases: &[], subject: None,
         params: &[opt("prompt", Ty::Str, "text printed to stderr before the read; default \"Password: \"")],
         returns: "String",
-        doc: "Read one line from stdin as a password, without echo when stdin is a terminal: stty on Unix, PowerShell Read-Host -AsSecureString on Windows. Piped stdin is read as any other line. Only the line terminator is removed, so every other character is kept. Closed stdin is E_NO_UI. Refuses pipeline input, surplus arguments and a non-String prompt with E_BAD_ARG before anything is printed or read.",
+        doc: "Read one line as a password with the private reader of secret_read: at a terminal it is typed with echo off at the terminal device, in-process (no stty or PowerShell child), and the mode is restored on return, error, Ctrl-C or a signal. Piped stdin is read as any other line and never echoed. The answer is registered, so it shows as [REDACTED] wherever the shell prints or stores it (see secret_read). Only the line terminator is removed, so every other character is kept. Closed stdin is E_NO_UI. Refuses pipeline input, surplus arguments and a non-String prompt with E_BAD_ARG before anything is printed or read.",
         examples: &[
             (r#"# Type the sample password demo-pass and press Enter.
 len(input_read_password())"#, r#"9"#),
@@ -16129,6 +16129,42 @@ len(input_read_password())"#, r#"9"#),
 len(input_read_password("Example passphrase: "))"#, r#"13"#),
             (r#"(try { input_read_password(0) } catch e { e.error.code })"#, "E_BAD_ARG"),
             (r#"(try { input_read_password("a", "b") } catch e { e.error.code })"#, "E_BAD_ARG"),
+        ],
+    },
+    Signature {
+        name: "secret_read", category: None, subject_required: false, aliases: &[], subject: None,
+        params: &[
+            opt("prompt", Ty::Str, "text shown before the read; default \"Secret: \""),
+            opt("options", Ty::Record, "{confirm?: Bool, mask?: String, allow_empty?: Bool}; confirm asks twice (\"Again: \") and again while the two differ, mask shows that one character per character typed (none by default: a mask shows the length), allow_empty accepts an empty answer (default false)"),
+        ],
+        returns: "String",
+        doc: "Read a password, token or key privately and answer it as a String; also `input.secret`. With a terminal on stdin the answer is typed at the terminal device itself (/dev/tty, CONIN$) with echo off, never through the line editor or a child process, and the terminal mode is restored on return, on error, on a panic, on Ctrl-C (which cancels with E_NO_UI and cancelled: true) and on a signal or console event; backspace and Ctrl-U edit, paste works, escape sequences are not kept. Without a terminal one line is read from stdin, never echoed, within --timeout; closed stdin, or an empty line unless allow_empty, is E_NO_UI. The answer is registered for the process: every output and persistence path shows it as [REDACTED] in every mode, the human printer and IRONSHELL_REDACT=off included (print, results, errors, --deterministic, AECON, handles and their files, the audit log, the journal, history, the TUI, ish -b output, prompts sent to an AI provider); one of 6 or more characters is also replaced inside longer text, a shorter one where a value equals it or it stands alone as a word. A transformed copy (base64, reversed, split) is not recognised, and what a program does with the secret is outside the shell. secret_forget and secret_clear remove it. E_NO_UI in agent mode; pipeline input, surplus arguments, a non-String prompt and an unknown or mistyped option are E_BAD_ARG before anything is shown or read.",
+        examples: &[
+            (r#"# At a terminal, type the sample token demo-token and press Enter: nothing is echoed.
+len(secret_read("Token: "))"#, r#"10"#),
+            (r#"# At a terminal, type the same sample passphrase twice; each character shows as *.
+secret_read("Passphrase: ", {confirm: true, mask: "*"})"#, r#"[REDACTED]"#),
+            (r#"(try { secret_read(0) } catch e { e.error.code })"#, "E_BAD_ARG"),
+            (r#"(try { secret_read("Token: ", {echo: true}) } catch e { e.error.code })"#, "E_BAD_ARG"),
+        ],
+    },
+    Signature {
+        name: "secret_forget", category: None, subject_required: false, aliases: &[], subject: None,
+        params: &[req("value", Ty::Str, "a secret entered with secret_read, input_read_password or read -s")],
+        returns: "Int",
+        doc: "Stop hiding one secret entered privately: it is removed from the process's registry and its copy there is zeroed. Answers how many were removed, 1 or 0 for a value that was not registered. The value itself, and any copy a variable holds, are left as they are.",
+        examples: &[
+            (r#"secret_forget("not-a-registered-secret")"#, r#"0"#),
+            (r#"(try { secret_forget(1) } catch e { e.error.code })"#, "E_BAD_ARG"),
+        ],
+    },
+    Signature {
+        name: "secret_clear", category: None, subject_required: false, aliases: &[], subject: None,
+        params: &[],
+        returns: "Int",
+        doc: "Stop hiding every secret entered privately in this process: the registry is emptied and its copies are zeroed. Answers how many were removed.",
+        examples: &[
+            (r#"secret_clear(); secret_clear()"#, r#"0"#),
         ],
     },
     Signature {

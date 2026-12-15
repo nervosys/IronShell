@@ -400,6 +400,7 @@ pub fn input_module() -> Value {
     module(&[
         ("read_line", "input_read_line"),
         ("read_password", "input_read_password"),
+        ("secret", "secret_read"),
         ("confirm", "input_confirm"),
         ("select", "input_select"),
         ("multi_select", "input_multiselect"),

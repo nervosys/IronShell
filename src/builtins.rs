@@ -844,6 +844,10 @@ lazy_static::lazy_static! {
         map.insert("min_by", 1234);
         map.insert("mode", 1235);
         map.insert("join_rows", 1236);
+        // Private secret entry (src/secret_input.rs) (1237-1239)
+        map.insert("secret_read", 1237);
+        map.insert("secret_forget", 1238);
+        map.insert("secret_clear", 1239);
         map.insert("distinct", 134);
         // 500-519: Database
         map.insert("db_sqlite_open", 500);
@@ -2489,6 +2493,9 @@ impl FinetuneStatus {
     }
 }
 
+// Private secret entry lives in its own module (src/secret_input.rs).
+use crate::secret_input::{bi_secret_clear, bi_secret_forget, bi_secret_read};
+
 // Fast dispatch table for builtin functions
 static BUILTIN_DISPATCH: &[fn(Vec<Value>, Option<Value>, &mut Env) -> Result<Value>] = &[
     // 0-9: General and file system functions
@@ -3979,6 +3986,10 @@ static BUILTIN_DISPATCH: &[fn(Vec<Value>, Option<Value>, &mut Env) -> Result<Val
     |args, input, _| bi_mode(args, input), // 1235
     // Join two Arrays of Records on a field
     |args, input, _| bi_join_rows(args, input), // 1236
+    // Private secret entry (src/secret_input.rs)
+    |args, input, _| bi_secret_read(args, input), // 1237
+    |args, input, _| bi_secret_forget(args, input), // 1238
+    |args, input, _| bi_secret_clear(args, input), // 1239
 ];
 
 /// The dispatch row that serves `name`, if the fast table has one.
@@ -5575,9 +5586,10 @@ fn redact_for_stream(v: &Value) -> Value {
         let _ = take_redacted_count();
         let r = redact_value(v);
         crate::safety::note_redactions_on_stderr();
-        r
+        crate::secret_input::scrub_value_owned(r)
     } else {
-        v.clone()
+        // A secret entered privately is hidden in every mode.
+        crate::secret_input::scrub_value_owned(v.clone())
     }
 }
 
@@ -57732,9 +57744,10 @@ fn bi_input_read_line(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     Ok(Value::Str(read_answer(NAME, &prompt)?))
 }
 
-/// `input_read_password(prompt?)`. Piped or closed stdin is read as any other
-/// line, so a closed stdin is `E_NO_UI` and nothing is echoed. Only a terminal
-/// gets a hidden read, through `read_terminal_password`.
+/// `input_read_password(prompt?)`, through the private reader of
+/// `src/secret_input.rs`: hidden at a terminal, one line from a piped stdin
+/// (never echoed), and the answer is registered as a secret. A closed stdin is
+/// `E_NO_UI`.
 fn bi_input_read_password(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const NAME: &str = "input_read_password";
     direct_args(
@@ -57747,63 +57760,7 @@ fn bi_input_read_password(args: Vec<Value>, input: Option<Value>) -> Result<Valu
     )?;
     let prompt = optional_prompt(NAME, &args, "Password: ")?;
     input_ui_gate(NAME)?;
-    use std::io::IsTerminal;
-    if !std::io::stdin().is_terminal() {
-        return Ok(Value::Str(read_answer(NAME, &prompt)?));
-    }
-    Ok(Value::Str(read_terminal_password(NAME, &prompt)?))
-}
-
-/// A hidden read from a terminal on Windows: PowerShell's `Read-Host
-/// -AsSecureString`. Only the line terminator is removed from the answer.
-#[cfg(target_os = "windows")]
-fn read_terminal_password(name: &str, prompt: &str) -> Result<String> {
-    let ps_script = crate::ps_script!(
-        r#"
-$password = Read-Host -Prompt {} -AsSecureString
-$bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($password)
-[System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-"#,
-        crate::safety::ps_quote(prompt.trim_end_matches(": ").trim_end_matches(':'))
-    );
-    let mut shell = crate::safety::child_command("powershell");
-    crate::safety::strip_ironshell_env(&mut shell);
-    let output = shell
-        .args(["-Command", &ps_script])
-        .output()
-        .map_err(|e| crate::safety::spawn_error(name, "powershell", &e))?;
-    if !output.status.success() {
-        return Err(crate::safety::tool_failed(
-            name,
-            "powershell",
-            output.status.code(),
-            &String::from_utf8_lossy(&output.stderr),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .trim_end_matches(['\r', '\n'])
-        .to_string())
-}
-
-/// A hidden read from a terminal on Unix: echo is off for the one line.
-#[cfg(unix)]
-fn read_terminal_password(name: &str, prompt: &str) -> Result<String> {
-    eprint!("{prompt}");
-    let mut stty = crate::safety::child_command("stty");
-    crate::safety::strip_ironshell_env(&mut stty);
-    let _ = stty.arg("-echo").status();
-    let answer = stdin_lines::read_blocking(name);
-    let mut stty = crate::safety::child_command("stty");
-    crate::safety::strip_ironshell_env(&mut stty);
-    let _ = stty.arg("echo").status();
-    eprintln!();
-    answer
-}
-
-/// Other platforms have no hidden read, so the line is read as any other.
-#[cfg(not(any(unix, target_os = "windows")))]
-fn read_terminal_password(name: &str, prompt: &str) -> Result<String> {
-    read_answer(name, prompt)
+    Ok(Value::Str(crate::secret_input::read_password(NAME, &prompt)?))
 }
 
 /// `input_confirm(prompt?)`: `y` or `yes` answers true; `n`, `no` or an empty
@@ -79115,7 +79072,7 @@ mod linux_diagnostics;
 mod monitor_parse;
 
 #[path = "stdin_lines.rs"]
-mod stdin_lines;
+pub(crate) mod stdin_lines;
 
 #[cfg(feature = "native")]
 #[path = "image_match.rs"]
