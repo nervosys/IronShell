@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security (round 111)
+
+- **Fixed (S-M1 of round 111, pre-existing):** in agent mode a `tar` file list given by the combined option letters (`tar cfT - list`, `tar -cfT - list`, `tar -cTf list -`) was not read, so a list naming a private key reached the approval gate, and approving it archived the key; the separated forms (`-T list`, `--files-from=list`) were already refused. The first word without a dash and each dash cluster are now read as GNU tar and bsdtar read them, every letter that takes an argument taking the next word in order, and each word either reading takes as a list is judged; `--explain` says `deny` for them.
+
 ### Data (round 110)
 
 - **Fixed (D-M1 of round 109: a size cap no setting raises):** the errors of a whole-file read past 100 MiB (`file.read`, `cat`, `gzip_read`, `open` and the other whole-file readers) said to "raise max_file_size_mb", which no flag, variable or file sets; they now name the limit and point to `head`, `tail`, `line_read` or `gzip_decompress`, and no longer repeat the builtin's name (`gzip_read: gzip_read:`).

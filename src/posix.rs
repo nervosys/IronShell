@@ -7053,13 +7053,62 @@ fn list_names(
     match program {
         "tar" | "bsdtar" | "gtar" => {
             nul = words.iter().any(|w| w == "--null");
+            // The letters that take an argument, in GNU tar and in bsdtar (the
+            // `tar` of Windows and macOS, whose `-I` is `-T`). A cluster is read
+            // both ways and every word either reading takes as a list is judged
+            // (round 111 S-M1: `tar cfT - list` and `tar -cfT - list` were not).
+            const TAR_ARG_LETTERS: [(&str, &str); 2] = [("bCfFgHIKLNTVX", "T"), ("bCfIsTX", "TI")];
             let mut i = 0;
             while i < words.len() {
                 let w = words[i].as_str();
                 if w == "--" {
                     break;
                 }
-                if let Some(l) = w.strip_prefix("--") {
+                // The traditional first word, without a dash (`cfT`): each
+                // letter that takes an argument takes the next word, in order.
+                if i == 0 && !w.is_empty() && !w.starts_with('-') {
+                    for (takes, list) in TAR_ARG_LETTERS {
+                        let mut next = 1;
+                        for ch in w.chars().filter(|c| takes.contains(*c)) {
+                            if list.contains(ch) {
+                                lists.push(words.get(next).cloned());
+                            }
+                            next += 1;
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                if let Some(cluster) = w.strip_prefix('-').filter(|c| !c.starts_with('-')) {
+                    // `-cfT - list`: the first letter that takes an argument
+                    // takes the rest of the cluster, or the next word.
+                    for (takes, list) in TAR_ARG_LETTERS {
+                        if let Some((at, ch)) =
+                            cluster.char_indices().find(|(_, c)| takes.contains(*c))
+                        {
+                            if list.contains(ch) {
+                                let rest = &cluster[at + ch.len_utf8()..];
+                                lists.push(if rest.is_empty() {
+                                    words.get(i + 1).cloned()
+                                } else {
+                                    Some(rest.to_string())
+                                });
+                            }
+                        }
+                    }
+                    // bsdtar also reads a cluster as the traditional word is
+                    // read (`-cfT - list`, `-cTf list -`): each letter that
+                    // takes an argument takes the next word, in order.
+                    for (takes, list) in TAR_ARG_LETTERS {
+                        let mut next = i + 1;
+                        for ch in cluster.chars().filter(|c| takes.contains(*c)) {
+                            if list.contains(ch) {
+                                lists.push(words.get(next).cloned());
+                            }
+                            next += 1;
+                        }
+                    }
+                } else if let Some(l) = w.strip_prefix("--") {
                     match l.split_once('=') {
                         Some(("files-from", v)) => lists.push(Some(v.to_string())),
                         None if l == "files-from" => {
@@ -7068,19 +7117,10 @@ fn list_names(
                         }
                         _ => {}
                     }
-                } else if let Some(cluster) = w.strip_prefix('-') {
-                    if let Some(at) = cluster.find('T') {
-                        let rest = &cluster[at + 1..];
-                        if rest.is_empty() {
-                            lists.push(words.get(i + 1).cloned());
-                            i += 1;
-                        } else {
-                            lists.push(Some(rest.to_string()));
-                        }
-                    }
                 }
                 i += 1;
             }
+            lists.dedup();
         }
         "rsync" => {
             nul = words.iter().any(|w| w == "--from0" || w == "-0");

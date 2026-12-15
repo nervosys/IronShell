@@ -285,6 +285,45 @@ fn stdin_named_lists_are_judged() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// tar's combined option letters name a list file too: the traditional first
+/// word without a dash (`tar cfT - list`) gives each letter that takes an
+/// argument the next word in order, and a dash cluster (`-cfT`) is read as GNU
+/// tar and bsdtar read it (round 111 S-M1: both reached the approval gate,
+/// and approving archived the key the list named).
+#[test]
+fn tar_combined_letters_name_a_list() {
+    if !have("tar") {
+        return;
+    }
+    let dir = scratch("tarT");
+    std::fs::write(dir.join("w").join("a.txt"), "1\n").unwrap();
+    std::fs::write(dir.join("w").join("kk.der"), KEY).unwrap();
+    std::fs::write(dir.join("w").join("list.txt"), "kk.der\n").unwrap();
+    std::fs::write(dir.join("w").join("ok.txt"), "a.txt\n").unwrap();
+    let refused = [
+        "tar cfT - list.txt",
+        "tar cTf list.txt -",
+        "tar -cfT - list.txt",
+        "tar -cTf list.txt -",
+        "tar -cTlist.txt -f -",
+        "tar -cf - -Tlist.txt",
+        "tar cvfT - list.txt",
+        "tar -cvf - -T list.txt",
+    ];
+    let bad = in_parallel(&refused, |script| {
+        let (_, err, rc) = agent(script, &dir, false);
+        (rc != 77 || !err.contains("E_POLICY_DENY") || !err.contains("private key"))
+            .then(|| format!("{script}: rc={rc} {err}"))
+    });
+    assert_none(bad);
+    // A list that names no key goes to the approval gate as before.
+    for script in ["tar cfT - ok.txt", "tar -cfT - ok.txt", "tar cf - a.txt"] {
+        let (_, err, rc) = agent(script, &dir, false);
+        assert_eq!(rc, 75, "{script}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ── The /dev/stdin family against bash 5.2 ──────────────────────────────────
 
 /// The readers of the grid: in-process tools and tests (`i*`, `t*`) and
