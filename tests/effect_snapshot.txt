@@ -1198,6 +1198,9 @@ search_semantic	Pure
 search_similar	Pure
 search_symbols	ReadLocal
 search_todos	ReadLocal
+secret_clear	ReadLocal
+secret_forget	ReadLocal
+secret_read	ReadLocal
 sed	WriteLocal
 sed_replace	WriteLocal
 select	Pure

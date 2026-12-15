@@ -91,7 +91,11 @@ fn persist(dir: &Path, h: &Handle) -> Persisted {
     // serde's representation, not `Value::to_json` — the latter renders `Uri`
     // as a bare string, so reading it back would yield `Str` and the handle
     // would no longer be what was computed. See the round-trip test below.
-    let Ok(json) = serde_json::to_string(&(&h.shape, h.items, h.bytes, &h.value)) else {
+    // A secret entered privately is not written to the session directory
+    // (src/secret_input.rs).
+    let scrubbed = crate::secret_input::scrub_value(&h.value);
+    let value = scrubbed.as_ref().unwrap_or(&h.value);
+    let Ok(json) = serde_json::to_string(&(&h.shape, h.items, h.bytes, value)) else {
         return Persisted::Failed;
     };
     let file = std::fs::OpenOptions::new()

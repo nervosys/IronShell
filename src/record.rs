@@ -217,7 +217,9 @@ fn write_record(
     let Some(dir) = crate::handles::session_dir() else {
         return;
     };
-    let source = code.trim();
+    // A secret entered privately is not recorded (src/secret_input.rs).
+    let scrubbed = crate::secret_input::scrub_text(code.trim());
+    let source: &str = &scrubbed;
     let mut heads = heads(source);
     heads.truncate(MAX_HEADS);
     let refused = code_str.is_some_and(|c| REFUSAL_CODES.contains(&c));

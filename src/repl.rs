@@ -136,6 +136,9 @@ pub fn run(env: &mut Env) -> Result<()> {
             _ => continue,
         };
 
+        // A line typed with a leading space is kept out of the history: the
+        // way to type a secret inline privately (`history.ignore_space`).
+        let private_line = config.history.ignore_space && code.starts_with(' ');
         let code = code.trim();
         if code.is_empty() {
             continue;
@@ -152,13 +155,18 @@ pub fn run(env: &mut Env) -> Result<()> {
                 stdout,
                 "\x1b[1A\r\x1b[2K{}{}\n",
                 render_transient(&config.prompt, &ctx),
-                code
+                crate::secret_input::scrub_text(code)
             )?;
             stdout.flush()?;
         }
 
-        append_history(code, history.last());
-        history.push(code.to_string());
+        if !private_line {
+            // A secret entered privately is saved as [REDACTED]
+            // (src/secret_input.rs).
+            let saved = crate::secret_input::scrub_text(code);
+            append_history(&saved, history.last());
+            history.push(saved.into_owned());
+        }
 
         let started = std::time::Instant::now();
         let LineOutcome {
@@ -180,6 +188,7 @@ pub fn run(env: &mut Env) -> Result<()> {
             }
             Ok(v) => {
                 last_status = 0;
+                let v = crate::secret_input::scrub_value_owned(v);
                 let redact = crate::safety::current_mode() == crate::safety::Mode::Agent
                     && crate::safety::redaction_enabled();
                 let v = if redact {
@@ -199,7 +208,7 @@ pub fn run(env: &mut Env) -> Result<()> {
                     } else {
                         out
                     };
-                    writeln!(stdout, "{out}")?;
+                    writeln!(stdout, "{}", crate::secret_input::scrub_text(&out))?;
                 }
             }
             Err(e) => {
@@ -214,6 +223,7 @@ pub fn run(env: &mut Env) -> Result<()> {
                 } else {
                     e.to_string()
                 };
+                let msg = crate::secret_input::scrub_text(&msg);
                 if config.colors.enabled {
                     writeln!(stdout, "{} {msg}", "error:".red().bold())?;
                 } else {
@@ -247,6 +257,8 @@ fn max_output_bytes() -> Option<usize> {
 /// is still valid text. The bytes left out are counted on stderr. The exit
 /// status is decided before this runs, so a cut never changes it.
 fn print_result(out: &str) {
+    // A secret entered privately is hidden in every mode (src/secret_input.rs).
+    let out: &str = &crate::secret_input::scrub_text(out);
     let Some(max) = max_output_bytes() else {
         println!("{out}");
         return;
@@ -312,6 +324,7 @@ pub fn run_one_as(env: &mut Env, code: &str, surface: crate::record::Surface) ->
     match result {
         Ok(_) if prints_itself => Ok(0),
         Ok(v) => {
+            let v = crate::secret_input::scrub_value_owned(v);
             let budget = std::env::var("IRONSHELL_TOKEN_BUDGET")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
@@ -416,6 +429,12 @@ pub fn report_error(e: &anyhow::Error) {
 /// It is added to the structured form as `line`, and to the prose as "at line".
 fn print_eval_error(e: &anyhow::Error, color: bool, line: Option<usize>, note: Option<String>) {
     use crate::safety::{current_mode, Mode, SafetyError};
+
+    // A secret entered privately is hidden in every mode (src/secret_input.rs).
+    let note = note.map(|n| crate::secret_input::scrub_text(&n).into_owned());
+    if let Some(scrubbed) = crate::secret_input::scrub_error(e) {
+        return print_eval_error(&scrubbed, color, line, note);
+    }
 
     // `--deterministic` is the form a program parses, so its errors are JSON too.
     if current_mode() == Mode::Agent || crate::agent_api::deterministic_mode() {

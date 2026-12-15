@@ -459,7 +459,8 @@ pub trait MultiModalLlmBackend: Send + Sync {
 /// Multi-modal router function
 pub fn complete_multimodal_sync(messages: &[MultiModalMessage]) -> Result<String> {
     let backend = multimodal_backend_from_env();
-    backend.chat_multimodal(messages)
+    // A model never receives a secret entered privately (src/secret_input.rs).
+    backend.chat_multimodal(&crate::secret_input::scrub_multimodal(messages))
 }
 
 fn multimodal_backend_from_env() -> Box<dyn MultiModalLlmBackend> {
@@ -658,6 +659,9 @@ impl MultiModalLlmBackend for OpenAiCompatMultiModalBackend {
 /// Supports all 19 provider types via OpenAI-compatible routing.
 /// Returns an error with configuration instructions if no provider is set.
 pub fn complete_sync_router(prompt: &str) -> Result<String> {
+    // A model never receives a secret entered privately (src/secret_input.rs).
+    let scrubbed = crate::secret_input::scrub_text(prompt);
+    let prompt: &str = &scrubbed;
     // If registry routing is enabled, try it first
     if std::env::var("IRONSHELL_AI_ROUTER").ok().as_deref() == Some("registry") {
         return complete_via_registry(prompt, None);
@@ -821,6 +825,9 @@ pub fn complete_sync_router(prompt: &str) -> Result<String> {
 /// then calls the `LLMProvider` trait implementation for that provider.
 /// Falls back to `complete_sync_router()` legacy path on any error.
 pub fn complete_via_registry(prompt: &str, model_uri: Option<&str>) -> Result<String> {
+    // A model never receives a secret entered privately (src/secret_input.rs).
+    let scrubbed = crate::secret_input::scrub_text(prompt);
+    let prompt: &str = &scrubbed;
     use crate::providers::{
         bridge::complete_with_provider, registry::PROVIDER_REGISTRY, ChatRequest, Message, ModelUri,
     };
@@ -2213,6 +2220,11 @@ pub fn backend_from_env() -> Box<dyn LlmBackend> {
     backend_from_model(uri)
 }
 pub fn backend_from_model(uri: String) -> Box<dyn LlmBackend> {
+    // A model never receives a secret entered privately (src/secret_input.rs).
+    Box::new(crate::secret_input::PrivateBackend(backend_for(uri)))
+}
+
+fn backend_for(uri: String) -> Box<dyn LlmBackend> {
     let m = parse_model_ref(&uri);
     match m.provider {
         Provider::IronGate => Box::new(IronGateBackend { model: m.model }),

@@ -189,7 +189,8 @@ fn a_tool_stopped_at_its_deadline_is_a_budget_error_not_a_failure_to_start() {
 
 /// Every process builtins.rs starts must have a deadline. `.output()` waits
 /// forever, so it is allowed only where a person is expected to answer: a
-/// dialog or a password prompt has no deadline that would not cut them off.
+/// dialog has no deadline that would not cut them off. (A password prompt no
+/// longer starts a process: src/secret_input.rs reads the terminal itself.)
 #[test]
 fn builtins_starts_no_unbounded_output_outside_human_prompts() {
     const HUMAN_PROMPTS: &[&str] = &[
@@ -199,7 +200,6 @@ fn builtins_starts_no_unbounded_output_outside_human_prompts() {
         "bi_gui_dialog_file_save",
         "bi_gui_dialog_folder",
         "bi_gui_color_picker",
-        "read_terminal_password",
     ];
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/builtins.rs");
     let source = std::fs::read_to_string(&path).expect("read src/builtins.rs");

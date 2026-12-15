@@ -7466,7 +7466,7 @@ fn write_real_stderr(b: &[u8]) {
     if b.is_empty() {
         return;
     }
-    if !crate::safety::redaction_enabled() {
+    if !crate::safety::redaction_enabled() && !crate::secret_input::active() {
         let _ = std::io::stderr().write_all(b);
         return;
     }
@@ -11896,6 +11896,8 @@ impl Shell {
         // most characters to take, a newline ending the line sooner.
         let mut delim = b'\n';
         let mut nchars: Option<usize> = None;
+        // `-s`: hidden at a terminal, and the value is a registered secret.
+        let mut silent = false;
         let mut k = 0;
         while k < args.len() {
             let a = args[k].as_str();
@@ -11911,8 +11913,9 @@ impl Shell {
             for (at, &c) in flags.iter().enumerate() {
                 match c {
                     'r' => raw = true,
-                    // Only a terminal changes for these two.
-                    's' | 'e' => {}
+                    's' => silent = true,
+                    // Only a terminal changes for this one.
+                    'e' => {}
                     'p' | 'd' | 'n' | 'u' => {
                         let rest: String = flags[at + 1..].iter().collect();
                         let value = if rest.is_empty() {
@@ -11974,9 +11977,16 @@ impl Shell {
         if default_reply {
             names.push("REPLY".into());
         }
+        // `read -s` at a terminal: the private reader of src/secret_input.rs,
+        // which shows the prompt on the terminal itself.
+        let hidden = if silent {
+            crate::secret_input::posix_hidden_read(stdin.real, prompt.as_deref())
+        } else {
+            None
+        };
         // As bash does, the prompt goes to stderr and only when the input is a
         // terminal, so a script reading a pipe prints nothing extra.
-        if let Some(p) = &prompt {
+        if let (None, Some(p)) = (&hidden, &prompt) {
             use std::io::IsTerminal;
             if stdin.real && std::io::stdin().is_terminal() {
                 let mut err = std::io::stderr();
@@ -11984,9 +11994,13 @@ impl Shell {
                 let _ = err.flush();
             }
         }
-        let first = match nchars {
-            Some(n) => stdin.read_chars(n),
-            None => stdin.read_record(delim),
+        let first = match hidden {
+            Some(Ok(line)) => Ok(line.map(|l| (l.as_bytes().to_vec(), true))),
+            Some(Err(why)) => Err(why),
+            None => match nchars {
+                Some(n) => stdin.read_chars(n),
+                None => stdin.read_record(delim),
+            },
         };
         let (mut line, mut terminated) = match first {
             Ok(Some(found)) => found,
@@ -12055,6 +12069,9 @@ impl Shell {
         // As bash does, a last line with no newline is assigned but reads as
         // a failure, so `while read` does not run its body for it.
         let status = if terminated { 0 } else { 1 };
+        if silent {
+            crate::secret_input::register(&chars.iter().map(|&(c, _)| c).collect::<String>());
+        }
         if default_reply {
             self.set_var("REPLY", chars.iter().map(|&(c, _)| c).collect());
             return status;
@@ -12079,6 +12096,9 @@ impl Shell {
             if is_readonly_var(n) {
                 sink.eline(&self.expansion_message(n, "readonly variable"));
                 return 1;
+            }
+            if silent {
+                crate::secret_input::register(&v);
             }
             self.set_var(n, v);
         }
@@ -17745,6 +17765,16 @@ fn expand_pattern(
 /// When the buffer holds invalid UTF-8 bytes, each valid UTF-8 chunk is still
 /// redacted while invalid raw byte slices are preserved verbatim.
 fn redacted(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    // A secret entered privately (`read -s`, `secret_read`) is hidden first,
+    // in every mode and with redaction off (src/secret_input.rs).
+    match crate::secret_input::scrub_bytes(bytes) {
+        std::borrow::Cow::Borrowed(b) => redacted_shapes(b),
+        std::borrow::Cow::Owned(v) => std::borrow::Cow::Owned(redacted_shapes(&v).into_owned()),
+    }
+}
+
+/// [`redacted`] for the secret shapes of `safety::redact_str`.
+fn redacted_shapes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if !crate::safety::redaction_enabled() {
         return std::borrow::Cow::Borrowed(bytes);
     }
@@ -28737,7 +28767,9 @@ fn run_named(src: &str, script_name: &str, args: &[String]) -> Option<i32> {
         // When redaction is active, flush complete lines immediately and hold
         // any partial trailing line until a newline arrives or the script ends,
         // so a secret split across sequential commands is redacted whole.
-        let end = if !final_flush && crate::safety::redaction_enabled() {
+        let end = if !final_flush
+            && (crate::safety::redaction_enabled() || crate::secret_input::active())
+        {
             match buf.iter().rposition(|&b| b == b'\n') {
                 Some(nl) => nl + 1,
                 None => return false,
