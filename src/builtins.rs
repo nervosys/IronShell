@@ -47942,6 +47942,9 @@ fn flat_archive_members(
 fn flat_extract_in_process(archive: &str, root: &str, kind: FlatArchive) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
     const B: &str = "tar_extract";
+    // Its caller refuses inside a transaction already; refused here too, so the
+    // files it writes can never escape a rollback.
+    refuse_in_transaction(B, "extracting an archive cannot be rolled back")?;
     let members = flat_archive_members(B, archive, kind)?;
     let root_path = std::path::Path::new(root);
     let stage = StagedExtractDir::new(B, root_path)?;
