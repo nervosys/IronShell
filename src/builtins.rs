@@ -47675,10 +47675,319 @@ fn tar_archive_listing(
         return tar_tool_entry_names(builtin, archive);
     } else if n == 2 && &magic == b"PK" {
         return Err(tar_given_a_zip(builtin, archive));
+    } else if let Some(kind) = flat_archive_kind(&mut file) {
+        // Round 104a D-M3: an `ar` archive (a `.deb`) or a cpio archive is
+        // listed and extracted in-process too.
+        let members = flat_archive_members(builtin, archive, kind)?;
+        let declared = members.iter().map(|m| m.size).sum();
+        let listing = members
+            .into_iter()
+            .map(|m| {
+                let target = match m.kind {
+                    FlatKind::Link(t) => Some(archive_link_check_target(&m.name, true, t)),
+                    _ => None,
+                };
+                (m.name, target)
+            })
+            .collect();
+        return Ok((listing, declared));
     } else {
         Box::new(file)
     };
     read_tar_entries(builtin, reader)
+}
+
+/// The kind of a flat archive the in-process `tar_extract` also reads (round
+/// 104a D-M3): `ar` (`.deb`, `.a`) or cpio (`newc`, `crc`, `odc`). The file is
+/// left at its start.
+fn flat_archive_kind(file: &mut std::fs::File) -> Option<FlatArchive> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut head = [0u8; 8];
+    let n = file.read(&mut head).ok()?;
+    file.seek(SeekFrom::Start(0)).ok()?;
+    if n == 8 && &head == b"!<arch>\n" {
+        return Some(FlatArchive::Ar);
+    }
+    if n >= 6 && matches!(&head[..6], b"070701" | b"070702" | b"070707") {
+        return Some(FlatArchive::Cpio);
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlatArchive {
+    Ar,
+    Cpio,
+}
+
+/// What a member of a flat archive is.
+enum FlatKind {
+    File,
+    Dir,
+    /// A symbolic link, with its target.
+    Link(String),
+    /// A device, FIFO or socket: not written.
+    Other,
+}
+
+/// One member of an `ar` or cpio archive: its name, kind, and where its data
+/// lies in the file.
+struct FlatMember {
+    name: String,
+    kind: FlatKind,
+    offset: u64,
+    size: u64,
+}
+
+/// The members of an `ar` or cpio archive, read header by header (no member
+/// data is held). GNU and BSD `ar` long names are resolved, and the symbol
+/// tables (`/`, `/SYM64/`, `__.SYMDEF`) and GNU's name table are not members.
+/// A header that does not parse is `E_TOOL_FAILED`, as a damaged tar is.
+fn flat_archive_members(
+    builtin: &str,
+    archive: &str,
+    kind: FlatArchive,
+) -> Result<Vec<FlatMember>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file =
+        std::fs::File::open(archive).map_err(|e| crate::safety::fs_error(builtin, archive, &e))?;
+    let len = file
+        .metadata()
+        .map_err(|e| crate::safety::fs_error(builtin, archive, &e))?
+        .len();
+    let label = if kind == FlatArchive::Ar {
+        "ar"
+    } else {
+        "cpio"
+    };
+    let bad = |what: &str| archive_read_error(builtin, label, &format!("{label} archive: {what}"));
+    let mut out: Vec<FlatMember> = Vec::new();
+    let mut declared: u64 = 0;
+    let read_at = |file: &mut std::fs::File, at: u64, n: usize| -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; n];
+        file.seek(SeekFrom::Start(at))
+            .and_then(|_| file.read_exact(&mut buf))
+            .map_err(|_| bad("a header runs past the end of the file"))?;
+        Ok(buf)
+    };
+    let field = |b: &[u8], radix: u32| -> Option<u64> {
+        let s = std::str::from_utf8(b).ok()?.trim();
+        if s.is_empty() {
+            return Some(0);
+        }
+        u64::from_str_radix(s, radix).ok()
+    };
+    let mut push = |out: &mut Vec<FlatMember>, m: FlatMember| -> Result<()> {
+        crate::safety::check_deadline_now()?;
+        check_archive_entry_count(builtin, out.len() + 1)?;
+        declared = declared.saturating_add(m.size);
+        check_archive_budget(builtin, declared)?;
+        out.push(m);
+        Ok(())
+    };
+    match kind {
+        FlatArchive::Ar => {
+            let mut at = 8u64;
+            let mut long_names: Vec<u8> = Vec::new();
+            while at + 60 <= len {
+                let h = read_at(&mut file, at, 60)?;
+                if &h[58..60] != b"`\n" {
+                    return Err(bad("a member header is damaged"));
+                }
+                let size =
+                    field(&h[48..58], 10).ok_or_else(|| bad("a member size is not a number"))?;
+                let data = at + 60;
+                if data.checked_add(size).is_none_or(|end| end > len) {
+                    return Err(bad("a member runs past the end of the file"));
+                }
+                let raw = String::from_utf8_lossy(&h[0..16]).trim_end().to_string();
+                let (name, skip, data_at, data_len) =
+                    if raw == "/" || raw == "/SYM64/" || raw.starts_with("__.SYMDEF") {
+                        (String::new(), true, data, size)
+                    } else if raw == "//" {
+                        long_names = read_at(&mut file, data, size as usize)?;
+                        (String::new(), true, data, size)
+                    } else if let Some(n) = raw.strip_prefix("#1/") {
+                        // BSD: the name is the first bytes of the data.
+                        let n: u64 = n
+                            .trim()
+                            .parse()
+                            .map_err(|_| bad("a long name length is not a number"))?;
+                        if n > size {
+                            return Err(bad("a long name runs past its member"));
+                        }
+                        let name = read_at(&mut file, data, n as usize)?;
+                        let name = String::from_utf8_lossy(&name)
+                            .trim_end_matches('\0')
+                            .to_string();
+                        (name, false, data + n, size - n)
+                    } else if let Some(off) = raw
+                        .strip_prefix('/')
+                        .filter(|o| o.bytes().all(|c| c.is_ascii_digit()) && !o.is_empty())
+                    {
+                        // GNU: an offset into the `//` table, each name ending `/\n`.
+                        let off: usize = off
+                            .parse()
+                            .map_err(|_| bad("a long name offset is not a number"))?;
+                        let rest = long_names
+                            .get(off..)
+                            .ok_or_else(|| bad("a long name offset is past its table"))?;
+                        let end = rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len());
+                        let name = String::from_utf8_lossy(&rest[..end])
+                            .trim_end_matches('/')
+                            .to_string();
+                        (name, false, data, size)
+                    } else {
+                        (raw.trim_end_matches('/').to_string(), false, data, size)
+                    };
+                if !skip {
+                    if name.is_empty() {
+                        return Err(bad("a member has no name"));
+                    }
+                    push(
+                        &mut out,
+                        FlatMember {
+                            name,
+                            kind: FlatKind::File,
+                            offset: data_at,
+                            size: data_len,
+                        },
+                    )?;
+                }
+                at = data + size + (size & 1);
+            }
+        }
+        FlatArchive::Cpio => {
+            let mut at = 0u64;
+            loop {
+                if at >= len {
+                    break;
+                }
+                let magic = read_at(&mut file, at, 6.min((len - at) as usize))?;
+                if magic.iter().all(|&c| c == 0) {
+                    break;
+                }
+                let (mode, size, name_len, head_len, align) = match &magic[..] {
+                    b"070701" | b"070702" => {
+                        let h = read_at(&mut file, at, 110)?;
+                        let f = |a: usize| {
+                            field(&h[a..a + 8], 16)
+                                .ok_or_else(|| bad("a header field is not a number"))
+                        };
+                        (f(14)?, f(54)?, f(94)?, 110u64, 4u64)
+                    }
+                    b"070707" => {
+                        let h = read_at(&mut file, at, 76)?;
+                        let f = |a: usize, l: usize| {
+                            field(&h[a..a + l], 8)
+                                .ok_or_else(|| bad("a header field is not a number"))
+                        };
+                        (f(18, 6)?, f(65, 11)?, f(59, 6)?, 76u64, 1u64)
+                    }
+                    _ => return Err(bad("a member header is damaged")),
+                };
+                if name_len == 0 || name_len > 4096 {
+                    return Err(bad("a member name is damaged"));
+                }
+                let name = read_at(&mut file, at + head_len, name_len as usize)?;
+                let name = String::from_utf8_lossy(&name)
+                    .trim_end_matches('\0')
+                    .to_string();
+                let data = (at + head_len + name_len).div_ceil(align) * align;
+                if data.checked_add(size).is_none_or(|end| end > len) {
+                    return Err(bad("a member runs past the end of the file"));
+                }
+                if name == "TRAILER!!!" {
+                    break;
+                }
+                let kind = match mode & 0o170000 {
+                    0o100000 => FlatKind::File,
+                    0o040000 => FlatKind::Dir,
+                    0o120000 => {
+                        let t = read_at(&mut file, data, size as usize)?;
+                        FlatKind::Link(String::from_utf8_lossy(&t).to_string())
+                    }
+                    _ => FlatKind::Other,
+                };
+                let clean = name.trim_start_matches("./").to_string();
+                if !(clean.is_empty() || clean == ".") {
+                    let size = if matches!(kind, FlatKind::File) {
+                        size
+                    } else {
+                        0
+                    };
+                    push(
+                        &mut out,
+                        FlatMember {
+                            name: clean,
+                            kind,
+                            offset: data,
+                            size,
+                        },
+                    )?;
+                }
+                at = (data + size).div_ceil(align) * align;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Extracts an `ar` or cpio archive into `root` (round 104a D-M3), after the
+/// checks `tar_extract` made on its listing: each regular file is written in
+/// a staging folder and the folders are made, then all are committed into
+/// `root` as a tar's are. Links were refused or judged by the listing's
+/// checks; a link that reaches this point is made as a copy of nothing, so it
+/// is skipped with a note, as are devices and FIFOs.
+fn flat_extract_in_process(archive: &str, root: &str, kind: FlatArchive) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    const B: &str = "tar_extract";
+    let members = flat_archive_members(B, archive, kind)?;
+    let root_path = std::path::Path::new(root);
+    let stage = StagedExtractDir::new(B, root_path)?;
+    let mut file =
+        std::fs::File::open(archive).map_err(|e| crate::safety::fs_error(B, archive, &e))?;
+    let mut skipped = 0usize;
+    for m in &members {
+        crate::safety::check_deadline_now()?;
+        let rel = normalize_archive_rel(&m.name);
+        if rel.is_empty() || archive_entry_escapes(&m.name) || rel.split('/').any(|s| s == "..") {
+            return Err(refuse_archive_entry(B, &m.name));
+        }
+        let dest = stage.stage_dir().join(&rel);
+        match &m.kind {
+            FlatKind::Dir => {
+                std::fs::create_dir_all(&dest)
+                    .map_err(|e| crate::safety::fs_write_error(B, root, &e))?;
+            }
+            FlatKind::File => {
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| crate::safety::fs_write_error(B, root, &e))?;
+                }
+                let mut out = std::fs::File::create(&dest)
+                    .map_err(|e| crate::safety::fs_write_error(B, root, &e))?;
+                file.seek(SeekFrom::Start(m.offset))
+                    .map_err(|e| crate::safety::fs_error(B, archive, &e))?;
+                let copied = std::io::copy(&mut (&mut file).take(m.size), &mut out)
+                    .map_err(|e| crate::safety::fs_write_error(B, root, &e))?;
+                out.flush()
+                    .map_err(|e| crate::safety::fs_write_error(B, root, &e))?;
+                if copied != m.size {
+                    return Err(archive_read_error(B, "tar", "a member is cut short"));
+                }
+            }
+            FlatKind::Link(_) | FlatKind::Other => skipped += 1,
+        }
+    }
+    stage.commit_into(B, root_path)?;
+    if skipped > 0 {
+        crate::seprintln!(
+            "tar_extract: skipped {skipped} link, device or FIFO entr{} of the archive",
+            if skipped == 1 { "y" } else { "ies" }
+        );
+    }
+    Ok(())
 }
 
 /// Every entry of an uncompressed tar stream, with the target of each symlink
@@ -48687,6 +48996,9 @@ fn tar_extract_in_process(archive: &str, root: &str) -> Result<bool> {
         return Ok(false);
     } else if n == 2 && &magic == b"PK" {
         return Err(tar_given_a_zip(B, archive));
+    } else if let Some(kind) = flat_archive_kind(&mut file) {
+        flat_extract_in_process(archive, root, kind)?;
+        return Ok(true);
     } else {
         Box::new(file)
     };
@@ -49687,9 +49999,12 @@ fn bi_xz_decompress(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         }
     };
     refuse_option("xz_decompress", &file)?;
+    // `xz -d` reads LZMA_Alone (`.lzma`) too (round 104a S-H1: the opaque
+    // refusal of a `.lzma` file names this route).
     let out = file
         .strip_suffix(".xz")
-        .ok_or_else(|| crate::safety::bad_arg("xz_decompress", "a .xz file", &file))?
+        .or_else(|| file.strip_suffix(".lzma"))
+        .ok_or_else(|| crate::safety::bad_arg("xz_decompress", "a .xz or .lzma file", &file))?
         .to_string();
     let input = crate::safety::resolve_path_str(&file);
     regular_file_arg("xz_decompress", &input)?;
@@ -56375,7 +56690,9 @@ fn bi_web_rest_api(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         web_text_arg("web_rest_api", &args, 1, WEB_URL_EXPECTED)?,
     )?;
     let body = match args.get(2) {
-        None => None,
+        // Round 104a D-L5: `null` (a placeholder before the headers) is no
+        // body, not the JSON text `null`.
+        None | Some(Value::Null) => None,
         Some(v) => Some(
             serde_json::to_string(&value_to_json(v.clone())).map_err(|e| {
                 crate::safety::bad_arg(

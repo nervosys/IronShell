@@ -12527,7 +12527,7 @@ lazy_static! {
 
     /// A dotted identifier path (`os.environ`, `process.env.API_KEY;`).
     static ref DOTTED_PATH_RE: regex::Regex = regex::Regex::new(
-        r#"^([A-Za-z_][A-Za-z0-9_]*)((?:\.[A-Za-z_][A-Za-z0-9_]*)+)[;,)]*$"#
+        r#"^([A-Za-z_][A-Za-z0-9_]*)((?:\.[A-Za-z_][A-Za-z0-9_]*)+)!?[;,)]*$"#
     ).unwrap();
 
     /// A name and its separator (`name =`, `"name":`, `name :=`, `name =>`), the
@@ -12661,9 +12661,20 @@ fn names_a_descriptor(name: &str) -> bool {
     name_segments(&fold_confusables(name))
         .last()
         .is_some_and(|s| {
+            // Round 104a D-L2: a reference names where a secret is kept
+            // (Kubernetes' `secretKeyRef`, `secret_ref`), and holds none.
             matches!(
                 s.as_str(),
-                "policy" | "policies" | "name" | "names" | "header" | "headers"
+                "policy"
+                    | "policies"
+                    | "name"
+                    | "names"
+                    | "header"
+                    | "headers"
+                    | "ref"
+                    | "refs"
+                    | "reference"
+                    | "references"
             )
         })
 }
@@ -12832,6 +12843,9 @@ fn segment_secret_name_exact(name: &str) -> bool {
         "jwt",
         "auth",
         "otp",
+        // Round 104a D-L6: the seed of a one-time password generator.
+        "totp",
+        "hotp",
         "pin",
         "accesskey",
         "secretkey",
@@ -13128,6 +13142,16 @@ pub fn names_a_secret_setting(name: &str) -> bool {
         "max",
         "minimum",
         "maximum",
+        // Round 104a D-L2: when a secret was set or changed
+        // (`password_changed_at`, `token_created`): a date is no secret.
+        "at",
+        "date",
+        "time",
+        "timestamp",
+        "changed",
+        "updated",
+        "created",
+        "modified",
     ];
     let segs = name_segments(&fold_confusables(name));
     if segs.last().is_some_and(|s| TAIL.contains(&s.as_str())) {
@@ -13566,6 +13590,52 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "OBJDUMP",
         "READELF",
         "LESSSECURE",
+        // Round 104a S-L4: ksh's start-up file (as `ENV` and `BASH_ENV`);
+        // kpathsea's settings, which TeX reads from the environment before
+        // texmf.cnf (`shell_escape=t` turns on `\write18`, which runs
+        // commands; the font and format paths load files); the TeX engines
+        // and tools a Makefile or latexmk runs by these names; and the
+        // database clients a script runs by name, with sqlplus's start-up
+        // script path (`login.sql`).
+        "KSH_ENV",
+        "SHELL_ESCAPE",
+        "SHELL_ESCAPE_COMMANDS",
+        "OPENOUT_ANY",
+        "OPENIN_ANY",
+        "TEXFORMATS",
+        "TEXPOOL",
+        "MFBASES",
+        "MPMEMS",
+        "TEXCONFIG",
+        "TEXPSHEADERS",
+        "TEXSOURCES",
+        "TEXDOCS",
+        "OSFONTDIR",
+        "WEB2C",
+        "TEX",
+        "LATEX",
+        "PDFLATEX",
+        "XELATEX",
+        "LUALATEX",
+        "PDFTEX",
+        "XETEX",
+        "LUATEX",
+        "BIBTEX",
+        "BIBER",
+        "MAKEINDEX",
+        "XINDY",
+        "DVIPS",
+        "DVIPDF",
+        "DVIPDFM",
+        "DVIPDFMX",
+        "PS2PDF",
+        "SQLPLUS",
+        "SQLPATH",
+        "PSQL",
+        "MYSQL",
+        "ISQL",
+        "SQLITE3",
+        "MAILCAPS",
         // Round 102a S-L3: a module or plugin a program imports at start
         // (`COVERAGE_PROCESS_START`, Django's and Flask's app), a pixbuf loader
         // list, a backup repository, Ant's home and flags, Clink's scripts,
@@ -13885,6 +13955,10 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         // Terraform's Azure credentials (as `AZURE_*`) and rclone's remotes.
         "ARM_",
         "RCLONE_",
+        // Round 104a S-L4: kpathsea's trees and its own switches.
+        "TEXMF",
+        "KPATHSEA_",
+        "SELFAUTO",
     ];
     const SUFFIXES: &[&str] = &[
         "_PROXY",
@@ -13954,6 +14028,13 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "_PREFIX",
         "_REPOSITORY_URL",
         "_INDEX_URL",
+        // Round 104a S-L4: kpathsea's search paths, each a list of folders
+        // TeX loads files from (`TEXINPUTS`, `BIBINPUTS`, `BSTINPUTS`,
+        // `MFINPUTS`, `LUAINPUTS`; `TFMFONTS`, `T1FONTS`, `ENCFONTS`;
+        // `TEXFONTMAPS`).
+        "INPUTS",
+        "FONTS",
+        "FONTMAPS",
     ];
     // Round 90a: a name that is not plain ASCII is refused whatever it spells.
     // Python on Windows builds `os.environ` with `str.upper()`, which folds
@@ -14350,6 +14431,133 @@ fn yaml_bare_value(rest: &str) -> &str {
     v.trim_end()
 }
 
+/// The keys of a schema (OpenAPI, JSON Schema) that describe a field without
+/// holding its value; `default`, `example`, `examples` and `const` are not
+/// among them, as they may hold one.
+const SCHEMA_KEYS: &[&str] = &[
+    "type",
+    "format",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "description",
+    "title",
+    "nullable",
+    "readOnly",
+    "writeOnly",
+    "deprecated",
+    "$ref",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "items",
+    "properties",
+    "required",
+    "additionalProperties",
+    "oneOf",
+    "anyOf",
+    "allOf",
+    "uniqueItems",
+    "minItems",
+    "maxItems",
+    "contentEncoding",
+    "contentMediaType",
+    "x-nullable",
+];
+
+/// Whether the keys of a schema are all schema keys, and one says what the
+/// field is (`type`, `$ref`, `format`, `properties`, `items`, `oneOf`,
+/// `anyOf`, `allOf`).
+fn keys_are_schema<'a>(keys: impl Iterator<Item = &'a str>) -> bool {
+    let mut any = false;
+    let mut typed = false;
+    for k in keys {
+        let k = k.trim_matches(['"', '\'']);
+        if !SCHEMA_KEYS.contains(&k) {
+            return false;
+        }
+        any = true;
+        typed |= matches!(
+            k,
+            "type" | "$ref" | "format" | "properties" | "items" | "oneOf" | "anyOf" | "allOf"
+        );
+    }
+    any && typed
+}
+
+/// Whether the lines of a YAML block are a schema: every line at the block's
+/// own indent is a `key:` line of a schema key ([`keys_are_schema`]).
+fn yaml_block_is_schema(lines: &[&str]) -> bool {
+    let bodies: Vec<&str> = lines
+        .iter()
+        .map(|l| l.trim_end_matches(['\r', '\n']))
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .collect();
+    let Some(ind) = bodies.iter().map(|l| indent_of(l)).min() else {
+        return false;
+    };
+    let mut keys = Vec::new();
+    for l in &bodies {
+        if indent_of(l) != ind {
+            continue;
+        }
+        match yaml_key_line(l) {
+            Some((_, name, _)) => keys.push(name),
+            None => return false,
+        }
+    }
+    keys_are_schema(keys.into_iter())
+}
+
+/// Whether the inside of a flow mapping (`"type": "string", "minLength": 8`)
+/// is a schema: its keys at the top level are schema keys.
+fn flow_is_schema(inner: &str) -> bool {
+    let mut keys: Vec<&str> = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut item_start = 0usize;
+    let b = inner.as_bytes();
+    let mut i = 0usize;
+    let mut items: Vec<(usize, usize)> = Vec::new();
+    while i < b.len() {
+        let c = b[i] as char;
+        match quote {
+            Some(q) => {
+                if c == '\\' {
+                    i += 1;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth -= 1,
+                ',' if depth == 0 => {
+                    items.push((item_start, i));
+                    item_start = i + 1;
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    items.push((item_start, b.len()));
+    for (s, e) in items {
+        let item = inner[s..e].trim();
+        if item.is_empty() {
+            continue;
+        }
+        let Some(colon) = item.find(':') else {
+            return false;
+        };
+        keys.push(item[..colon].trim());
+    }
+    keys_are_schema(keys.into_iter())
+}
+
 /// Redact the whole value node under a YAML secret name, as `open` redacts
 /// every string under such a key: a plain or quoted scalar that runs over
 /// several lines, a flow collection (`password: [a, b]`, `{a: x}`, also over
@@ -14411,6 +14619,33 @@ fn redact_yaml_secret_nodes(text: &str) -> (String, usize) {
             }
         }
         let node_end = last + 1;
+        // Round 104a D-L2: a schema of a secret field (OpenAPI, JSON Schema:
+        // `password:` then `type: string`, `"password": {"type": "string"}`)
+        // describes it and holds none: it prints as written.
+        let schema = if value.is_empty() {
+            yaml_block_is_schema(&lines[i + 1..node_end])
+        } else if value.starts_with('{') {
+            flow_end(text, starts[i] + value_at)
+                .is_some_and(|close| flow_is_schema(&text[starts[i] + value_at + 1..close - 1]))
+        } else {
+            false
+        };
+        if schema {
+            let k = if value.starts_with('{') {
+                let close = flow_end(text, starts[i] + value_at).unwrap_or(starts[i]);
+                starts
+                    .partition_point(|s| *s < close)
+                    .saturating_sub(1)
+                    .max(i)
+            } else {
+                node_end - 1
+            };
+            for l in &lines[i..=k] {
+                out.push_str(l);
+            }
+            i = k + 1;
+            continue;
+        }
         if value.starts_with(['|', '>', '*']) {
             out.push_str(line);
             i += 1;
@@ -15886,6 +16121,13 @@ fn redact_str_counted_plain(s: &str) -> (String, usize) {
             .into_owned();
         count += hits;
     }
+    {
+        let (text, replaced) = redact_declarations(&cur);
+        if replaced > 0 {
+            cur = text;
+            count += replaced;
+        }
+    }
     if SECRET_ASSIGN_RE.is_match(&cur) {
         let (text, replaced) = redact_assignments(&cur);
         cur = text;
@@ -16810,8 +17052,10 @@ fn value_is_next_field(value: &str) -> bool {
 /// `name\t=\tvalue`). Such a line is written for a value: an empty one is
 /// never followed by another field on it (round 102a D-H1).
 fn blank_before_equals(head: &str) -> bool {
+    // Round 104a D-L1: `name := value` too.
     head.trim_end()
         .strip_suffix('=')
+        .map(|h| h.strip_suffix(':').unwrap_or(h))
         .is_some_and(|h| h.ends_with([' ', '\t']))
 }
 
@@ -16825,7 +17069,714 @@ fn separator_then_next_field(value: &str) -> bool {
     let Some(rest) = value.strip_prefix([';', '&', '|']) else {
         return false;
     };
-    rest.is_empty() || rest.starts_with([';', '&', '|']) || value_is_next_field(rest)
+    // Round 104a D-L1: a run of separators is passed over whole, and what
+    // follows it is a value unless it is the next field (`token=&&Zk3p...`
+    // was taken for an empty value).
+    let rest = rest.trim_start_matches([';', '&', '|']);
+    rest.is_empty() || value_is_next_field(rest)
+}
+
+/// Whether the would-be next field after an empty value (`password=
+/// abcdefgh=xyz9Q`) holds a value with a secret's shape under a name that is
+/// no secret name (round 104a D-L1): then it is the value, holding `=`, and
+/// not a field. `role=admin`, `status=401` and `token=...` (whose own match
+/// judges it) stay fields.
+fn next_field_value_looks_secret(value: &str) -> bool {
+    let v = value.trim_start_matches('-');
+    let Some((name, rest)) = v.split_once('=') else {
+        return false;
+    };
+    if is_secret_name(name) {
+        return false;
+    }
+    let rest = rest.trim_end_matches([',', ';', ')']);
+    let digit = rest.chars().any(|c| c.is_ascii_digit());
+    let upper = rest.chars().any(|c| c.is_ascii_uppercase());
+    let lower = rest.chars().any(|c| c.is_ascii_lowercase());
+    (rest.len() >= 4 && digit && upper && lower) || literal_looks_secret(rest)
+}
+
+/// The type names a declaration's annotation may be made of on its own
+/// (round 104a D-L2): the primitive types of TypeScript, Rust, Go, Python,
+/// Java, C#, Kotlin and Swift.
+fn is_primitive_type_name(word: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "string",
+        "String",
+        "str",
+        "number",
+        "Number",
+        "int",
+        "Int",
+        "integer",
+        "Integer",
+        "long",
+        "Long",
+        "short",
+        "Short",
+        "byte",
+        "Byte",
+        "char",
+        "Char",
+        "float",
+        "Float",
+        "double",
+        "Double",
+        "bool",
+        "Bool",
+        "boolean",
+        "Boolean",
+        "any",
+        "unknown",
+        "object",
+        "Object",
+        "void",
+        "null",
+        "undefined",
+        "never",
+        "bytes",
+        "Bytes",
+        "bytearray",
+        "rune",
+        "uint",
+        "UInt",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "i128",
+        "isize",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "u128",
+        "usize",
+        "f32",
+        "f64",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "float32",
+        "float64",
+        "Int32",
+        "Int64",
+        "UInt32",
+        "UInt64",
+        "decimal",
+        "Decimal",
+        "dynamic",
+        "Any",
+        "None",
+        "NoneType",
+        "Data",
+        "Date",
+        "bigint",
+        "symbol",
+        "SecretStr",
+        "SecretBytes",
+        "SecureString",
+        "CharArray",
+        "ByteArray",
+    ];
+    NAMES.contains(&word)
+}
+
+/// Where a type annotation that starts at `text[at..]` ends (round 104a
+/// D-L2), when it is one: atoms joined by `|` or `&`, each an optional `&`,
+/// `&'a`, `&mut`, `*` or `[]` prefix, a type name (a primitive, a PascalCase
+/// name, or a path with `::` or `.`), generic arguments in `<...>` or
+/// `[...]`, array brackets and a `?` or `!`. It must then be followed, on its
+/// line, by `;`, `,`, `)`, `}`, `=`, `{` (C#'s `{ get; set; }`) or `>`; at the
+/// end of the line it counts when it is a primitive, or holds generics, `?`,
+/// `|`, `&`, `*` or brackets. `None` for anything else: `hunter22`, a quoted
+/// value, `Zk3p9Qw2...`, a YAML word that is no type.
+fn type_annotation_end(text: &str, at: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let line_end = text[at..].find(['\n', '\r']).map_or(text.len(), |i| at + i);
+    let mut i = at;
+    let mut atoms = 0usize;
+    let mut decorated = false;
+    let mut only_primitive = true;
+    let skip_ws = |i: &mut usize| {
+        while *i < line_end && matches!(b[*i], b' ' | b'\t') {
+            *i += 1;
+        }
+    };
+    loop {
+        skip_ws(&mut i);
+        // Prefixes.
+        loop {
+            if text[i..line_end].starts_with("&'") {
+                decorated = true;
+                i += 2;
+                while i < line_end && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                skip_ws(&mut i);
+            } else if text[i..line_end].starts_with("&mut ") {
+                decorated = true;
+                i += 5;
+            } else if i < line_end && matches!(b[i], b'&' | b'*') {
+                decorated = true;
+                i += 1;
+            } else if text[i..line_end].starts_with("[]") {
+                decorated = true;
+                i += 2;
+            } else {
+                break;
+            }
+        }
+        // The name, a path of words.
+        let start = i;
+        while i < line_end && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            i += 1;
+        }
+        let word = &text[start..i];
+        if word.is_empty()
+            || !word.as_bytes()[0].is_ascii_alphabetic() && word.as_bytes()[0] != b'_'
+        {
+            return None;
+        }
+        let mut path = false;
+        while text[i..line_end].starts_with("::")
+            || (i < line_end
+                && b[i] == b'.'
+                && b.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic()))
+        {
+            path = true;
+            i += if b[i] == b':' { 2 } else { 1 };
+            while i < line_end && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+        }
+        let pascal = word.as_bytes()[0].is_ascii_uppercase()
+            && word.bytes().all(|c| c.is_ascii_alphabetic())
+            && word.bytes().any(|c| c.is_ascii_lowercase());
+        let primitive = is_primitive_type_name(word);
+        if !(primitive || pascal || path) {
+            return None;
+        }
+        if !primitive {
+            only_primitive = false;
+        }
+        atoms += 1;
+        // Generic arguments and brackets, balanced, on the line.
+        loop {
+            if i < line_end && matches!(b[i], b'<' | b'[') {
+                decorated = true;
+                let mut depth = 0i32;
+                while i < line_end {
+                    match b[i] {
+                        b'<' | b'[' | b'(' => depth += 1,
+                        b'>' | b']' | b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        // A lifetime (`&'static`) is no quote.
+                        b'\'' if i > 0 && b[i - 1] == b'&' => {}
+                        b'"' | b'\'' | b'=' | b';' => return None,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if depth != 0 {
+                    return None;
+                }
+            } else if i < line_end && matches!(b[i], b'?' | b'!') {
+                decorated = true;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        skip_ws(&mut i);
+        if i < line_end && matches!(b[i], b'|' | b'&') && b.get(i + 1) != Some(&b[i]) {
+            decorated = true;
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if atoms == 0 {
+        return None;
+    }
+    if i >= line_end {
+        return (decorated || only_primitive).then_some(i);
+    }
+    match b[i] {
+        b';' | b',' | b')' | b'}' | b'{' | b'>' => Some(i),
+        b'=' if b.get(i + 1) != Some(&b'=') => Some(i),
+        _ => None,
+    }
+}
+
+lazy_static::lazy_static! {
+    /// A call whose first argument is a quoted secret name and whose second is
+    /// a quoted literal, on its line or the next (round 104a D-M2): PHP's
+    /// `define('DB_PASSWORD', '...')`, and every setter of the same shape.
+    /// Group 1 is the name, group 2 the opening quote of the value.
+    static ref KEYWORD_CALL_RE: regex::Regex = regex::Regex::new(
+        r#"(?:\b[A-Za-z_][\w.:>-]*|\$[A-Za-z_]\w*)[ \t]*\([ \t]*["']([A-Za-z_][\w.\-]{0,63})["'][ \t]*,\s*(?:[rbfuRBFU]{1,2}|@)?(["'`])"#
+    ).unwrap();
+    /// PowerShell's `ConvertTo-SecureString "..." -AsPlainText` (also with
+    /// `-String`). Group 1 is the opening quote of the value.
+    static ref SECURE_STRING_RE: regex::Regex = regex::Regex::new(
+        r#"(?i)\bConvertTo-SecureString[ \t]+(?:-String[ \t]+)?(["'])"#
+    ).unwrap();
+    /// A placeholder with a default, `${NAME:default}` (Spring, Docker
+    /// Compose's `${NAME:-default}`): group 1 is the name, group 2 the
+    /// default.
+    static ref PLACEHOLDER_DEFAULT_RE: regex::Regex = regex::Regex::new(
+        r#"\$\{([A-Za-z_][\w.\-]{0,63}):-?([^}\s$][^}\r\n]*)\}"#
+    ).unwrap();
+    /// SQL that sets a password: `CREATE USER ... PASSWORD '...'`, `ALTER
+    /// ROLE ... WITH PASSWORD '...'`, `IDENTIFIED BY '...'` (also `BY
+    /// PASSWORD` and `WITH plugin BY`), `SET PASSWORD ... = '...'` and
+    /// `PASSWORD('...')`. Group 1 is the opening quote.
+    static ref SQL_PASSWORD_RE: regex::Regex = regex::Regex::new(
+        r#"(?i)(?:\b(?:ENCRYPTED[ \t]+|UNENCRYPTED[ \t]+)?PASSWORD[ \t]*(?:=[ \t]*)?(?:PASSWORD[ \t]*)?(?:\([ \t]*)?|\bIDENTIFIED[ \t]+(?:WITH[ \t]+\w+[ \t]+)?(?:BY|AS)[ \t]+(?:PASSWORD[ \t]+)?)(')"#
+    ).unwrap();
+    /// A `.netrc` entry: `password X` (also `passwd`) after `machine`,
+    /// `default` or `login` on its line, or alone on its line. Group 1 is
+    /// the value.
+    static ref NETRC_RE: regex::Regex = regex::Regex::new(
+        r#"(?m)(?:^|\b(?:machine|default|login|account)\b[^\r\n]*?)[ \t]*\b(?:password|passwd)[ \t]+(\S+)"#
+    ).unwrap();
+    /// A `.pgpass` line: `host:port:database:user:password`, the port a
+    /// number or `*`. Group 1 is the password.
+    /// A line that is only `user:secret`, as `.htpasswd`, a `user:pass`
+    /// credentials file and `chpasswd` input write it. Group 1 is the user,
+    /// group 2 the secret.
+    static ref USER_PASS_LINE_RE: regex::Regex = regex::Regex::new(
+        r#"(?m)^[ \t]*([A-Za-z_][\w.@-]{0,63}):([^\s:]{8,})[ \t]*\r?$"#
+    ).unwrap();
+    static ref PGPASS_RE: regex::Regex = regex::Regex::new(
+        r#"(?m)^[ \t]*[^\s:#][^\s:]*:(?:\d{1,5}|\*):[^\s:]+:[^\s:]+:(\S+?)[ \t]*\r?$"#
+    ).unwrap();
+}
+
+/// The body of the quoted literal whose opening quote is at `text[q]`, as a
+/// byte range (a backslash escapes the next character); `None` when it is not
+/// closed on its line, or is empty.
+fn literal_body_at(text: &str, q: usize) -> Option<std::ops::Range<usize>> {
+    let b = text.as_bytes();
+    let quote = *b.get(q)?;
+    let mut j = q + 1;
+    while j < b.len() {
+        match b[j] {
+            b'\\' => j += 2,
+            b'\n' | b'\r' => return None,
+            c if c == quote => return (j > q + 1).then_some(q + 1..j),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Whether the second field of a `user:secret` line is a secret (round 104a
+/// D-M2): a crypt or htpasswd hash (`$apr1$`, `$2y$`, `$6$`, `{SHA}`), or a
+/// literal with a secret's shape that is no path, digest or URL, under a
+/// user that is no scheme or digest name (`sha256:...`, `https:...`).
+fn user_pass_line_hides(user: &str, value: &str) -> bool {
+    const NOT_USERS: &[&str] = &[
+        "sha1",
+        "sha224",
+        "sha256",
+        "sha384",
+        "sha512",
+        "md5",
+        "blake2b",
+        "blake3",
+        "http",
+        "https",
+        "ftp",
+        "file",
+        "mailto",
+        "urn",
+        "data",
+        "image",
+        "localhost",
+        "tcp",
+        "udp",
+        "unix",
+        "git",
+        "ssh",
+        "s3",
+        "gs",
+        "docker",
+        "oci",
+        "npm",
+        "pkg",
+        "uuid",
+        "id",
+    ];
+    if value.contains(REDACTION_MARKER) || NOT_USERS.contains(&user.to_ascii_lowercase().as_str()) {
+        return false;
+    }
+    let hash = [
+        "$apr1$", "$2y$", "$2a$", "$2b$", "$1$", "$5$", "$6$", "$y$", "{SHA}", "{SSHA}",
+    ]
+    .iter()
+    .any(|p| value.starts_with(p));
+    if hash {
+        return true;
+    }
+    if value.contains(['/', '\\', '=', '(', '[', '{', '<', '"', '\''])
+        || value.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        || value.starts_with('$')
+    {
+        return false;
+    }
+    literal_looks_secret(value)
+}
+
+/// Whether a literal found by a keyword form under `name` is hidden: as a
+/// quoted value under that name is, and with no white space unless it looks
+/// like a secret (a phrase is a label: `__('password', 'Your password')`).
+fn keyword_literal_hides(name: &str, body: &str) -> bool {
+    body != REDACTION_MARKER
+        && !body.contains(REDACTION_MARKER)
+        && !is_variable_reference(body)
+        && assignment_value_hides(name, body)
+        && (literal_looks_secret(body) || !body.contains(char::is_whitespace))
+}
+
+/// Round 104a D-M2: the declarations of every language in one grammar, and
+/// the keyword forms that carry a secret by position. A line is a declaration
+/// when what stands before its `=` (or `:=`) is only modifiers, type words, a
+/// type annotation (`: T`, generics, `?`, `|`, `&'static`, `[]`), C#'s
+/// `{ get; set; }` and names, one of them a secret name: Go's `var password
+/// string =`, C#'s `public string Password { get; set; } =`, Rust's `const
+/// API_KEY: &str =`, TypeScript's `let token: string | undefined =`. Its value
+/// is the quoted literal after the `=`, on its line or, when the line ends
+/// there (or at `(`), on the next. Then the keyword forms: a call whose first
+/// argument is a quoted secret name and whose second a literal (`define('DB_PASSWORD',
+/// '...')`), `ConvertTo-SecureString "..."`, a placeholder's default
+/// (`${DB_PASSWORD:literal}`), SQL that sets a password, and the `.netrc` and
+/// `.pgpass` formats by shape.
+fn redact_declarations(text: &str) -> (String, usize) {
+    let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
+    let b = text.as_bytes();
+    // Declarations.
+    if text.contains('=') {
+        let mut line_start = 0usize;
+        while line_start < text.len() {
+            let line_end = text[line_start..]
+                .find('\n')
+                .map_or(text.len(), |i| line_start + i);
+            let line = &text[line_start..line_end];
+            if line.len() <= 4096 {
+                if let Some((name, value_at)) = declaration_head(line) {
+                    let rest_at = line_start + value_at;
+                    let rest = text[rest_at..line_end].trim_start_matches([' ', '\t', '(']);
+                    let rest = rest.trim_end_matches(['\r', ' ', '\t']);
+                    let q = if rest.is_empty() {
+                        // The value on the next line.
+                        let next = line_end + 1;
+                        if next < text.len() {
+                            let n_end = text[next..].find('\n').map_or(text.len(), |i| next + i);
+                            let body = &text[next..n_end];
+                            let lead = body.len() - body.trim_start_matches([' ', '\t', '(']).len();
+                            Some(next + lead)
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(
+                            line_end
+                                - text[rest_at..line_end]
+                                    .trim_start_matches([' ', '\t', '('])
+                                    .len(),
+                        )
+                    };
+                    if let Some(mut q) = q {
+                        // A string prefix: `@"`, `r"`, `b'`, `f"`, `u8"`, `L"`.
+                        let mut k = q;
+                        while k < text.len()
+                            && k < q + 2
+                            && matches!(
+                                b[k],
+                                b'@' | b'r'
+                                    | b'b'
+                                    | b'f'
+                                    | b'u'
+                                    | b'R'
+                                    | b'B'
+                                    | b'F'
+                                    | b'U'
+                                    | b'L'
+                                    | b'8'
+                            )
+                        {
+                            k += 1;
+                        }
+                        if k < text.len() && matches!(b[k], b'"' | b'\'' | b'`') {
+                            q = k;
+                            if let Some(r) = literal_body_at(text, q) {
+                                if keyword_literal_hides(&name, &text[r.clone()]) {
+                                    spans.push(r);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            line_start = line_end + 1;
+        }
+    }
+    // A call with a secret name, then a literal.
+    if text.contains('(') && text.contains(',') {
+        for c in KEYWORD_CALL_RE.captures_iter(text) {
+            let (Some(name), Some(q)) = (c.get(1), c.get(2)) else {
+                continue;
+            };
+            if !is_secret_name(name.as_str()) {
+                continue;
+            }
+            if let Some(r) = literal_body_at(text, q.start()) {
+                if keyword_literal_hides(name.as_str(), &text[r.clone()]) {
+                    spans.push(r);
+                }
+            }
+        }
+    }
+    if text.contains("ecureString") || text.contains("ECURESTRING") || text.contains("ecurestring")
+    {
+        for c in SECURE_STRING_RE.captures_iter(text) {
+            let Some(q) = c.get(1) else { continue };
+            if let Some(r) = literal_body_at(text, q.start()) {
+                if keyword_literal_hides("password", &text[r.clone()]) {
+                    spans.push(r);
+                }
+            }
+        }
+    }
+    if text.contains("${") {
+        for c in PLACEHOLDER_DEFAULT_RE.captures_iter(text) {
+            let (Some(name), Some(v)) = (c.get(1), c.get(2)) else {
+                continue;
+            };
+            let body = v.as_str().trim_matches(['"', '\'']);
+            if is_secret_name(name.as_str()) && keyword_literal_hides(name.as_str(), body) {
+                spans.push(v.range());
+            }
+        }
+    }
+    let lower_has = |w: &str| text.contains(w) || text.contains(&w.to_ascii_uppercase());
+    if lower_has("password") || lower_has("identified") {
+        for c in SQL_PASSWORD_RE.captures_iter(text) {
+            let Some(q) = c.get(1) else { continue };
+            if let Some(r) = literal_body_at(text, q.start()) {
+                if keyword_literal_hides("password", &text[r.clone()]) {
+                    spans.push(r);
+                }
+            }
+        }
+    }
+    if text.contains("password") || text.contains("passwd") {
+        for c in NETRC_RE.captures_iter(text) {
+            let Some(v) = c.get(1) else { continue };
+            let whole = c.get(0).map_or("", |m| m.as_str());
+            // Alone on its line, the entry is only `password X`.
+            let line_rest = text[v.end()..].split(['\n', '\r']).next().unwrap_or("");
+            let netrc_line = whole.contains("machine")
+                || whole.contains("default")
+                || whole.contains("login")
+                || whole.contains("account")
+                || line_rest.trim().is_empty();
+            let value = v.as_str().trim_matches(['"', '\'']);
+            if netrc_line && keyword_literal_hides("password", value) && !value.ends_with(':') {
+                spans.push(v.range());
+            }
+        }
+    }
+    if text.contains(':') {
+        for c in USER_PASS_LINE_RE.captures_iter(text) {
+            let (Some(user), Some(v)) = (c.get(1), c.get(2)) else {
+                continue;
+            };
+            if user_pass_line_hides(user.as_str(), v.as_str()) {
+                spans.push(v.range());
+            }
+        }
+        for c in PGPASS_RE.captures_iter(text) {
+            let Some(v) = c.get(1) else { continue };
+            if keyword_literal_hides("password", v.as_str()) {
+                spans.push(v.range());
+            }
+        }
+    }
+    if spans.is_empty() {
+        return (text.to_string(), 0);
+    }
+    spans.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0usize;
+    let mut n = 0usize;
+    for r in spans {
+        if r.start < at {
+            continue;
+        }
+        out.push_str(&text[at..r.start]);
+        out.push_str(REDACTION_MARKER);
+        at = r.end;
+        n += 1;
+    }
+    out.push_str(&text[at..]);
+    (out, n)
+}
+
+/// The secret name a declaration line declares and where its value starts
+/// (after the `=` or `:=`), when the line is one (see
+/// [`redact_declarations`]): the part before the `=` holds only words,
+/// type-annotation punctuation and C#'s accessor block, and one of its words
+/// (not inside generics, not a type) is a secret name.
+fn declaration_head(line: &str) -> Option<(String, usize)> {
+    let b = line.as_bytes();
+    // The first `=` that assigns: not `==`, `!=`, `<=`, `>=` or `=>`.
+    let mut eq = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            // A lifetime (`&'static`, `&'a`) is no quote.
+            b'\'' if i > 0 && b[i - 1] == b'&' => {}
+            b'"' | b'\'' | b'`' | b'#' => return None,
+            b'/' if b.get(i + 1) == Some(&b'/') => return None,
+            b'=' => {
+                let prev = if i > 0 { b[i - 1] } else { b' ' };
+                let next = b.get(i + 1).copied().unwrap_or(b' ');
+                if next == b'=' || next == b'>' || matches!(prev, b'=' | b'!' | b'<' | b'>') {
+                    return None;
+                }
+                eq = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let eq = eq?;
+    let mut head = line[..eq].trim_end();
+    head = head.strip_suffix(':').unwrap_or(head).trim_end();
+    // C#'s accessor block: `{ get; set; }`, `{ get; init; }`, `{ get; private set; }`.
+    if let Some(open) = head.rfind('{') {
+        let block = &head[open + 1..];
+        let inner = block.strip_suffix('}')?;
+        if !inner.split(';').all(|w| {
+            matches!(
+                w.trim(),
+                "" | "get" | "set" | "init" | "private set" | "protected set" | "internal set"
+            )
+        }) {
+            return None;
+        }
+        head = head[..open].trim_end();
+    }
+    if head.is_empty()
+        || !head.bytes().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    b'_' | b'$'
+                        | b'@'
+                        | b'.'
+                        | b'&'
+                        | b'\''
+                        | b'<'
+                        | b'>'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'|'
+                        | b','
+                        | b'*'
+                        | b':'
+                        | b' '
+                        | b'\t'
+                        | b'!'
+                )
+        })
+    {
+        return None;
+    }
+    // A declaration has words, the name among them; a lone name (`password =`)
+    // is left to the assignment rules, as is a dotted target.
+    let words: Vec<&str> = head
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '@'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() < 2 {
+        return None;
+    }
+    // The name: the word before a top-level `:` (an annotation), else any
+    // word that is no type and no keyword.
+    let colon = {
+        let mut depth = 0i32;
+        let mut at = None;
+        let hb = head.as_bytes();
+        let mut j = 0usize;
+        while j < hb.len() {
+            match hb[j] {
+                b'<' | b'[' => depth += 1,
+                b'>' | b']' => depth -= 1,
+                b':' if depth == 0
+                    && hb.get(j + 1) != Some(&b':')
+                    && (j == 0 || hb[j - 1] != b':') =>
+                {
+                    at = Some(j);
+                    break;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        at
+    };
+    let name = match colon {
+        Some(c) => head[..c]
+            .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' || ch == '@'))
+            .find(|w| !w.is_empty())?
+            .to_string(),
+        None => {
+            // Outside generics.
+            let mut depth = 0i32;
+            let mut plain = String::new();
+            for ch in head.chars() {
+                match ch {
+                    '<' | '[' => depth += 1,
+                    '>' | ']' => depth -= 1,
+                    _ if depth == 0 => plain.push(ch),
+                    _ => {}
+                }
+            }
+            plain
+                .split(|ch: char| {
+                    !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' || ch == '@')
+                })
+                .filter(|w| !w.is_empty() && !is_primitive_type_name(w))
+                .find(|w| is_secret_name(w.trim_start_matches(['$', '@'])))?
+                .to_string()
+        }
+    };
+    let name = name.trim_start_matches(['$', '@']).to_string();
+    if !is_secret_name(&name) {
+        return None;
+    }
+    let value_at = if b.get(eq + 1).is_some() {
+        eq + 1
+    } else {
+        eq + 1
+    };
+    Some((name, value_at))
 }
 
 lazy_static::lazy_static! {
@@ -16937,6 +17888,19 @@ fn redact_assignments(text: &str) -> (String, usize) {
             && caps[1].trim_end().ends_with('=')
             && !blank_before_equals(&caps[1])
             && value_is_next_field(value)
+            && !next_field_value_looks_secret(value)
+        {
+            pos = val.start();
+            continue;
+        }
+        // Round 104a D-L2: after a `:`, a type annotation is no value
+        // (`password: string;`, `api_key: Option<String>,`, `var token:
+        // String?`, `tokens: Map<string, number> = new Map()`): one
+        // declaration grammar (see `type_annotation_end`) decides, and the
+        // value of a declaration that has one is judged after its `=`.
+        if !quoted
+            && caps[1].trim_end().ends_with(':')
+            && type_annotation_end(text, val.start()).is_some()
         {
             pos = val.start();
             continue;
@@ -17492,12 +18456,16 @@ fn text_assignment_hides(name: &str, word: &str) -> bool {
         return false;
     }
     let segs = name_segments(&fold_confusables(name));
-    if segs.last().is_some_and(|s| {
-        matches!(
-            s.as_str(),
-            "authorization" | "cookie" | "cookies" | "bearer"
-        )
-    }) {
+    // Round 104a D-L6: under `bearer` (a `.env` line `bearer=...`), a value
+    // with a token's shape is the token; the header rules read the scheme
+    // word form (`Bearer xyz...`).
+    if segs.last().is_some_and(|s| s == "bearer") {
+        return literal_looks_secret(word);
+    }
+    if segs
+        .last()
+        .is_some_and(|s| matches!(s.as_str(), "authorization" | "cookie" | "cookies"))
+    {
         return false;
     }
     let floor = if segs.iter().any(|s| s == "pin" || s == "otp") {
@@ -17694,6 +18662,12 @@ fn redact_delimited(text: &str) -> Option<(String, usize)> {
             continue;
         }
         let names: Vec<&str> = header.iter().map(|c| delim_cell_text(text, c)).collect();
+        // Round 104a D-L2: a header has two or more named columns. A line of
+        // code that ends in `;` (`private String password;`) is one name and
+        // an empty one, and the statement under it no record.
+        if names.iter().filter(|n| !n.is_empty()).count() < 2 {
+            continue;
+        }
         if names.iter().any(|n| {
             n.len() > 64
                 || n.contains(['{', '}', '[', ']', '=', ':', '<', '>', '(', ')', '/', '\\'])
@@ -17794,6 +18768,10 @@ fn redact_delimited(text: &str) -> Option<(String, usize)> {
                                 || value == REDACTION_MARKER
                                 || is_capability_token(value)
                                 || value.starts_with(['-', '{', '['])
+                                // A statement of code is no cell (round 104a
+                                // D-L2: `password` then `int x = foo(1);`).
+                                || (value.contains(char::is_whitespace)
+                                    && value.contains(['=', '(', ';', '{', '}']))
                                 || value_is_no_secret_reference(col_name, value)
                                 || (value.chars().all(|c| c.is_ascii_digit() || c == '.')
                                     && !secret_name_hides_number(col_name))
