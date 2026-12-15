@@ -1772,6 +1772,11 @@ fn posix_env_refusal(head: &str, args: &[String]) -> Result<Option<String>, ()> 
         _ => return Ok(None),
     }
     for (n, v) in names {
+        // `IFS` is the shell's own (round 106c): `export IFS=,` and `unset
+        // IFS` run, as the run allows them.
+        if crate::posix::shell_only_var(&n) {
+            continue;
+        }
         if let Some(reason) = env_change_refusal(head, &n, v.as_deref()) {
             return Ok(Some(reason));
         }

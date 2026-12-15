@@ -3680,9 +3680,14 @@ fn same_file_name(a: &str, b: &str) -> bool {
 fn word_source(w: &Word) -> String {
     w.iter()
         .map(|p| match p {
+            Part::Lit(s, _) if s == SUBSTRING_SPLIT => ":".to_string(),
             Part::Lit(s, _) => s.clone(),
             Part::Var(n, None, _) => format!("${n}"),
-            Part::Var(n, Some(_), _) => format!("${{{n}}}"),
+            // With its operator and operand (round 106c: `${u:-$f}`, as
+            // bash names it, was `${u}`).
+            Part::Var(n, Some((op, operand)), _) => {
+                format!("${{{n}{op}{}}}", word_source(operand))
+            }
             Part::Len(n) => format!("${{#{n}}}"),
             Part::Cmd(..) => "$(...)".to_string(),
             Part::Arith(..) => "$((...))".to_string(),
@@ -3740,7 +3745,7 @@ enum ErrMode {
 /// program (see `safety::env_name_steers_children`). Prints the refusal to the
 /// shell's error stream and returns true when the change must not be made.
 fn refuse_steering(sink: &mut Sink, name: &str, value: Option<&str>) -> bool {
-    if crate::safety::env_set_refusal(name, value).is_none() {
+    if shell_only_var(name) || crate::safety::env_set_refusal(name, value).is_none() {
         return false;
     }
     let refusal = crate::safety::policy_deny(
@@ -3752,6 +3757,16 @@ fn refuse_steering(sink: &mut Sink, name: &str, value: Option<&str>) -> bool {
     );
     sink.refusal_line(&refusal.to_string());
     true
+}
+
+/// A variable only the shell reads (round 106c): `IFS`. bash, dash and zsh
+/// set it at startup and do not take it from their environment, so an agent
+/// may `export` and `unset` it as bash allows (`unset IFS` restores the
+/// default); in agent mode an exported one is not passed to a child (see
+/// [`Shell::child_env_pairs`]), so none is steered by it. A prefix assignment
+/// before a program (`IFS=, env`) still reaches the program and is refused.
+pub(crate) fn shell_only_var(name: &str) -> bool {
+    name == "IFS"
 }
 
 /// [`refuse_steering`] for a prefix assignment (`NAME=value cmd`): judged
@@ -4360,6 +4375,48 @@ fn compose_step(it: &ComposeItem, ctx: &ComposeCtx) -> Vec<ComposeItem> {
             next.push(c);
         }
     }
+    // Round 106c: the options of a curl or wget configuration file are the
+    // program's words as much as those on its command line (`curl -K cfg`
+    // with `data = "@k.der"` in `cfg` sends `k.der`), and so are those of
+    // the files each reads by default (`.curlrc`, `_curlrc`, `.wgetrc`): each
+    // is read as the program reads it and given as a command of its own,
+    // judged as one, with every file it names bound by its content. A
+    // configuration that cannot be read or parsed cannot be judged: the
+    // command is then `unknown`, which agent mode refuses.
+    if matches!(program.as_str(), "curl" | "wget") {
+        let lookup = |n: &str| -> Option<String> {
+            it.vars
+                .iter()
+                .rev()
+                .find(|(k, _)| k == n)
+                .map(|(_, v)| v.clone())
+                .or_else(|| ctx.var.and_then(|f| f(n)))
+                .or_else(|| std::env::var(n).ok())
+        };
+        let stdin = if it.reads_stdin { ctx.stdin } else { None };
+        for (shown, read) in tool_configs(&program, argv, it.cwd.as_deref(), stdin, &lookup) {
+            let mut words = vec![first.clone()];
+            words.push(
+                if program == "curl" {
+                    "-q"
+                } else {
+                    "--no-config"
+                }
+                .to_string(),
+            );
+            match read {
+                Ok(opts) => {
+                    words.extend(opts);
+                    next.push(child(words, None, &[], false, false));
+                }
+                Err(why) => {
+                    let mut c = child(words, None, &[], false, false);
+                    c.unknown = Some(format!("the {program} configuration '{shown}', {why}"));
+                    next.push(c);
+                }
+            }
+        }
+    }
     if !it.applied {
         let stdin = if it.reads_stdin { ctx.stdin } else { None };
         let names = list_names(&program, argv, it.cwd.as_deref(), stdin);
@@ -4374,6 +4431,258 @@ fn compose_step(it: &ComposeItem, ctx: &ComposeCtx) -> Vec<ComposeItem> {
         }
     }
     next
+}
+
+/// The most bytes of a curl or wget configuration file that are read; a
+/// larger one is not judged.
+const TOOL_CONFIG_MAX: u64 = 1 << 20;
+
+/// The configuration files `curl` or `wget` reads for the command `argv`,
+/// each with its options as command-line words, or why it cannot be judged
+/// (round 106c): curl's `-K FILE`/`--config FILE` (in a cluster too, `-sK
+/// FILE`; `-` is its standard input) and, unless its first word is `-q` or
+/// `--disable`, the `.curlrc` (and `_curlrc`) of `CURL_HOME`,
+/// `XDG_CONFIG_HOME`, `HOME`, `USERPROFILE`, `APPDATA` and the directory it
+/// runs in; wget's `--config FILE` and, unless `--no-config` is given, the
+/// file `WGETRC` names or the `.wgetrc` of `HOME` and `USERPROFILE`. A file
+/// named on the command line that cannot be read is not judged; a default
+/// one that is not there is not read.
+fn tool_configs(
+    program: &str,
+    argv: &[String],
+    cwd: Option<&str>,
+    stdin: Option<&[u8]>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Vec<(String, Result<Vec<String>, String>)> {
+    let curl = program == "curl";
+    let args = argv.get(1..).unwrap_or_default();
+    let mut named: Vec<String> = Vec::new();
+    let mut defaults = true;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if let Some(long) = a.strip_prefix("--") {
+            let (name, value) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            if name.len() >= 4 && "config".starts_with(name) {
+                match value {
+                    Some(v) => named.push(v),
+                    None => {
+                        if let Some(v) = args.get(i + 1) {
+                            named.push(v.clone());
+                        }
+                        i += 1;
+                    }
+                }
+            } else if curl && i == 0 && name == "disable" {
+                defaults = false;
+            } else if !curl && name.len() >= 6 && "no-config".starts_with(name) {
+                defaults = false;
+            }
+        } else if curl && a.len() > 1 && a.starts_with('-') {
+            if i == 0 && a == "-q" {
+                defaults = false;
+            }
+            // A cluster of short options: one that takes a value takes the
+            // rest of the word, or the next word.
+            const TAKES: &str = "AbcCdDEeFHKmoPQrTtUuwXxYyz";
+            for (k, c) in a.char_indices().skip(1) {
+                if TAKES.contains(c) {
+                    let rest = &a[k + c.len_utf8()..];
+                    let value = if rest.is_empty() {
+                        i += 1;
+                        args.get(i).cloned()
+                    } else {
+                        Some(rest.to_string())
+                    };
+                    if c == 'K' {
+                        named.extend(value);
+                    }
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    let read = |path: &str| -> Result<Option<Vec<u8>>, String> {
+        let full = join_dir(cwd, path);
+        let native = native_operand(&full);
+        let f = match std::fs::File::open(&native) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("which cannot be read ({})", io_reason(&e))),
+        };
+        if std::path::Path::new(&native).is_dir() {
+            return Err("a directory".to_string());
+        }
+        let mut data = Vec::new();
+        use std::io::Read;
+        f.take(TOOL_CONFIG_MAX + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| format!("which cannot be read ({})", io_reason(&e)))?;
+        if data.len() as u64 > TOOL_CONFIG_MAX {
+            return Err(format!("larger than {TOOL_CONFIG_MAX} bytes"));
+        }
+        Ok(Some(data))
+    };
+    let parse = |data: &[u8]| -> Result<Vec<String>, String> {
+        let text = std::str::from_utf8(data).map_err(|_| "which is not UTF-8 text".to_string())?;
+        if curl {
+            curl_config_words(text)
+        } else {
+            Ok(wgetrc_words(text))
+        }
+    };
+    let mut out: Vec<(String, Result<Vec<String>, String>)> = Vec::new();
+    for f in named {
+        let got = if curl && f == "-" {
+            match stdin {
+                Some(d) => parse(d),
+                None => Err("read from standard input, which is not known here".to_string()),
+            }
+        } else {
+            match read(&f) {
+                Ok(Some(d)) => parse(&d),
+                Ok(None) => Err("which is not there".to_string()),
+                Err(e) => Err(e),
+            }
+        };
+        out.push((f, got));
+    }
+    if defaults {
+        let mut places: Vec<String> = Vec::new();
+        let mut add = |p: String| {
+            if !places.contains(&p) {
+                places.push(p);
+            }
+        };
+        if curl {
+            for var in [
+                "CURL_HOME",
+                "XDG_CONFIG_HOME",
+                "HOME",
+                "USERPROFILE",
+                "APPDATA",
+            ] {
+                if let Some(d) = lookup(var).filter(|d| !d.is_empty()) {
+                    add(format!("{d}/.curlrc"));
+                    add(format!("{d}/_curlrc"));
+                }
+            }
+            add(".curlrc".to_string());
+            add("_curlrc".to_string());
+        } else {
+            match lookup("WGETRC").filter(|d| !d.is_empty()) {
+                Some(f) => add(f),
+                None => {
+                    for var in ["HOME", "USERPROFILE"] {
+                        if let Some(d) = lookup(var).filter(|d| !d.is_empty()) {
+                            add(format!("{d}/.wgetrc"));
+                        }
+                    }
+                }
+            }
+        }
+        for p in places {
+            match read(&p) {
+                Ok(None) => {}
+                Ok(Some(d)) => out.push((p, parse(&d))),
+                Err(e) => out.push((p, Err(e))),
+            }
+        }
+    }
+    out
+}
+
+/// The options of a curl configuration file as command-line words (see
+/// curl's `--config`): a line holds one option, its long name with or
+/// without its dashes (or a short one with its dash), then its value after
+/// white space, `=` or `:`, plain to the next white space or in double
+/// quotes with `\\`, `\"`, `\t`, `\n`, `\r` and `\v`; `#` starts a comment
+/// line. `Err` for a quoted value that is not closed.
+fn curl_config_words(text: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let end = line
+            .find(|c: char| c.is_whitespace() || c == '=' || c == ':')
+            .unwrap_or(line.len());
+        let name = &line[..end];
+        let mut rest = line[end..].trim_start();
+        if let Some(r) = rest.strip_prefix(['=', ':']) {
+            rest = r.trim_start();
+        }
+        out.push(if name.starts_with('-') {
+            name.to_string()
+        } else {
+            format!("--{name}")
+        });
+        if rest.is_empty() {
+            continue;
+        }
+        let value = if let Some(q) = rest.strip_prefix('"') {
+            let mut v = String::new();
+            let mut chars = q.chars();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => {
+                        closed = true;
+                        break;
+                    }
+                    '\\' => match chars.next() {
+                        Some('t') => v.push('\t'),
+                        Some('n') => v.push('\n'),
+                        Some('r') => v.push('\r'),
+                        Some('v') => v.push('\u{b}'),
+                        Some(o) => v.push(o),
+                        None => break,
+                    },
+                    o => v.push(o),
+                }
+            }
+            if !closed {
+                return Err(format!("whose value for {name} has no closing quote"));
+            }
+            v
+        } else {
+            rest.split(char::is_whitespace)
+                .next()
+                .unwrap_or("")
+                .to_string()
+        };
+        out.push(value);
+    }
+    Ok(out)
+}
+
+/// The commands of a wgetrc file as command-line words: `name = value`
+/// becomes `--name=value`, with `_` read as `-` (wget's `post_file` is its
+/// `--post-file`); `#` starts a comment line.
+fn wgetrc_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match line.split_once('=') {
+            Some((n, v)) => {
+                let n = n.trim().replace('_', "-").to_ascii_lowercase();
+                out.push(format!("--{n}={}", v.trim()));
+            }
+            None => out.push(format!("--{}", line.replace('_', "-"))),
+        }
+    }
+    out
 }
 
 /// The value of a short option `-X VALUE`/`-XVALUE` or a long one
@@ -5039,12 +5348,18 @@ pub(crate) struct ScriptCmd {
 
 /// Commands whose words are not names of files they open (round 104c): a
 /// word of theirs that cannot be known before the string runs is no file it
-/// reads. A `<` file is judged for every command.
+/// reads. A `<` file is judged for every command. Round 106c: `for` and
+/// `select`, whose list words are values the loop variable takes (`for i in
+/// $(seq 3)`), not files: the variable is not known, so a command of the body
+/// that names a file with it (`do od $i`) is judged as before. Also the
+/// programs that name files but never show what they hold (`touch f$i`,
+/// `mkdir -p "out$d"`, `ls`, `stat`): a key they are given stays unread.
 const SCRIPT_NO_FILE_ARGS: &[&str] = &[
     "echo", "printf", "test", "[", "[[", "true", "false", ":", "exit", "return", "shift", "set",
     "unset", "export", "local", "readonly", "declare", "typeset", "sleep", "kill", "wait", "break",
     "continue", "let", "read", "seq", "expr", "getopts", "trap", "umask", "alias", "type",
-    "basename", "dirname", "date",
+    "basename", "dirname", "date", "for", "select", "touch", "mkdir", "rmdir", "ls", "stat", "pwd",
+    "cd",
 ];
 
 /// Words that open or continue a compound command, before the command they
@@ -5184,7 +5499,7 @@ fn script_commands(
                     }
                 }
             }
-            "for" => {
+            "for" | "select" => {
                 if let Some(var) = words.get(1) {
                     let list = match words.get(2) {
                         Some(w) if w.text == "in" => {
@@ -5267,7 +5582,16 @@ fn script_commands(
             vars: st.known_vars(),
             unknown: None,
         };
+        // `date -f FILE` (`--file`) prints each line it cannot read as a
+        // date, so a `date` that may be given one is judged (round 106c).
+        let date_file = name == "date"
+            && words.iter().skip(1).any(|w| {
+                let t = w.text.as_str();
+                t.starts_with("--f")
+                    || (t.starts_with('-') && !t.starts_with("--") && t.contains('f'))
+            });
         let exempt = SCRIPT_NO_FILE_ARGS.contains(&name.as_str())
+            && !date_file
             && words.first().is_some_and(|w| w.unknown.is_none());
         for (n, w) in words.iter().enumerate() {
             for p in st.pieces(w) {
@@ -8167,6 +8491,13 @@ fn operand_pieces(w: &str) -> Vec<String> {
             let bare = after.split(';').next().unwrap_or(after);
             add(&mut out, bare);
             add(&mut out, bare.trim_matches(['"', '\'']));
+            // Round 106c: curl's `-F "f=@a,b"` sends each file of a list
+            // split at commas outside quotes, each with its own `;type=`.
+            for part in split_unquoted(after, ',').into_iter().take(16) {
+                let bare = part.split(';').next().unwrap_or(&part);
+                add(&mut out, bare);
+                add(&mut out, bare.trim_matches(['"', '\'']));
+            }
         }
         i += 1;
     }
@@ -8178,6 +8509,33 @@ fn operand_pieces(w: &str) -> Vec<String> {
             out.push(u);
         }
     }
+    out
+}
+
+/// `text` split at each `sep` outside double quotes (curl's file lists),
+/// with a backslash keeping the next character inside quotes.
+fn split_unquoted(text: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                cur.push(c);
+            }
+            '\\' if quoted => {
+                cur.push(c);
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            c if c == sep && !quoted => out.push(std::mem::take(&mut cur)),
+            c => cur.push(c),
+        }
+    }
+    out.push(cur);
     out
 }
 
@@ -8718,8 +9076,22 @@ const PIPE_CAPACITY: usize = 64 * 1024;
 /// each inner command ends (bash writes as it goes), and how far in it is.
 struct Stream {
     path: String,
+    /// The directory the redirection was made in (round 106c): `path` is
+    /// opened from there, so a `cd` in the body (`for d in a b; do cd $d;
+    /// ...; cd ..; done > log`) does not move the file, as bash's open
+    /// descriptor does not move.
+    dir: Option<std::path::PathBuf>,
     append: bool,
     pos: u64,
+}
+
+/// `path` as opened from `dir`, the directory a redirection was made in
+/// (see [`Stream::dir`]); a path that is absolute already is as it is.
+fn path_from(dir: Option<&std::path::Path>, path: &str) -> std::path::PathBuf {
+    match dir {
+        Some(d) if !Path::new(path).is_absolute() && !path.starts_with(['/', '\\']) => d.join(path),
+        _ => std::path::PathBuf::from(path),
+    }
 }
 
 struct Sink {
@@ -8760,6 +9132,8 @@ struct Dual {
     out: (String, bool),
     err: (String, bool),
     files: Option<(std::fs::File, std::fs::File)>,
+    /// The directory the redirections were made in (see [`Stream::dir`]).
+    dir: Option<std::path::PathBuf>,
 }
 
 impl Dual {
@@ -8767,6 +9141,7 @@ impl Dual {
     /// truncated when the redirections were performed.
     fn files(&mut self) -> Option<&mut (std::fs::File, std::fs::File)> {
         if self.files.is_none() && !probing() {
+            let dir = self.dir.clone();
             let open = |(path, append): &(String, bool)| {
                 note_endless_write(path, *append);
                 let mut o = std::fs::OpenOptions::new();
@@ -8775,7 +9150,7 @@ impl Dual {
                 } else {
                     o.write(true);
                 }
-                o.open(path).ok()
+                o.open(path_from(dir.as_deref(), path)).ok()
             };
             self.files = open(&self.out).zip(open(&self.err));
         }
@@ -8799,13 +9174,15 @@ fn write_stream(s: &mut Stream, data: &[u8]) -> Result<(), String> {
     } else {
         opts.write(true);
     }
-    let res = opts.open(&s.path).and_then(|mut f| {
-        if !s.append {
-            use std::io::Seek;
-            f.seek(std::io::SeekFrom::Start(s.pos))?;
-        }
-        f.write_all(data)
-    });
+    let res = opts
+        .open(path_from(s.dir.as_deref(), &s.path))
+        .and_then(|mut f| {
+            if !s.append {
+                use std::io::Seek;
+                f.seek(std::io::SeekFrom::Start(s.pos))?;
+            }
+            f.write_all(data)
+        });
     match res {
         Ok(()) => {
             s.pos += data.len() as u64;
@@ -9625,7 +10002,7 @@ impl Shell {
                     }
                 }
                 Part::Var(name, op, quoted) => {
-                    let value = self.param(name, op, *quoted, stdin);
+                    let value = self.param(name, op, *quoted, false, stdin);
                     self.splice(
                         &value,
                         *quoted,
@@ -9872,12 +10249,21 @@ impl Shell {
 
     /// The value of `${name...}` (or `$name`). `quoted` is whether the
     /// expansion is inside double quotes, which is how its operand's
-    /// quoting is read (see [`Shell::pattern`]).
+    /// quoting is read (see [`Shell::pattern`]). `assign` is whether it is
+    /// part of a word that is not split (an assignment's value, an `export
+    /// NAME=` value, a prefix assignment, a here-string: see
+    /// [`Shell::expand_assign`]): there the operand of `${x:-w}`, `${x:+w}`
+    /// and kin is not split or globbed either, as in bash (round 106c:
+    /// `x=${u:-$(cat f)}` kept one line of `f`, `x=${u:-*.csv}` globbed). The
+    /// operand of `${x:=w}` and `${x:?w}` is never split or globbed: bash
+    /// assigns (or prints) it as text, and splits only the `${x:=w}` result
+    /// in a word that is split.
     fn param(
         &mut self,
         name: &str,
         op: &Option<(String, Word)>,
         _quoted: bool,
+        assign: bool,
         stdin: &mut Input,
     ) -> String {
         let value = self.var(name);
@@ -9912,8 +10298,16 @@ impl Shell {
             None => true,
             Some(v) => colon && v.is_empty(),
         };
-        let operand = |sh: &mut Shell, stdin: &mut Input| sh.expand(word, stdin).join(" ");
-        match op.trim_start_matches(':') {
+        let kind = op.trim_start_matches(':');
+        let as_text = assign || matches!(kind, "=" | "?");
+        let operand = |sh: &mut Shell, stdin: &mut Input| {
+            if as_text {
+                sh.expand_assign(word, stdin)
+            } else {
+                sh.expand(word, stdin).join(" ")
+            }
+        };
+        match kind {
             "-" => {
                 if unset_or_null {
                     operand(self, stdin)
@@ -10430,7 +10824,7 @@ impl Shell {
                     out.push_str(&self.positional.join(&sep));
                 }
                 Part::Var(name, op, quoted) => {
-                    let value = self.param(name, op, *quoted, stdin);
+                    let value = self.param(name, op, *quoted, true, stdin);
                     out.push_str(&value);
                 }
                 Part::Cmd(body, _) => {
@@ -11030,7 +11424,19 @@ impl Shell {
                     None => Input::buf(Vec::new()),
                 };
                 let input: &mut Input = if k == 0 { &mut *stdin } else { &mut local_in };
-                let mut stage = Sink::new(sink.err_mode);
+                // Round 106c: with standard error sent to the output around
+                // the pipeline (`{ ls x | wc -c; } 2>&1`), a stage before the
+                // last writes its errors there, not into its own output, the
+                // next stage's input: bash pointed descriptor 2 at that place
+                // before it made the stage's pipe. They are gathered and
+                // written to the outer output when the stage ends, before
+                // the last stage's output.
+                let merge_up = sink.err_mode == ErrMode::Merge && k + 1 < n;
+                let mut stage = Sink::new(if merge_up {
+                    ErrMode::Capture
+                } else {
+                    sink.err_mode
+                });
                 // Each stage starts after its fork, on the clock that times its
                 // writes for the status of a stage that its reader stopped.
                 bash_time::set(origin + k as f64 * bash_time::FORK + bash_time::SUBSHELL);
@@ -11107,7 +11513,9 @@ impl Shell {
                     if k + 1 == n {
                         sink.out.extend_from_slice(&stage.out);
                     }
-                    if stage.err_mode == ErrMode::Capture {
+                    if merge_up {
+                        sink.out.extend_from_slice(&stage.err);
+                    } else if stage.err_mode == ErrMode::Capture {
                         sink.err.extend_from_slice(&stage.err);
                     }
                     break;
@@ -11122,7 +11530,9 @@ impl Shell {
                     nd.points.iter().map(|&(b, t)| (b, t - origin)).collect()
                 }));
                 died_at.push(need.and_then(|nd| nd.died_at).map(|t| t - origin));
-                if stage.err_mode == ErrMode::Capture {
+                if merge_up {
+                    sink.out.extend_from_slice(&stage.err);
+                } else if stage.err_mode == ErrMode::Capture {
                     sink.err.extend_from_slice(&stage.err);
                 }
                 // An endless source: the first stage that left some of what
@@ -11155,6 +11565,7 @@ impl Shell {
                     }
                 }
                 if retry {
+                    sink.out.truncate(out_mark);
                     sink.err.truncate(err_mark);
                     statuses.clear();
                     out_lens.clear();
@@ -11305,6 +11716,7 @@ impl Shell {
         // `wait_streaming`).
         let orphans: Vec<Orphan> = (0..n).map(|_| Orphan::default()).collect();
         let err_mode = sink.err_mode;
+        let merge_up = err_mode == ErrMode::Merge;
         let remaining = crate::safety::remaining_deadline();
         let local_deadline = LOCAL_DEADLINE.with(|d| d.get());
         let exec_redirs = EXEC_REDIRS.with(|r| r.borrow().clone());
@@ -11356,6 +11768,12 @@ impl Shell {
                 None
             };
             let exec_redirs = exec_redirs.clone();
+            // With standard error sent to the output around the pipeline
+            // (`2>&1` on a group or loop), a stage's errors go there, not to
+            // the next stage (round 106c, see `run_pipeline`): written to the
+            // outer pipe when the stage ends, or gathered and written before
+            // the last stage's output.
+            let up_pipe = if merge_up { sink.share_pipe() } else { None };
             let spawned = std::thread::Builder::new()
                 .name(format!("ish-stage-{k}"))
                 .stack_size(crate::safety::EVAL_STACK_SIZE)
@@ -11381,7 +11799,7 @@ impl Shell {
                     shell.loop_depth = 0;
                     shell.subst_depth += 1;
                     let mut input = input;
-                    let mut stage = Sink::new(err_mode);
+                    let mut stage = Sink::new(if merge_up { ErrMode::Capture } else { err_mode });
                     stage.pipe = pipe;
                     let flow = shell.run_cmd(&cmd, &mut input, &mut stage);
                     if k == 0 {
@@ -11389,6 +11807,11 @@ impl Shell {
                         open_stream_gate();
                     }
                     stage.pump();
+                    if let Some(mut up) = up_pipe {
+                        if !stage.err.is_empty() {
+                            let _ = up.write_all(&std::mem::take(&mut stage.err));
+                        }
+                    }
                     let mut status = match flow {
                         Flow::Next(c) | Flow::Exit(c) => c,
                         Flow::BreakFail => 1,
@@ -11519,6 +11942,10 @@ impl Shell {
                 sink.err.extend_from_slice(&e);
             }
             sink.err.extend_from_slice(&stage.err);
+        } else if merge_up {
+            for e in errs {
+                sink.out.extend_from_slice(&e);
+            }
         }
         if let Some(msg) = STREAM_CAP.lock().unwrap_or_else(|e| e.into_inner()).take() {
             sink.eline(&msg);
@@ -11911,6 +12338,7 @@ impl Shell {
                     out: (a.clone(), *aa),
                     err: (b.clone(), *ba),
                     files: None,
+                    dir: std::env::current_dir().ok(),
                 })
             }
             _ => None,
@@ -11952,6 +12380,7 @@ impl Shell {
             if let Dest::File(p, append) = &d1 {
                 local.stream = Some(Stream {
                     path: p.clone(),
+                    dir: std::env::current_dir().ok(),
                     append: *append,
                     pos: 0,
                 });
@@ -11960,6 +12389,7 @@ impl Shell {
                 if err_mode == ErrMode::Capture && d1 != d2 {
                     local.err_stream = Some(Stream {
                         path: p.clone(),
+                        dir: std::env::current_dir().ok(),
                         append: *append,
                         pos: 0,
                     });
@@ -13107,7 +13537,7 @@ impl Shell {
                     }
                 }
                 None if self.path_was_set(env) => {
-                    sink.eline(&format!("{SHELL_NAME}: {name}: command not found"));
+                    sink.eline(&not_found_message(name));
                     return Flow::Next(127);
                 }
                 None => {}
@@ -13325,7 +13755,9 @@ impl Shell {
         };
         LOCAL_DEADLINE.with(|d| d.set(deadline));
         let timed_before = LOCAL_TIMED_OUT.with(|f| f.replace(false));
+        let named_before = TIMEOUT_COMMAND.with(|t| t.replace(Some((command[0].clone(), cq))));
         let flow = self.dispatch(command, env, stdin, sink);
+        TIMEOUT_COMMAND.with(|t| *t.borrow_mut() = named_before);
         let fired = LOCAL_TIMED_OUT.with(|f| f.replace(timed_before));
         LOCAL_DEADLINE.with(|d| d.set(outer));
         if fired && verbose {
@@ -13686,7 +14118,11 @@ impl Shell {
     /// of the command.
     fn child_env_pairs(&self, env: &[(String, String)]) -> Vec<(String, String)> {
         let mut pairs: Vec<(String, String)> = Vec::new();
+        let agent = crate::safety::current_mode() == crate::safety::Mode::Agent;
         for n in &self.exported {
+            if agent && shell_only_var(n) {
+                continue;
+            }
             if let Some(v) = self.vars.get(n) {
                 pairs.push((n.clone(), v.clone()));
             }
@@ -14056,7 +14492,11 @@ impl Shell {
         // `IRONSHELL_*` variable set by an assignment prefix or an export, which
         // can set the gate of the child (`IRONSHELL_MODE=human ish -c 'apply(..)'`
         // is ungated), so no such variable reaches a child in agent mode.
-        let exported = self.exported.iter().map(|n| (n.clone(), self.var(n)));
+        let exported = self
+            .exported
+            .iter()
+            .filter(|n| !shell_only_var(n))
+            .map(|n| (n.clone(), self.var(n)));
         let passed = env.iter().map(|(n, v)| (n.clone(), Some(v.clone())));
         let name = exported
             .chain(passed)
@@ -14501,14 +14941,36 @@ impl Shell {
         // `{ env echo /dev/stdin; cat; } < f` gave `cat` nothing). A program
         // that opens `/dev/stdin` by its name reads the file from its start
         // without moving that offset, as Linux reopens a file there.
+        // Round 106c: that is so only when the input is a regular file. A
+        // pipe (or a here-string, which bash 5.2 gives as a pipe) is not
+        // reopened but shared, so a program that reads it by its name takes
+        // what it reads, as bash's does (`printf 'a\nb\n' | { env head -n1
+        // /dev/stdin; cat; }` gives `cat` nothing): it is given the file and
+        // takes the rest (`consumes_all`). A program that names it but does
+        // not read it (`[ -p /dev/stdin ]`, `echo /dev/stdin`) is given a
+        // pipe, which it can test, and what it does not read through it is
+        // left for the commands after it.
+        // A file named with `<` is given whole, at the shell's offset in it,
+        // so a program that reopens it by `/dev/stdin` reads it from its
+        // start, as Linux reopens the file itself (round 106c: `while read l;
+        // do env head -n1 /dev/stdin; done < f` printed the next line, not
+        // the first); any other input from where the shell is. `shared_base`
+        // is where in the input the file's offset 0 lies.
+        let whole = stdin.file && stdin.src.is_some();
+        let mut shared_base = stdin.pos;
         let mut shared_file: Option<(TempFile, std::fs::File)> = None;
+        let mut consumes_all = false;
         if feed && cfg!(windows) && names_own_stdin(&cmd) {
-            let rest = stdin.data.get(stdin.pos..).unwrap_or_default().to_vec();
-            if let Some((tmp, file)) = TempFile::with(&rest) {
-                if let Ok(track) = file.try_clone() {
-                    cmd.stdin(file);
-                    shared_file = Some((tmp, track));
-                    feed = false;
+            let pipe_reader = !stdin.file && reads_own_stdin_by_name(&cmd);
+            if stdin.file || pipe_reader {
+                if let Some((tmp, track, base)) = stdin_temp_file(stdin, whole) {
+                    if let Ok(file) = track.try_clone() {
+                        cmd.stdin(file);
+                        shared_file = Some((tmp, track));
+                        shared_base = base;
+                        consumes_all = pipe_reader;
+                        feed = false;
+                    }
                 }
             }
         }
@@ -14530,10 +14992,11 @@ impl Shell {
         if feed && (stdin.shared || stdin.file) && shared_file.is_none() {
             let rest = stdin.data.get(stdin.pos..).unwrap_or_default().to_vec();
             if stdin.file {
-                if let Some((tmp, file)) = TempFile::with(&rest) {
-                    if let Ok(track) = file.try_clone() {
+                if let Some((tmp, track, base)) = stdin_temp_file(stdin, whole) {
+                    if let Ok(file) = track.try_clone() {
                         cmd.stdin(file);
                         shared_file = Some((tmp, track));
+                        shared_base = base;
                         feed = false;
                     }
                 }
@@ -14598,7 +15061,10 @@ impl Shell {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                sink.eline(&format!("{SHELL_NAME}: {name}: command not found"));
+                sink.eline(&not_found_message(name));
+                if under_timeout(name) {
+                    return 127;
+                }
                 // The hints below are for the reader of the terminal: sent
                 // into a merged or captured stream (`2>&1`, `2> f`) they would
                 // become data lines bash never writes.
@@ -14675,8 +15141,10 @@ impl Shell {
             }
             if let Some((_tmp, mut track)) = shared_file.take() {
                 use std::io::Seek;
-                if let Ok(off) = track.stream_position() {
-                    stdin.pos = (stdin.pos + off as usize).min(stdin.data.len());
+                if consumes_all {
+                    stdin.pos = stdin.data.len();
+                } else if let Ok(off) = track.stream_position() {
+                    stdin.pos = (shared_base + off as usize).min(stdin.data.len());
                 }
             }
             if let Some(sp) = shared_pipe.take() {
@@ -14979,8 +15447,10 @@ impl Shell {
         }
         if let Some((_tmp, mut track)) = shared_file.take() {
             use std::io::Seek;
-            if let Ok(off) = track.stream_position() {
-                stdin.pos = (stdin.pos + off as usize).min(stdin.data.len());
+            if consumes_all {
+                stdin.pos = stdin.data.len();
+            } else if let Ok(off) = track.stream_position() {
+                stdin.pos = (shared_base + off as usize).min(stdin.data.len());
             }
         }
         if let Some(sp) = shared_pipe.take() {
@@ -15197,6 +15667,105 @@ fn names_own_stdin(cmd: &std::process::Command) -> bool {
         let a = a.to_string_lossy();
         a.contains("/dev/stdin") || a.contains("/dev/fd/0") || a.contains("/proc/self/fd/0")
     })
+}
+
+/// Whether a word is a name of the standard input (`/dev/stdin`,
+/// `/dev/fd/0`, `/proc/self/fd/0`), whole.
+fn is_own_stdin_name(w: &str) -> bool {
+    matches!(w, "/dev/stdin" | "/dev/fd/0" | "/proc/self/fd/0")
+}
+
+/// Programs that do not read the files their words name (round 106c): a
+/// word `/dev/stdin` of theirs is tested, printed or listed, not read.
+const NO_READ_PROGRAMS: &[&str] = &[
+    "echo", "printf", "test", "[", "[[", "true", "false", ":", "exit", "return", "shift", "set",
+    "unset", "export", "local", "readonly", "declare", "typeset", "sleep", "kill", "wait", "break",
+    "continue", "let", "seq", "expr", "getopts", "trap", "umask", "alias", "type", "basename",
+    "dirname", "ls", "stat", "readlink", "realpath", "touch", "mkdir", "rmdir", "chmod", "pwd",
+    "cd", "command", "which",
+];
+
+/// Whether a program that names its own standard input in its words (see
+/// [`names_own_stdin`]) reads it by that name (round 106c): a command it
+/// runs (itself, the command `env` or a wrapper runs, a command of a `sh -c`
+/// string, a script a shell reads) has such a name as an operand and is not
+/// one of [`NO_READ_PROGRAMS`], or a `sh -c` string reads it with `<`. A
+/// shell's own `-c` string and the `$0` after it are not read as files; a
+/// command line too large to read through is taken to read it.
+fn reads_own_stdin_by_name(cmd: &std::process::Command) -> bool {
+    let argv: Vec<String> = std::iter::once(cmd.get_program())
+        .chain(cmd.get_args())
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let redirected = |w: &str| {
+        w.match_indices('<').any(|(i, _)| {
+            let rest = w[i + 1..].trim_start();
+            ["/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"]
+                .iter()
+                .any(|n| rest.starts_with(n))
+        })
+    };
+    if argv[1..].iter().any(|w| redirected(w)) {
+        return true;
+    }
+    let comp = composed_commands(&argv, &ComposeCtx::default());
+    if comp.truncated {
+        return true;
+    }
+    comp.cmds.iter().any(|c| {
+        let Some(first) = c.argv.first() else {
+            return false;
+        };
+        let prog = program_base(first);
+        if prog == "env"
+            || NO_READ_PROGRAMS.contains(&prog.as_str())
+            || COMMAND_WRAPPERS.iter().any(|(n, _, _)| *n == prog)
+        {
+            return false;
+        }
+        if matches!(
+            prog.as_str(),
+            "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" | "mksh" | "yash" | "posh"
+        ) {
+            return shell_file_script(&c.argv).is_some_and(|(f, _)| is_own_stdin_name(&f));
+        }
+        c.argv[1..].iter().any(|w| {
+            is_own_stdin_name(w) || w.split_once('=').is_some_and(|(_, v)| is_own_stdin_name(v))
+        })
+    })
+}
+
+/// Whether `timeout` runs the command `name` now (see [`TIMEOUT_COMMAND`]).
+fn under_timeout(name: &str) -> bool {
+    TIMEOUT_COMMAND.with(|t| t.borrow().as_ref().is_some_and(|(n, _)| n == name))
+}
+
+/// The message for a command `name` that is not found: the shell's
+/// `command not found`, or, for the command `timeout` runs, GNU timeout's
+/// `failed to run command` (round 106c).
+fn not_found_message(name: &str) -> String {
+    let given = TIMEOUT_COMMAND.with(|t| t.borrow().clone());
+    match given {
+        Some((n, cq)) if n == name => format!(
+            "timeout: failed to run command {}: No such file or directory",
+            gnu_q_in(name, cq)
+        ),
+        _ => format!("{SHELL_NAME}: {name}: command not found"),
+    }
+}
+
+/// A temporary file of a program's standard input (see `Shell::run_piped`),
+/// a handle to it at the shell's offset, and where in the input the file
+/// starts: the whole input when `whole` (a file named with `<`, which a
+/// program may reopen from its start), else the rest of it.
+fn stdin_temp_file(stdin: &Input, whole: bool) -> Option<(TempFile, std::fs::File, usize)> {
+    use std::io::Seek;
+    let pos = stdin.pos.min(stdin.data.len());
+    let base = if whole { 0 } else { pos };
+    let (tmp, mut file) = TempFile::with(&stdin.data[base..])?;
+    file.seek(std::io::SeekFrom::Start((pos - base) as u64))
+        .ok()?;
+    Some((tmp, file, base))
 }
 
 /// A temporary file that holds a program's standard input (see
@@ -15424,6 +15993,10 @@ thread_local! {
     static LOCAL_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     /// Set when `LOCAL_DEADLINE` killed a program.
     static LOCAL_TIMED_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The command `timeout` runs now, and whether its messages quote as in
+    /// the C locale: a program of that name that is not found is GNU
+    /// timeout's `failed to run command` (round 106c).
+    static TIMEOUT_COMMAND: std::cell::RefCell<Option<(String, bool)>> = const { std::cell::RefCell::new(None) };
     /// The programs run since the pipeline stage began, to know whether its
     /// output came from a native Windows program (see `pipe_text`).
     static EXTERNAL_PROGRAMS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -21116,8 +21689,11 @@ fn seq_count(args: &[String]) -> Option<i128> {
         },
     )
 }
-/// The widest `printf` field, as awk's printf allows.
-const PRINTF_WIDTH_MAX: usize = 4096;
+/// The widest `printf` field (and largest precision): the string budget
+/// (round 106c; it was 4096, as awk's printf allows, where bash has no limit:
+/// `printf '%05000d' 1` printed nothing). The memory it takes is what is
+/// bounded, not the width.
+const PRINTF_WIDTH_MAX: usize = POSIX_STRING_MAX;
 
 fn printf(args: &[String], sink: &mut Sink) -> Util {
     let Some(fmt) = args.first() else {
