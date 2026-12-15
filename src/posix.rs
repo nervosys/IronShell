@@ -4990,7 +4990,7 @@ fn param_seg(body: &str) -> ScriptSeg {
     }
     let name: String = if body.starts_with(|c: char| c.is_ascii_digit()) {
         body.chars().take_while(char::is_ascii_digit).collect()
-    } else if body.starts_with(|c: char| matches!(c, '@' | '*' | '#' | '?' | '$' | '!' | '-')) {
+    } else if body.starts_with(['@', '*', '#', '?', '$', '!', '-']) {
         body.chars().take(1).collect()
     } else {
         body.chars()

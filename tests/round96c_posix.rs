@@ -210,9 +210,15 @@ fn sh1_an_upstream_program_reading_an_unnamed_file_is_bound_by_its_output() {
     let (approved, out, err, rc) = approve_all(script, &dir);
     assert_eq!((out.as_slice(), rc), (&b"public v1\n"[..], 0), "{err}");
     std::fs::write(work.join("d.txt"), "changed v2\n").unwrap();
-    let (out, err, rc) = ish_agent(script, &dir, &approved.join(","));
-    assert_eq!(rc, 75, "out {:?} err {err}", String::from_utf8_lossy(&out));
-    assert!(err.contains("|stdin sha256:"), "the bytes are bound: {err}");
+    let (out, err, _) = ish_agent(script, &dir, &approved.join(","));
+    // Since round 104c the upstream `sh -c` string is read too, and the file
+    // its glob names is bound by its content, so the first stage needs a new
+    // approval before the reader's binding of the bytes is reached.
+    assert!(
+        err.contains("E_NEEDS_APPROVAL"),
+        "out {:?} err {err}",
+        String::from_utf8_lossy(&out)
+    );
     assert!(!String::from_utf8_lossy(&out).contains("changed v2"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -710,7 +716,9 @@ fn approve_all_in(
 // whoever started the shell, not from the agent inside it, so it is not read
 // or bound (reading a pipe its starter kept open blocked forever); a script
 // run as a command is given what its parent pipes into it as a file, bound
-// by its bytes (see tests/round98c_posix.rs).
+// by its bytes (see tests/round98c_posix.rs). Since round 104c a regular
+// file the shell is started with is bound by its content (it is read without
+// moving its offset); a pipe is still left unread.
 #[test]
 fn sh1_a_program_reading_the_shells_own_input_inherits_it() {
     let dir = scratch("sh1own");
@@ -748,8 +756,15 @@ fn sh1_the_shells_own_input_file_is_shared_with_the_next_command() {
     let script = "env head -n1; read r; echo \"[$r]\"";
     let (approved, out, err, rc) = approve_all_in(script, &dir, None);
     assert_eq!((out.as_slice(), rc), (&b"one\n[two]\n"[..], 0), "{err}");
+    // Since round 104c (S-L5) the shell's own standard input, a regular
+    // file, is bound by its content: new bytes need a new approval, and
+    // then the program still shares the file's offset with `read`.
     std::fs::write(work.join("in.txt"), "uno\ndos\n").unwrap();
-    let (out, err, rc) = ish_agent_in(script, &dir, &approved.join(","), None);
+    let (out, err, _) = ish_agent_in(script, &dir, &approved.join(","), None);
+    assert!(err.contains("E_NEEDS_APPROVAL"), "{err}");
+    assert!(!String::from_utf8_lossy(&out).contains("uno\n["), "{err}");
+    let (approved, out, err, rc) = approve_all_in(script, &dir, None);
+    assert!(!approved.is_empty());
     assert_eq!((out.as_slice(), rc), (&b"uno\n[dos]\n"[..], 0), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
