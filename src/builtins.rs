@@ -4746,6 +4746,124 @@ pub fn alias_groups() -> Vec<Vec<&'static str>> {
     out
 }
 
+/// Refuse a path parameter written as a `file://` URL or with a
+/// percent-escaped separator, in every mode, before any other check (round
+/// 106b S-L5; see [`path_spelling_refusal`]). Only the parameters a builtin's
+/// signature calls paths are judged, as the read jail judges them; a builtin
+/// that takes a remote location (`rsync_sync`, `wget_download`) is given its
+/// URL as it is.
+fn path_spelling_dispatch(name: &str, args: &[Value], input: Option<&Value>) -> Result<()> {
+    let Some(sig) = crate::signature::signature_of(name) else {
+        return Ok(());
+    };
+    let offset = usize::from(sig.subject.is_some() && input.is_none());
+    for (i, arg) in args.iter().enumerate() {
+        let Some(param) = i.checked_sub(offset).and_then(|slot| sig.param_at(slot)) else {
+            continue;
+        };
+        if !crate::security::is_path_param(name, param.name) {
+            continue;
+        }
+        let items: Vec<&str> = match arg {
+            Value::Str(s) => vec![s.as_str()],
+            Value::Array(items) => items
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Str(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        for s in items {
+            if let Some(e) = path_spelling_refusal(name, s) {
+                return Err(e.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The refusal of a path written as a `file://` URL (`file:///C:/x/y`) or with
+/// a separator written as its URL escape (`..%2fx`, `a%5Cb`): E_BAD_ARG naming
+/// the path to write instead. Such a text is not a path to the OS; it was taken
+/// as a literal name, so `mkdir("file:///C:/ws/out")` made the folders
+/// `file:`, `C:` and `ws` under the working directory (round 105 S-L5). A
+/// name that exists as written (a file a crawler saved as `a%2Fb.html`) is
+/// left alone, when it lies where the read jail allows. A builtin that takes a
+/// remote location is not judged.
+pub(crate) fn path_spelling_refusal(builtin: &str, s: &str) -> Option<crate::safety::SafetyError> {
+    if crate::security::is_remote_arg(builtin, s) {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    let is_file_url = lower.starts_with("file:");
+    let escaped_separator = ["%2f", "%5c"].iter().any(|e| lower.contains(e));
+    if !is_file_url && !escaped_separator {
+        return None;
+    }
+    let resolved = crate::safety::resolve_path_str(s);
+    if !crate::safety::names_a_remote_share(&resolved)
+        && !crate::security::outside_read_jail(&resolved)
+        && std::path::Path::new(&resolved).exists()
+    {
+        return None;
+    }
+    let (what, instead) = if is_file_url {
+        let rest = &s["file:".len()..];
+        let rest = rest.strip_prefix("//").unwrap_or(rest);
+        // `file:///C:/x` names `C:/x`; `file:///x` names `/x`; `file://host/s`
+        // names the share `//host/s`.
+        let path = if rest.starts_with('/') {
+            let b = rest.as_bytes();
+            if b.len() >= 3 && b[1].is_ascii_alphabetic() && b[2] == b':' {
+                rest[1..].to_string()
+            } else {
+                rest.to_string()
+            }
+        } else {
+            format!("//{rest}")
+        };
+        ("a `file://` URL", percent_decode_lossy(&path))
+    } else {
+        (
+            "a separator written as its URL escape (`%2f` or `%5c`)",
+            percent_decode_lossy(s),
+        )
+    };
+    Some(crate::safety::SafetyError {
+        code: crate::safety::ErrorCode::BadArg,
+        message: format!("{builtin}: `{s}` is {what}, not a path"),
+        builtin: builtin.to_string(),
+        hint: format!("write the path itself: `{instead}`"),
+        approval: None,
+        did_you_mean: vec![instead],
+        expected: "a path".to_string(),
+        got: s.to_string(),
+        extra: serde_json::Map::new(),
+    })
+}
+
+/// `s` with each `%XX` escape decoded, read as UTF-8 (lossy).
+fn percent_decode_lossy(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn call_with_input_inner(
     name: &str,
     args: Vec<Value>,
@@ -4772,6 +4890,7 @@ fn call_with_input_inner(
     // `rm` removes a link itself and never follows it, so for its duration a
     // link is judged by where it sits (see `safety::within_workspace`).
     let _link_scope = (name == "rm").then(crate::safety::link_leaf_scope);
+    path_spelling_dispatch(name, &args, input.as_ref())?;
     crate::security::read_jail_dispatch(name, &args, input.as_ref())?;
     crate::security::refuse_key_edit_dispatch(name, &args, input.as_ref())?;
     crate::safety::guard_dispatch(name, &args)?;
@@ -21756,12 +21875,26 @@ fn bi_env(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
 /// `[REDACTED:NAME]` handle instead of the value, so the credential never enters
 /// the program's value space — unless `IRONSHELL_SECRETS=allow`. Human mode and
 /// non-secret names return the value unchanged.
+///
+/// The operator's approval list (`IRONSHELL_APPROVE`, `IRONSHELL_APPROVE_ALL`)
+/// is hidden the same way in agent mode, whatever `IRONSHELL_SECRETS` says
+/// (round 106b): it says which actions were approved ahead of time, which is
+/// the operator's to know, and `$IRONSHELL_APPROVE` under `ish -b` is unset
+/// in agent mode for the same reason.
 fn gate_env_secret(key: &str, val: String) -> Value {
-    if crate::safety::env_secret_gated(key) {
+    if crate::safety::env_secret_gated(key) || operator_env_hidden(key) {
         Value::Str(format!("[REDACTED:{}]", key))
     } else {
         Value::Str(val)
     }
+}
+
+/// Whether the variable `key` is the operator's approval list, which an agent
+/// does not read (see [`gate_env_secret`]). Names are matched without regard
+/// to case, as Windows matches them.
+fn operator_env_hidden(key: &str) -> bool {
+    crate::safety::current_mode() == crate::safety::Mode::Agent
+        && key.to_ascii_uppercase().starts_with("IRONSHELL_APPROVE")
 }
 
 /// set_env(key, value) - Set environment variable
@@ -40693,6 +40826,11 @@ fn net_refuse_in_transaction(name: &str) -> Result<()> {
 /// wall-clock bound. A missing tool is E_TOOL_MISSING; no answer in time is a
 /// coded budget stop.
 fn net_run(name: &str, tool: &str, argv: &[&str], secs: u64) -> Result<std::process::Output> {
+    // A PowerShell script goes on stdin (see `ps_script_on_stdin`).
+    if let Some((flags, script)) = ps_script_on_stdin(tool, argv) {
+        let flags = &flags[..flags.len() - 2];
+        return powershell_stdin(name, flags, &String::from_utf8_lossy(&script), secs);
+    }
     let mut cmd = crate::safety::child_command(tool);
     cmd.args(argv);
     crate::safety::output_with_timeout(cmd, secs).map_err(|e| {
@@ -44535,17 +44673,18 @@ fn bi_svc_status(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     crate::safety::reject_option_like("svc_status", std::slice::from_ref(&name))?;
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = crate::safety::child_command("powershell");
-        cmd
-            .args([
-                "-Command",
-                // A missing service exits 3, distinct from every other failure.
-                &crate::ps_script!(
-                    "try {{ Get-Service -Name {} -ErrorAction Stop | Select-Object Name,Status | ConvertTo-Json }} catch {{ if ($_.FullyQualifiedErrorId -like 'NoServiceFoundForGivenName*') {{ exit 3 }} else {{ throw }} }}",
-                    crate::safety::ps_quote(&name)
-                ),
-            ]);
-        let output = bounded_cmd_output("svc_status", "powershell", cmd, PROBE_DEADLINE_SECS)?;
+        // A missing service exits 3, distinct from every other failure.
+        let script = crate::ps_script!(
+                "try {{ Get-Service -Name {} -ErrorAction Stop | Select-Object Name,Status | ConvertTo-Json }} catch {{ if ($_.FullyQualifiedErrorId -like 'NoServiceFoundForGivenName*') {{ exit 3 }} else {{ throw }} }}",
+                crate::safety::ps_quote(&name)
+            );
+        // The script, with the name in it, goes on stdin (see `ps_script_on_stdin`).
+        let output = powershell_stdin(
+            "svc_status",
+            &["-NoProfile", "-NonInteractive"],
+            &script,
+            PROBE_DEADLINE_SECS,
+        )?;
         if output.status.success() {
             let json_str = String::from_utf8_lossy(&output.stdout);
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&json_str) {
@@ -44578,7 +44717,7 @@ fn bi_svc_status(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             "svc_status",
             "Get-Service",
             output.status.code(),
-            &String::from_utf8_lossy(&output.stderr),
+            &stderr_tail(&String::from_utf8_lossy(&output.stderr)),
         ));
     }
     #[cfg(target_os = "linux")]
@@ -44603,7 +44742,7 @@ fn bi_svc_status(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
                 "svc_status",
                 "systemctl show",
                 output.status.code(),
-                &String::from_utf8_lossy(&output.stderr),
+                &stderr_tail(&String::from_utf8_lossy(&output.stderr)),
             ));
         }
         let text = String::from_utf8_lossy(&output.stdout).to_string();
@@ -44815,18 +44954,19 @@ fn bi_svc_logs(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
 
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = crate::safety::child_command("powershell");
-        cmd
-            .args([
-                "-Command",
-                &crate::ps_script!(
-                    // Get-EventLog exits 1 when there are no entries; an empty
-                    // log is [], not a failure.
-                    "ConvertTo-Json -InputObject @(Get-EventLog -LogName Application -Source {} -Newest {} -ErrorAction SilentlyContinue | Select-Object TimeGenerated,EntryType,Message)",
-                    crate::safety::ps_quote(&name), lines
-                ),
-            ]);
-        let output = bounded_cmd_output("svc_logs", "powershell", cmd, TOOL_DEADLINE_SECS)?;
+        let script = crate::ps_script!(
+                // Get-EventLog exits 1 when there are no entries; an empty
+                // log is [], not a failure.
+                "ConvertTo-Json -InputObject @(Get-EventLog -LogName Application -Source {} -Newest {} -ErrorAction SilentlyContinue | Select-Object TimeGenerated,EntryType,Message)",
+                crate::safety::ps_quote(&name), lines
+            );
+        // The script, with the name in it, goes on stdin (see `ps_script_on_stdin`).
+        let output = powershell_stdin(
+            "svc_logs",
+            &["-NoProfile", "-NonInteractive"],
+            &script,
+            TOOL_DEADLINE_SECS,
+        )?;
         if output.status.success() {
             let json_str = String::from_utf8_lossy(&output.stdout);
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&json_str) {
@@ -44860,7 +45000,7 @@ fn bi_svc_logs(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             "svc_logs",
             "Get-EventLog",
             output.status.code(),
-            &String::from_utf8_lossy(&output.stderr),
+            &stderr_tail(&String::from_utf8_lossy(&output.stderr)),
         ));
     }
     #[cfg(target_os = "linux")]
@@ -50152,15 +50292,26 @@ fn bi_group_members(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
     crate::safety::reject_option_like("group_members", std::slice::from_ref(&group))?;
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = crate::safety::child_command("powershell");
-        cmd.args([
-            "-Command",
-            &crate::ps_script!(
-                "Get-LocalGroupMember {} | Select-Object Name | ConvertTo-Json",
-                crate::safety::ps_quote(&group)
-            ),
-        ]);
-        let output = bounded_cmd_output("group_members", "powershell", cmd, PROBE_DEADLINE_SECS)?;
+        // The name goes to PowerShell on its stdin, as UTF-8, never on its
+        // command line, which any local process can read and which PowerShell
+        // repeats in an error record (round 106b S-L3); the script is fixed.
+        // Its output is UTF-8 too, so a name outside the OEM code page comes
+        // back as it is, and its stderr is scrubbed of registered secrets.
+        const SCRIPT: &str = "$ErrorActionPreference = 'Stop'; \
+             [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             $in = [Console]::OpenStandardInput(); $buf = New-Object System.IO.MemoryStream; \
+             $in.CopyTo($buf); $group = [System.Text.Encoding]::UTF8.GetString($buf.ToArray()); \
+             ConvertTo-Json -InputObject @(Get-LocalGroupMember -Name $group | Select-Object Name)";
+        let output = run_output(
+            "group_members",
+            "powershell",
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", SCRIPT],
+            crate::safety::strip_ironshell_env,
+            Some(group.as_bytes().to_vec()),
+            PROBE_DEADLINE_SECS,
+            1 << 20,
+        )?;
         if output.status.success() {
             let json_str = String::from_utf8_lossy(&output.stdout);
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&json_str) {
@@ -50185,7 +50336,7 @@ fn bi_group_members(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             "group_members",
             "Get-LocalGroupMember",
             output.status.code(),
-            &String::from_utf8_lossy(&output.stderr),
+            &stderr_tail(&String::from_utf8_lossy(&output.stderr)),
         ));
     }
     #[cfg(not(target_os = "windows"))]
@@ -50214,7 +50365,7 @@ fn bi_group_members(args: Vec<Value>, _input: Option<Value>) -> Result<Value> {
             "group_members",
             "getent",
             output.status.code(),
-            &String::from_utf8_lossy(&output.stderr),
+            &stderr_tail(&String::from_utf8_lossy(&output.stderr)),
         ))
     }
 }
@@ -52739,9 +52890,12 @@ fn gui_json_answer(name: &str, tool: &str, output: &std::process::Output) -> Res
 #[cfg(target_os = "windows")]
 fn gui_powershell(name: &str, script: &str) -> Result<std::process::Output> {
     let full = format!("$ErrorActionPreference = 'Stop'\n{script}");
-    let mut cmd = crate::safety::child_command("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &full]);
-    bounded_cmd_output(name, "powershell", cmd, TOOL_DEADLINE_SECS)
+    powershell_stdin(
+        name,
+        &["-NoProfile", "-NonInteractive"],
+        &full,
+        TOOL_DEADLINE_SECS,
+    )
 }
 
 /// A key named by a key call: its modifiers, then one key.
@@ -76587,6 +76741,60 @@ fn tool_run_stderr(
     Ok(run)
 }
 
+/// The command line PowerShell is given when its script goes on stdin (see
+/// [`ps_script_on_stdin`]): a fixed text that reads stdin as UTF-8 and runs it
+/// as a script block, so `exit N` in the script is PowerShell's exit status
+/// and an error that stops the script is status 1, as with `-Command SCRIPT`.
+const PS_STDIN_BOOTSTRAP: &str = "$b = New-Object IO.MemoryStream; \
+     [Console]::OpenStandardInput().CopyTo($b); \
+     & ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString($b.ToArray())))";
+
+/// The most output [`powershell_stdin`] keeps of either stream: 64 MiB.
+const PS_MAX_OUTPUT: usize = 64 << 20;
+
+/// For a PowerShell argv whose last two words are `-Command SCRIPT`: the argv
+/// with the script replaced by [`PS_STDIN_BOOTSTRAP`], and the script's bytes
+/// to write on stdin. `None` for any other program or argv.
+///
+/// Round 106b S-L3: a builtin's script holds the caller's values (a group, a
+/// service, a window title, the text `gui_type_text` types), quoted by
+/// `ps_quote` so they cannot change the script; on the command line they were
+/// still readable by any local process and written to process-creation logs.
+/// Every PowerShell runner that takes a script passes it here, so no value is
+/// on a command line.
+fn ps_script_on_stdin<'a>(program: &str, args: &[&'a str]) -> Option<(Vec<&'a str>, Vec<u8>)> {
+    if program != "powershell" || args.len() < 2 || args[args.len() - 2] != "-Command" {
+        return None;
+    }
+    let script = args[args.len() - 1];
+    let mut argv = args[..args.len() - 1].to_vec();
+    argv.push(PS_STDIN_BOOTSTRAP);
+    Some((argv, script.as_bytes().to_vec()))
+}
+
+/// Run PowerShell with `flags` and `script`, the script on stdin (see
+/// [`ps_script_on_stdin`]), within `deadline_secs`.
+fn powershell_stdin(
+    builtin: &str,
+    flags: &[&str],
+    script: &str,
+    deadline_secs: u64,
+) -> Result<std::process::Output> {
+    let mut argv = flags.to_vec();
+    argv.push("-Command");
+    argv.push(PS_STDIN_BOOTSTRAP);
+    run_output(
+        builtin,
+        "powershell",
+        "powershell",
+        &argv,
+        |_| {},
+        Some(script.as_bytes().to_vec()),
+        deadline_secs,
+        PS_MAX_OUTPUT,
+    )
+}
+
 /// The bounded runner behind [`tool_run_stderr`], with stderr left as the
 /// program wrote it. Stdout keeps `keep` and stderr its last `stderr_keep`
 /// bytes. Past `deadline_secs` the whole process tree is killed and the call is
@@ -76600,10 +76808,20 @@ pub(crate) fn run_bounded(
     stderr_keep: usize,
     deadline_secs: u64,
 ) -> Result<ToolRun> {
-    let command = format!("{program} {}", args.join(" "));
+    // A PowerShell script goes on stdin, and the error names the program, not
+    // the script (see `ps_script_on_stdin`).
+    let on_stdin = ps_script_on_stdin(program, args);
+    let command = match &on_stdin {
+        Some(_) => format!("{program} {}", args[..args.len() - 1].join(" ")),
+        None => format!("{program} {}", args.join(" ")),
+    };
+    let (args, stdin): (Vec<&str>, Option<Vec<u8>>) = match on_stdin {
+        Some((argv, script)) => (argv, Some(script)),
+        None => (args.to_vec(), None),
+    };
     let run = run_tree(
         program,
-        args,
+        &args,
         |cmd| {
             if let Some(dir) = dir {
                 cmd.current_dir(dir);
@@ -76620,7 +76838,7 @@ pub(crate) fn run_bounded(
                 cmd.env("GLAB_SEND_TELEMETRY", "false");
             }
         },
-        None,
+        stdin,
         std::time::Duration::from_secs(deadline_secs),
         keep,
         Keep::Tail(stderr_keep),
@@ -80447,16 +80665,14 @@ const WIN_PKG_HISTORY_SCRIPT: &str = r#"$ErrorActionPreference='Stop'; $OutputEn
 /// an empty one.
 #[cfg(windows)]
 fn win_event_rows(builtin: &str, script: &str) -> Result<Vec<Value>> {
-    let mut cmd = crate::safety::child_command("powershell");
-    cmd.args([
-        "-NoLogo",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
+    // The script quotes the caller's filter, so it goes on stdin, not on the
+    // command line (round 106b).
+    let output = powershell_stdin(
+        builtin,
+        &["-NoLogo", "-NoProfile", "-NonInteractive"],
         script,
-    ])
-    .stdin(std::process::Stdio::null());
-    let output = bounded_cmd_output(builtin, "powershell", cmd, TOOL_DEADLINE_SECS)?;
+        TOOL_DEADLINE_SECS,
+    )?;
     let text = probe_stdout(builtin, "powershell", output)?;
     let items = match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(serde_json::Value::Array(items)) => items,

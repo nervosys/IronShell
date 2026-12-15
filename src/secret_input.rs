@@ -134,12 +134,156 @@ fn forms_of(value: &str) -> Vec<Zeroizing<String>> {
     }
     others.push(strip(format!("{value:?}")));
     others.push(strip(crate::value::quote_str(value)));
+    others.extend(codepage_forms(value));
     for form in others {
         if !form.is_empty() && !forms.iter().any(|f| **f == *form) {
             forms.push(form);
         }
     }
     forms
+}
+
+/// The forms a non-ASCII `value` takes in a child program's text once a code
+/// page has been through it (round 106b S-L3), as the shell reads that text
+/// (UTF-8, a byte that is not UTF-8 read as U+FFFD): a program that takes its
+/// command line in the ANSI code page (`openssl`) prints the ANSI bytes of the
+/// value; PowerShell writes its errors to a pipe in the OEM code page; and a
+/// program that reads the UTF-8 bytes as ANSI or OEM text writes them back as
+/// those characters (`pÃ¤ss`). Each of those readings is matched as the value
+/// is. A reading that keeps fewer than 4 of the value's characters, or fewer
+/// than half, is not kept: what the code page could not hold became `?` or
+/// U+FFFD, and such text tells nothing of the secret, while matching it would
+/// hide ordinary question marks. Windows only: elsewhere a child's text is
+/// UTF-8, as the shell's is.
+fn codepage_forms(value: &str) -> Vec<Zeroizing<String>> {
+    let mut out = Vec::new();
+    if value.is_ascii() {
+        return out;
+    }
+    for cp in [codepage::ANSI, codepage::OEM] {
+        if let Some(bytes) = codepage::encode(value, cp) {
+            out.push(Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned()));
+            if let Some(back) = codepage::decode(&bytes, cp) {
+                out.push(back);
+            }
+        }
+        if let Some(mojibake) = codepage::decode(value.as_bytes(), cp) {
+            out.push(mojibake);
+        }
+    }
+    out.retain(|form| {
+        let total = form.chars().count();
+        let kept = form
+            .chars()
+            .filter(|&c| c != '?' && c != char::REPLACEMENT_CHARACTER)
+            .count();
+        **form != *value && kept >= WORD_MIN_CHARS && kept * 2 >= total
+    });
+    out
+}
+
+/// The Windows code page conversions [`codepage_forms`] needs.
+mod codepage {
+    use zeroize::Zeroizing;
+
+    /// `CP_ACP`, the ANSI code page.
+    pub const ANSI: u32 = 0;
+    /// `CP_OEMCP`, the console's OEM code page.
+    pub const OEM: u32 = 1;
+
+    #[cfg(windows)]
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WideCharToMultiByte(
+            code_page: u32,
+            flags: u32,
+            wide: *const u16,
+            wide_len: i32,
+            out: *mut u8,
+            out_len: i32,
+            default_char: *const u8,
+            used_default: *mut i32,
+        ) -> i32;
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            mb: *const u8,
+            mb_len: i32,
+            out: *mut u16,
+            out_len: i32,
+        ) -> i32;
+    }
+
+    /// `text` in the code page `cp`, as Windows converts it (best fit, `?`
+    /// for a character the page cannot hold).
+    #[cfg(windows)]
+    pub fn encode(text: &str, cp: u32) -> Option<Zeroizing<Vec<u8>>> {
+        let wide = Zeroizing::new(text.encode_utf16().collect::<Vec<u16>>());
+        let wlen = i32::try_from(wide.len()).ok().filter(|&n| n > 0)?;
+        // SAFETY: the buffer is sized by the call that asks for its length,
+        // and every pointer is valid for the length passed with it.
+        unsafe {
+            let n = WideCharToMultiByte(
+                cp,
+                0,
+                wide.as_ptr(),
+                wlen,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            );
+            if n <= 0 {
+                return None;
+            }
+            let mut out = Zeroizing::new(vec![0u8; n as usize]);
+            let n = WideCharToMultiByte(
+                cp,
+                0,
+                wide.as_ptr(),
+                wlen,
+                out.as_mut_ptr(),
+                n,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            );
+            if n <= 0 {
+                return None;
+            }
+            out.truncate(n as usize);
+            Some(out)
+        }
+    }
+
+    /// `bytes` read as text in the code page `cp`.
+    #[cfg(windows)]
+    pub fn decode(bytes: &[u8], cp: u32) -> Option<Zeroizing<String>> {
+        let blen = i32::try_from(bytes.len()).ok().filter(|&n| n > 0)?;
+        // SAFETY: as in `encode`.
+        unsafe {
+            let m = MultiByteToWideChar(cp, 0, bytes.as_ptr(), blen, std::ptr::null_mut(), 0);
+            if m <= 0 {
+                return None;
+            }
+            let mut wide = Zeroizing::new(vec![0u16; m as usize]);
+            let m = MultiByteToWideChar(cp, 0, bytes.as_ptr(), blen, wide.as_mut_ptr(), m);
+            if m <= 0 {
+                return None;
+            }
+            wide.truncate(m as usize);
+            Some(Zeroizing::new(String::from_utf16_lossy(&wide)))
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn encode(_text: &str, _cp: u32) -> Option<Zeroizing<Vec<u8>>> {
+        None
+    }
+
+    #[cfg(not(windows))]
+    pub fn decode(_bytes: &[u8], _cp: u32) -> Option<Zeroizing<String>> {
+        None
+    }
 }
 
 /// Remember `value` as a secret the user entered privately. Answers false when
