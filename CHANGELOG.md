@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Data (round 110)
+
+- **Fixed (D-M1 of round 109: a size cap no setting raises):** the errors of a whole-file read past 100 MiB (`file.read`, `cat`, `gzip_read`, `open` and the other whole-file readers) said to "raise max_file_size_mb", which no flag, variable or file sets; they now name the limit and point to `head`, `tail`, `line_read` or `gzip_decompress`, and no longer repeat the builtin's name (`gzip_read: gzip_read:`).
+- **Fixed (D-L4 of round 109):** `file://./x` and `file://../x` suggest the relative path, not the device path `//./x`.
+
 ### Security (round 110b)
 
 - **Fixed (S-H5 of round 109: `budget` pages printed secrets):** a page of `budget(N, K)` (the next page `--budget`'s hint names, also under `--deterministic` and over MCP) was rendered as AECON from the unredacted rows, and the text redactor could not see a cell that `@nest` (`cfg.password` under `@nest cfg`), `@same` or `@const` wrote away from its name. In agent mode the rows of a page, and the value `aecon(...)` writes, are now redacted by each field's full path before they are rendered (the stderr note counts what the page shows), and AECON table text with column directives is read by output redaction with the shell's own AECON reader and redacted the same way, so `cat` of such a file and a `page` field are covered too. Tested for `@const`, `@same`, `@prefix`, `@suffix`, `@dict` and `@nest`, whole and partial pages, agent and `--deterministic` output and `mcp stdio`.

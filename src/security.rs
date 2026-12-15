@@ -11181,11 +11181,11 @@ pub fn check_file_size_limit(size_bytes: u64) -> Result<()> {
         return Err(crate::safety::budget_exceeded(
             "",
             format!(
-                "File size exceeds limit: {}MB > {}MB",
+                "the file is {} MiB, more than the {} MiB a builtin reads whole",
                 size_bytes / (1024 * 1024),
                 max / (1024 * 1024)
             ),
-            "read a part of the file (head, tail, line_read) or raise max_file_size_mb",
+            "read a part of the file with head, tail or line_read",
         ));
     }
 

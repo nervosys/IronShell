@@ -553,6 +553,10 @@ fn dl7_a_file_url_suggests_the_name() {
         (r#"open("file://report.csv")"#, "report.csv"),
         (r#"open("file:report.csv")"#, "report.csv"),
         (r#"open("file://localhost/tmp/x.csv")"#, "/tmp/x.csv"),
+        // Round 110 (R109 D-L4): a relative path after `file://` is that
+        // path, not the device path `//./report.csv`.
+        (r#"open("file://./report.csv")"#, "./report.csv"),
+        (r#"open("file://../x/report.csv")"#, "../x/report.csv"),
     ] {
         let out = d.run(true, &["--deterministic", "-c", code]);
         let e = error_json(&out);

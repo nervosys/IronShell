@@ -4822,14 +4822,16 @@ pub(crate) fn path_spelling_refusal(builtin: &str, s: &str) -> Option<crate::saf
         // names the share `//host/s`; `file://localhost/x` names `/x`. Round
         // 108 D-L7: `file://report.csv` and `file:report.csv`, with no path
         // after the name, were offered as `//report.csv`, a share; the name
-        // itself is what they mean.
+        // itself is what they mean. Round 110: `file://./x` and `file://../x`
+        // name the relative path, not the device path `//./x`.
+        let relative = authority && (host == "." || host == "..");
         let rest = if authority && host.eq_ignore_ascii_case("localhost") && rest.len() > host.len()
         {
             &rest[host.len()..]
         } else {
             rest
         };
-        let path = if !authority && !rest.starts_with('/') || !rest.contains('/') {
+        let path = if relative || !authority && !rest.starts_with('/') || !rest.contains('/') {
             rest.to_string()
         } else if rest.starts_with('/') {
             let b = rest.as_bytes();
@@ -10272,11 +10274,11 @@ fn read_bytes_capped_at(builtin: &str, path: &std::path::Path, max: u64) -> Resu
         crate::safety::budget_exceeded(
             builtin,
             format!(
-                "{builtin}: `{}` is larger than {} MiB",
+                "`{}` is larger than {} MiB, the most a builtin reads whole",
                 path.display(),
                 max / (1024 * 1024)
             ),
-            "read a part of the file (head, tail, line_read) or raise max_file_size_mb",
+            "read a part of the file with head, tail or line_read",
         )
     };
     let file = fs::File::open(path).map_err(|e| crate::safety::fs_error(builtin, path, &e))?;
@@ -50246,10 +50248,10 @@ fn gzip_cap_error(builtin: &str, label: &str, cap: u64) -> anyhow::Error {
     crate::safety::budget_exceeded(
         builtin,
         format!(
-            "{builtin}: {label} decompresses to more than {} MiB and was stopped",
+            "{label} decompresses to more than {} MiB, the most a builtin reads whole, and was stopped",
             cap / (1024 * 1024)
         ),
-        "raise max_file_size_mb, or write the file out with gzip_decompress and read part of it with head, tail or line_read",
+        "write the file out with gzip_decompress and read part of it with head, tail or line_read",
     )
 }
 
@@ -73324,7 +73326,7 @@ fn bi_platform_db_store(args: Vec<Value>, input: Option<Value>) -> Result<Value>
                 "the platform store would be {} bytes, more than the file limit of {max}",
                 text.len()
             ),
-            "remove entries from the store, or raise max_file_size_mb",
+            "remove entries from the store",
         ));
     }
     std::fs::write(&db_path, text)
