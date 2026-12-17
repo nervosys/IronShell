@@ -7409,6 +7409,48 @@ fn whole_len(first: &[u8]) -> Option<u64> {
     ((first.len() as u64) <= JWK_WHOLE_MAX).then_some(first.len() as u64)
 }
 
+/// Whether the zip archive at `path` holds a member compressed with a method
+/// `zip_extract` cannot decode (anything other than Stored or Deflated, such as
+/// BZIP2 method 12 or LZMA method 14; round 113 S-L4).
+fn zip_has_unsupported_method(path: &str) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(mut zip) = zip::ZipArchive::new(file) else {
+        return false;
+    };
+    let limit = zip.len().min(CONTAINER_SCAN_MAX_ENTRIES);
+    for i in 0..limit {
+        match zip.by_index_raw(i) {
+            Ok(raw) => {
+                if !raw.is_dir()
+                    && !matches!(
+                        raw.compression(),
+                        zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+                    )
+                {
+                    return true;
+                }
+            }
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+/// The refusal route for a zip archive: `zip_extract` when every member uses a
+/// method it decodes, otherwise the honest opaque-archive route (round 113 S-L4).
+fn zip_container_kind(path: &str) -> (&'static str, &'static str) {
+    if zip_has_unsupported_method(path) {
+        (
+            "a zip archive",
+            "listing, hashing and moving it are allowed; zip_extract supports only stored and deflated entries, so unpack it outside agent mode and give the agent the files it holds, or the operator can lift the rule for a run by setting IRONSHELL_SECRETS to allow",
+        )
+    } else {
+        ("a zip archive", "extract it with zip_extract")
+    }
+}
+
 /// What kind of container the file at `path` is, and the route that unpacks
 /// it into files the shell judges when they are read (round 104a D-M3): the
 /// hint names only a route that works for it.
@@ -7436,7 +7478,7 @@ fn container_kind(path: &str) -> (&'static str, &'static str) {
     } else if has_valid_tar_header(&head) {
         ("a tar archive", "extract it with tar_extract")
     } else if head.starts_with(b"PK") || has_zip_signature(&head) {
-        ("a zip archive", "extract it with zip_extract")
+        zip_container_kind(path)
     } else if head.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) {
         (
             "an installer or Office compound file (OLE2, as .msi, .msp and .doc are) whose streams hold a CAB archive or another format",
@@ -7450,7 +7492,7 @@ fn container_kind(path: &str) -> (&'static str, &'static str) {
     } else {
         let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         if file_ends_with_zip(path, len) {
-            ("a zip archive", "extract it with zip_extract")
+            zip_container_kind(path)
         } else {
             (
                 "an archive or compressed stream",

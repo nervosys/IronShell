@@ -47729,6 +47729,13 @@ fn tar_archive_entries(builtin: &str, archive: &str) -> Result<Vec<(String, Opti
 /// without a status, since no program ran and nothing was killed.
 fn archive_read_error(builtin: &str, kind: &str, detail: &str) -> anyhow::Error {
     let hint = match kind {
+        "zip"
+            if detail
+                .to_ascii_lowercase()
+                .contains("compression method not supported") =>
+        {
+            "zip_extract supports stored and deflated entries only; this entry uses another compression method (such as bzip2 or lzma), so unpack the archive outside agent mode with a tool that supports it"
+        }
         "zip" => "the zip archive is damaged or truncated; re-create it, or check it with zip_test",
         "ar" | "cpio" => "the archive is damaged or truncated; re-create it, or see what is readable with tar_list",
         _ => "the tar archive is damaged or truncated; re-create it, or check it with archive_test",

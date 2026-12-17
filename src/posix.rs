@@ -7040,24 +7040,155 @@ fn unknown_cmd(what: String) -> ScriptCmd {
     }
 }
 
+/// GNU `getopt_long`-style resolution: exact match in `table`, else the unique
+/// entry that starts with `name` (round 113 S-M1).
+fn gnu_long_option(name: &str, table: &[&'static str]) -> Option<&'static str> {
+    if name.is_empty() {
+        return None;
+    }
+    if let Some(exact) = table.iter().find(|o| **o == name) {
+        return Some(exact);
+    }
+    let mut hit = None;
+    for &opt in table {
+        if opt.starts_with(name) {
+            if hit.is_some() {
+                return None;
+            }
+            hit = Some(opt);
+        }
+    }
+    hit
+}
+
+/// GNU `tar` long options covering the prefixes that affect file lists,
+/// directories and NUL separation (`--files-from`, `--add-file`, `--directory`,
+/// `--null`, `--no-null`, `--verbatim-files-from`), along with their real GNU
+/// siblings so ambiguous prefixes are not misread.
+const TAR_LONG_OPTIONS: &[&str] = &[
+    "absolute-names",
+    "acls",
+    "add-file",
+    "after-date",
+    "anchored",
+    "append",
+    "atime-preserve",
+    "auto-compress",
+    "delay-directory-restore",
+    "delete",
+    "dereference",
+    "diff",
+    "directory",
+    "file",
+    "files-from",
+    "force-local",
+    "format",
+    "full-time",
+    "newer",
+    "newer-mtime",
+    "no-acls",
+    "no-anchored",
+    "no-auto-compress",
+    "no-check-device",
+    "no-delay-directory-restore",
+    "no-ignore-case",
+    "no-ignore-command-error",
+    "no-null",
+    "no-overwrite-dir",
+    "no-quote-chars",
+    "no-recursion",
+    "no-same-owner",
+    "no-same-permissions",
+    "no-seek",
+    "no-selinux",
+    "no-unquote",
+    "no-verbatim-files-from",
+    "no-wildcards",
+    "no-wildcards-match-slash",
+    "no-xattrs",
+    "null",
+    "numeric-owner",
+    "verbatim-files-from",
+    "verbose",
+    "verify",
+    "version",
+    "volno-file",
+];
+
+/// GNU `xargs` long options (for `getopt_long` unique-prefix resolution in
+/// [`xargs_input`]).
+const XARGS_LONG_OPTIONS: &[&str] = &[
+    "arg-file",
+    "delimiter",
+    "eof",
+    "exit",
+    "help",
+    "interactive",
+    "max-args",
+    "max-chars",
+    "max-lines",
+    "max-procs",
+    "no-run-if-empty",
+    "null",
+    "open-tty",
+    "process-slot-var",
+    "replace",
+    "show-limits",
+    "verbose",
+    "version",
+];
+
+/// Whether `name` (after `--`) is GNU `--files0-from` or an unambiguous
+/// `getopt_long` prefix of it for `program` (round 113 S-M1).
+fn is_files0_option(program: &str, name: &str) -> bool {
+    if name == "files0-from" {
+        return true;
+    }
+    if name.starts_with("files0") && "files0-from".starts_with(name) {
+        return true;
+    }
+    // `sort`, `wc` and `du` have no other `--file*` long option, so `--file=`
+    // and `--files=` uniquely name `--files0-from`.
+    matches!(program, "sort" | "wc" | "du")
+        && name.starts_with("file")
+        && "files0-from".starts_with(name)
+}
+
 /// The names `program` reads from a list it is given (round 102c): `tar -T
-/// FILE` (`--files-from`), `rsync --files-from=FILE`, `7z ... @FILE`, and
-/// from standard input `zip -@`, `cpio -o` and a list named `-`. Each list
-/// file is read from the command's directory `cwd`; standard input only when
-/// `stdin` holds it. At most [`LIST_NAMES_MAX`] names.
+/// FILE` (`--files-from`, including GNU unique prefixes, positional `--null`
+/// and nested list directives), `rsync --files-from=FILE`, `7z ... @FILE`,
+/// GNU `--files0-from` (with prefixes), and from standard input `zip -@`,
+/// `cpio -o` and a list named `-`. Each list file is read from the command's
+/// directory `cwd`; standard input only when `stdin` holds it. At most
+/// [`LIST_NAMES_MAX`] names.
 fn list_names(
     program: &str,
     argv: &[String],
     cwd: Option<&str>,
     stdin: Option<&[u8]>,
 ) -> Vec<String> {
-    // Each list: `None` for standard input.
-    let mut lists: Vec<Option<String>> = Vec::new();
-    let mut nul = false;
+    // Each list: `(file_or_stdin, nul_separated, is_tar_list)`.
+    let mut lists: Vec<(Option<String>, bool, bool)> = Vec::new();
+    let mut direct_names: Vec<String> = Vec::new();
     let words = &argv[1.min(argv.len())..];
     match program {
         "tar" | "bsdtar" | "gtar" => {
-            nul = words.iter().any(|w| w == "--null");
+            let any_null = words.iter().take_while(|w| w.as_str() != "--").any(|w| {
+                w.strip_prefix("--")
+                    .and_then(|l| (!l.contains('=')).then_some(l))
+                    .is_some_and(|l| gnu_long_option(l, TAR_LONG_OPTIONS) == Some("null"))
+            });
+            let mut nul = false;
+            let push_tar =
+                |lists: &mut Vec<(Option<String>, bool, bool)>, f: Option<String>, nul: bool| {
+                    lists.push((f.clone(), nul, true));
+                    // GNU tar treats `--null` positionally (affecting only `-T`
+                    // after it), while bsdtar may apply it globally; when
+                    // `--null` appears later, judge both splits (round 113 S-M1).
+                    if any_null && !nul {
+                        lists.push((f, true, true));
+                    }
+                };
             // The letters that take an argument, in GNU tar and in bsdtar (the
             // `tar` of Windows and macOS, whose `-I` is `-T`). A cluster is read
             // both ways and every word either reading takes as a list is judged
@@ -7076,7 +7207,7 @@ fn list_names(
                         let takers = w.chars().filter(|c| takes.contains(*c));
                         for (k, ch) in takers.enumerate() {
                             if list.contains(ch) {
-                                lists.push(words.get(1 + k).cloned());
+                                push_tar(&mut lists, words.get(1 + k).cloned(), nul);
                             }
                         }
                     }
@@ -7092,11 +7223,12 @@ fn list_names(
                         {
                             if list.contains(ch) {
                                 let rest = &cluster[at + ch.len_utf8()..];
-                                lists.push(if rest.is_empty() {
+                                let target = if rest.is_empty() {
                                     words.get(i + 1).cloned()
                                 } else {
                                     Some(rest.to_string())
-                                });
+                                };
+                                push_tar(&mut lists, target, nul);
                             }
                         }
                     }
@@ -7107,16 +7239,41 @@ fn list_names(
                         let takers = cluster.chars().filter(|c| takes.contains(*c));
                         for (k, ch) in takers.enumerate() {
                             if list.contains(ch) {
-                                lists.push(words.get(i + 1 + k).cloned());
+                                push_tar(&mut lists, words.get(i + 1 + k).cloned(), nul);
                             }
                         }
                     }
                 } else if let Some(l) = w.strip_prefix("--") {
-                    match l.split_once('=') {
-                        Some(("files-from", v)) => lists.push(Some(v.to_string())),
-                        None if l == "files-from" => {
-                            lists.push(words.get(i + 1).cloned());
-                            i += 1;
+                    let (opt_name, inline) = match l.split_once('=') {
+                        Some((n, v)) => (n, Some(v)),
+                        None => (l, None),
+                    };
+                    match gnu_long_option(opt_name, TAR_LONG_OPTIONS) {
+                        Some("null") if inline.is_none() => nul = true,
+                        Some("no-null") if inline.is_none() => nul = false,
+                        Some("files-from") => {
+                            let target = match inline {
+                                Some(v) => Some(v.to_string()),
+                                None => {
+                                    let t = words.get(i + 1).cloned();
+                                    i += 1;
+                                    t
+                                }
+                            };
+                            push_tar(&mut lists, target, nul);
+                        }
+                        Some("add-file") => {
+                            let target = match inline {
+                                Some(v) => Some(v.to_string()),
+                                None => {
+                                    let t = words.get(i + 1).cloned();
+                                    i += 1;
+                                    t
+                                }
+                            };
+                            if let Some(t) = target.filter(|s| !s.is_empty()) {
+                                direct_names.push(t);
+                            }
                         }
                         _ => {}
                     }
@@ -7126,9 +7283,37 @@ fn list_names(
             lists.dedup();
         }
         "rsync" => {
-            nul = words.iter().any(|w| w == "--from0" || w == "-0");
-            if let Some(v) = option_value(words, '\u{0}', "files-from") {
-                lists.push(Some(v));
+            let nul = words.iter().any(|w| {
+                w == "-0"
+                    || w.strip_prefix("--").is_some_and(|l| {
+                        l == "from0" || (l.starts_with("from") && "from0".starts_with(l))
+                    })
+            });
+            let mut i = 0;
+            while i < words.len() {
+                let w = words[i].as_str();
+                if w == "--" {
+                    break;
+                }
+                if let Some(l) = w.strip_prefix("--") {
+                    let (n, inline) = match l.split_once('=') {
+                        Some((n, v)) => (n, Some(v)),
+                        None => (l, None),
+                    };
+                    if n == "files-from" || (n.starts_with("files") && "files-from".starts_with(n))
+                    {
+                        let target = match inline {
+                            Some(v) => Some(v.to_string()),
+                            None => {
+                                let t = words.get(i + 1).cloned();
+                                i += 1;
+                                t
+                            }
+                        };
+                        lists.push((target, nul, false));
+                    }
+                }
+                i += 1;
             }
         }
         "7z" | "7za" | "7zr" => {
@@ -7140,7 +7325,7 @@ fn list_names(
                 if let Some(f) = at.filter(|f| !f.is_empty()) {
                     // `-x@list` excludes: its names are not read.
                     if !w.starts_with("-x") {
-                        lists.push(Some(f.to_string()));
+                        lists.push((Some(f.to_string()), false, false));
                     }
                 }
             }
@@ -7150,61 +7335,229 @@ fn list_names(
                 .iter()
                 .any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('@'))
             {
-                lists.push(None);
+                lists.push((None, false, false));
             }
         }
         "cpio" => {
-            nul = words.iter().any(|w| w == "--null" || w == "-0");
+            let nul = words.iter().any(|w| w == "--null" || w == "-0");
             let create = words.iter().any(|w| {
                 w == "--create" || (w.starts_with('-') && !w.starts_with("--") && w.contains('o'))
             });
             if create {
-                lists.push(None);
+                lists.push((None, nul, false));
             }
         }
         _ => {}
     }
-    // GNU's `--files0-from=F` (`sort`, `wc`, `du`, `find`'s `-files0-from`):
-    // the names, separated by NULs, of the files it reads (round 110c: `sort
-    // --files0-from=-` printed what a key held).
+    // GNU's `--files0-from=F` (`sort`, `wc`, `du`, `find`'s `-files0-from`,
+    // and unambiguous `getopt_long` prefixes like `--files0=`): the names,
+    // separated by NULs, of the files it reads (round 110c; round 113 S-M1).
     let mut k = 0;
     while k < words.len() {
         let w = words[k].as_str();
         if w == "--" {
             break;
         }
-        let bare = w.trim_start_matches('-');
-        if w.starts_with('-') {
-            if let Some(v) = bare.strip_prefix("files0-from=") {
-                lists.push(Some(v.to_string()));
-                nul = true;
-            } else if bare == "files0-from" {
-                lists.push(words.get(k + 1).cloned());
-                nul = true;
+        if let Some(l) = w.strip_prefix("--") {
+            let (n, inline) = match l.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (l, None),
+            };
+            if is_files0_option(program, n) {
+                let target = match inline {
+                    Some(v) => Some(v.to_string()),
+                    None => {
+                        let t = words.get(k + 1).cloned();
+                        k += 1;
+                        t
+                    }
+                };
+                lists.push((target, true, false));
+            }
+        } else if let Some(single) = w.strip_prefix('-').filter(|s| !s.starts_with('-')) {
+            if let Some(v) = single.strip_prefix("files0-from=") {
+                lists.push((Some(v.to_string()), true, false));
+            } else if single == "files0-from" {
+                lists.push((words.get(k + 1).cloned(), true, false));
                 k += 1;
             }
         }
         k += 1;
     }
-    let mut names = Vec::new();
-    for list in lists {
+    let mut names = direct_names;
+    let push_name = |names: &mut Vec<String>, base: Option<&str>, entry: &str| {
+        if entry.is_empty() || names.len() >= LIST_NAMES_MAX {
+            return;
+        }
+        names.push(entry.to_string());
+        if let Some(d) = base {
+            if !entry.starts_with('-') && !absolute_word(entry) && names.len() < LIST_NAMES_MAX {
+                let joined = join_dir(Some(d), entry);
+                if joined != entry {
+                    names.push(joined);
+                }
+            }
+        }
+    };
+    const TAR_LIST_MAX_DEPTH: usize = 8;
+    let mut queue: std::collections::VecDeque<(Option<String>, bool, bool, Option<String>, usize)> =
+        lists
+            .into_iter()
+            .map(|(f, nul, is_tar)| (f, nul, is_tar, None, 0))
+            .collect();
+    let mut visited: std::collections::HashSet<(Option<String>, bool)> =
+        std::collections::HashSet::new();
+    while let Some((list, nul, is_tar, rel_dir, depth)) = queue.pop_front() {
+        if names.len() >= LIST_NAMES_MAX {
+            return names;
+        }
+        let resolved_dir = match (cwd, rel_dir.as_deref()) {
+            (Some(c), Some(r)) => Some(join_dir(Some(c), r)),
+            (Some(c), None) => Some(c.to_string()),
+            (None, Some(r)) => Some(r.to_string()),
+            (None, None) => None,
+        };
+        let key_path = list.as_deref().map(|f| {
+            if f == "-" || is_own_stdin_name(f) {
+                "-".to_string()
+            } else {
+                join_dir(resolved_dir.as_deref(), f)
+            }
+        });
+        if !visited.insert((key_path.clone(), nul)) {
+            continue;
+        }
         // A name of the standard input is it (round 110c: on Windows a
         // program given its input as a file opens it by that name).
         let data = match list.as_deref() {
             None | Some("-") => stdin.map(<[u8]>::to_vec),
             Some(f) if is_own_stdin_name(f) => stdin.map(<[u8]>::to_vec),
-            Some(f) => read_list_file(&join_dir(cwd, f)),
+            Some(_) => key_path.as_deref().and_then(read_list_file),
         };
         let Some(data) = data else { continue };
-        let sep = if nul { 0u8 } else { b'\n' };
-        for line in data.split(|&b| b == sep) {
-            let line = String::from_utf8_lossy(line);
-            let line = line.trim_end_matches('\r');
-            if !line.is_empty() {
-                names.push(line.to_string());
+        if !is_tar {
+            let sep = if nul { 0u8 } else { b'\n' };
+            for line in data.split(|&b| b == sep) {
+                let line = String::from_utf8_lossy(line);
+                let line = if nul {
+                    line.as_ref()
+                } else {
+                    line.trim_end_matches('\r')
+                };
+                push_name(&mut names, rel_dir.as_deref(), line);
+                if names.len() >= LIST_NAMES_MAX {
+                    return names;
+                }
             }
+            continue;
+        }
+        // GNU `tar` interprets option lines (`--files-from=LIST`, `-T LIST`,
+        // `--add-file=FILE`, `-C DIR`, `--directory=DIR`, `--null`,
+        // `--no-null`) inside a `-T` list file (round 113 S-M1). Parse record
+        // by record so `--null`/`--no-null` take effect mid-file too.
+        let mut cur_nul = nul;
+        let mut cur_rel_dir = rel_dir;
+        let mut pending: Option<&'static str> = None;
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let sep = if cur_nul { 0u8 } else { b'\n' };
+            let end = data[pos..]
+                .iter()
+                .position(|&b| b == sep)
+                .map_or(data.len(), |off| pos + off);
+            let raw = &data[pos..end];
+            pos = if end < data.len() {
+                end + 1
+            } else {
+                data.len()
+            };
+            let line = String::from_utf8_lossy(raw);
+            let line = if cur_nul {
+                line.as_ref()
+            } else {
+                line.trim_end_matches('\r')
+            };
+            if line.is_empty() {
+                continue;
+            }
+            // Always judge the literal line too (e.g. `--verbatim-files-from`).
+            push_name(&mut names, cur_rel_dir.as_deref(), line);
             if names.len() >= LIST_NAMES_MAX {
                 return names;
+            }
+            if let Some(opt) = pending.take() {
+                match opt {
+                    "files-from" if depth < TAR_LIST_MAX_DEPTH => {
+                        queue.push_back((
+                            Some(line.to_string()),
+                            cur_nul,
+                            true,
+                            cur_rel_dir.clone(),
+                            depth + 1,
+                        ));
+                    }
+                    "add-file" => push_name(&mut names, cur_rel_dir.as_deref(), line),
+                    "directory" => {
+                        cur_rel_dir = Some(join_dir(cur_rel_dir.as_deref(), line));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if let Some(l) = line.strip_prefix("--") {
+                let (opt_name, inline) = match l.split_once('=') {
+                    Some((n, v)) => (n, Some(v)),
+                    None => (l, None),
+                };
+                match gnu_long_option(opt_name, TAR_LONG_OPTIONS) {
+                    Some("null") if inline.is_none() => cur_nul = true,
+                    Some("no-null") if inline.is_none() => cur_nul = false,
+                    Some("files-from") if depth < TAR_LIST_MAX_DEPTH => match inline {
+                        Some(v) if !v.is_empty() => queue.push_back((
+                            Some(v.to_string()),
+                            cur_nul,
+                            true,
+                            cur_rel_dir.clone(),
+                            depth + 1,
+                        )),
+                        None => pending = Some("files-from"),
+                        _ => {}
+                    },
+                    Some("add-file") => match inline {
+                        Some(v) => push_name(&mut names, cur_rel_dir.as_deref(), v),
+                        None => pending = Some("add-file"),
+                    },
+                    Some("directory") => match inline {
+                        Some(v) if !v.is_empty() => {
+                            cur_rel_dir = Some(join_dir(cur_rel_dir.as_deref(), v));
+                        }
+                        None => pending = Some("directory"),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            } else if let Some(rest) = line.strip_prefix("-T") {
+                let v = rest.trim_start();
+                if depth < TAR_LIST_MAX_DEPTH {
+                    if v.is_empty() {
+                        pending = Some("files-from");
+                    } else {
+                        queue.push_back((
+                            Some(v.to_string()),
+                            cur_nul,
+                            true,
+                            cur_rel_dir.clone(),
+                            depth + 1,
+                        ));
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix("-C") {
+                let v = rest.trim_start();
+                if v.is_empty() {
+                    pending = Some("directory");
+                } else {
+                    cur_rel_dir = Some(join_dir(cur_rel_dir.as_deref(), v));
+                }
             }
         }
     }
@@ -7256,21 +7609,46 @@ fn program_dirs(program: &str, argv: &[String]) -> Vec<String> {
             }
         }
         "make" | "gmake" | "bmake" | "mingw32-make" | "ninja" | "tar" | "bsdtar" | "gtar" => {
+            let is_tar = matches!(program, "tar" | "bsdtar" | "gtar");
             while i < words.len() {
                 let w = words[i].as_str();
                 if w == "--" {
                     break;
                 }
-                if let Some(l) = w.strip_prefix("--") {
-                    match l.split_once('=') {
-                        Some(("directory", v)) => set(&mut cur, v, &mut out),
-                        None if l == "directory" => {
-                            if let Some(d) = words.get(i + 1) {
-                                set(&mut cur, d, &mut out);
+                if is_tar && i == 0 && !w.is_empty() && !w.starts_with('-') {
+                    for takes in ["bCfFgHIKLNTVX", "bCfIsTX"] {
+                        let takers = w.chars().filter(|c| takes.contains(*c));
+                        for (k, ch) in takers.enumerate() {
+                            if ch == 'C' {
+                                if let Some(d) = words.get(1 + k) {
+                                    set(&mut cur, d, &mut out);
+                                }
                             }
-                            i += 1;
                         }
-                        _ => {}
+                    }
+                    i += 1;
+                    continue;
+                }
+                if let Some(l) = w.strip_prefix("--") {
+                    let (n, inline) = match l.split_once('=') {
+                        Some((n, v)) => (n, Some(v)),
+                        None => (l, None),
+                    };
+                    let is_dir = if is_tar {
+                        gnu_long_option(n, TAR_LONG_OPTIONS) == Some("directory")
+                    } else {
+                        n == "directory" || (n.starts_with("dir") && "directory".starts_with(n))
+                    };
+                    if is_dir {
+                        match inline {
+                            Some(v) => set(&mut cur, v, &mut out),
+                            None => {
+                                if let Some(d) = words.get(i + 1) {
+                                    set(&mut cur, d, &mut out);
+                                }
+                                i += 1;
+                            }
+                        }
                     }
                 } else if let Some(cluster) = w.strip_prefix('-') {
                     if let Some(at) = cluster.find('C') {
@@ -7629,7 +8007,8 @@ fn xargs_input(words: &[String]) -> XargsInput {
                     words.get(*i).cloned()
                 }
             };
-            match name {
+            let opt = gnu_long_option(name, XARGS_LONG_OPTIONS).unwrap_or(name);
+            match opt {
                 "null" => x.split = XargsSplit::Delim(0),
                 "delimiter" => {
                     if let Some(d) = takes(&mut i) {
@@ -7643,7 +8022,7 @@ fn xargs_input(words: &[String]) -> XargsInput {
                     x.replace = Some(inline.unwrap_or("{}").to_string());
                 }
                 "max-args" | "max-lines" | "max-procs" | "max-chars" | "process-slot-var" => {
-                    if inline.is_none() && !matches!(name, "max-lines") {
+                    if inline.is_none() && !matches!(opt, "max-lines") {
                         i += 1;
                     }
                 }
@@ -20846,7 +21225,13 @@ fn read_file(path: &str) -> std::io::Result<Vec<u8>> {
 fn jail_refusal(tool: &str, path: &str) -> Option<String> {
     if matches!(
         path,
-        "/dev/null" | "/dev/stdin" | "/dev/fd/0" | "/dev/zero" | "/dev/urandom" | "/dev/random"
+        "/dev/null"
+            | "/dev/stdin"
+            | "/dev/fd/0"
+            | "/proc/self/fd/0"
+            | "/dev/zero"
+            | "/dev/urandom"
+            | "/dev/random"
     ) {
         return None;
     }
@@ -20866,7 +21251,13 @@ fn jail_refusal_unread(tool: &str, path: &str) -> Option<String> {
     // which is judged by its own name.
     if matches!(
         path,
-        "/dev/null" | "/dev/stdin" | "/dev/fd/0" | "/dev/zero" | "/dev/urandom" | "/dev/random"
+        "/dev/null"
+            | "/dev/stdin"
+            | "/dev/fd/0"
+            | "/proc/self/fd/0"
+            | "/dev/zero"
+            | "/dev/urandom"
+            | "/dev/random"
     ) {
         return None;
     }
@@ -24254,7 +24645,19 @@ fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>, env: &[(String,
                     | "-k"
                     | "-N"
             );
-            if let Some(refusal) = file_test.then(|| jail_refusal("test", arg)).flatten() {
+            let own_out_fd = matches!(
+                arg,
+                "/dev/stdout"
+                    | "/dev/stderr"
+                    | "/dev/fd/1"
+                    | "/dev/fd/2"
+                    | "/proc/self/fd/1"
+                    | "/proc/self/fd/2"
+            );
+            if let Some(refusal) = (file_test && !own_out_fd)
+                .then(|| jail_refusal("test", arg))
+                .flatten()
+            {
                 self.sink.eline(&refusal);
                 return Err(2);
             }

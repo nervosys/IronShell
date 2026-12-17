@@ -12448,6 +12448,14 @@ lazy_static! {
         r#"(?im)^([ \t]*(?:export[ \t]+)?["']?([\p{L}\p{N}_.\-]+)["']?[ \t]*(?:=>|:=|[:=])[ \t]*)(?:"((?:[^"\\\r\n]|\\.)+)"|'([^'\r\n]+)')"#
     ).unwrap();
 
+    /// Line-start unquoted assignment (`PASSWORD=hun\ter`) whose value holds a
+    /// backslash that `SECRET_ASSIGN_RE` would otherwise split on (round 113
+    /// S-H2). Kept line-anchored so JSON string interiors (`{"x":"A=1\nB=2"}`)
+    /// are never matched.
+    static ref LINE_UNQUOTED_BACKSLASH_SECRET_RE: regex::Regex = regex::Regex::new(
+        r#"(?im)^([ \t]*(?:export[ \t]+)?([\p{L}\p{N}_.\-@$]+)[ \t]*=[ \t]*)([^\s"',}\r\n]*\\[^\s"',}\r\n]*)"#
+    ).unwrap();
+
     /// A YAML key with no value on its line, after an optional anchor or tag
     /// (`password:`, `password: &p`): the line before a sequence. Group 1 is
     /// the indent and any `- `, group 2 the key.
@@ -12497,18 +12505,20 @@ lazy_static! {
     ).unwrap();
 
     /// A JSON object whose `name` (or `key`, `variable`, `var`, `env`) member
-    /// is followed by its `value` (or `val`, `secret`, `data`) member, as an
-    /// environment list is written. Group 1 is kept through the opening quote of
-    /// the value, group 2 is the name, group 3 the value, group 4 the rest.
+    /// is followed by its `value` (or `val`, `secret`, `data`) member, with up
+    /// to eight intervening scalar members (e.g. Azure CLI `slotSetting`,
+    /// Kubernetes `valueFrom`, `to_csv` `type`; round 113 S-H2). Group 1 is
+    /// kept through the opening quote of the value, group 2 is the name,
+    /// group 3 the value, group 4 the closing quote.
     static ref JSON_PAIR_RE: regex::Regex = regex::Regex::new(
-        r#"(?i)("(?:name|key|variable|var|env)"\s*:\s*"([^"\\]{1,64})"\s*,\s*"(?:value|val|secret|data)"\s*:\s*")((?:[^"\\]|\\.)+)(")"#
+        r#"(?i)("(?:name|key|variable|var|env)"\s*:\s*"([^"\\]{1,64})"(?:\s*,\s*"[^"\\]{1,64}"\s*:\s*(?:"(?:[^"\\]|\\.)*"|true|false|null|NaN|-?Infinity|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)){0,8}\s*,\s*"(?:value|val|secret|data)"\s*:\s*")((?:[^"\\]|\\.)+)(")"#
     ).unwrap();
 
-    /// [`JSON_PAIR_RE`] with the `value` member first. Group 1 is kept through
-    /// the opening quote of the value, group 2 is the value, group 3 the rest
-    /// up to the name, group 4 the name.
+    /// [`JSON_PAIR_RE`] with the `value` member first, allowing intervening
+    /// scalar members. Group 1 is kept through the opening quote of the value,
+    /// group 2 is the value, group 3 the rest up to the name, group 4 the name.
     static ref JSON_PAIR_REV_RE: regex::Regex = regex::Regex::new(
-        r#"(?i)("(?:value|val|secret|data)"\s*:\s*")((?:[^"\\]|\\.)+)("\s*,\s*"(?:name|key|variable|var|env)"\s*:\s*"([^"\\]{1,64})")"#
+        r#"(?i)("(?:value|val|secret|data)"\s*:\s*")((?:[^"\\]|\\.)+)("(?:\s*,\s*"[^"\\]{1,64}"\s*:\s*(?:"(?:[^"\\]|\\.)*"|true|false|null|NaN|-?Infinity|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)){0,8}\s*,\s*"(?:name|key|variable|var|env)"\s*:\s*"([^"\\]{1,64})")"#
     ).unwrap();
 
     /// A YAML environment entry written as two lines: `name: DB_PASSWORD` and then
@@ -13384,6 +13394,7 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "NETRC",
         "MANOPT",
         "SYSTEMD_PAGER",
+        "SYSTEMD_LESS",
         // Names a pager, editor, interpreter or resolver reads to run a program
         // or to find its configuration.
         "LESSOPEN",
@@ -16173,6 +16184,16 @@ fn redact_str_counted_plain(s: &str) -> (String, usize) {
         cur = text;
         count += n;
     }
+    // JSON documents and JSONL lines redacted structurally while preserving
+    // original formatting byte-for-byte (round 113 S-H1, S-H2): handles
+    // non-adjacent name/value pairs, one-line arrays and nested objects under
+    // secret names, numbers, short strings and backslash-escaped values.
+    if cur.contains(['{', '[']) {
+        if let Some((text, n)) = redact_json_text_spans(&cur) {
+            cur = text;
+            count += n;
+        }
+    }
     if cur.contains('<') && cur.contains('>') {
         let (text, n) = redact_xml_secrets(&cur);
         cur = text;
@@ -16216,15 +16237,16 @@ fn redact_str_counted_plain(s: &str) -> (String, usize) {
         cur = text;
         count += replaced;
     }
-    // Quoted spaced passphrases under secret keys in JSON (`{"password": "my secret spaced passphrase"}`)
-    // and line-start TOML/YAML/dotenv assignments (`password = "correct horse battery staple"`).
+    // Quoted spaced or backslash-escaped values under secret keys in JSON
+    // (`{"password": "my secret spaced passphrase"}`, `{"password": "a\"b"}`)
+    // and line-start TOML/YAML/dotenv assignments (`password = "hun\\ter"`).
     if cur.contains('"') && cur.contains(':') && JSON_QUOTED_SPACED_SECRET_RE.is_match(&cur) {
         let mut hits = 0usize;
         cur = JSON_QUOTED_SPACED_SECRET_RE
             .replace_all(&cur, |caps: &regex::Captures| {
                 let name = &caps[2];
                 let val = &caps[3];
-                if val.contains([' ', '\t'])
+                if val.contains([' ', '\t', '\\'])
                     && !val.contains(REDACTION_MARKER)
                     && assignment_value_hides(name, val)
                 {
@@ -16252,12 +16274,31 @@ fn redact_str_counted_plain(s: &str) -> (String, usize) {
                 } else {
                     return caps[0].to_string();
                 };
-                if val.contains([' ', '\t'])
+                if val.contains([' ', '\t', '\\'])
                     && !val.contains(REDACTION_MARKER)
                     && assignment_value_hides(name, val)
                 {
                     hits += 1;
                     format!("{}{quote}{REDACTION_MARKER}{quote}", &caps[1])
+                } else {
+                    caps[0].to_string()
+                }
+            })
+            .into_owned();
+        count += hits;
+    }
+    if cur.contains('\\') && cur.contains('=') && LINE_UNQUOTED_BACKSLASH_SECRET_RE.is_match(&cur) {
+        let mut hits = 0usize;
+        cur = LINE_UNQUOTED_BACKSLASH_SECRET_RE
+            .replace_all(&cur, |caps: &regex::Captures| {
+                let name = &caps[2];
+                let val = &caps[3];
+                if !val.contains(REDACTION_MARKER)
+                    && !value_is_code(val)
+                    && assignment_value_hides(name, val)
+                {
+                    hits += 1;
+                    format!("{}{REDACTION_MARKER}", &caps[1])
                 } else {
                     caps[0].to_string()
                 }
@@ -19269,6 +19310,14 @@ fn redact_assignments(text: &str) -> (String, usize) {
             break;
         };
         let value = val.as_str();
+        // Round 113: never eat the opening `[` of a JSON/YAML array (`"key": [24893, ...]`).
+        if !caps[1].ends_with(['"', '\''])
+            && value.starts_with('[')
+            && caps[1].trim_end().ends_with(':')
+        {
+            pos = val.start() + 1;
+            continue;
+        }
         // Round 102a D-H1, D-L4: an empty value before the next field of a
         // connection string, a query or a `|` record (`Password=;Pooling=true`,
         // `token=&page=2`, `password=|role=admin`) is empty; that field is
@@ -20337,27 +20386,32 @@ fn redact_json_cells(text: &str) -> Option<(String, usize)> {
                 continue;
             }
             let json_text = inner.replace("\"\"", "\"");
-            // The cell's JSON text is redacted as the same text in a `.json`
-            // file is, which keeps it as written and reads a name/value pair
-            // (`{"name": "API_KEY", "value": ...}`) and a cell strict JSON
-            // refuses (`NaN`, a trailing comma) too (round 111 D-M2, D-L1).
-            // Only when that hides nothing is the cell parsed and redacted as
-            // a JSON value, by its keys, and written again.
+            // Redact the cell as JSON text (which runs `redact_json_text_spans`
+            // — covering both strict JSON and loose JSON with `NaN`/trailing
+            // commas, non-adjacent name/value pairs, arrays, nested objects,
+            // short strings, numbers and escaped strings while keeping exact
+            // formatting — followed by the full text/escape rules). Only if
+            // `redact_json_text_spans` could not parse the cell (e.g. nesting
+            // deeper than its cap) do we fall back to `serde_json` + `redact_json`
+            // and take the union (round 113 S-H1).
+            let span_parsed = json_span_parses(&json_text);
             let (by_text, n_text) = redact_str_counted(&json_text);
-            let written = if n_text > 0 {
+            let written = if span_parsed {
                 by_text
-            } else {
-                let Ok(mut json) = serde_json::from_str::<Json>(&json_text) else {
-                    continue;
-                };
+            } else if let Ok(mut json) = serde_json::from_str::<Json>(&json_text) {
                 let before_count = take_redaction_count();
                 redact_json(&mut json);
                 let _ = take_redaction_count();
                 add_redactions(before_count);
-                let Ok(written) = serde_json::to_string(&json) else {
-                    continue;
-                };
-                written
+                match serde_json::to_string(&json) {
+                    Ok(strict) if n_text > 0 => redact_str_counted(&strict).0,
+                    Ok(strict) => strict,
+                    Err(_) => by_text,
+                }
+            } else if n_text > 0 {
+                by_text
+            } else {
+                continue;
             };
             let added = MARKER_RE
                 .find_iter(&written)
@@ -20429,13 +20483,655 @@ pub fn secret_name_hides_number(name: &str) -> bool {
         && !(names_a_count(name) && !substring_secret_name(name))
 }
 
+/// Field names that identify the setting name in a JSON name/value object
+/// (matching `PAIR_NAME_FIELDS` in `builtins.rs`).
+const JSON_PAIR_NAME_FIELDS: &[&str] = &["name", "key", "variable", "var", "env", "path", "field"];
+
+/// Field names that hold the value in a JSON name/value object (matching
+/// `PAIR_VALUE_FIELDS` in `builtins.rs`).
+const JSON_PAIR_VALUE_FIELDS: &[&str] = &[
+    "value",
+    "val",
+    "secret",
+    "data",
+    "old",
+    "new",
+    "before",
+    "after",
+    "old_value",
+    "new_value",
+];
+
+fn json_pair_path_leaf(s: &str) -> &str {
+    s.rsplit(['.', '/', '\\', '[', ']'])
+        .find(|seg| !seg.is_empty() && !seg.bytes().all(|c| c.is_ascii_digit()))
+        .unwrap_or(s)
+}
+
+fn json_pair_secret_from<'a>(
+    members: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> Option<&'a str> {
+    members.into_iter().find_map(|(k, v)| {
+        let s = v?;
+        let kl = k.to_ascii_lowercase();
+        if !JSON_PAIR_NAME_FIELDS.contains(&kl.as_str()) {
+            return None;
+        }
+        let name = if matches!(kl.as_str(), "path" | "field") {
+            json_pair_path_leaf(s)
+        } else {
+            s
+        };
+        (is_secret_name(name) && secret_name_hides_number(name)).then_some(name)
+    })
+}
+
+/// A parsed JSON value retaining exact source byte spans for scalar leaves, so
+/// secrets can be replaced in-place without altering whitespace, numeric
+/// notation (`1e5`, `NaN`), duplicate keys or non-ASCII escapes (round 113
+/// S-H1, S-H2).
+enum SpanJson<'a> {
+    Str {
+        start: usize,
+        end: usize,
+        val: std::borrow::Cow<'a, str>,
+    },
+    Num {
+        start: usize,
+        end: usize,
+        raw: &'a str,
+    },
+    Bool,
+    Null,
+    Arr(Vec<SpanJson<'a>>),
+    Obj(Vec<(std::borrow::Cow<'a, str>, SpanJson<'a>)>),
+}
+
+struct JsonSpanParser<'a> {
+    s: &'a str,
+    b: &'a [u8],
+    i: usize,
+}
+
+impl<'a> JsonSpanParser<'a> {
+    fn new(s: &'a str) -> Self {
+        Self {
+            s,
+            b: s.as_bytes(),
+            i: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
+            self.i += 1;
+        }
+    }
+
+    fn parse_whole(s: &'a str) -> Option<SpanJson<'a>> {
+        let mut p = Self::new(s);
+        p.skip_ws();
+        if !matches!(p.b.get(p.i), Some(b'{' | b'[')) {
+            return None;
+        }
+        let v = p.parse_value(0)?;
+        p.skip_ws();
+        (p.i == p.b.len()).then_some(v)
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<SpanJson<'a>> {
+        if depth > 128 {
+            return None;
+        }
+        self.skip_ws();
+        match *self.b.get(self.i)? {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'"' => {
+                let (start, end, val) = self.parse_string()?;
+                Some(SpanJson::Str { start, end, val })
+            }
+            b't' if self.b[self.i..].starts_with(b"true") => {
+                self.i += 4;
+                Some(SpanJson::Bool)
+            }
+            b'f' if self.b[self.i..].starts_with(b"false") => {
+                self.i += 5;
+                Some(SpanJson::Bool)
+            }
+            b'n' if self.b[self.i..].starts_with(b"null") => {
+                self.i += 4;
+                Some(SpanJson::Null)
+            }
+            b'N' if self.b[self.i..].starts_with(b"NaN") => {
+                let start = self.i;
+                self.i += 3;
+                Some(SpanJson::Num {
+                    start,
+                    end: self.i,
+                    raw: &self.s[start..self.i],
+                })
+            }
+            b'I' if self.b[self.i..].starts_with(b"Infinity") => {
+                let start = self.i;
+                self.i += 8;
+                Some(SpanJson::Num {
+                    start,
+                    end: self.i,
+                    raw: &self.s[start..self.i],
+                })
+            }
+            b'-' if self.b[self.i..].starts_with(b"-Infinity") => {
+                let start = self.i;
+                self.i += 9;
+                Some(SpanJson::Num {
+                    start,
+                    end: self.i,
+                    raw: &self.s[start..self.i],
+                })
+            }
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => None,
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<SpanJson<'a>> {
+        self.i += 1; // '{'
+        let mut members = Vec::new();
+        self.skip_ws();
+        if self.b.get(self.i) == Some(&b'}') {
+            self.i += 1;
+            return Some(SpanJson::Obj(members));
+        }
+        loop {
+            self.skip_ws();
+            if self.b.get(self.i) == Some(&b'}') {
+                // Allow trailing comma in loose JSON cells.
+                self.i += 1;
+                return Some(SpanJson::Obj(members));
+            }
+            let (_, _, key) = self.parse_string()?;
+            self.skip_ws();
+            if self.b.get(self.i) != Some(&b':') {
+                return None;
+            }
+            self.i += 1;
+            let val = self.parse_value(depth)?;
+            members.push((key, val));
+            self.skip_ws();
+            match self.b.get(self.i) {
+                Some(&b',') => self.i += 1,
+                Some(&b'}') => {
+                    self.i += 1;
+                    return Some(SpanJson::Obj(members));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<SpanJson<'a>> {
+        self.i += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.b.get(self.i) == Some(&b']') {
+            self.i += 1;
+            return Some(SpanJson::Arr(items));
+        }
+        loop {
+            self.skip_ws();
+            if self.b.get(self.i) == Some(&b']') {
+                // Allow trailing comma in loose JSON cells.
+                self.i += 1;
+                return Some(SpanJson::Arr(items));
+            }
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.b.get(self.i) {
+                Some(&b',') => self.i += 1,
+                Some(&b']') => {
+                    self.i += 1;
+                    return Some(SpanJson::Arr(items));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<(usize, usize, std::borrow::Cow<'a, str>)> {
+        if self.b.get(self.i) != Some(&b'"') {
+            return None;
+        }
+        let start = self.i;
+        self.i += 1;
+        let body_start = self.i;
+        let mut has_escape = false;
+        while self.i < self.b.len() {
+            match self.b[self.i] {
+                b'"' => {
+                    let body_end = self.i;
+                    self.i += 1;
+                    let raw = &self.s[body_start..body_end];
+                    let val = if has_escape {
+                        std::borrow::Cow::Owned(decode_json_string_escapes(raw)?)
+                    } else {
+                        std::borrow::Cow::Borrowed(raw)
+                    };
+                    return Some((start, self.i, val));
+                }
+                b'\\' => {
+                    has_escape = true;
+                    self.i += 2;
+                    if self.i > self.b.len() {
+                        return None;
+                    }
+                }
+                0x00..=0x1f => return None,
+                _ => self.i += 1,
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self) -> Option<SpanJson<'a>> {
+        let start = self.i;
+        if self.b.get(self.i) == Some(&b'-') {
+            self.i += 1;
+        }
+        match self.b.get(self.i)? {
+            b'0' => self.i += 1,
+            b'1'..=b'9' => {
+                self.i += 1;
+                while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.b.get(self.i) == Some(&b'.') {
+            self.i += 1;
+            if !self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+        }
+        if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
+            self.i += 1;
+            if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
+                self.i += 1;
+            }
+            if !self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
+                return None;
+            }
+            while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+        }
+        Some(SpanJson::Num {
+            start,
+            end: self.i,
+            raw: &self.s[start..self.i],
+        })
+    }
+}
+
+fn decode_json_string_escapes(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let b = raw.as_bytes();
+    let mut i = 0usize;
+    let hex4 = |at: usize| -> Option<u16> {
+        let slice = raw.get(at..at + 4)?;
+        u16::from_str_radix(slice, 16).ok()
+    };
+    while i < b.len() {
+        if b[i] != b'\\' {
+            let ch = raw[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        match *b.get(i)? {
+            b'"' => {
+                out.push('"');
+                i += 1;
+            }
+            b'\\' => {
+                out.push('\\');
+                i += 1;
+            }
+            b'/' => {
+                out.push('/');
+                i += 1;
+            }
+            b'b' => {
+                out.push('\u{0008}');
+                i += 1;
+            }
+            b'f' => {
+                out.push('\u{000C}');
+                i += 1;
+            }
+            b'n' => {
+                out.push('\n');
+                i += 1;
+            }
+            b'r' => {
+                out.push('\r');
+                i += 1;
+            }
+            b't' => {
+                out.push('\t');
+                i += 1;
+            }
+            b'u' => {
+                let code = hex4(i + 1)?;
+                i += 5;
+                if (0xD800..=0xDBFF).contains(&code)
+                    && b.get(i..i + 2) == Some(b"\\u")
+                    && hex4(i + 2).is_some_and(|lo| (0xDC00..=0xDFFF).contains(&lo))
+                {
+                    let lo = hex4(i + 2)?;
+                    i += 6;
+                    let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (lo as u32 - 0xDC00));
+                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                } else {
+                    out.push(char::from_u32(code as u32).unwrap_or('\u{FFFD}'));
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn json_key_str_hides(k: &str, val: &str) -> bool {
+    if val.is_empty()
+        || val == REDACTION_MARKER
+        || is_capability_token(val)
+        || value_is_no_secret_reference(k, val)
+        || (names_a_secret_setting(k) && !setting_string_looks_secret(val))
+        || angle_placeholder(val)
+        || val
+            .chars()
+            .all(|c| matches!(c, '*' | '\u{2022}' | '.' | '#'))
+        || (matches!(k.to_ascii_lowercase().as_str(), "pwd" | "oldpwd") && looks_like_a_path(val))
+    {
+        return false;
+    }
+    let lower = val.to_ascii_lowercase();
+    if PLACEHOLDER_WORDS.contains(&lower.as_str()) {
+        return false;
+    }
+    let segs = name_segments(&fold_confusables(k));
+    !(segs.iter().any(|s| s == "session")
+        && !substring_secret_name(k)
+        && (looks_like_a_path(val) || SESSION_STATE_WORDS.contains(&lower.as_str())))
+}
+
+fn json_under_secret_str_hides(val: &str) -> bool {
+    !val.is_empty()
+        && val != REDACTION_MARKER
+        && !is_capability_token(val)
+        && !angle_placeholder(val)
+}
+
+fn is_json_schema_object(members: &[(std::borrow::Cow<'_, str>, SpanJson<'_>)]) -> bool {
+    const SCHEMA_TYPES: &[&str] = &[
+        "string", "number", "integer", "boolean", "object", "array", "null",
+    ];
+    const SCHEMA_KEYS: &[&str] = &[
+        "type",
+        "title",
+        "description",
+        "format",
+        "pattern",
+        "minLength",
+        "maxLength",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "nullable",
+        "readOnly",
+        "writeOnly",
+        "deprecated",
+        "required",
+        "items",
+        "properties",
+        "additionalProperties",
+        "$ref",
+        "$schema",
+        "$id",
+        "enum",
+        "const",
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "not",
+    ];
+    let has_schema_type = members.iter().any(|(k, v)| {
+        k == "type"
+            && matches!(v, SpanJson::Str { val, .. } if SCHEMA_TYPES.contains(&val.as_ref()))
+    });
+    has_schema_type
+        && members
+            .iter()
+            .all(|(k, _)| SCHEMA_KEYS.contains(&k.as_ref()))
+}
+
+fn collect_json_span_redactions(
+    node: &SpanJson<'_>,
+    under_secret: Option<&str>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    match node {
+        SpanJson::Str { start, end, val } => {
+            if is_registered_secret(val)
+                || (under_secret.is_some() && json_under_secret_str_hides(val))
+            {
+                out.push((*start, *end));
+            }
+        }
+        SpanJson::Num { start, end, raw } => {
+            if is_registered_secret(raw) || under_secret.is_some_and(secret_name_hides_number) {
+                out.push((*start, *end));
+            }
+        }
+        SpanJson::Bool | SpanJson::Null => {}
+        SpanJson::Arr(items) => {
+            for it in items {
+                collect_json_span_redactions(it, under_secret, out);
+            }
+        }
+        SpanJson::Obj(members) => {
+            if under_secret.is_some() {
+                if is_json_schema_object(members) {
+                    return;
+                }
+                for (k, val) in members {
+                    match val {
+                        SpanJson::Num { start, end, raw } => {
+                            if secret_name_hides_number(k) || is_registered_secret(raw) {
+                                out.push((*start, *end));
+                            }
+                        }
+                        SpanJson::Str { start, end, val: s } => {
+                            if json_under_secret_str_hides(s) || is_registered_secret(s) {
+                                out.push((*start, *end));
+                            }
+                        }
+                        _ => collect_json_span_redactions(val, Some(k.as_ref()), out),
+                    }
+                }
+                return;
+            }
+            // Private JSON Web Key members.
+            let jwk_members: Vec<(&str, Option<&str>)> = members
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.as_ref(),
+                        match v {
+                            SpanJson::Str { val, .. } => Some(val.as_ref()),
+                            _ => None,
+                        },
+                    )
+                })
+                .collect();
+            let jwk_private: Vec<usize> = crate::security::jwk_private_indices(&jwk_members);
+            let multi_prime = members
+                .iter()
+                .any(|(k, v)| k == "kty" && matches!(v, SpanJson::Str { .. }))
+                && members.iter().any(|(k, _)| k == "oth");
+            let pair_secret = json_pair_secret_from(jwk_members.iter().copied());
+            for (idx, (k, val)) in members.iter().enumerate() {
+                if jwk_private.contains(&idx) {
+                    if let SpanJson::Str { start, end, val: s } = val {
+                        if s != REDACTION_MARKER {
+                            out.push((*start, *end));
+                        }
+                    }
+                    continue;
+                }
+                if multi_prime && k == "oth" {
+                    if let SpanJson::Arr(items) = val {
+                        for item in items {
+                            if let SpanJson::Obj(o) = item {
+                                for (ok, ov) in o {
+                                    if matches!(ok.as_ref(), "d" | "r" | "t") {
+                                        if let SpanJson::Str { start, end, val: s } = ov {
+                                            if !s.is_empty() && s != REDACTION_MARKER {
+                                                out.push((*start, *end));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(pair_name) = pair_secret {
+                    if JSON_PAIR_VALUE_FIELDS.contains(&k.to_ascii_lowercase().as_str()) {
+                        match val {
+                            SpanJson::Str { start, end, val: s } => {
+                                if pair_value_hides(pair_name, s) || is_registered_secret(s) {
+                                    out.push((*start, *end));
+                                }
+                                continue;
+                            }
+                            SpanJson::Num { start, end, raw } => {
+                                if pair_value_hides(pair_name, raw) || is_registered_secret(raw) {
+                                    out.push((*start, *end));
+                                }
+                                continue;
+                            }
+                            SpanJson::Arr(_) | SpanJson::Obj(_) => {
+                                collect_json_span_redactions(val, Some(pair_name), out);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if is_secret_name(k) {
+                    match val {
+                        SpanJson::Str { start, end, val: s } => {
+                            if is_registered_secret(s) || json_key_str_hides(k, s) {
+                                out.push((*start, *end));
+                            }
+                        }
+                        SpanJson::Num { start, end, raw } => {
+                            if secret_name_hides_number(k) || is_registered_secret(raw) {
+                                out.push((*start, *end));
+                            }
+                        }
+                        SpanJson::Arr(_) | SpanJson::Obj(_) => {
+                            collect_json_span_redactions(val, Some(k.as_ref()), out);
+                        }
+                        _ => {}
+                    }
+                } else {
+                    collect_json_span_redactions(val, None, out);
+                }
+            }
+        }
+    }
+}
+
+fn json_span_parses(text: &str) -> bool {
+    JsonSpanParser::parse_whole(text).is_some()
+}
+
+/// Structurally redact a JSON document or JSONL lines in-place, replacing only
+/// hidden scalar value spans with `"[REDACTED]"` so formatting, whitespace,
+/// numeric literals (`1e5`, `NaN`), duplicate keys and untouched escapes stay
+/// byte-for-byte identical (round 113 S-H1, S-H2).
+fn redact_json_text_spans(text: &str) -> Option<(String, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    if let Some(root) = JsonSpanParser::parse_whole(text) {
+        collect_json_span_redactions(&root, None, &mut spans);
+    } else if text.contains('\n') {
+        let mut offset = 0usize;
+        for line in text.split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with(['{', '[']) {
+                let lead = line.len() - trimmed.len();
+                let line_body = trimmed.trim_end_matches(['\r', '\n']);
+                if let Some(root) = JsonSpanParser::parse_whole(line_body) {
+                    let base = offset + lead;
+                    let before = spans.len();
+                    collect_json_span_redactions(&root, None, &mut spans);
+                    for span in &mut spans[before..] {
+                        span.0 += base;
+                        span.1 += base;
+                    }
+                }
+            }
+            offset += line.len();
+        }
+    } else {
+        return None;
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0usize;
+    let mut count = 0usize;
+    for (s, e) in spans {
+        if s < at || e > text.len() {
+            continue;
+        }
+        out.push_str(&text[at..s]);
+        out.push('"');
+        out.push_str(REDACTION_MARKER);
+        out.push('"');
+        at = e;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    out.push_str(&text[at..]);
+    Some((out, count))
+}
+
 /// Redact a value held under a secret-named key: each non-empty string (an
 /// approval or plan token stays) and each number directly in an array becomes
 /// the marker, at any depth of arrays and records. Bools and null stay.
 fn redact_json_under_secret(v: &mut Json, name: &str) {
     match v {
         Json::String(s) => {
-            if !s.is_empty() && !is_capability_token(s) {
+            if !s.is_empty() && s != REDACTION_MARKER && !is_capability_token(s) {
                 *v = Json::String(REDACTION_MARKER.to_string());
             }
         }
@@ -20521,7 +21217,28 @@ pub fn redact_json(v: &mut Json) {
                     }
                 }
             }
+            let pair_secret: Option<String> =
+                json_pair_secret_from(map.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                    .map(str::to_string);
             for (k, val) in map.iter_mut() {
+                if let Some(pair_name) = pair_secret.as_deref() {
+                    if JSON_PAIR_VALUE_FIELDS.contains(&k.to_ascii_lowercase().as_str()) {
+                        let hide_scalar = match val {
+                            Json::String(s) => pair_value_hides(pair_name, s),
+                            Json::Number(n) => pair_value_hides(pair_name, &n.to_string()),
+                            _ => false,
+                        };
+                        if hide_scalar {
+                            *val = Json::String(REDACTION_MARKER.to_string());
+                            continue;
+                        }
+                        if matches!(val, Json::Array(_) | Json::Object(_)) {
+                            redact_json_under_secret(val, pair_name);
+                            redact_json(val);
+                            continue;
+                        }
+                    }
+                }
                 // A label under a name ending in `type`, or a variable
                 // reference, is no secret; nor is a short word under a setting
                 // name (`token_ttl: "1h"`).
@@ -22895,6 +23612,7 @@ mod steering_name_tests {
             "NETRC",
             "MANOPT",
             "SYSTEMD_PAGER",
+            "SYSTEMD_LESS",
             "OLLAMA_HOST",
             "OLLAMA_MODELS",
         ] {
