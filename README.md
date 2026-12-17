@@ -20,7 +20,7 @@
   <a href="#agentic-benchmark">Benchmark</a> •
   <a href="#ai-agents">AI Agents</a> •
   <a href="#reliable-file-editing-for-llms">File Editing</a> •
-  <a href="#shell-migration-transpilers">Migration</a> •
+  <a href="#shell-migration-and-in-process-posix">Migration &amp; POSIX</a> •
   <a href="#protocols">Protocols</a> •
   <a href="#external-integrations">External Integrations</a> •
   <a href="#ai-context--discoverability">AI Context</a> •
@@ -64,7 +64,8 @@ methodology, per-task token tables, and capability matrices are in
 ### Install
 
 ```bash
-cargo install iron-shell          # from crates.io
+cargo install iron-shell          # shell (`ish`, `ae`, `aimodel`) from crates.io
+cargo install ironshell-lsp       # Language Server Protocol server (optional)
 ```
 
 <details>
@@ -76,12 +77,15 @@ cargo install iron-shell          # from crates.io
 brew tap nervosys/ironshell https://github.com/nervosys/IronShell
 brew install nervosys/ironshell/ironshell
 
+# Python SDK
+pip install ironshell
+
 # From source
 git clone https://github.com/nervosys/IronShell && cd IronShell
 cargo install --path . --bin ish
 
-# Prebuilt binaries for Linux, macOS and Windows
-# https://github.com/nervosys/IronShell/releases
+# Prebuilt binaries for Linux, macOS and Windows (.tar.gz, .zip, .deb, .rpm, WASM)
+# https://github.com/nervosys/IronShell/releases/tag/v14.1.0
 ```
 
 Editor support: `code --install-extension admercs.ironshell`, or
@@ -102,19 +106,21 @@ ish tui                 # full-screen interactive mode
 IronShell was called AetherShell before 14.0.0, and this repository was
 `nervosys/AetherShell` (old links redirect). The library is `ironshell`
 (`use ironshell::...`), published on crates.io as the package `iron-shell`
-because the crates.io name `ironshell` belongs to another project; the Python
+because the crates.io name `ironshell` belongs to another project; the LSP crate
+is `ironshell-lsp` (published as `iron-shell-lsp` through 14.0.6), and the Python
 SDK is `ironshell`. The `ae` command is still installed as an alias of `ish`. Scripts
 must be renamed from `.ae` to `.ish`, and variables from `AETHER_*` to
 `IRONSHELL_*`; the old names are no longer read. What else changed is in
 [CHANGELOG.md](CHANGELOG.md).
 
-Three flags matter more than the rest, and they are what make this shell
+Four flags matter more than the rest, and they are what make this shell
 different from the one you are using now:
 
 ```bash
 ish --agent             # default-deny: destructive effects need approval
 ish --workspace ./sbx   # confine writes and deletes to one directory
 ish --deterministic     # byte-stable canonical JSON, for diffs and snapshots
+ish --explain -c '…'    # preview effect classes and policy decisions without running
 ```
 
 ### Your first five minutes
@@ -250,7 +256,7 @@ Every snippet below is executable as written.
 "text"                      # String
 true                        # Bool
 [1, 2, 3]                   # Array
-{name: "ae", version: 12}   # Record
+{name: "ish", version: 14}  # Record
 ```
 
 ### Bindings
@@ -275,7 +281,7 @@ true || false            # true
 !true                    # false
 ```
 
-`&&`, `||` and `!` are the boolean operators. There is no `and` / `or`.
+`&&`, `||` and `!` are the boolean operators, and `and`, `or` and `not` are accepted as aliases (`not x > 5` parses as `!(x > 5)`).
 
 ### Functions
 
@@ -285,6 +291,9 @@ double(21)                  # 42
 
 let add = fn(a, b) => a + b
 add(2, 3)                   # 5
+
+# Arrow-free lambdas and .field shorthand in pipeline stages:
+ls("src/*.rs") | where(.size > 1024) | map(.name)
 ```
 
 ### Pipelines
@@ -364,11 +373,13 @@ sys_info()                  # {arch: "x86_64", family: "unix", os: "linux", ...}
 exists("/etc/hostname")     # {exists: true, is_file: true, ...}
 ```
 
-### JSON
+### JSON, structured files, and SQL
 
 ```ironshell
-{a: 1} | to_json            # "{\"a\":1}"
-from_json("{\"a\":1}")      # {a: 1}   — a Record, not a string
+{a: 1} | to_json                         # "{\"a\":1}"
+from_json("{\"a\":1}")                   # {a: 1}   — a Record, not a string
+open("Cargo.toml").package.version       # parses JSON, JSONL, TOML, YAML, CSV by extension
+sql("data.json", "select count(*) from t")  # bundled SQLite over typed values or files
 ```
 
 `help()` lists every builtin. `ontology_manifest()` gives an agent the same
@@ -606,23 +617,13 @@ $ ish -c 'ontology_describe("upper")'   # defaulted
 effect: "pure", effect_declared: false
 ```
 
-**Secret hygiene** is on by default in agent mode: known secret shapes (API-key
-prefixes, AWS keys, JWTs, PEM blocks, URL credentials, `key=secret` forms) are
-redacted from agent output *and* the audit log, and reading a secret-named env var
-returns an opaque `[REDACTED:NAME]` handle — so credentials never reach the model's
-context or persist to disk (opt out with `IRONSHELL_REDACT=off` / `IRONSHELL_SECRETS=allow`).
-Programs a shell starts do not get those credentials either: in agent mode a child loses
-every variable whose name is secret-shaped (`*TOKEN*`, `*_API_KEY`, `*SECRET*`, `*PASSWORD*`,
-`*CREDENTIAL*`, and so on, including `GITHUB_TOKEN`, `AWS_SECRET_ACCESS_KEY` and
-`ANTHROPIC_API_KEY`). A tool that needs one names it in `IRONSHELL_CHILD_ENV_KEEP`, as
-comma-separated exact names (`IRONSHELL_CHILD_ENV_KEEP=GH_TOKEN` for `gh`). Human mode is unchanged.
-**Resource governors** (opt-in: `IRONSHELL_MAX_OPS`/`IRONSHELL_MAX_FILES`/`IRONSHELL_MAX_PROCS`/
-`IRONSHELL_MAX_NET`/`IRONSHELL_TIMEOUT_MS`) bound a run's blast radius at the same `guard()`
-chokepoint — a runaway agent loop is stopped with `E_BUDGET_EXCEEDED` rather than
-running unbounded. **Output cap** (opt-in: `IRONSHELL_MAX_OUTPUT_BYTES=<n>`) cuts the printed
-result of a one-shot `ish -c` at `n` bytes, on a UTF-8 boundary, and reports the bytes omitted
-on stderr; the exit status is unchanged, and unset means no cut. It does not cut a streaming
-child's stdout, which goes straight to the terminal.
+**Secret hygiene & private secret entry** are built in end to end. In agent mode, known secret shapes (API-key prefixes, AWS keys, JWTs, PEM blocks, URL credentials, `key=secret` forms, JSON/JSONL/CSV-cell `name`/`value` pairs, and AECON tables) are redacted in place across agent output, stderr, and the audit log — preserving JSON whitespace, numeric spellings, and JSON Schema descriptors — and reading a secret-named env var returns an opaque `[REDACTED:NAME]` handle (opt out with `IRONSHELL_REDACT=off` / `IRONSHELL_SECRETS=allow`). Programs a shell starts lose secret-shaped environment variables unless explicitly listed in `IRONSHELL_CHILD_ENV_KEEP` (`IRONSHELL_CHILD_ENV_KEEP=GH_TOKEN` for `gh`).
+
+For interactive credentials in any mode, **`secret_read()`** (`input.secret`, `input_read_password`, and `ish -b read -s`) reads directly from the terminal device (`/dev/tty` or `CONIN$`) with echo off and registers the value in a process-scoped `Zeroizing` scrubber. Registered secrets are redacted across every display path, stderr writer, display-cut preview, structured JSON/AECON/handle output, and disk-persistence path (the undo journal and transactions keep secret-touching backups in memory only and key digests with an ephemeral HMAC-SHA256 key).
+
+**Container private-key gate & composed-command policy.** In agent mode, one byte-level gate inspects files and archives (PEM, DER at any offset, base64, gzip, zlib, raw deflate, LZMA, tar, zip, ar, and cpio) before they can be read, copied, or archived, failing closed on opaque compressed formats. External command lines — including `sh -c`, `awk`, `xargs`, `tar -T`/`--files-from` (including GNU unique long-option prefixes and nested list directives), `curl -K`/`.curlrc`, and `wget --config` — are resolved and judged before approval so key-naming invocations are refused with `E_POLICY_DENY` and reported as `deny` by `--explain`.
+
+**Resource governors** (opt-in: `IRONSHELL_MAX_OPS`/`IRONSHELL_MAX_FILES`/`IRONSHELL_MAX_PROCS`/`IRONSHELL_MAX_NET`/`IRONSHELL_TIMEOUT_MS`) bound a run's blast radius at the same `guard()` chokepoint — a runaway agent loop is stopped with `E_BUDGET_EXCEEDED` rather than running unbounded. **Output cap** (opt-in: `IRONSHELL_MAX_OUTPUT_BYTES=<n>`) cuts the printed result of a one-shot `ish -c` at `n` bytes, on a UTF-8 boundary, and reports the bytes omitted on stderr; the exit status is unchanged, and unset means no cut. It does not cut a streaming child's stdout, which goes straight to the terminal.
 
 **What an agent cannot change.** In agent mode the workspace root is fixed at startup,
 so a `cd` moves the working directory but not the jail or the audit log. Variables that
@@ -764,7 +765,7 @@ journal both survive across processes, which matters because the SDK runs
 ### Return shapes: compose instead of discover
 
 The agent surface describes inputs (`json_schema`) and danger (`x-effect`). It
-now also describes the **result**, so an agent meeting one of ~1,300 unfamiliar
+now also describes the **result**, so an agent meeting one of 1,200+ unfamiliar
 builtins does not have to run it to learn the shape and then write the pipeline
 it wanted:
 
@@ -1029,17 +1030,18 @@ agent({
 
 ---
 
-## Shell Migration (Transpilers)
+## Shell Migration and In-Process POSIX
 
-IronShell includes built-in transpilers for **Bash**, **Zsh**, and **PowerShell** — making adoption seamless. Run existing scripts directly or pipe shell code through `ish`:
+IronShell runs ordinary POSIX shell scripts **in-process** (`ish -b`, `.sh` files; `src/posix.rs`) and includes transpilers for **Bash**, **Zsh**, and **PowerShell**. Pipelines, `&&`/`||`, variables, `$((...))` arithmetic, `${...}` parameter expansions, redirections, here-strings, `if`/`for`/`while`, `test`/`[`, `set -euo pipefail`, and GNU-compatible core utilities (`ls`, `find`, `grep`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `sed`, `cat`, `tee`, `tr`, `mkdir`, `touch`, `rm`, `rmdir`, `mktemp`, `printf`) run in-process under the same workspace jail, secret redactor, undo journal, and approval gate — never via `bash -c`. On E6 (`benches/agentic/bashcompat.mjs`), 32 of 32 cases match bash byte-for-byte (plus 32 of 32 held-out).
 
 ```bash
 # Run legacy scripts directly (auto-detected by extension)
-ish deploy.sh              # Bash → IronShell
+ish deploy.sh              # In-process POSIX / Bash
 ish setup.zsh              # Zsh  → IronShell
 ish provision.ps1          # PowerShell → IronShell
 
 # Explicit mode flags
+ish -b -c 'printf "%s\n" b a b | sort -u | wc -l'
 ish --bash -c 'ls | grep .rs | wc -l'
 ish --zsh  -c 'ls **/*.txt'
 ish --pwsh -c 'Get-ChildItem *.rs | Measure-Object'
@@ -1303,15 +1305,31 @@ code --install-extension admercs.ironshell
 
 ```ish
 src/
-  main.rs          # Entry point
-  eval.rs          # Expression evaluator
+  main.rs          # Entry point (`ish`, `ae`, `aimodel`)
+  eval.rs          # Expression evaluator & streaming pipelines
   parser.rs        # IronShell syntax parser
-  builtins.rs      # 1,200+ builtin functions
+  builtins.rs      # 1,200+ builtin functions (1,500+ callable names with aliases)
   modules.rs       # Module system (file, sys, net, ...)
-  ai.rs            # AI provider integration
+  posix.rs         # In-process POSIX shell (`ish -b`) & GNU-compatible utilities
+  safety.rs        # Effect taxonomy, workspace jail, redaction, governors
+  security.rs      # Container private-key scanner, archive/SSRF/approval guards
+  secret_input.rs  # Terminal-direct `secret_read` & process-scoped scrubber
+  tx.rs            # Transactions, savepoints, plan/apply
+  journal.rs       # Cross-process reversible session undo journal
+  explain.rs       # Static effect & policy preview (`--explain`)
+  agent_api.rs     # Authenticated HTTP Agent API & OpenAPI schema
+  mcp.rs           # MCP stdio + HTTP server and client
+  ai.rs            # AI providers & local Candle/ONNX inference
   agent.rs         # Autonomous agent framework
   tui/             # Terminal UI components
   transpile/       # Shell transpilers (Bash, Zsh, PowerShell)
+crates/
+  ironshell-lsp/   # Language Server Protocol implementation (`ironshell-lsp`)
+  agentic-eval/    # Standalone four-axis agentic benchmark crate
+editors/
+  vscode/          # VS Code / Cursor extension (`admercs.ironshell`)
+integrations/
+  python/          # Python SDK & LangChain tools (`ironshell`)
 ```
 
 ---
