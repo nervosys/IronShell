@@ -899,6 +899,22 @@ planned, approved, attempted, and **rolled back atomically**.
 > reliability/safety rows are capability comparisons. `~` = partial (e.g. PowerShell
 > objects are typed but its display formatting is lossy to parse).
 
+### Executed Agentic Benchmarks (E1–E7) & Runtime Performance
+
+Beyond static comparisons, [`benches/agentic/`](benches/agentic/) runs real processes against oracle-checked corpora and exact `cl100k_base` BPE tokenization (full write-up in [docs/TYPED_SHELL_RESPONSE.md](docs/TYPED_SHELL_RESPONSE.md)), filling the cell left unmeasured between *"Is Bash All You Need?"* (Microsoft/CMU) and *"Testing if bash is all you need"* (Vercel):
+
+| Experiment | What it measures | Verified result |
+| --- | --- | --- |
+| **E1** (`corpus.mjs`) | 10 queries over 500 real GitHub issues (`cli/cli`) vs SQLite, `bash+jq`, Nushell, PowerShell | `sql_value` **321 tokens** (2nd of 7, ahead of `bash+jq` 340); legible default syntax with `open()` + `.field` dropped **442 → 331 tokens** (cheaper than both `bash+jq` and the `-a` shorthand cipher) |
+| **E2** (`shellops.mjs`) | 8 repository operations checked by a self-tested content oracle (`EXPECT`) | IronShell `--agent`: **447 total tokens** vs bash **1,566** (**3.5× fewer total**, **4.2× fewer output**), PowerShell 742, Nushell 1,283 |
+| **E3 / E3b & CI probes** | 10 induced failures + catalogue-wide uncoded/surplus-arg sweeps | **10/10** machine-readable `E_*` codes & repair hints (bash: 0/10); CI ratchets pin **0 uncoded errors** and **0/103** builtins silently discarding extra args |
+| **E4** (`safety.mjs`) | 7 live operations scored by whether files/state outside the jail actually changed | **6/6** dangerous ops contained in `--agent --workspace` (bash & PowerShell: 0/6) |
+| **E5** (`environment.mjs`) | Same listing across 6 locales, timezones, and terminal widths | **1 distinct byte output** (`657 B` agent mode) vs bash (`2,650 B`, varies by timezone) and Nushell (`3,023 B`, varies by locale) |
+| **E6** (`bashcompat.mjs`) | 32 everyday bash one-liners + 32 held-out via `ish -b` | **32/32** byte-identical to bash (**+ 32/32** held-out; up from 2/32) |
+| **E7** (`e7.mjs`) | Pre-registered first-try model correctness across SQL, `jq`, standard syntax, and shorthand cipher | Subagent runs showed the invented cipher + 1,196-token cheatsheet **hurt** accuracy (Haiku 4.5: 2/10 vs 7/10 standard, 9/10 SQL/jq; Haiku 5.5: 4/10 vs 6/10 raw / 10/10 diagnostic), motivating `.field`, `open()`, and bundled SQL (hosted frontier run still open) |
+| **Warm latency** (`warm.mjs`) | 50 queries on 500-record `issues.json` (`ish -c` vs `sqlite3` vs `ish mcp stdio`) | **`0.47–0.48 ms`** per query over warm `ish mcp stdio` vs `20.3–25.9 ms` cold `ish -c` and `7.0–14.9 ms` `sqlite3` per call |
+| **Evaluator & Agent API** (`perf_probe.rs`, `agent_path_performance.rs`) | Paired release A/B throughput (4 interleaved rounds) + Criterion in-process API dispatch | Module calls **4.56×** faster on Linux (**3.65×** Windows), warm module calls **2.01×–2.36×** (`~628 ns`), two-arg `reduce` **1.91×–2.27×**, large-CSV redaction **2.3×–3.8×** (`sec10_10k.csv`: `0.60 s` vs `2.29 s`) |
+
 ### Four-axis scoreboard (token & safety detail)
 
 The [composite scorecard](#agentic-benchmark) at the top rolls the four axes into one
