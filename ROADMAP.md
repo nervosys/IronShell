@@ -1,8 +1,8 @@
 # IronShell Roadmap
 
-IronShell 14.0.6 shipped on 2026-12-03. The binary is `ish`, and `ae` is
+IronShell 14.1.0 shipped on 2026-12-17. The binary is `ish`, and `ae` is
 installed as an alias. The GitHub release includes six platform archives, a
-WebAssembly archive, a Debian package and an RPM package. [GitHub release](https://github.com/nervosys/IronShell/releases/tag/v14.0.6)
+WebAssembly archive, a Debian package and an RPM package. [GitHub release](https://github.com/nervosys/IronShell/releases/tag/v14.1.0)
 
 The [completion plan](docs/COMPLETION_PLAN.md) and
 [productization plan](docs/PRODUCTIZATION_PLAN.md) record earlier milestones.
@@ -13,15 +13,15 @@ for current status.
 
 ### Validation
 
-- All 14 applicable jobs passed on the v14.0.6 release commit, including the
+- All 14 applicable jobs passed on the v14.1.0 release commit, including the
   Windows, macOS and Linux test suites. The MSRV job checked the native
   workspace on Rust 1.89. The Candle, ONNX and WebAssembly jobs also passed.
-  [Release candidate CI](https://github.com/nervosys/IronShell/actions/runs/47144601850)
+  [Release candidate CI](https://github.com/nervosys/IronShell/actions/runs/50101675996)
 - `security_user_simulation::friendly_user_allowed_commands` passed on Windows
   on 2026-12-03. [Test source](tests/security_user_simulation.rs)
-- As of 2026-12-03, 7,316 standalone `#[test]` attributes appeared under
-  `src/` and `tests/`. The same trees contained 114 `#[ignore]` attributes.
-  There were 649 Rust files directly under `tests/`. The attribute totals
+- As of 2026-12-17, 8,023 standalone `#[test]` attributes appeared under
+  `src/` and `tests/`. The same trees contained 136 `#[ignore]` attributes.
+  There were 699 Rust files directly under `tests/`. The attribute totals
   describe source declarations. Other test macros and pass counts are outside
   those totals.
 
@@ -33,8 +33,8 @@ for current status.
 
 ### Builtin catalogue
 
-The 14.0.6 inventory lists 1,248 builtins in the ontology and accepts 1,521
-callable names including aliases. The inventory found 1,253 distinct
+The 14.1.0 inventory lists 1,239 builtins in the ontology and accepts 1,524
+callable names including aliases. The inventory found 1,256 distinct
 implementations. [Catalogue test](tests/documented_builtin_count.rs)
 
 ```sh
@@ -43,15 +43,15 @@ cargo test --test documented_builtin_count -- --nocapture
 
 ### Distribution
 
-Listings checked on 2026-12-03.
+Listings checked on 2026-12-17.
 
-- **crates.io** — Both Rust crates are at 14.0.6. [iron-shell](https://crates.io/crates/iron-shell/14.0.6) · [ironshell-lsp](https://crates.io/crates/ironshell-lsp/14.0.6) (published as [iron-shell-lsp](https://crates.io/crates/iron-shell-lsp/14.0.6) until 14.0.6)
+- **crates.io** — Both Rust crates are at 14.1.0. [iron-shell](https://crates.io/crates/iron-shell/14.1.0) · [ironshell-lsp](https://crates.io/crates/ironshell-lsp/14.1.0) (published as [iron-shell-lsp](https://crates.io/crates/iron-shell-lsp/14.0.6) until 14.0.6)
 - **PyPI** — The Python SDK is at 1.5.2. [ironshell](https://pypi.org/project/ironshell/1.5.2/)
 - **VS Code** — The Marketplace lists `admercs.ironshell` 1.6.1. Open VSX
   lists 1.6.1 under the earlier `admercs.aethershell` identifier. [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=admercs.ironshell) · [Open VSX](https://open-vsx.org/extension/admercs/aethershell)
 - **Homebrew** — Tap `nervosys/ironshell` using the IronShell repository URL,
   then install `nervosys/ironshell/ironshell`. The formula uses the verified
-  v14.0.6 source archive and SHA-256. [Formula](Formula/ironshell.rb)
+  v14.1.0 source archive and SHA-256. [Formula](Formula/ironshell.rb)
 - **npm** — The WebAssembly build ships as a GitHub release asset. Both
   candidate npm names returned HTTP 404. [@nervosys/aethershell](https://registry.npmjs.org/@nervosys%2Faethershell) · [ironshell_wasm](https://registry.npmjs.org/ironshell_wasm)
 
@@ -84,17 +84,17 @@ and proposed milestones.
 - [ ] Expand coverage for disposable-host tests and optional external tools. Review the test-run memory limits, workflow coverage on unsubmitted branches and test coverage of packaged binaries.
 
 ### Build, platforms and release checks
-- [x] Validate the Rust 1.89 MSRV and supported Candle, ONNX and WebAssembly builds. The versioned CI jobs passed for 14.0.6. [Candidate CI](https://github.com/nervosys/IronShell/actions/runs/47144601850)
+- [x] Validate the Rust 1.89 MSRV and supported Candle, ONNX and WebAssembly builds. The versioned CI jobs passed for 14.1.0. [Candidate CI](https://github.com/nervosys/IronShell/actions/runs/50101675996)
 - [ ] Hardware checks (`hw_battery`, `hw_gpu`, `hw_sensors`, `sys_cpu_freq`) on hardware with a battery, GPU and sensors; `hw_sensors` was null on the maintainer's host. GUI, clipboard and service contracts on a desktop host.
-- [x] Rerun the release version and preflight tests on v14.0.6. Three checks passed on Python 3.12 and eight checks passed on each of Windows PowerShell 5.1 and PowerShell 7.6.
+- [x] Rerun the release version and preflight tests on v14.1.0. Three checks passed on Python 3.12 (in CI) and eight checks passed on each of Windows PowerShell 5.1 and PowerShell 7.
 - [ ] Review installation, upgrade and troubleshooting instructions. The current package identities are under [Distribution](#distribution). Recheck Python extras and clean installation for each supported channel.
-- [ ] Test clean installs, upgrades and uninstall on each supported platform and channel. Exercise typed pipelines, the Agent API, SDK and LSP on those installs. The 14.0.6 Windows ZIP was downloaded, its SHA-256 matched and its binary reported `ish 14.0.6`.
+- [ ] Test clean installs, upgrades and uninstall on each supported platform and channel. Exercise typed pipelines, the Agent API, SDK and LSP on those installs. The 14.1.0 Windows ZIP was downloaded, its SHA-256 matched and its binary reported `ish 14.1.0`.
 - [ ] Final pass: every number in the docs matches the command that produced it.
 
 ### Distribution and ecosystem
 - [ ] Gather current adoption evidence and review GitHub Linguist's submission requirements for `.ish` files.
 - [ ] Chrome Web Store submission of `integrations/browser-extension` (0.2.0). No evidence of a listing.
-- [ ] Decide the supported npm package name and whether to publish it. The WebAssembly archive is available from [GitHub Releases](https://github.com/nervosys/IronShell/releases/tag/v14.0.6).
+- [ ] Decide the supported npm package name and whether to publish it. The WebAssembly archive is available from [GitHub Releases](https://github.com/nervosys/IronShell/releases/tag/v14.1.0).
 - [ ] Landing page on the `ironshell.io` domain. `website/` is deployed by `.github/workflows/website.yml`; the domain was not checked.
 - [ ] Documentation: a review of the book and API reference for completeness; an introduction video; a launch post.
 - [ ] Community proposals include a Discord server, a dedicated code of conduct, a community call, a developer preview, feedback collection and a Product Hunt launch. The contribution guide adopts the Rust Code of Conduct. [Contribution guide](CONTRIBUTING.md)

@@ -7,8 +7,8 @@
 class Ironshell < Formula
   desc "AI-powered typed shell with functional pipelines and multi-agent support"
   homepage "https://github.com/nervosys/IronShell"
-  url "https://github.com/nervosys/IronShell/archive/refs/tags/v14.0.6.tar.gz"
-  sha256 "653825dd0d3449aa91ceb08cd40248cf3aae0c122b8599fcc6727a2fa0b4c4cd"
+  url "https://github.com/nervosys/IronShell/archive/refs/tags/v14.1.0.tar.gz"
+  sha256 "37e20093fe06cb72aa43d7bd6d9453858747c1945ca07231260ff230bc0879f2"
   license "AGPL-3.0-or-later"
   head "https://github.com/nervosys/IronShell.git", branch: "master"
 
