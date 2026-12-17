@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [14.1.0]
+
 ### Security and data (round 113)
 
 - **Fixed (S-H1 of round 112, a round 111 D-M2 regression):** a CSV/TSV JSON cell skipped strict JSON redaction whenever the text rule hid any value in that cell, leaking sibling array, short-string, numeric (`pin`/`otp`), escaped-string and nested-object secrets through `cat`, `file.read`, `to_csv`, `--deterministic` and MCP. JSON documents, JSONL lines and CSV JSON cells are now structurally span-redacted in place (`redact_json_text_spans`), hiding every secret member (`redact_json` and `name`/`value` pairs alike) while preserving original whitespace, numeric spellings (`1e5`, `NaN`), duplicate keys, array brackets and JSON Schema property descriptors, followed by the full text and escape passes.
@@ -6986,7 +6988,8 @@ N/A - Initial release
 
 See [ROADMAP.md](ROADMAP.md) for upcoming features.
 
-[Unreleased]: https://github.com/nervosys/IronShell/compare/v14.0.6...HEAD
+[Unreleased]: https://github.com/nervosys/IronShell/compare/v14.1.0...HEAD
+[14.1.0]: https://github.com/nervosys/IronShell/compare/v14.0.6...v14.1.0
 [14.0.6]: https://github.com/nervosys/IronShell/compare/v14.0.5...v14.0.6
 [14.0.5]: https://github.com/nervosys/IronShell/compare/v14.0.4...v14.0.5
 [14.0.4]: https://github.com/nervosys/IronShell/compare/v14.0.3...v14.0.4

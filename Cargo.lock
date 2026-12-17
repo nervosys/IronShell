@@ -2603,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "iron-shell"
-version = "14.0.6"
+version = "14.1.0"
 dependencies = [
  "agentic-eval",
  "anyhow",
@@ -2732,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "ironshell-lsp"
-version = "14.0.6"
+version = "14.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
