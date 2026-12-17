@@ -48,12 +48,16 @@ Listings checked on 2026-12-17.
 - **crates.io** — Both Rust crates are at 14.1.0. [iron-shell](https://crates.io/crates/iron-shell/14.1.0) · [ironshell-lsp](https://crates.io/crates/ironshell-lsp/14.1.0) (published as [iron-shell-lsp](https://crates.io/crates/iron-shell-lsp/14.0.6) until 14.0.6)
 - **PyPI** — The Python SDK is at 1.5.2. [ironshell](https://pypi.org/project/ironshell/1.5.2/)
 - **VS Code** — The Marketplace lists `admercs.ironshell` 1.6.1. Open VSX
-  lists 1.6.1 under the earlier `admercs.aethershell` identifier. [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=admercs.ironshell) · [Open VSX](https://open-vsx.org/extension/admercs/aethershell)
+  lists 1.6.1 under the earlier `admercs.aethershell` identifier. Source is
+  prepared and tested at 1.6.2 (78/78 tests; `ironshell-lsp` lookup) awaiting
+  a renewed `admercs` Marketplace PAT. [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=admercs.ironshell) · [Open VSX](https://open-vsx.org/extension/admercs/aethershell)
 - **Homebrew** — Tap `nervosys/ironshell` using the IronShell repository URL,
   then install `nervosys/ironshell/ironshell`. The formula uses the verified
   v14.1.0 source archive and SHA-256. [Formula](Formula/ironshell.rb)
-- **npm** — The WebAssembly build ships as a GitHub release asset. Both
-  candidate npm names returned HTTP 404. [@nervosys/aethershell](https://registry.npmjs.org/@nervosys%2Faethershell) · [ironshell_wasm](https://registry.npmjs.org/ironshell_wasm)
+- **npm** — The target package name is `@nervosys/ironshell` (updated in
+  `.github/workflows/release.yml` and `web/` on 2026-12-17; returns HTTP 404
+  until `NPM_TOKEN` is configured). The WebAssembly build ships as a GitHub
+  release asset. [@nervosys/ironshell](https://registry.npmjs.org/@nervosys%2Fironshell)
 
 ---
 
@@ -88,13 +92,13 @@ and proposed milestones.
 - [ ] Hardware checks (`hw_battery`, `hw_gpu`, `hw_sensors`, `sys_cpu_freq`) on hardware with a battery, GPU and sensors; `hw_sensors` was null on the maintainer's host. GUI, clipboard and service contracts on a desktop host.
 - [x] Rerun the release version and preflight tests on v14.1.0. Three checks passed on Python 3.12 (in CI) and eight checks passed on each of Windows PowerShell 5.1 and PowerShell 7.
 - [ ] Review installation, upgrade and troubleshooting instructions. The current package identities are under [Distribution](#distribution). Recheck Python extras and clean installation for each supported channel.
-- [ ] Test clean installs, upgrades and uninstall on each supported platform and channel. Exercise typed pipelines, the Agent API, SDK and LSP on those installs. The 14.1.0 Windows ZIP was downloaded, its SHA-256 matched and its binary reported `ish 14.1.0`.
-- [ ] Final pass: every number in the docs matches the command that produced it.
+- [ ] Test clean installs, upgrades and uninstall on each supported platform and channel. Exercise typed pipelines, the Agent API, SDK and LSP on those installs. On Windows (2026-12-17), the 14.1.0 Windows ZIP matched its SHA-256 and passed typed pipelines, POSIX subset, authenticated Agent API (`/health` and `POST /api/v1/call/ls`), and Python SDK (`202/202` sync pytest checks); `cargo install ironshell-lsp --version 14.1.0 --locked` from crates.io passed LSP `initialize`/`shutdown`/`exit` reporting `14.1.0`.
+- [x] Final pass: every number in the docs matches the command that produced it (checked 2026-12-17 across `ROADMAP.md`, `llms-full.txt`, `llms.txt`, `AGENTS.md`, and `.well-known/openapi.yaml`).
 
 ### Distribution and ecosystem
 - [ ] Gather current adoption evidence and review GitHub Linguist's submission requirements for `.ish` files.
 - [ ] Chrome Web Store submission of `integrations/browser-extension` (0.2.0). No evidence of a listing.
-- [ ] Decide the supported npm package name and whether to publish it. The WebAssembly archive is available from [GitHub Releases](https://github.com/nervosys/IronShell/releases/tag/v14.1.0).
+- [x] Decide the supported npm package name (`@nervosys/ironshell`, decided 2026-12-17; `.github/workflows/release.yml` and `web/` updated; awaiting `NPM_TOKEN` for first publish). The WebAssembly archive is available from [GitHub Releases](https://github.com/nervosys/IronShell/releases/tag/v14.1.0).
 - [ ] Landing page on the `ironshell.io` domain. `website/` is deployed by `.github/workflows/website.yml`; the domain was not checked.
 - [ ] Documentation: a review of the book and API reference for completeness; an introduction video; a launch post.
 - [ ] Community proposals include a Discord server, a dedicated code of conduct, a community call, a developer preview, feedback collection and a Product Hunt launch. The contribution guide adopts the Rust Code of Conduct. [Contribution guide](CONTRIBUTING.md)

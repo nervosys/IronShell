@@ -1,5 +1,5 @@
 /**
- * @nervosys/aethershell - JavaScript/TypeScript Wrapper
+ * @nervosys/ironshell - JavaScript/TypeScript Wrapper
  * 
  * High-level API wrapper around the WASM bindings.
  * Provides async/await support and typed helpers.

@@ -5,6 +5,13 @@ All notable changes to the IronShell VS Code extension are documented here.
 The extension is versioned independently of the IronShell shell itself; the
 shell's changelog lives at the repository root.
 
+## [1.6.2] - 2026-12-17
+
+### Changed
+
+- **Language server binary lookup updated for IronShell 14.1+.** Auto-discovery now looks for `ironshell-lsp` first (in local `target/{release,debug}` builds and on `PATH`), falling back to the legacy `iron-shell-lsp` name shipped through 14.0.6.
+- Updated extension README title and packaging instructions for IronShell.
+
 ## [1.6.1] - 2026-09-03
 
 Two commands had never worked, seven hover entries described builtins that do

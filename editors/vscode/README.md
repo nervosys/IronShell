@@ -1,4 +1,4 @@
-# ÆtherShell Extension for VS Code
+# IronShell Extension for VS Code
 
 This extension provides language support for [IronShell](https://github.com/nervosys/IronShell), a typed, functional shell with AI capabilities.
 
@@ -59,7 +59,7 @@ cursor --install-extension admercs.ironshell
 or install a `.vsix` directly, which always works:
 
 ```bash
-cursor --install-extension ironshell-1.6.0.vsix
+cursor --install-extension ironshell-1.6.2.vsix
 ```
 
 In the UI: **Extensions → … → Install from VSIX**.

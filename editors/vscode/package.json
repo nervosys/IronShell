@@ -2,7 +2,7 @@
   "name": "ironshell",
   "displayName": "IronShell",
   "description": "Language support for IronShell - a typed, functional shell with AI capabilities",
-  "version": "1.6.1",
+  "version": "1.6.2",
   "publisher": "admercs",
   "license": "AGPL-3.0-or-later",
   "engines": {

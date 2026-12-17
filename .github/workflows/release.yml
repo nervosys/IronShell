@@ -225,7 +225,18 @@ jobs:
                   CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
               id: cargo_publish
               run: |
-                  cargo publish --features native
+                  set -euo pipefail
+                  VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+                  cargo publish --locked
+                  for attempt in $(seq 1 24); do
+                    if curl -sfA "ironshell-release-verify" \
+                         "https://crates.io/api/v1/crates/iron-shell/${VERSION}" >/dev/null; then
+                      break
+                    fi
+                    sleep 10
+                  done
+                  sleep 15
+                  cargo publish --manifest-path crates/ironshell-lsp/Cargo.toml --locked
               # CORRECTION (2026-08-07): an earlier version of this comment said
               # this step "demonstrably works — crates.io has the published
               # versions". That was wrong, and wrong in the same way as the
@@ -282,25 +293,33 @@ jobs:
 
                   if curl -sfA "ironshell-release-verify" \
                        "https://crates.io/api/v1/crates/iron-shell/${VERSION}" >/dev/null; then
-                    ON_REGISTRY=yes
+                    SHELL_ON_REGISTRY=yes
                   else
-                    ON_REGISTRY=no
+                    SHELL_ON_REGISTRY=no
+                  fi
+
+                  if curl -sfA "ironshell-release-verify" \
+                       "https://crates.io/api/v1/crates/ironshell-lsp/${VERSION}" >/dev/null; then
+                    LSP_ON_REGISTRY=yes
+                  else
+                    LSP_ON_REGISTRY=no
                   fi
 
                   {
-                    echo "### crates.io — \`iron-shell\` ${VERSION}"
+                    echo "### crates.io — \`iron-shell\` & \`ironshell-lsp\` ${VERSION}"
                     echo
                     echo "| check | result |"
                     echo "| --- | --- |"
                     echo "| this run's \`cargo publish\` | ${OUTCOME} |"
-                    echo "| present on crates.io | ${ON_REGISTRY} |"
+                    echo "| \`iron-shell\` on crates.io | ${SHELL_ON_REGISTRY} |"
+                    echo "| \`ironshell-lsp\` on crates.io | ${LSP_ON_REGISTRY} |"
                   } | tee -a "$GITHUB_STEP_SUMMARY"
 
                   if [ "$OUTCOME" != "success" ]; then
                     {
                       echo
                       echo "⛔ **This run did not publish.** The publish step exited non-zero"
-                      echo "(see its log above). If \`present on crates.io\` is \`yes\`, the"
+                      echo "(see its log above). If the crates are on crates.io anyway, the"
                       echo "version got there some other way — most likely a manual"
                       echo "\`cargo publish\` — which is not a working release pipeline."
                       echo
@@ -311,13 +330,13 @@ jobs:
                     exit 1
                   fi
 
-                  if [ "$ON_REGISTRY" != "yes" ]; then
-                    echo "⛔ publish reported success but ${VERSION} is not on crates.io." \
+                  if [ "$SHELL_ON_REGISTRY" != "yes" ] || [ "$LSP_ON_REGISTRY" != "yes" ]; then
+                    echo "⛔ publish reported success but ${VERSION} is missing from crates.io (iron-shell=${SHELL_ON_REGISTRY}, ironshell-lsp=${LSP_ON_REGISTRY})." \
                       | tee -a "$GITHUB_STEP_SUMMARY"
                     exit 1
                   fi
 
-                  echo "✅ this run published ${VERSION} to crates.io." \
+                  echo "✅ this run published iron-shell and ironshell-lsp ${VERSION} to crates.io." \
                     | tee -a "$GITHUB_STEP_SUMMARY"
 
     publish-npm:
@@ -346,7 +365,8 @@ jobs:
                   wasm-pack build --target web --release
 
             - name: Name the package
-              # The name was decided on 2026-08-11: **`@nervosys/aethershell`**.
+              # The name was updated on 2026-12-17 after the IronShell rename:
+              # **`@nervosys/ironshell`** (replacing the pre-rename `@nervosys/aethershell`).
               #
               # wasm-pack derives the manifest name from the crate name in
               # web/Cargo.toml, which is `ironshell_wasm` — so the artifact this job
@@ -358,7 +378,7 @@ jobs:
               run: |
                   set -euo pipefail
                   PKG=web/pkg/package.json
-                  jq '.name = "@nervosys/aethershell"' "$PKG" > "$PKG.tmp"
+                  jq '.name = "@nervosys/ironshell"' "$PKG" > "$PKG.tmp"
                   mv "$PKG.tmp" "$PKG"
                   echo "publishing as $(jq -r .name "$PKG") $(jq -r .version "$PKG")"
 
@@ -396,7 +416,7 @@ jobs:
               # published (web/pkg/package.json) rather than assumed, so this
               # verifies whatever was really sent. wasm-pack generates that file
               # with the crate's name (`ironshell_wasm`); the "Name the package" step
-              # rewrites it to `@nervosys/aethershell` beforehand. Reading it back
+              # rewrites it to `@nervosys/ironshell` beforehand. Reading it back
               # here means a change to that step cannot silently desync the check.
               if: always()
               run: |
@@ -419,7 +439,7 @@ jobs:
                       echo "\`${{ steps.npm_publish.outcome }}\`. As of 2026-08-07 the cause"
                       echo "was an unset \`NPM_TOKEN\` (\`npm error code ENEEDAUTH\`)."
                       echo
-                      echo "The name is settled (2026-08-11): \`@nervosys/aethershell\`,"
+                      echo "The name is settled (2026-12-17): \`@nervosys/ironshell\`,"
                       echo "set on the manifest by the \"Name the package\" step above."
                       echo "This artifact reports \`${NAME}\`. Setting \`NPM_TOKEN\` is now the"
                       echo "only thing between this job and a first publish — which claims"

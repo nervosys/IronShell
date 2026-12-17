@@ -1,5 +1,5 @@
 {
-    "name": "@nervosys/aethershell",
+    "name": "@nervosys/ironshell",
     "version": "10.0.0",
     "description": "IronShell - AI-powered typed shell for the browser",
     "main": "ironshell.js",

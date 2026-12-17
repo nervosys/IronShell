@@ -1,11 +1,11 @@
-// TypeScript definitions for @nervosys/aethershell
+// TypeScript definitions for @nervosys/ironshell
 // WebAssembly bindings for IronShell - AI-powered typed shell
 
 /**
  * Initialize the WASM module. Must be called before using any other functions.
  * @example
  * ```typescript
- * import init, { IronShell } from '@nervosys/aethershell';
+ * import init, { IronShell } from '@nervosys/ironshell';
  * await init();
  * ```
  */

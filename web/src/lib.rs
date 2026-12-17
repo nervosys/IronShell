@@ -5,7 +5,7 @@
 //!
 //! ## Usage (JavaScript)
 //! ```javascript
-//! import init, { IronShellWasm, ish_eval, ish_parse, ish_version } from '@nervosys/aethershell';
+//! import init, { IronShellWasm, ish_eval, ish_parse, ish_version } from '@nervosys/ironshell';
 //! await init();
 //!
 //! // Simple one-off evaluation

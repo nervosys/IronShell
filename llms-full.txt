@@ -3,7 +3,7 @@
 > One language, every platform, deterministic typed output — the shell built for AI agents.
 > Version: 14.1.0 | License: AGPL-3.0-or-later | Language: Rust
 > Repository: https://github.com/nervosys/IronShell
-> Crate: https://crates.io/crates/iron-shell (733 KiB compressed)
+> Crate: https://crates.io/crates/iron-shell (3.1 MiB compressed)
 
 This file contains everything an AI model needs to understand, use, and generate IronShell code.
 
@@ -509,8 +509,8 @@ file               # => {read, write, exists, copy, move, patch, ...}
 - **VS Code**: https://marketplace.visualstudio.com/items?itemName=admercs.ironshell
 - **Keywords**: shell, ai, multi-agent, functional, multimodal, typed-pipelines, mcp
 - **Categories**: command-line-utilities, development-tools
-- **Tests**: 3,572 passing on Windows, 3,582 on Linux (`cargo test --workspace`, 2026-10-23)
-- **Source**: ~198,000 lines (src/)
+- **Tests**: 8,023 standalone `#[test]` declarations across `src/` and `tests/` (699 integration test files, checked 2026-12-17; CI 14/14 green on Linux, macOS and Windows)
+- **Source**: ~327,000 lines (src/, 327,322 measured 2026-12-17)
 - **Builtins**: 1,200+ in the ontology (1,400+ callable names with aliases) across 108 modules
 - **File Extension**: `.ish`
 - **MIME Type**: `text/x-ironshell`
