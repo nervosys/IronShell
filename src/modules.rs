@@ -1645,6 +1645,61 @@ fn module_table() -> &'static [(&'static str, Value)] {
     TABLE.get_or_init(all_modules).as_slice()
 }
 
+/// IronManager module: im.board(), im.status(), im.plan(), im.hire(), im.steer(), etc.
+pub fn im_module() -> Value {
+    module(&[
+        ("approve", "im_approve"),
+        ("benchmarks_import", "im_benchmarks_import"),
+        ("board", "im_board"),
+        ("bridge_sync", "im_bridge_sync"),
+        ("brief", "im_brief"),
+        ("calibrate", "im_calibrate"),
+        ("call", "im_call"),
+        ("compare", "im_compare"),
+        ("delegate", "im_delegate"),
+        ("deny", "im_deny"),
+        ("director_status", "im_director_status"),
+        ("director_steer", "im_director_steer"),
+        ("events", "im_events"),
+        ("export", "im_export"),
+        ("found", "im_found"),
+        ("hire", "im_hire"),
+        ("init", "im_init"),
+        ("introspect", "im_introspect"),
+        ("irongate_catalog", "im_irongate_catalog"),
+        ("irongate_charge", "im_irongate_charge"),
+        ("judge", "im_judge"),
+        ("launch", "im_launch"),
+        ("lease_block", "im_lease_block"),
+        ("lease_list", "im_lease_list"),
+        ("lease_unblock", "im_lease_unblock"),
+        ("memory_recall", "im_memory_recall"),
+        ("memory_remember", "im_memory_remember"),
+        ("memory_sync", "im_memory_sync"),
+        ("plan", "im_plan"),
+        ("probe", "im_probe"),
+        ("propose", "im_propose"),
+        ("provider_add", "im_provider_add"),
+        ("provider_list", "im_provider_list"),
+        ("provider_remove", "im_provider_remove"),
+        ("rank", "im_rank"),
+        ("reclaim", "im_reclaim"),
+        ("report", "im_report"),
+        ("report_done", "im_report_done"),
+        ("resolve", "im_resolve"),
+        ("review", "im_review"),
+        ("run", "im_run"),
+        ("serve_stop", "im_serve_stop"),
+        ("settings", "im_settings"),
+        ("status", "im_status"),
+        ("steer", "im_steer"),
+        ("suggest", "im_suggest"),
+        ("sweep", "im_sweep"),
+        ("transcript", "im_transcript"),
+        ("verify", "im_verify"),
+    ])
+}
+
 pub fn all_modules() -> Vec<(&'static str, Value)> {
     vec![
         ("sys", sys_module()),
@@ -1757,6 +1812,7 @@ pub fn all_modules() -> Vec<(&'static str, Value)> {
         ("iperf3", iperf3_module()),
         ("nc", nc_module()),
         ("netcat", nc_module()),
+        ("im", im_module()),
     ]
 }
 
@@ -1768,7 +1824,7 @@ mod tests {
     /// `README.md`. It had drifted badly — `lib.rs` claimed "50 modules" against
     /// a real 108 — so this pins it. If you add or remove a module, update those
     /// three places and this number together.
-    const DOCUMENTED_MODULE_COUNT: usize = 108;
+    const DOCUMENTED_MODULE_COUNT: usize = 109;
 
     #[test]
     fn documented_module_count_matches_the_registry() {

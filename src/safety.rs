@@ -631,6 +631,22 @@ fn classified_effect(name: &str) -> Option<Effect> {
         // weaker. `vault_convert` additionally writes a converted model.
         "vault_models" | "vault_conversions" | "ai_supported_conversions" => Some(Effect::Exec),
         "vault_convert" | "ai_convert_model" => Some(Effect::Exec),
+        // IronManager integration (src/ironmanager.rs). Read-only queries inspect
+        // IronManager's verified journal/memory without executing caller code;
+        // mutating/orchestration commands spawn worktrees/workers/models (`Exec`);
+        // person-only decisions (`im_approve`, `im_deny`, `im_resolve`,
+        // `im_report_done`) are `Privileged` (denied in Agent mode + TTY-gated).
+        "im_board" | "im_status" | "im_events" | "im_introspect" | "im_verify" | "im_settings"
+        | "im_brief" | "im_review" | "im_transcript" | "im_provider_list" | "im_lease_list"
+        | "im_rank" | "im_compare" | "im_irongate_catalog" | "im_memory_recall"
+        | "im_director_status" => Some(Effect::ReadLocal),
+        "im_init" | "im_plan" | "im_hire" | "im_launch" | "im_run" | "im_serve_stop"
+        | "im_steer" | "im_report" | "im_judge" | "im_propose" | "im_suggest" | "im_calibrate"
+        | "im_sweep" | "im_export" | "im_provider_add" | "im_provider_remove" | "im_probe"
+        | "im_lease_block" | "im_lease_unblock" | "im_benchmarks_import" | "im_irongate_charge"
+        | "im_memory_sync" | "im_memory_remember" | "im_found" | "im_delegate" | "im_reclaim"
+        | "im_director_steer" | "im_bridge_sync" | "im_call" => Some(Effect::Exec),
+        "im_approve" | "im_deny" | "im_resolve" | "im_report_done" => Some(Effect::Privileged),
 
         // ════════════════════════════════════════════════════════════
         // Process-spawning builtins, classified from their argv (§12).
@@ -13880,12 +13896,15 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "CUDA_PATH",
         "CUDA_HOME",
         "CUDA_ROOT",
+        "IRONMANAGER",
     ];
     const PREFIXES: &[&str] = &[
         "IRONSHELL_",
         "IRONGATE_",
         "IRONVAULT_",
         "IRONWORKS_",
+        "IRONMANAGER_",
+        "RODEO_IRONMANAGER_",
         "VLLM_",
         "LLAMACPP_",
         "LLAMA_CPP_",

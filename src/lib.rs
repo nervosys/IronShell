@@ -31,7 +31,7 @@
 //!
 //! ### Native-only (behind `native` feature)
 //! - [`eval`] — Expression evaluator and runtime semantics
-//! - [`builtins`] — 1,200+ built-in functions across 108 modules
+//! - [`builtins`] — 1,200+ built-in functions across 109 modules
 //! - [`modules`] — Module system mapping `module.function()` syntax to builtins
 //! - [`ai`] / [`ai_api`] — Multi-provider AI integration
 //! - [`agent`] / [`agent_api`] — Autonomous agent framework and HTTP API
@@ -135,7 +135,7 @@ pub mod ai_api;
 /// Authentication — token and credential management.
 #[cfg(feature = "native")]
 pub mod auth;
-/// Built-in functions — 1,200+ typed builtins across 108 modules.
+/// Built-in functions — 1,200+ typed builtins across 109 modules.
 #[cfg(feature = "native")]
 pub mod builtins;
 /// Dates and times on `jiff`, in the text forms the shell has always written.
@@ -172,6 +172,9 @@ pub mod handles;
 /// Size-capped reads of AI provider and plugin HTTP response bodies.
 #[cfg(feature = "native")]
 pub mod http_body;
+/// IronManager — full CLI integration for supervised multi-agent worktrees and boards.
+#[cfg(feature = "native")]
+pub mod ironmanager;
 /// Reversible sessions — capture what a mutating call overwrites, so it can be
 /// rewound.
 #[cfg(feature = "native")]

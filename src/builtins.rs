@@ -4638,6 +4638,55 @@ pub const FALLBACK_BUILTINS: &[(&str, &str)] = &[
     ("handle", "bi_handle"),
     ("handle_drop", "bi_handle_drop"),
     ("handles", "bi_handles"),
+    ("im_approve", "bi_im_approve"),
+    ("im_benchmarks_import", "bi_im_benchmarks_import"),
+    ("im_board", "bi_im_board"),
+    ("im_bridge_sync", "bi_im_bridge_sync"),
+    ("im_brief", "bi_im_brief"),
+    ("im_calibrate", "bi_im_calibrate"),
+    ("im_call", "bi_im_call"),
+    ("im_compare", "bi_im_compare"),
+    ("im_delegate", "bi_im_delegate"),
+    ("im_deny", "bi_im_deny"),
+    ("im_director_status", "bi_im_director_status"),
+    ("im_director_steer", "bi_im_director_steer"),
+    ("im_events", "bi_im_events"),
+    ("im_export", "bi_im_export"),
+    ("im_found", "bi_im_found"),
+    ("im_hire", "bi_im_hire"),
+    ("im_init", "bi_im_init"),
+    ("im_introspect", "bi_im_introspect"),
+    ("im_irongate_catalog", "bi_im_irongate_catalog"),
+    ("im_irongate_charge", "bi_im_irongate_charge"),
+    ("im_judge", "bi_im_judge"),
+    ("im_launch", "bi_im_launch"),
+    ("im_lease_block", "bi_im_lease_block"),
+    ("im_lease_list", "bi_im_lease_list"),
+    ("im_lease_unblock", "bi_im_lease_unblock"),
+    ("im_memory_recall", "bi_im_memory_recall"),
+    ("im_memory_remember", "bi_im_memory_remember"),
+    ("im_memory_sync", "bi_im_memory_sync"),
+    ("im_plan", "bi_im_plan"),
+    ("im_probe", "bi_im_probe"),
+    ("im_propose", "bi_im_propose"),
+    ("im_provider_add", "bi_im_provider_add"),
+    ("im_provider_list", "bi_im_provider_list"),
+    ("im_provider_remove", "bi_im_provider_remove"),
+    ("im_rank", "bi_im_rank"),
+    ("im_reclaim", "bi_im_reclaim"),
+    ("im_report", "bi_im_report"),
+    ("im_report_done", "bi_im_report_done"),
+    ("im_resolve", "bi_im_resolve"),
+    ("im_review", "bi_im_review"),
+    ("im_run", "bi_im_run"),
+    ("im_serve_stop", "bi_im_serve_stop"),
+    ("im_settings", "bi_im_settings"),
+    ("im_status", "bi_im_status"),
+    ("im_steer", "bi_im_steer"),
+    ("im_suggest", "bi_im_suggest"),
+    ("im_sweep", "bi_im_sweep"),
+    ("im_transcript", "bi_im_transcript"),
+    ("im_verify", "bi_im_verify"),
     ("irongate", "bi_ai_gateway"),
     ("is_type", "bi_is_type"),
     ("journal", "bi_journal"),
@@ -5053,6 +5102,57 @@ fn call_with_input_inner(
         "vault_models" | "vault-models" => bi_vault_models(input),
         "vault_conversions" | "vault-conversions" => bi_vault_conversions(input),
         "vault_convert" | "vault-convert" => bi_vault_convert(args, input),
+
+        // IronManager integration (src/ironmanager.rs)
+        "im_approve" => bi_im_approve(args, input),
+        "im_benchmarks_import" => bi_im_benchmarks_import(args, input),
+        "im_board" => bi_im_board(args, input),
+        "im_bridge_sync" => bi_im_bridge_sync(args, input),
+        "im_brief" => bi_im_brief(args, input),
+        "im_calibrate" => bi_im_calibrate(args, input),
+        "im_call" => bi_im_call(args, input),
+        "im_compare" => bi_im_compare(args, input),
+        "im_delegate" => bi_im_delegate(args, input),
+        "im_deny" => bi_im_deny(args, input),
+        "im_director_status" => bi_im_director_status(args, input),
+        "im_director_steer" => bi_im_director_steer(args, input),
+        "im_events" => bi_im_events(args, input),
+        "im_export" => bi_im_export(args, input),
+        "im_found" => bi_im_found(args, input),
+        "im_hire" => bi_im_hire(args, input),
+        "im_init" => bi_im_init(args, input),
+        "im_introspect" => bi_im_introspect(args, input),
+        "im_irongate_catalog" => bi_im_irongate_catalog(args, input),
+        "im_irongate_charge" => bi_im_irongate_charge(args, input),
+        "im_judge" => bi_im_judge(args, input),
+        "im_launch" => bi_im_launch(args, input),
+        "im_lease_block" => bi_im_lease_block(args, input),
+        "im_lease_list" => bi_im_lease_list(args, input),
+        "im_lease_unblock" => bi_im_lease_unblock(args, input),
+        "im_memory_recall" => bi_im_memory_recall(args, input),
+        "im_memory_remember" => bi_im_memory_remember(args, input),
+        "im_memory_sync" => bi_im_memory_sync(args, input),
+        "im_plan" => bi_im_plan(args, input),
+        "im_probe" => bi_im_probe(args, input),
+        "im_propose" => bi_im_propose(args, input),
+        "im_provider_add" => bi_im_provider_add(args, input),
+        "im_provider_list" => bi_im_provider_list(args, input),
+        "im_provider_remove" => bi_im_provider_remove(args, input),
+        "im_rank" => bi_im_rank(args, input),
+        "im_reclaim" => bi_im_reclaim(args, input),
+        "im_report" => bi_im_report(args, input),
+        "im_report_done" => bi_im_report_done(args, input),
+        "im_resolve" => bi_im_resolve(args, input),
+        "im_review" => bi_im_review(args, input),
+        "im_run" => bi_im_run(args, input),
+        "im_serve_stop" => bi_im_serve_stop(args, input),
+        "im_settings" => bi_im_settings(args, input),
+        "im_status" => bi_im_status(args, input),
+        "im_steer" => bi_im_steer(args, input),
+        "im_suggest" => bi_im_suggest(args, input),
+        "im_sweep" => bi_im_sweep(args, input),
+        "im_transcript" => bi_im_transcript(args, input),
+        "im_verify" => bi_im_verify(args, input),
 
         // Local Inference
         "ai_local_backends" | "ai-local-backends" => bi_ai_local_backends(),
@@ -16036,6 +16136,158 @@ fn bi_vault_convert(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     rec.insert("validated".to_string(), Value::Bool(validate));
     rec.insert("report".to_string(), Value::Str(stdout.trim().to_string()));
     Ok(Value::Record(rec))
+}
+
+// ============================================================================
+// IronManager Builtins (thin delegators into crate::ironmanager)
+// ============================================================================
+
+fn bi_im_approve(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_approve(args, input)
+}
+fn bi_im_benchmarks_import(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_benchmarks_import(args, input)
+}
+fn bi_im_board(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_board(args, input)
+}
+fn bi_im_bridge_sync(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_bridge_sync(args, input)
+}
+fn bi_im_brief(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_brief(args, input)
+}
+fn bi_im_calibrate(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_calibrate(args, input)
+}
+fn bi_im_call(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_call(args, input)
+}
+fn bi_im_compare(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_compare(args, input)
+}
+fn bi_im_delegate(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_delegate(args, input)
+}
+fn bi_im_deny(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_deny(args, input)
+}
+fn bi_im_director_status(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_director_status(args, input)
+}
+fn bi_im_director_steer(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_director_steer(args, input)
+}
+fn bi_im_events(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_events(args, input)
+}
+fn bi_im_export(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_export(args, input)
+}
+fn bi_im_found(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_found(args, input)
+}
+fn bi_im_hire(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_hire(args, input)
+}
+fn bi_im_init(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_init(args, input)
+}
+fn bi_im_introspect(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_introspect(args, input)
+}
+fn bi_im_irongate_catalog(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_irongate_catalog(args, input)
+}
+fn bi_im_irongate_charge(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_irongate_charge(args, input)
+}
+fn bi_im_judge(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_judge(args, input)
+}
+fn bi_im_launch(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_launch(args, input)
+}
+fn bi_im_lease_block(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_lease_block(args, input)
+}
+fn bi_im_lease_list(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_lease_list(args, input)
+}
+fn bi_im_lease_unblock(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_lease_unblock(args, input)
+}
+fn bi_im_memory_recall(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_memory_recall(args, input)
+}
+fn bi_im_memory_remember(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_memory_remember(args, input)
+}
+fn bi_im_memory_sync(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_memory_sync(args, input)
+}
+fn bi_im_plan(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_plan(args, input)
+}
+fn bi_im_probe(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_probe(args, input)
+}
+fn bi_im_propose(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_propose(args, input)
+}
+fn bi_im_provider_add(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_provider_add(args, input)
+}
+fn bi_im_provider_list(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_provider_list(args, input)
+}
+fn bi_im_provider_remove(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_provider_remove(args, input)
+}
+fn bi_im_rank(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_rank(args, input)
+}
+fn bi_im_reclaim(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_reclaim(args, input)
+}
+fn bi_im_report(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_report(args, input)
+}
+fn bi_im_report_done(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_report_done(args, input)
+}
+fn bi_im_resolve(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_resolve(args, input)
+}
+fn bi_im_review(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_review(args, input)
+}
+fn bi_im_run(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_run(args, input)
+}
+fn bi_im_serve_stop(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_serve_stop(args, input)
+}
+fn bi_im_settings(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_settings(args, input)
+}
+fn bi_im_status(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_status(args, input)
+}
+fn bi_im_steer(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_steer(args, input)
+}
+fn bi_im_suggest(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_suggest(args, input)
+}
+fn bi_im_sweep(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_sweep(args, input)
+}
+fn bi_im_transcript(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_transcript(args, input)
+}
+fn bi_im_verify(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
+    crate::ironmanager::bi_im_verify(args, input)
 }
 
 /// ai_local_backends() - List available local inference backends

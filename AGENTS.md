@@ -19,7 +19,7 @@ AI agents today are forced to interact with shells designed decades ago for huma
 
 ## What Is IronShell?
 
-IronShell eliminates this entire class of failure. It provides a single cross-platform shell language with deterministic, typed output — every command returns structured data (Int, Float, String, Array, Record, Lambda), not raw text. An ontology built into the shell makes commands, their arguments, and their return types discoverable by AI agents without documentation scraping or prompt engineering. It has 1,200+ builtins (as its ontology lists them; 1,400+ callable names counting aliases) in 108 modules, native AI agents with multi-modal support, and implements the MCP, A2A, A2UI, and NANDA agentic protocols.
+IronShell eliminates this entire class of failure. It provides a single cross-platform shell language with deterministic, typed output — every command returns structured data (Int, Float, String, Array, Record, Lambda), not raw text. An ontology built into the shell makes commands, their arguments, and their return types discoverable by AI agents without documentation scraping or prompt engineering. It has 1,200+ builtins (as its ontology lists them; 1,400+ callable names counting aliases) in 109 modules, native AI agents with multi-modal support, and implements the MCP, A2A, A2UI, and NANDA agentic protocols.
 
 ## How To Use IronShell (for AI agents)
 
@@ -369,7 +369,7 @@ file.read("path"); sys.hostname(); net.ping("host")
 crypto.uuid(); math.sqrt(16); arr.range(10)
 ```
 
-## Module Directory (108 modules)
+## Module Directory (109 modules)
 
 | Module       | Purpose        | Example                                               |
 | ------------ | -------------- | ----------------------------------------------------- |
@@ -449,6 +449,7 @@ crypto.uuid(); math.sqrt(16); arr.range(10)
 | `ruff`       | Python lint    | `ruff.check(path)`, `ruff.format(path)`               |
 | `iperf3`     | Network perf   | `iperf3.client(host)`, `iperf3.server()`              |
 | `nc`         | Netcat         | `nc.connect(host, port)`, `nc.listen(port)`           |
+| `im`         | IronManager    | `im.board()`, `im.status()`, `im.plan(tasks)`, `im.run()` |
 
 ## Agent API Server Endpoints
 
