@@ -5440,6 +5440,25 @@ fn same_existing_file(_a: &Path, _b: &Path) -> bool {
     false
 }
 
+/// Platform file identity `(device/volume, inode/file-index)` of `path`,
+/// following links. Returns `None` if the file cannot be opened or queried.
+#[cfg(unix)]
+pub(crate) fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+pub(crate) fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    windows_file_id(path).map(|(vol, idx)| (u64::from(vol), idx))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn file_identity(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
 /// `(volume serial number, file index)` of `path`, from
 /// `GetFileInformationByHandle`. Std does not expose these on stable Rust, so
 /// the call is declared here rather than adding a crate for one function.

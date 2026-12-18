@@ -1492,6 +1492,15 @@ fn key_refusal(
         Some(Some(p)) => p,
         _ => &[],
     };
+    // For archive writers, `{exclude: [...]}` applies only to member arguments
+    // (slot >= 1), never to the destination archive at slot 0.
+    if matches!(builtin, "tar_create" | "zip_create" | "zip_add") {
+        if let Some(Some(dest)) = positional.and_then(|p| p.first()) {
+            if let Some(why) = crate::security::explain_key_refusal(builtin, effect, dest) {
+                return Some(why);
+            }
+        }
+    }
     for path in crate::security::judged_path_literals(builtin, literals, piped) {
         if opaque && std::path::Path::new(&crate::safety::resolve_path_str(&path)).is_dir() {
             continue;

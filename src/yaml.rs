@@ -93,6 +93,16 @@ thread_local! {
     /// Whether the document being read can define an anchor (it holds `&`):
     /// only then are key names judged for [`SecretScope`].
     static MAY_ANCHOR: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// When true (only inside [`parse_preserving_numeric_text`]), valid finite
+    /// plain numeric scalars are returned as their original source text rather
+    /// than coerced to `Int`/`Float`, so manifests like `Chart.yaml` keep
+    /// spellings such as `1.10`, `1.0`, and `007` through aliases, next-line
+    /// values, merges, and flow mappings.
+    static PRESERVE_NUMERIC_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn preserve_numeric_text() -> bool {
+    PRESERVE_NUMERIC_TEXT.with(std::cell::Cell::get)
 }
 
 /// Counts one secret-named key around the node being read, while it lives.
@@ -630,6 +640,19 @@ fn directive_without_document(at: usize) -> anyhow::Error {
 /// see the module docs for the supported subset.
 pub fn parse(src: &str) -> Result<Value> {
     parse_at(src, 0).map_err(|e| scrub_secret_error(src, e))
+}
+
+/// Like [`parse`], but keeps valid plain numeric scalars (`1.10`, `1.0`, `007`)
+/// as `Value::Str` holding their exact written text while still validating
+/// overflow/non-finite limits and keeping booleans, nulls, sequences, and
+/// mappings typed. Used by `project_version()` for `Chart.yaml` so aliases,
+/// next-line values, merge keys, and flow-style mappings all preserve version
+/// spellings without ad-hoc line scanning.
+pub fn parse_preserving_numeric_text(src: &str) -> Result<Value> {
+    let prev = PRESERVE_NUMERIC_TEXT.with(|p| p.replace(true));
+    let out = parse(src);
+    PRESERVE_NUMERIC_TEXT.with(|p| p.set(prev));
+    out
 }
 
 /// The line number an error message starts with (`line N: ...`), anywhere in
@@ -1508,7 +1531,8 @@ fn parse_block(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Value> 
         *pos += 1;
         parse_scalar(content, number)
     } else if content.starts_with(['{', '['])
-        && (serde_json::from_str::<serde_json::Value>(content).is_ok()
+        && ((!preserve_numeric_text()
+            && serde_json::from_str::<serde_json::Value>(content).is_ok())
             || match parse_flow(content, lines[*pos].number) {
                 Ok(_) => true,
                 // A well-formed collection whose scalar is refused (`{@x: 1}`)
@@ -1943,6 +1967,17 @@ fn parse_scalar(raw: &str, number: usize) -> Result<Value> {
     // keys) goes through the flow reader; what neither accepts is rejected
     // rather than guessed at.
     if s.starts_with('[') || s.starts_with('{') {
+        if preserve_numeric_text() {
+            return match parse_flow(s, number) {
+                Ok(v) => Ok(v),
+                Err(flow_err) if flow_err.downcast_ref::<FlowSyntax>().is_none() => Err(flow_err),
+                Err(_) => Err(anyhow!(
+                    "line {number}: flow collection {s:?} is malformed; \
+                     IronShell's YAML subset supports JSON-compatible flow style \
+                     and plain scalars in flow collections only"
+                )),
+            };
+        }
         return match serde_json::from_str::<serde_json::Value>(s) {
             Ok(j) => match crate::builtins::wide_integer_refusal("from_yaml", s) {
                 Some(refusal) => Err(refusal),
@@ -2037,6 +2072,72 @@ fn flow_skip_ws(c: &[char], i: &mut usize) {
     }
 }
 
+/// Parse one entry of a YAML flow sequence (`[a, b: c]`): either a regular
+/// flow value or a YAML 1.2 single-pair mapping (`b: c`, `b:`, `"b": c`).
+fn flow_seq_entry(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<Value> {
+    if depth > 100 {
+        return Err(anyhow!(
+            "line {number}: flow collections are nested more than 100 deep"
+        ));
+    }
+    flow_skip_ws(c, i);
+    let start = *i;
+    match c.get(*i) {
+        Some('"') | Some('\'') => {
+            let first = flow_quoted(c, i, number)?;
+            flow_skip_ws(c, i);
+            if c.get(*i) == Some(&':') {
+                let Value::Str(key) = first else {
+                    return Err(anyhow::Error::new(FlowSyntax));
+                };
+                *i += 1;
+                flow_skip_ws(c, i);
+                let value = {
+                    let _scope = SecretScope::enter(&key);
+                    match c.get(*i) {
+                        Some(',') | Some(']') => Value::Null,
+                        _ => flow_value(c, i, number, depth + 1)?,
+                    }
+                };
+                let mut map = BTreeMap::new();
+                map.insert(key, value);
+                return Ok(Value::Record(map));
+            }
+            Ok(first)
+        }
+        Some('[' | '{' | '&' | '*') => flow_value(c, i, number, depth),
+        Some(_) => {
+            let key = flow_plain_text(c, i, true).trim().to_string();
+            if c.get(*i) == Some(&':') {
+                if key.is_empty() {
+                    return Err(anyhow::Error::new(FlowSyntax));
+                }
+                if key.starts_with('!') {
+                    return Err(tag_error(number));
+                }
+                if let Some(e) = reserved_start(&key, "key", number) {
+                    return Err(e);
+                }
+                *i += 1;
+                flow_skip_ws(c, i);
+                let value = {
+                    let _scope = SecretScope::enter(&key);
+                    match c.get(*i) {
+                        Some(',') | Some(']') => Value::Null,
+                        _ => flow_value(c, i, number, depth + 1)?,
+                    }
+                };
+                let mut map = BTreeMap::new();
+                map.insert(key, value);
+                return Ok(Value::Record(map));
+            }
+            *i = start;
+            flow_value(c, i, number, depth)
+        }
+        None => Err(anyhow::Error::new(FlowSyntax)),
+    }
+}
+
 fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<Value> {
     if depth > 100 {
         return Err(anyhow!(
@@ -2079,7 +2180,7 @@ fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<
                     None => return Err(anyhow::Error::new(FlowSyntax)),
                     _ => {}
                 }
-                items.push(flow_value(c, i, number, depth + 1)?);
+                items.push(flow_seq_entry(c, i, number, depth + 1)?);
                 flow_skip_ws(c, i);
                 match c.get(*i) {
                     Some(',') => *i += 1,
@@ -2239,7 +2340,13 @@ fn plain_typed(s: &str, number: usize) -> Result<Value> {
     };
     if let Some((radix, digits)) = radix_integer(s) {
         return i64::from_str_radix(digits, radix)
-            .map(Value::Int)
+            .map(|n| {
+                if preserve_numeric_text() {
+                    Value::Str(s.to_string())
+                } else {
+                    Value::Int(n)
+                }
+            })
             .map_err(|_| overflow());
     }
     if crate::builtins::is_wide_integer(s) {
@@ -2277,6 +2384,9 @@ fn plain_typed(s: &str, number: usize) -> Result<Value> {
             format!("from_yaml: line {number}: {s} is not a finite number; IronShell numbers are finite"),
             &format!("quote it as a string to keep the text, such as \"{s}\""),
         ));
+    }
+    if preserve_numeric_text() && matches!(v, Value::Int(_) | Value::Float(_)) {
+        return Ok(Value::Str(s.to_string()));
     }
     Ok(v)
 }

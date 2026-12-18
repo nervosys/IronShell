@@ -20604,7 +20604,7 @@ fn parse_with_layout(builtin: &str, text: &str, layout: &str) -> Result<Value> {
     Err(crate::safety::value_not_representable(
         builtin,
         format!("{builtin}: `{text}` does not match the format `{layout}`"),
-        "the format is a chrono strftime layout: %Y year, %m month, %d day, %B month name, %H:%M:%S time, %z offset; every part of the text must be matched, so a layout with only %Y does not read a full date. Leave the format out to read ISO 8601",
+        "the format is a chrono strftime layout: %Y year, %m month, %d day, %B month name, %H:%M:%S time, %z numeric offset, %Z zone abbreviation (UTC, PST, EST, CET, JST, ...) or IANA zone (America/New_York); every part of the text must be matched, so a layout with only %Y does not read a full date. Leave the format out to read ISO 8601",
     ))
 }
 
@@ -46249,7 +46249,8 @@ fn archive_excluded(exclude: &[String], entry: &str) -> bool {
     if exclude.is_empty() {
         return false;
     }
-    let entry = entry.trim_end_matches('/');
+    let entry = entry.replace('\\', "/");
+    let entry = entry.trim_start_matches("./").trim_end_matches('/');
     let leaf = entry.rsplit('/').next().unwrap_or(entry);
     exclude.iter().any(|p| {
         let p = p.replace('\\', "/");
@@ -46538,6 +46539,7 @@ fn zip_write_archive(
     out: std::fs::File,
     old: Option<&str>,
     members: &[String],
+    raw_members: &[String],
     skip: &[&str],
     exclude: &[String],
 ) -> Result<()> {
@@ -46556,7 +46558,12 @@ fn zip_write_archive(
         keys: Vec::new(),
     };
     let cwd = crate::journal::normalized_path(&crate::safety::resolve_path_str("."));
-    for m in members {
+    for (idx, m) in members.iter().enumerate() {
+        if let Some(raw) = raw_members.get(idx) {
+            if archive_excluded(&st.exclude, raw) {
+                continue;
+            }
+        }
         let p = std::path::Path::new(m);
         // The current folder itself: its contents are stored directly, as
         // `zip -r x .` does, not under the folder's own name.
@@ -46711,6 +46718,7 @@ fn bi_zip_create(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         out,
         None,
         &members,
+        &files,
         &[archive.as_str()],
         &exclude,
     ) {
@@ -48822,6 +48830,7 @@ fn bi_zip_add(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         out,
         Some(&archive),
         &members,
+        &files,
         &[archive.as_str(), tmp.as_str()],
         &exclude,
     ) {
@@ -48947,6 +48956,7 @@ fn bi_tar_create(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
         file,
         archive_kind(&archive) == Some("tar.gz"),
         &members,
+        &files,
         &placed,
         &exclude,
     );
@@ -49254,6 +49264,7 @@ fn tar_write_archive(
     out: std::fs::File,
     gzip: bool,
     members: &[String],
+    raw_members: &[String],
     placed: &[(String, String)],
     exclude: &[String],
 ) -> Result<()> {
@@ -49271,10 +49282,10 @@ fn tar_write_archive(
     };
     if gzip {
         let enc = flate2::write::GzEncoder::new(capped, flate2::Compression::default());
-        let enc = tar_write_members(enc, members, placed, &mut st, out_path)?;
+        let enc = tar_write_members(enc, members, raw_members, placed, &mut st, out_path)?;
         enc.finish().map_err(|e| tar_io_error(out_path, &e))?;
     } else {
-        tar_write_members(capped, members, placed, &mut st, out_path)?;
+        tar_write_members(capped, members, raw_members, placed, &mut st, out_path)?;
     }
     note_skipped_links("tar_create", &st.skipped);
     Ok(())
@@ -49283,13 +49294,19 @@ fn tar_write_archive(
 fn tar_write_members<W: std::io::Write>(
     w: W,
     members: &[String],
+    raw_members: &[String],
     placed: &[(String, String)],
     st: &mut TarBuild,
     out_path: &str,
 ) -> Result<W> {
     let mut b = tar::Builder::new(w);
     b.follow_symlinks(false);
-    for (m, (_, name)) in members.iter().zip(placed) {
+    for (idx, (m, (_, name))) in members.iter().zip(placed).enumerate() {
+        if let Some(raw) = raw_members.get(idx) {
+            if archive_excluded(&st.exclude, raw) {
+                continue;
+            }
+        }
         let name = name.strip_prefix("./").unwrap_or(name);
         let name = if name == "." { "" } else { name };
         st.root = std::fs::canonicalize(m).ok().filter(|c| c.is_dir());
@@ -68524,24 +68541,6 @@ fn manifest_scalar_text(rest: &str, toml: bool) -> Option<String> {
     (!t.is_empty() && !t.starts_with(['"', '\'', '[', '{'])).then(|| t.to_string())
 }
 
-/// The text of the top-level `key:` of a YAML manifest (Chart.yaml), as written.
-fn yaml_top_scalar_text(text: &str, key: &str) -> Option<String> {
-    for line in text.lines() {
-        if line.starts_with([' ', '\t', '#', '-']) {
-            continue;
-        }
-        let rest = [key.to_string(), format!("\"{key}\""), format!("'{key}'")]
-            .iter()
-            .find_map(|k| line.strip_prefix(k.as_str()))
-            .and_then(|r| r.trim_start_matches([' ', '\t']).strip_prefix(':'))
-            .filter(|r| r.is_empty() || r.starts_with([' ', '\t']));
-        if let Some(rest) = rest {
-            return manifest_scalar_text(rest, false);
-        }
-    }
-    None
-}
-
 /// The text of `key` in the TOML table `table` (`project`, `tool.poetry`), as
 /// written; also a dotted `table.key = ...` at the top level.
 fn toml_table_scalar_text(text: &str, table: &str, key: &str) -> Option<String> {
@@ -68618,10 +68617,9 @@ fn project_version_rows(b: &str) -> Result<(Vec<(String, String, String)>, Vec<S
     }
     if let Some(text) = project_manifest_optional(b, "Chart.yaml")? {
         present.push("Chart.yaml".to_string());
-        if let Ok(parsed) = crate::yaml::parse(&text) {
+        if let Ok(parsed) = crate::yaml::parse_preserving_numeric_text(&text) {
             for key in ["version", "appVersion"] {
-                if let Some(v) = manifest_str(&parsed, &[key], || yaml_top_scalar_text(&text, key))
-                {
+                if let Some(v) = manifest_str(&parsed, &[key], || None) {
                     rows.push(("Chart.yaml".into(), key.into(), v));
                 }
             }

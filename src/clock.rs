@@ -1085,6 +1085,15 @@ struct Parsed {
     nanosecond: Option<u32>,
     timestamp: Option<i64>,
     offset: Option<i32>,
+    /// Offset derived from a `%Z` timezone abbreviation (`PST`, `EST`, `CET`,
+    /// `JST`, `UTC+2`, etc.), used when no explicit `%z` offset was given.
+    tz_offset: Option<i32>,
+    /// IANA timezone name parsed by `%Z` (`America/New_York`, `Europe/Berlin`),
+    /// resolved against the parsed civil datetime when no explicit `%z` was given.
+    tz_iana: Option<String>,
+    /// Set when `%Z` matched an unrecognized name; causes parsing without `%z`
+    /// to fail instead of silently assuming UTC.
+    tz_unknown: bool,
 }
 
 /// Why a date or time could not be put together: a field missing, or wrong.
@@ -1364,19 +1373,202 @@ impl Parsed {
         }
     }
 
-    /// The instant, in UTC, of a reading with an offset (or a timestamp).
+    /// The instant, in UTC, of a reading with an offset, named timezone, or timestamp.
     fn to_utc(&self) -> Scan<Naive> {
-        let offset = match (self.offset, self.timestamp) {
-            (Some(off), _) => off,
-            (None, Some(_)) => 0,
-            (None, None) => return Err(()),
-        };
-        let naive = self.to_naive_datetime_with_offset(offset)?;
-        if offset.abs() >= 86_400 {
-            return Err(());
+        if let Some(off) = self.offset {
+            let naive = self.to_naive_datetime_with_offset(off)?;
+            if off.abs() >= 86_400 {
+                return Err(());
+            }
+            return naive.add_secs(-i64::from(off)).ok_or(());
         }
-        naive.add_secs(-i64::from(offset)).ok_or(())
+        if let Some(off) = self.tz_offset {
+            let naive = self.to_naive_datetime_with_offset(off)?;
+            if off.abs() >= 86_400 {
+                return Err(());
+            }
+            return naive.add_secs(-i64::from(off)).ok_or(());
+        }
+        if let Some(name) = &self.tz_iana {
+            let tz = TimeZone::get(name).map_err(|_| ())?;
+            let date = self.to_date().map_err(|_| ())?;
+            let (hour, minute, second, nano) = self.to_time().map_err(|_| ())?;
+            let civil = jiff::civil::DateTime::new(
+                i16::try_from(date.year).map_err(|_| ())?,
+                i8::try_from(date.month).map_err(|_| ())?,
+                i8::try_from(date.day).map_err(|_| ())?,
+                i8::try_from(hour).map_err(|_| ())?,
+                i8::try_from(minute).map_err(|_| ())?,
+                i8::try_from(second).map_err(|_| ())?,
+                i32::try_from(nano.min(999_999_999)).map_err(|_| ())?,
+            )
+            .map_err(|_| ())?;
+            let ts = tz
+                .to_ambiguous_timestamp(civil)
+                .compatible()
+                .map_err(|_| ())?;
+            let off = tz.to_offset(ts).seconds();
+            let naive = self.to_naive_datetime_with_offset(off)?;
+            return naive.add_secs(-i64::from(off)).ok_or(());
+        }
+        if self.timestamp.is_some() {
+            let naive = self.to_naive_datetime_with_offset(0)?;
+            return Ok(naive);
+        }
+        Err(())
     }
+}
+
+/// What `%Z` read: a fixed offset in seconds, an IANA zone name resolved
+/// against the parsed civil date/time, or an unrecognized token.
+enum TzSpec {
+    Offset(i32),
+    Iana(String),
+    Unknown,
+}
+
+/// Fixed UTC offset in seconds for standard timezone abbreviations and
+/// `UTC±HH[:MM]` / `GMT±HH[:MM]` spellings.
+fn named_tz_offset(token: &str) -> Option<i32> {
+    let upper = token.to_ascii_uppercase();
+    // `UTC+2`, `UTC-05:30`, `GMT+0530`, `GMT-8`, etc.
+    if let Some(rest) = upper
+        .strip_prefix("UTC")
+        .or_else(|| upper.strip_prefix("GMT"))
+    {
+        if !rest.is_empty() {
+            let sign = match rest.as_bytes()[0] {
+                b'+' => 1,
+                b'-' => -1,
+                _ => 0,
+            };
+            if sign != 0 {
+                let tail = &rest[1..];
+                let (h, m) = if let Some((hs, ms)) = tail.split_once(':') {
+                    if !(1..=2).contains(&hs.len())
+                        || ms.len() != 2
+                        || !hs.bytes().all(|b| b.is_ascii_digit())
+                        || !ms.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return None;
+                    }
+                    (hs.parse::<i32>().ok()?, ms.parse::<i32>().ok()?)
+                } else if tail.bytes().all(|b| b.is_ascii_digit()) {
+                    match tail.len() {
+                        1 | 2 => (tail.parse::<i32>().ok()?, 0),
+                        4 => (
+                            tail[..2].parse::<i32>().ok()?,
+                            tail[2..].parse::<i32>().ok()?,
+                        ),
+                        _ => return None,
+                    }
+                } else {
+                    return None;
+                };
+                if m > 59 {
+                    return None;
+                }
+                let secs = h * 3600 + m * 60;
+                if secs >= 86_400 {
+                    return None;
+                }
+                return Some(sign * secs);
+            }
+        }
+    }
+    let secs = match upper.as_str() {
+        // UTC / Greenwich / Western Europe
+        "UTC" | "GMT" | "UT" | "UCT" | "Z" | "WET" => 0,
+        // North America
+        "NST" => -3 * 3600 - 1800,
+        "NDT" => -2 * 3600 - 1800,
+        "AST" => -4 * 3600,
+        "ADT" => -3 * 3600,
+        "EST" => -5 * 3600,
+        "EDT" => -4 * 3600,
+        "CST" => -6 * 3600,
+        "CDT" => -5 * 3600,
+        "MST" => -7 * 3600,
+        "MDT" => -6 * 3600,
+        "PST" => -8 * 3600,
+        "PDT" => -7 * 3600,
+        "AKST" => -9 * 3600,
+        "AKDT" => -8 * 3600,
+        "HST" | "HAST" => -10 * 3600,
+        "HADT" => -9 * 3600,
+        "SST" => -11 * 3600,
+        // Europe & Africa
+        "WEST" | "BST" | "CET" | "MET" | "WAT" => 3600,
+        "CEST" | "MEST" | "EET" | "CAT" | "SAST" => 2 * 3600,
+        "EEST" | "MSK" | "TRT" | "EAT" => 3 * 3600,
+        // Middle East, Asia, Oceania & South America
+        "IRST" => 3 * 3600 + 1800,
+        "GST" => 4 * 3600,
+        "IRDT" | "AFT" => 4 * 3600 + 1800,
+        "PKT" => 5 * 3600,
+        "IST" => 5 * 3600 + 1800,
+        "NPT" => 5 * 3600 + 2700,
+        "ICT" | "WIB" => 7 * 3600,
+        "SGT" | "HKT" | "PHT" | "MYT" | "WITA" | "AWST" => 8 * 3600,
+        "JST" | "KST" | "WIT" => 9 * 3600,
+        "ACST" => 9 * 3600 + 1800,
+        "AEST" | "CHST" => 10 * 3600,
+        "ACDT" => 10 * 3600 + 1800,
+        "AEDT" => 11 * 3600,
+        "NZST" => 12 * 3600,
+        "NZDT" => 13 * 3600,
+        "BRT" | "ART" => -3 * 3600,
+        _ => return None,
+    };
+    Some(secs)
+}
+
+/// Scan a `%Z` timezone token: a numeric offset (`+02:00`, as `LocalTime::format`
+/// writes for `%Z`), a standard abbreviation (`PST`, `EST`, `CET`, `JST`, `UTC`,
+/// `UTC+2`, ...), or an IANA zone name (`America/New_York`). Stops before
+/// trailing punctuation such as `)` or `,`.
+fn scan_tz_name(s: &str) -> Scan<(&str, TzSpec)> {
+    let b = s.as_bytes();
+    if matches!(b.first(), Some(b'+' | b'-')) || s.starts_with('\u{2212}') {
+        let (rest, off) = scan_timezone_offset(s, colon_or_space, false, true)?;
+        return Ok((rest, TzSpec::Offset(off)));
+    }
+    if !b.first().is_some_and(u8::is_ascii_alphabetic) {
+        return Err(());
+    }
+    let mut end = 0;
+    let mut saw_slash = false;
+    let mut saw_sign = false;
+    while end < b.len() {
+        let ch = b[end];
+        if ch.is_ascii_alphanumeric() || ch == b'_' {
+            end += 1;
+        } else if ch == b'/' {
+            saw_slash = true;
+            end += 1;
+        } else if matches!(ch, b'+' | b'-')
+            && (saw_slash
+                || (b.get(end + 1).is_some_and(u8::is_ascii_digit)
+                    && (s[..end].eq_ignore_ascii_case("UTC")
+                        || s[..end].eq_ignore_ascii_case("GMT"))))
+        {
+            saw_sign = true;
+            end += 1;
+        } else if ch == b':' && saw_sign && b.get(end + 1).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    let token = &s[..end];
+    let rest = &s[end..];
+    if let Some(off) = named_tz_offset(token) {
+        return Ok((rest, TzSpec::Offset(off)));
+    }
+    if token.contains('/') && TimeZone::get(token).is_ok() {
+        return Ok((rest, TzSpec::Iana(token.to_string())));
+    }
+    Ok((rest, TzSpec::Unknown))
 }
 
 fn parse_items<'a>(parsed: &mut Parsed, mut s: &'a str, items: &[Item<'_>]) -> Scan<&'a str> {
@@ -1486,7 +1678,13 @@ fn parse_items<'a>(parsed: &mut Parsed, mut s: &'a str, items: &[Item<'_>]) -> S
                     parsed.set_nanosecond(v)?;
                 }
                 Fix::TzName => {
-                    s = s.trim_start_matches(|c: char| !c.is_whitespace());
+                    let (rest, spec) = scan_tz_name(s)?;
+                    s = rest;
+                    match spec {
+                        TzSpec::Offset(off) => set(&mut parsed.tz_offset, off)?,
+                        TzSpec::Iana(name) => set(&mut parsed.tz_iana, name)?,
+                        TzSpec::Unknown => parsed.tz_unknown = true,
+                    }
                 }
                 Fix::Offset
                 | Fix::OffsetColon
@@ -1621,16 +1819,23 @@ pub fn parse_with_offset(text: &str, layout: &str) -> Option<Naive> {
 
 /// Text in a strftime layout read as a date and time with no zone.
 pub fn parse_naive_datetime(text: &str, layout: &str) -> Option<Naive> {
-    parse_all(text, layout)
-        .ok()?
-        .to_naive_datetime_with_offset(0)
-        .ok()
+    let parsed = parse_all(text, layout).ok()?;
+    // A layout carrying `%Z` must convert its zone via `parse_with_offset`; an
+    // unrecognized zone name must fail rather than silently assume UTC.
+    if parsed.tz_unknown || parsed.tz_offset.is_some() || parsed.tz_iana.is_some() {
+        return None;
+    }
+    parsed.to_naive_datetime_with_offset(0).ok()
 }
 
 /// Text in a strftime layout read as a date alone (midnight); the layout may
 /// hold other fields, which are not used.
 pub fn parse_naive_date(text: &str, layout: &str) -> Option<Naive> {
-    parse_all(text, layout).ok()?.to_date().ok()
+    let parsed = parse_all(text, layout).ok()?;
+    if parsed.tz_unknown {
+        return None;
+    }
+    parsed.to_date().ok()
 }
 
 // ───────────────────────────── instants and the clock ──────────────────────────

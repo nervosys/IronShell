@@ -2705,6 +2705,13 @@ struct Input {
     /// The regular file this input was opened from (`< file`), for the checks
     /// that compare it with the command's output file.
     src: Option<String>,
+    /// File identity (volume/dev + file index/inode) captured when `src` was
+    /// opened, so replacing or moving over `src` while `< file` is open is
+    /// detected instead of reopening the replacement file at that path.
+    src_id: Option<FileId>,
+    /// Replacement generation of `src` at open time (bumped by in-process `rm`
+    /// and `sed -i`).
+    src_gen: u64,
     /// How many bytes a reader that stopped early left unread (`head -1`,
     /// `sed 1q`, `grep -m1`): the pipeline's pipefail status asks it.
     left: usize,
@@ -2727,9 +2734,54 @@ struct Input {
     /// The input was opened from a device that is not a regular file
     /// (`< /dev/null`, `< /dev/zero`), which `test -p` and `-c` ask about.
     device: bool,
+    /// Lazy endless device (`Some(false)` for `/dev/zero`, `Some(true)` for
+    /// `/dev/urandom` / `/dev/random`): materialized into `data` (and counted
+    /// by `ENDLESS_USED`) only when a command actually reads from stdin, so
+    /// `[ -p /dev/stdin ] < /dev/zero` or `true < /dev/zero` does not trigger
+    /// the endless-input refusal.
+    endless: Option<bool>,
 }
 
-/// What the shell's own standard input is.
+/// Platform file identity for detecting unlink/replace of an open `< file`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    vol: u64,
+    idx: u64,
+}
+
+fn file_identity(path: &str) -> Option<FileId> {
+    crate::safety::file_identity(Path::new(path)).map(|(vol, idx)| FileId { vol, idx })
+}
+
+fn path_replace_key(path: &str) -> String {
+    let norm = std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string());
+    let s = norm.replace('\\', "/");
+    let s = s.strip_prefix("//?/").unwrap_or(&s);
+    if cfg!(windows) {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_string()
+    }
+}
+
+fn note_path_replaced(path: &str) {
+    let key = path_replace_key(path);
+    REPLACED_PATHS.with(|m| {
+        let mut m = m.borrow_mut();
+        let entry = m.entry(key).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    });
+}
+
+fn path_replace_gen(path: &str) -> u64 {
+    let key = path_replace_key(path);
+    REPLACED_PATHS.with(|m| m.borrow().get(&key).copied().unwrap_or(0))
+}
+
+/// What one of the shell's own standard descriptors (`0`, `1`, `2`) is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OwnStdin {
     /// A terminal, the null device or another character device, or unknown.
@@ -2738,43 +2790,101 @@ enum OwnStdin {
     File,
 }
 
+fn own_fd_kind(fd: u32) -> OwnStdin {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileType(handle: *mut std::ffi::c_void) -> u32;
+        }
+        let handle = match fd {
+            0 => std::io::stdin().as_raw_handle(),
+            1 => std::io::stdout().as_raw_handle(),
+            _ => std::io::stderr().as_raw_handle(),
+        };
+        // SAFETY: querying file type on this process's own standard handle.
+        match unsafe { GetFileType(handle) } {
+            1 => OwnStdin::File,
+            3 => OwnStdin::Pipe,
+            _ => OwnStdin::Device,
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::FileTypeExt;
+        let cloned = match fd {
+            0 => std::io::stdin().as_fd().try_clone_to_owned(),
+            1 => std::io::stdout().as_fd().try_clone_to_owned(),
+            _ => std::io::stderr().as_fd().try_clone_to_owned(),
+        };
+        let Ok(owned) = cloned else {
+            return OwnStdin::Device;
+        };
+        match std::fs::File::from(owned).metadata().map(|m| m.file_type()) {
+            Ok(t) if t.is_file() => OwnStdin::File,
+            Ok(t) if t.is_fifo() || t.is_socket() => OwnStdin::Pipe,
+            _ => OwnStdin::Device,
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = fd;
+        OwnStdin::Device
+    }
+}
+
 /// What the shell's own standard input is, asked once.
 fn own_stdin_kind() -> OwnStdin {
     static KIND: std::sync::OnceLock<OwnStdin> = std::sync::OnceLock::new();
-    *KIND.get_or_init(|| {
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn GetFileType(handle: *mut std::ffi::c_void) -> u32;
-            }
-            // SAFETY: the standard input handle of this process, only asked
-            // for its type.
-            match unsafe { GetFileType(std::io::stdin().as_raw_handle()) } {
-                1 => OwnStdin::File,
-                3 => OwnStdin::Pipe,
-                _ => OwnStdin::Device,
-            }
+    *KIND.get_or_init(|| own_fd_kind(0))
+}
+
+fn own_fd_facts(fd: u32) -> FdFacts {
+    let kind = match fd {
+        0 => own_stdin_kind(),
+        1 => {
+            static KIND: std::sync::OnceLock<OwnStdin> = std::sync::OnceLock::new();
+            *KIND.get_or_init(|| own_fd_kind(1))
         }
-        #[cfg(unix)]
-        {
-            use std::os::fd::AsFd;
-            use std::os::unix::fs::FileTypeExt;
-            let Ok(fd) = std::io::stdin().as_fd().try_clone_to_owned() else {
-                return OwnStdin::Device;
-            };
-            match std::fs::File::from(fd).metadata().map(|m| m.file_type()) {
-                Ok(t) if t.is_file() => OwnStdin::File,
-                Ok(t) if t.is_fifo() || t.is_socket() => OwnStdin::Pipe,
-                _ => OwnStdin::Device,
-            }
+        _ => {
+            static KIND: std::sync::OnceLock<OwnStdin> = std::sync::OnceLock::new();
+            *KIND.get_or_init(|| own_fd_kind(2))
         }
-        #[cfg(not(any(windows, unix)))]
-        {
-            OwnStdin::Device
-        }
-    })
+    };
+    match kind {
+        OwnStdin::File => FdFacts::File(None),
+        OwnStdin::Pipe => FdFacts::Pipe,
+        OwnStdin::Device => FdFacts::Device,
+    }
+}
+
+fn own_fd_file(fd: u32) -> std::mem::ManuallyDrop<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle};
+        let handle = match fd {
+            0 => std::io::stdin().as_raw_handle(),
+            1 => std::io::stdout().as_raw_handle(),
+            _ => std::io::stderr().as_raw_handle(),
+        };
+        // SAFETY: the process's standard handle stays open for the life of the
+        // process; ManuallyDrop never closes it.
+        std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+        // SAFETY: descriptors 0/1/2 stay open for the life of the process;
+        // ManuallyDrop never closes them.
+        std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd as i32) })
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = fd;
+        unreachable!()
+    }
 }
 
 /// The shell's own standard input as a file, unbuffered: read and seek on
@@ -2782,22 +2892,7 @@ fn own_stdin_kind() -> OwnStdin {
 /// not see (a program started after a `read` inherits the descriptor at the
 /// offset the shell left it).
 fn own_stdin_file() -> std::mem::ManuallyDrop<std::fs::File> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::{AsRawHandle, FromRawHandle};
-        // SAFETY: the process's standard input handle, which stays open for
-        // the life of the process; ManuallyDrop never closes it.
-        std::mem::ManuallyDrop::new(unsafe {
-            std::fs::File::from_raw_handle(std::io::stdin().as_raw_handle())
-        })
-    }
-    #[cfg(unix)]
-    {
-        use std::os::fd::FromRawFd;
-        // SAFETY: descriptor 0, which stays open for the life of the process;
-        // ManuallyDrop never closes it.
-        std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(0) })
-    }
+    own_fd_file(0)
 }
 
 /// Wait until the shell's own standard input has something to read (or is at
@@ -3076,6 +3171,8 @@ impl Input {
             eof: true,
             file: false,
             src: None,
+            src_id: None,
+            src_gen: 0,
             left: 0,
             live: None,
             shared: false,
@@ -3083,7 +3180,44 @@ impl Input {
             seek: false,
             read_from: 0,
             device: false,
+            endless: None,
         }
+    }
+    /// A lazy `< /dev/zero`, `< /dev/urandom`, or `< /dev/random` input.
+    /// Does not generate bytes or mark `ENDLESS_USED` until a reader actually
+    /// reads from it.
+    fn endless_dev(random: bool) -> Self {
+        Input {
+            device: true,
+            endless: Some(random),
+            eof: false,
+            ..Input::buf(Vec::new())
+        }
+    }
+    /// Materialize a lazy endless device input on first actual read.
+    fn materialize_endless(&mut self) {
+        if let Some(random) = self.endless.take() {
+            self.data = endless_bytes(random);
+            self.pos = 0;
+            self.eof = true;
+        }
+    }
+    /// The `< file` path on disk when it still refers to the same inode that
+    /// was opened (neither removed, moved over, nor replaced by `sed -i`).
+    fn src_live(&self) -> Option<&str> {
+        let p = self.src.as_deref()?;
+        if !Path::new(p).exists() {
+            return None;
+        }
+        if path_replace_gen(p) != self.src_gen {
+            return None;
+        }
+        if let Some(id) = self.src_id {
+            if file_identity(p) != Some(id) {
+                return None;
+            }
+        }
+        Some(p)
     }
     /// A pipe from the stage before (see [`Live`]).
     fn live(pipe: std::io::PipeReader, exact: bool) -> Self {
@@ -3161,6 +3295,8 @@ impl Input {
             eof: false,
             file: false,
             src: None,
+            src_id: None,
+            src_gen: 0,
             left: 0,
             live: None,
             shared: false,
@@ -3168,6 +3304,7 @@ impl Input {
             seek: false,
             read_from: 0,
             device: false,
+            endless: None,
         }
     }
     /// The shell's own standard input, as the run starts with it.
@@ -3180,17 +3317,20 @@ impl Input {
     /// Read the file again when nothing has been read from it yet: a command
     /// that opens (and so truncates) a file of its own before it reads its
     /// standard input, as `tee f < f` does, sees what the file then holds.
+    /// Does not re-read when the file was unlinked or replaced (`mv tmp f`,
+    /// `sed -i`), because the open descriptor still refers to the original inode.
     fn refresh(&mut self) {
         if self.pos != 0 {
             return;
         }
-        if let Some(src) = &self.src {
-            if let Ok(d) = std::fs::read(src) {
+        if let Some(src) = self.src_live().map(str::to_string) {
+            if let Ok(d) = std::fs::read(&src) {
                 self.data = d;
             }
         }
     }
     fn fill_all(&mut self) {
+        self.materialize_endless();
         if self.real && !self.eof {
             let mut chunk = vec![0u8; 64 * 1024];
             // To its end, or until the run's deadline stops the wait.
@@ -3347,6 +3487,7 @@ impl Input {
 
     /// [`Input::read_line`] with `delim` ending the record instead of a newline.
     fn read_record(&mut self, delim: u8) -> Result<Option<(Vec<u8>, bool)>, String> {
+        self.materialize_endless();
         loop {
             if let Some(nl) = self.data[self.pos..].iter().position(|&b| b == delim) {
                 let line = self.data[self.pos..self.pos + nl].to_vec();
@@ -3377,6 +3518,7 @@ impl Input {
         if n == 0 {
             return Ok(Some((Vec::new(), true)));
         }
+        self.materialize_endless();
         loop {
             let rest = &self.data[self.pos..];
             let mut chars = 0usize;
@@ -3586,6 +3728,19 @@ thread_local! {
     /// with the offset it reads from, as GNU cat 9 does. `None` for `>>`,
     /// whose writes go to the end.
     static STDOUT_BASE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// What descriptor 1 (stdout) of the command currently running points to
+    /// (`None` means the shell's own stdout).
+    static STDOUT_FACTS: std::cell::RefCell<Option<FdFacts>> =
+        const { std::cell::RefCell::new(None) };
+    /// What descriptor 2 (stderr) of the command currently running points to
+    /// (`None` means the shell's own stderr).
+    static STDERR_FACTS: std::cell::RefCell<Option<FdFacts>> =
+        const { std::cell::RefCell::new(None) };
+    /// Per-path replacement generation counter bumped by in-process `rm` and
+    /// `sed -i`, so an open `< file` detects replacement even if the OS reuses
+    /// a file id or `sed -i` rewrites the path in place.
+    static REPLACED_PATHS: std::cell::RefCell<std::collections::HashMap<String, u64>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
 /// The files the stages of the streaming pipelines now running have opened
@@ -11536,6 +11691,7 @@ impl Shell {
             stdin
         };
         let stdout_file = STDOUT_FILE.with(|s| s.borrow_mut().take());
+        let stdout_facts = STDOUT_FACTS.with(|s| s.replace(Some(FdFacts::Pipe)));
         // Bash does not pass `set -e` into a command substitution (it clears
         // it unless `inherit_errexit` is set), so a failing command in one does
         // not end the script. `set -u` is inherited. An unbound parameter the
@@ -11561,6 +11717,7 @@ impl Shell {
         held.append(&mut sink.err);
         self.subst_err = held;
         STDOUT_FILE.with(|s| *s.borrow_mut() = stdout_file);
+        STDOUT_FACTS.with(|s| *s.borrow_mut() = stdout_facts);
         let ran_external = EXTERNAL_RAN.with(|f| f.replace(outer_external));
         EXTERNAL_RAN.with(|f| f.set(outer_external || ran_external));
         self.subst_depth -= 1;
@@ -11901,6 +12058,8 @@ impl Shell {
             DEFERRED_PRE.with(|d| d.borrow_mut().take()),
             DEFERRED_TEE.with(|d| d.borrow_mut().take()),
             STDOUT_FILE.with(|f| f.borrow_mut().take()),
+            STDOUT_FACTS.with(|f| f.borrow_mut().take()),
+            STDERR_FACTS.with(|f| f.borrow_mut().take()),
             PENDING_REFUSAL.with(|p| p.borrow_mut().take()),
             RESOLVED_PROGRAM.with(|r| r.borrow_mut().take()),
             EXEC_REDIRS.with(|r| std::mem::take(&mut *r.borrow_mut())),
@@ -11965,9 +12124,11 @@ impl Shell {
         DEFERRED_PRE.with(|d| *d.borrow_mut() = lists.3);
         DEFERRED_TEE.with(|d| *d.borrow_mut() = lists.4);
         STDOUT_FILE.with(|f| *f.borrow_mut() = lists.5);
-        PENDING_REFUSAL.with(|p| *p.borrow_mut() = lists.6);
-        RESOLVED_PROGRAM.with(|r| *r.borrow_mut() = lists.7);
-        EXEC_REDIRS.with(|r| *r.borrow_mut() = lists.8);
+        STDOUT_FACTS.with(|f| *f.borrow_mut() = lists.6);
+        STDERR_FACTS.with(|f| *f.borrow_mut() = lists.7);
+        PENDING_REFUSAL.with(|p| *p.borrow_mut() = lists.8);
+        RESOLVED_PROGRAM.with(|r| *r.borrow_mut() = lists.9);
+        EXEC_REDIRS.with(|r| *r.borrow_mut() = lists.10);
         bash_time::set(clock);
         self.restore_subshell(state);
         self.subst_err = held_err;
@@ -12380,6 +12541,18 @@ impl Shell {
                 } else {
                     STDOUT_FILE.with(|s| s.borrow().clone())
                 };
+                let piped_out_facts = if k + 1 < n {
+                    STDOUT_FACTS.with(|s| s.replace(Some(FdFacts::Pipe)))
+                } else {
+                    STDOUT_FACTS.with(|s| s.borrow().clone())
+                };
+                let piped_err_facts = if merge_up {
+                    STDERR_FACTS.with(|s| {
+                        s.replace(piped_out_facts.clone().or_else(|| Some(own_fd_facts(1))))
+                    })
+                } else {
+                    STDERR_FACTS.with(|s| s.borrow().clone())
+                };
                 let c = match self.run_cmd(cmd, input, &mut stage) {
                     Flow::Next(c) | Flow::Exit(c) => c,
                     Flow::BreakFail => 1,
@@ -12391,6 +12564,8 @@ impl Shell {
                     program_later = true;
                 }
                 STDOUT_FILE.with(|s| *s.borrow_mut() = piped_file);
+                STDOUT_FACTS.with(|s| *s.borrow_mut() = piped_out_facts);
+                STDERR_FACTS.with(|s| *s.borrow_mut() = piped_err_facts);
                 STREAM_LIMIT.with(|l| l.set(None));
                 self.subst_depth -= bump;
                 self.restore_subshell(saved);
@@ -12614,6 +12789,8 @@ impl Shell {
         let remaining = crate::safety::remaining_deadline();
         let local_deadline = LOCAL_DEADLINE.with(|d| d.get());
         let exec_redirs = EXEC_REDIRS.with(|r| r.borrow().clone());
+        let outer_out_facts = STDOUT_FACTS.with(|s| s.borrow().clone());
+        let outer_err_facts = STDERR_FACTS.with(|s| s.borrow().clone());
         let jmark = crate::journal::mark();
         let pre_len = PREOPENED.with(|x| x.borrow().len());
         let opened_len = OPENED.with(|o| o.borrow().len());
@@ -12662,6 +12839,11 @@ impl Shell {
                 None
             };
             let exec_redirs = exec_redirs.clone();
+            let stage_err_facts = if merge_up {
+                outer_out_facts.clone().or_else(|| Some(own_fd_facts(1)))
+            } else {
+                outer_err_facts.clone()
+            };
             // With standard error sent to the output around the pipeline
             // (`2>&1` on a group or loop), a stage's errors go there, not to
             // the next stage (round 106c, see `run_pipeline`): written to the
@@ -12675,6 +12857,8 @@ impl Shell {
                     let _deadline = remaining.map(crate::safety::enter_deadline);
                     LOCAL_DEADLINE.with(|d| d.set(local_deadline));
                     EXEC_REDIRS.with(|r| *r.borrow_mut() = exec_redirs);
+                    STDOUT_FACTS.with(|s| *s.borrow_mut() = Some(FdFacts::Pipe));
+                    STDERR_FACTS.with(|s| *s.borrow_mut() = stage_err_facts);
                     if k == 0 {
                         DEFERRED_PRE.with(|d| *d.borrow_mut() = Some(later));
                         GATE_PRE.with(|g| g.set(true));
@@ -12937,32 +13121,43 @@ impl Shell {
             }
         }
         if let Some(path) = supply {
-            match read_file(&path) {
-                Ok(d) => {
-                    let regular = std::fs::metadata(&path).is_ok_and(|m| m.is_file());
-                    *stdin = if regular {
-                        Input::file(d)
-                    } else {
-                        Input::buf(d)
-                    };
-                    if regular {
-                        // Held as an absolute path, so that `/dev/stdin` reopens
-                        // this file after a `cd` (round 111 B-H1: `{ cd d; cat
-                        // /dev/stdin; } < in.txt` read `d/in.txt` or failed).
-                        stdin.src = Some(
-                            std::path::absolute(&path)
+            if let Some(random) = endless_device(&path) {
+                // Lazy endless device: do not materialize bytes or arm
+                // `ENDLESS_USED` until a command actually reads from stdin, so
+                // `[ -p /dev/stdin ] < /dev/zero` or `true < /dev/zero` runs
+                // without triggering the endless-input refusal.
+                *stdin = Input::endless_dev(random);
+            } else {
+                match read_file(&path) {
+                    Ok(d) => {
+                        let regular = std::fs::metadata(&path).is_ok_and(|m| m.is_file());
+                        *stdin = if regular {
+                            Input::file(d)
+                        } else {
+                            Input::buf(d)
+                        };
+                        if regular {
+                            // Held as an absolute path with its file identity and
+                            // replacement generation, so `/dev/stdin` reopens this
+                            // file after `cd` (round 111 B-H1) yet keeps the
+                            // original bytes if the path is removed, moved over, or
+                            // rewritten by `sed -i` (round 115).
+                            let abs = std::path::absolute(&path)
                                 .map(|p| p.to_string_lossy().into_owned())
-                                .unwrap_or(path),
-                        );
-                    } else if is_device_path(&path) {
-                        stdin.device = true;
+                                .unwrap_or(path);
+                            stdin.src_id = file_identity(&abs);
+                            stdin.src_gen = path_replace_gen(&abs);
+                            stdin.src = Some(abs);
+                        } else if is_device_path(&path) {
+                            stdin.device = true;
+                        }
                     }
-                }
-                Err(e) => {
-                    self.take_subst_err(sink);
-                    sink.expansion_eline(&format!("{SHELL_NAME}: {path}: {}", io_reason(&e)));
-                    self.last = 1;
-                    return Some(Flow::Next(1));
+                    Err(e) => {
+                        self.take_subst_err(sink);
+                        sink.expansion_eline(&format!("{SHELL_NAME}: {path}: {}", io_reason(&e)));
+                        self.last = 1;
+                        return Some(Flow::Next(1));
+                    }
                 }
             }
         }
@@ -13067,22 +13262,38 @@ impl Shell {
                     // start, as Linux reopens it, and the offset the commands
                     // around it share does not move (round 110c, B-M4; see
                     // [`stdin_reopened`]).
+                    let mut unlinked_stdin = false;
                     let path = if is_own_stdin_name(&path) && !cfg!(target_os = "macos") {
                         let earlier = if local_in.is_some() {
                             opens.iter().rev().find_map(|p| match p {
                                 Pending::Read(f, true) => Some(f.clone()),
                                 _ => None,
                             })
+                        } else if let Some(live) = stdin.src_live() {
+                            Some(live.to_string())
                         } else {
-                            // A file removed since (`{ rm f; cat < /dev/stdin;
-                            // } < f`) is still the input bash's descriptor
-                            // reads: the bytes held stand for it.
-                            stdin.src.clone().filter(|p| Path::new(p).exists())
+                            // A `< file` removed, moved over, or rewritten by
+                            // `sed -i` since it was opened: the open descriptor
+                            // still holds the original bytes from offset 0,
+                            // without advancing the enclosing command's offset.
+                            if stdin.file && stdin.src.is_some() {
+                                unlinked_stdin = true;
+                            }
+                            None
                         };
                         earlier.unwrap_or(path)
                     } else {
                         path
                     };
+                    if unlinked_stdin {
+                        for p in opens.iter_mut() {
+                            if let Pending::Read(_, used) = p {
+                                *used = false;
+                            }
+                        }
+                        local_in = Some(Input::file(stdin.data.clone()));
+                        continue;
+                    }
                     if is_own_stdin_name(&path) {
                         // Bash's own: standard input as it is (a here-string
                         // before it in this command stays its input).
@@ -13364,6 +13575,27 @@ impl Shell {
         };
         let outer_base = STDOUT_BASE.with(|b| b.replace(own_base));
         let outer_null = STDOUT_NULL.with(|s| s.replace(d1 == Dest::Null));
+        let outer_out_facts = STDOUT_FACTS.with(|s| s.borrow().clone());
+        let outer_err_facts = STDERR_FACTS.with(|s| s.borrow().clone());
+        let abs_or = |p: &str| {
+            std::path::absolute(p)
+                .map(|a| a.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| p.to_string())
+        };
+        let own_out_facts = match &d1 {
+            Dest::File(p, _) => Some(FdFacts::File(Some(abs_or(p)))),
+            Dest::Null => Some(FdFacts::Device),
+            Dest::Out => outer_out_facts.clone(),
+            Dest::Err => outer_err_facts.clone().or_else(|| Some(own_fd_facts(2))),
+        };
+        let own_err_facts = match &d2 {
+            Dest::File(p, _) => Some(FdFacts::File(Some(abs_or(p)))),
+            Dest::Null => Some(FdFacts::Device),
+            Dest::Err => outer_err_facts.clone(),
+            Dest::Out => outer_out_facts.clone().or_else(|| Some(own_fd_facts(1))),
+        };
+        STDOUT_FACTS.with(|s| *s.borrow_mut() = own_out_facts);
+        STDERR_FACTS.with(|s| *s.borrow_mut() = own_err_facts);
         self.body_entered = true;
         // A compound command's own words (a `for` list) are expanded after its
         // redirections apply; a simple command's before (round 108c).
@@ -13380,6 +13612,8 @@ impl Shell {
         };
         self.expand_err = outer_expand_err;
         self.take_subst_err(&mut local);
+        STDOUT_FACTS.with(|s| *s.borrow_mut() = outer_out_facts);
+        STDERR_FACTS.with(|s| *s.borrow_mut() = outer_err_facts);
         STDOUT_NULL.with(|s| s.set(outer_null));
         STDOUT_BASE.with(|b| b.set(outer_base));
         STDOUT_FILE.with(|s| *s.borrow_mut() = outer_file);
@@ -15655,6 +15889,7 @@ impl Shell {
         if !stdin.is_buffered() {
             return Ok(ChildStdin::Inherit);
         }
+        stdin.materialize_endless();
         let rest = stdin.data.get(stdin.pos..).unwrap_or_default().to_vec();
         let Some((tmp, file)) = TempFile::with(&rest) else {
             sink.eline(&format!(
@@ -15924,6 +16159,9 @@ impl Shell {
             }
         }
         let mut feed = stdin.is_buffered() && !preset_given;
+        if feed && stdin.endless.is_some() {
+            stdin.materialize_endless();
+        }
         // A program that inherits the shell's own standard input starts
         // just after what the shell's commands used of a file.
         if !feed && !preset_given && stdin.real && stdin.live.is_none() {
@@ -21303,10 +21541,24 @@ fn stdin_reopened(tool: &str, stdin: &Input) -> Option<String> {
         return None;
     }
     stdin
-        .src
-        .clone()
-        .filter(|p| Path::new(p).exists())
+        .src_live()
+        .map(str::to_string)
         .filter(|p| jail_refusal(tool, p).is_none())
+}
+
+/// Read an explicit `/dev/stdin` (or `/dev/fd/0` / `/proc/self/fd/0`) operand
+/// for an in-process tool: reopens a live `< file` from offset 0, returns the
+/// original captured bytes from offset 0 when `< file` was unlinked or replaced
+/// (`rm`, `mv`, `sed -i`) without moving `stdin.pos`, and otherwise reads from
+/// the current stream position (pipe, here-string, or macOS).
+fn read_own_stdin_operand(tool: &str, stdin: &mut Input) -> Vec<u8> {
+    if let Some(d) = stdin_reopened(tool, stdin).and_then(|p| read_file(&p).ok()) {
+        return d;
+    }
+    if !cfg!(target_os = "macos") && stdin.file && stdin.src.is_some() {
+        return stdin.data.clone();
+    }
+    stdin.read_all()
 }
 
 fn read_inputs(
@@ -21326,12 +21578,8 @@ fn read_inputs(
             continue;
         }
         if is_own_stdin_name(f) {
-            // See [`stdin_reopened`].
-            let again = stdin_reopened(tool, stdin).and_then(|p| read_file(&p).ok());
-            match again {
-                Some(d) => out.push((f.clone(), d)),
-                None => out.push((f.clone(), stdin.read_all())),
-            }
+            // See [`stdin_reopened`] and [`read_own_stdin_operand`].
+            out.push((f.clone(), read_own_stdin_operand(tool, stdin)));
             continue;
         }
         if let Some(refusal) = jail_refusal(tool, f) {
@@ -24317,40 +24565,40 @@ fn c_general(v: &LongDouble, precision: usize, upper: bool, alt: bool) -> String
     }
 }
 
-/// What the standard input of a `test` command is, for its file tests of
-/// `/dev/stdin`, `/dev/fd/0` and `/proc/self/fd/0` (round 110c, B-M3: they
-/// were always false on Windows, and on Linux asked of this process's own
-/// descriptor, not of the command's input).
+/// What a standard descriptor (`0`, `1`, `2`) of a `test` command points to,
+/// for file tests of `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/0..2`,
+/// and `/proc/self/fd/0..2` (round 110c B-M3; round 115 stdout/stderr & unlinked
+/// `< file` support).
 #[derive(Clone)]
-enum StdinFacts {
+enum FdFacts {
     /// A pipe or a here-string (which bash 5.2 gives as a pipe).
     Pipe,
-    /// A regular file: the `<` file, or the shell's own (`None`).
+    /// A regular file: a redirected path (`Some`), or the shell's own (`None`).
     File(Option<String>),
-    /// A terminal, the null device or another device.
+    /// A regular `< file` whose path was removed, moved over, or rewritten by
+    /// `sed -i` while still open: holds the original byte length.
+    UnlinkedFile(u64),
+    /// A terminal, the null device or another character device.
     Device,
 }
 
 thread_local! {
-    /// The standard input of the `test` command being run (see
-    /// [`StdinFacts`]).
-    static TEST_STDIN: std::cell::RefCell<Option<StdinFacts>> =
+    /// The standard input of the `test` command being run (see [`FdFacts`]).
+    static TEST_STDIN: std::cell::RefCell<Option<FdFacts>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Run `f`, a `test`, with what its standard input `stdin` is known.
 fn with_test_stdin<R>(stdin: &Input, f: impl FnOnce() -> R) -> R {
-    let own = || match own_stdin_kind() {
-        OwnStdin::File => StdinFacts::File(None),
-        OwnStdin::Pipe => StdinFacts::Pipe,
-        OwnStdin::Device => StdinFacts::Device,
-    };
     let facts = match &stdin.src {
-        Some(p) => StdinFacts::File(Some(p.clone())),
+        Some(_) => match stdin.src_live() {
+            Some(p) => FdFacts::File(Some(p.to_string())),
+            None => FdFacts::UnlinkedFile(stdin.data.len() as u64),
+        },
         // Round 111 B-H2: `[ -p /dev/stdin ] < /dev/null` was true.
-        None if stdin.device => StdinFacts::Device,
-        None if stdin.own || (stdin.real && stdin.live.is_none()) => own(),
-        None => StdinFacts::Pipe,
+        None if stdin.device => FdFacts::Device,
+        None if stdin.own || (stdin.real && stdin.live.is_none()) => own_fd_facts(0),
+        None => FdFacts::Pipe,
     };
     let prev = TEST_STDIN.with(|t| t.replace(Some(facts)));
     let r = f();
@@ -24432,32 +24680,57 @@ fn test_binary_op(op: &str) -> bool {
 fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>, env: &[(String, String)]) -> i32 {
     fn unary(op: &str, a: &str, shell: Option<&Shell>, env: &[(String, String)]) -> Option<bool> {
         let a = &*fsn(a);
-        // A name of the command's standard input is that input (round 110c):
-        // the `<` file's facts, the shell's own file's, or a pipe's (which
-        // exists, can be read and written, is a FIFO and has no size, as
-        // Linux's `stat` of a pipe says), or a terminal's.
-        let facts = if is_own_stdin_name(a) && !matches!(op, "-z" | "-n" | "-v" | "-o" | "-t") {
-            TEST_STDIN.with(|t| t.borrow().clone())
+        // A name of one of the command's standard descriptors (0, 1, 2) is
+        // judged from that descriptor's actual redirection/pipe/file state
+        // (round 110c for stdin; round 115 for stdout/stderr and unlinked `<`).
+        let is_own_stdout = matches!(a, "/dev/stdout" | "/dev/fd/1" | "/proc/self/fd/1");
+        let is_own_stderr = matches!(a, "/dev/stderr" | "/dev/fd/2" | "/proc/self/fd/2");
+        let fd_lookup: Option<(u32, FdFacts)> = if !matches!(op, "-z" | "-n" | "-v" | "-o" | "-t") {
+            if is_own_stdin_name(a) {
+                TEST_STDIN.with(|t| t.borrow().clone()).map(|f| (0, f))
+            } else if is_own_stdout {
+                Some((
+                    1,
+                    STDOUT_FACTS
+                        .with(|t| t.borrow().clone())
+                        .unwrap_or_else(|| own_fd_facts(1)),
+                ))
+            } else if is_own_stderr {
+                Some((
+                    2,
+                    STDERR_FACTS
+                        .with(|t| t.borrow().clone())
+                        .unwrap_or_else(|| own_fd_facts(2)),
+                ))
+            } else {
+                None
+            }
         } else {
             None
         };
-        if facts.is_some() && matches!(op, "-L" | "-h") {
-            // `/dev/stdin`, `/dev/fd/0` and `/proc/self/fd/0` are links.
+        if fd_lookup.is_some() && matches!(op, "-L" | "-h") {
+            // `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/0..2`, and
+            // `/proc/self/fd/0..2` are links.
             return Some(true);
         }
         let src;
-        let (a, md) = match facts {
-            Some(StdinFacts::Pipe) => {
+        let (a, md) = match fd_lookup {
+            Some((_, FdFacts::Pipe)) => {
                 return Some(matches!(op, "-e" | "-a" | "-r" | "-w" | "-p"));
             }
-            Some(StdinFacts::Device) => {
+            Some((_, FdFacts::Device)) => {
                 return Some(matches!(op, "-e" | "-a" | "-r" | "-w" | "-c"));
             }
-            Some(StdinFacts::File(Some(p))) => {
+            Some((_, FdFacts::UnlinkedFile(len))) => {
+                return Some(
+                    matches!(op, "-e" | "-a" | "-r" | "-w" | "-f") || (op == "-s" && len > 0),
+                );
+            }
+            Some((_, FdFacts::File(Some(p)))) => {
                 src = p;
                 (src.as_str(), std::fs::metadata(&src))
             }
-            Some(StdinFacts::File(None)) => (a, own_stdin_file().metadata()),
+            Some((fd, FdFacts::File(None))) => (a, own_fd_file(fd).metadata()),
             None => (a, std::fs::metadata(a)),
         };
         // The devices bash always has, which Windows lacks: they exist, can
@@ -24472,27 +24745,6 @@ fn test(args: &[String], sink: &mut Sink, shell: Option<&Shell>, env: &[(String,
             match op {
                 "-e" | "-a" | "-c" | "-r" | "-w" => return Some(true),
                 "-f" | "-d" | "-s" | "-b" | "-p" | "-S" | "-x" => return Some(false),
-                _ => {}
-            }
-        }
-        // The names of standard output and error, which Windows lacks too:
-        // they exist and can be read and written, as bash's do (round 111
-        // B-M1: every test of them was false). What they are (a pipe, a
-        // terminal) is not known here, so `-p` and `-c` stay false.
-        if md.is_err()
-            && matches!(
-                a,
-                "/dev/stdout"
-                    | "/dev/stderr"
-                    | "/dev/fd/1"
-                    | "/dev/fd/2"
-                    | "/proc/self/fd/1"
-                    | "/proc/self/fd/2"
-            )
-        {
-            match op {
-                "-e" | "-a" | "-r" | "-w" | "-L" | "-h" => return Some(true),
-                "-f" | "-d" | "-s" | "-b" | "-S" | "-x" => return Some(false),
                 _ => {}
             }
         }
@@ -24899,7 +25151,7 @@ fn cat(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     };
     for one in &inputs {
         // Standard input is the output file too (`cat < f >> f`).
-        if let (Some(out), Some(src)) = (&out_file, &stdin.src) {
+        if let (Some(out), Some(src)) = (&out_file, stdin.src_live()) {
             if (one.is_empty() || one.as_slice() == ["-"])
                 && same_file(src, out)
                 && (stdin.pos as u64) < out_at(sink, out)
@@ -25976,11 +26228,20 @@ fn rm_operand(
         )
         .map_err(failed);
     }
-    jailed_builtin(
+    let replace_key = path_replace_key(operand);
+    let removed = jailed_builtin(
         "rm",
         vec![Value::Str(operand.to_string()), Value::Bool(force)],
     )
-    .map_err(failed)
+    .map_err(failed);
+    if removed.is_ok() {
+        REPLACED_PATHS.with(|m| {
+            let mut m = m.borrow_mut();
+            let entry = m.entry(replace_key).or_insert(0);
+            *entry = entry.wrapping_add(1);
+        });
+    }
+    removed
 }
 
 /// The bytes of a `tr` set: ranges (`a-z`), the classes `[:upper:]`,
@@ -26666,12 +26927,25 @@ fn wc(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             + files
                 .iter()
                 .filter(|f| *f != "-")
-                .filter_map(|f| match stdin.src.as_deref() {
-                    Some(src) if is_own_stdin_name(f) => std::fs::metadata(src).ok(),
-                    _ => std::fs::metadata(f).ok(),
+                .filter_map(|f| {
+                    if is_own_stdin_name(f) {
+                        if let Some(src) = stdin.src_live() {
+                            std::fs::metadata(src)
+                                .ok()
+                                .filter(|m| m.is_file())
+                                .map(|m| m.len())
+                        } else if stdin.file && stdin.src.is_some() {
+                            Some(stdin.data.len() as u64)
+                        } else {
+                            None
+                        }
+                    } else {
+                        std::fs::metadata(f)
+                            .ok()
+                            .filter(|m| m.is_file())
+                            .map(|m| m.len())
+                    }
                 })
-                .filter(|m| m.is_file())
-                .map(|m| m.len())
                 .sum::<u64>();
         sizes.to_string().len().max(1)
     };
@@ -28335,7 +28609,7 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
         if let (true, Some(out)) = (guards_output, &out_file) {
             let src = match path {
                 Some(p) => Some(p.as_str()),
-                None => stdin.src.as_deref(),
+                None => stdin.src_live(),
             };
             if src.is_some_and(|s| same_file(s, out)) {
                 if !f('s') {
@@ -28365,6 +28639,13 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                     continue;
                 }
             },
+            None if is_own_stdin_name(name)
+                && !cfg!(target_os = "macos")
+                && stdin.file
+                && stdin.src.is_some() =>
+            {
+                stdin.data.clone()
+            }
             None => stdin.read_all(),
         };
         // A file with a NUL byte is binary (unless `-a`): GNU grep prints no
@@ -29447,11 +29728,8 @@ fn sort(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             continue;
         }
         if is_own_stdin_name(f) {
-            // Round 110c, see [`stdin_reopened`].
-            match stdin_reopened("sort", stdin).and_then(|p| read_file(&p).ok()) {
-                Some(d) => inputs.push(d),
-                None => inputs.push(stdin.read_all()),
-            }
+            // Round 110c / 115, see [`stdin_reopened`] and [`read_own_stdin_operand`].
+            inputs.push(read_own_stdin_operand("sort", stdin));
             continue;
         }
         if let Some(refusal) = jail_refusal("sort", f) {
@@ -30256,6 +30534,9 @@ fn sed_in_place(
                 Ok(()) => write_file_unrecorded(&resolved, &out, false),
                 Err(_) => Ok(()),
             };
+            if edited.is_ok() {
+                note_path_replaced(&resolved);
+            }
             crate::journal::settle(mark, made.is_ok());
             if let Err(msg) = made.and(edited) {
                 sink.eline(&msg);
@@ -30263,9 +30544,12 @@ fn sed_in_place(
             }
             continue;
         }
-        if let Err(msg) = write_file(&resolved, &out, false) {
-            sink.eline(&msg);
-            status = 1;
+        match write_file(&resolved, &out, false) {
+            Ok(()) => note_path_replaced(&resolved),
+            Err(msg) => {
+                sink.eline(&msg);
+                status = 1;
+            }
         }
     }
     Util::Done(status)

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Data and parsers (round 115)
+
+- **Fixed (`date_parse` `%Z`):** `%Z` now resolves standard named timezone abbreviations (`UTC`, `GMT`, `PST`/`PDT`, `EST`/`EDT`, `CST`/`CDT`, `MST`/`MDT`, `CET`/`CEST`, `BST`, `EET`/`EEST`, `IST`, `JST`, `KST`, `SGT`, `AEST`/`AEDT`, `NZST`/`NZDT`, `UTC±HH[:MM]`, `GMT±HH[:MM]`, and more) and DST-aware IANA timezone names (`America/New_York`, `Asia/Tokyo`, etc.) to UTC instead of silently ignoring them. When both `%z` and `%Z` are present, the explicit numeric `%z` offset wins; an unrecognized `%Z` without `%z` now fails loudly with `E_BAD_VALUE` rather than silently assuming UTC.
+- **Fixed (archive `{exclude: [...]}` on direct key paths):** in agent mode, `tar_create`, `zip_create`, and `zip_add` now drop private-key files passed directly as a single `String` path (or inside an `Array`) when matched by `{exclude: [...]}` (matching against both the caller-supplied path and the stored entry name/leaf), while still refusing unexcluded key members and destination archive paths (`args[0]`) at runtime and in `--explain`.
+- **Fixed (`project_version` `Chart.yaml`):** `Chart.yaml` is now parsed through the YAML parser with numeric-text preservation (`yaml::parse_preserving_numeric_text`), preserving unquoted numeric version spellings (`1.10`, `1.0`, `007`) through YAML anchors/aliases, next-line values, merge keys (`<<: *defaults`), and flow-style mappings (`{version: 1.10, appVersion: 2.0}`).
+- **Fixed (`from_yaml` flow-sequence mappings):** YAML 1.2 single-pair mappings inside flow sequences (`[a, b: c]`, `[a, "k": 1, b:]`) now parse as single-entry Records (`["a", {"b": "c"}]`), while plain scalars containing unspaced colons (`http://example.com`, `nginx:latest`, `12:30`) remain Strings and nested unbraced mappings (`[a: b: c]`) remain refused.
+
+### Shell language (round 115)
+
+- **Fixed (`ish -b`, `< /dev/zero` / `/dev/urandom` / `/dev/random`):** `<` redirections from endless devices are now materialized lazily on first actual read, so non-reading commands such as `[ -p /dev/stdin ] < /dev/zero`, `[ -c /dev/stdin ] < /dev/urandom`, and `echo ok < /dev/zero` succeed without triggering the endless-input refusal, while unbounded readers (`cat < /dev/zero`) are still refused and bounded readers (`head -c 8 < /dev/zero`) still work.
+- **Fixed (`ish -b`, `test` on `/dev/stdout` and `/dev/stderr`):** `test` and `[` now track the actual destination of descriptors 1 and 2 across redirections (`> f`, `2> err`, `> /dev/null`, `2>&1`), pipelines (`| cat`), command substitutions (`$(...)`), and the process's own handles, so `-f`, `-p`, `-c`, and `-s` on `/dev/stdout`, `/dev/stderr`, `/dev/fd/1`, `/dev/fd/2`, `/proc/self/fd/1`, and `/proc/self/fd/2` match bash on Windows and Unix alike.
+- **Fixed (`ish -b`, `/dev/stdin` after replacing an open `< file`):** `< file` now captures the opened file's identity (volume serial + NTFS file index on Windows; dev + inode on Unix) and a per-path replacement generation bumped by in-process `rm` and `sed -i`. When a script removes and recreates, moves over, or `sed -i`-rewrites a file already open on `< file`, `/dev/stdin` reads the original captured bytes from offset 0 (without disturbing the enclosing command's offset) and `test -f`/`-s` reports the original open file, while in-place `>>` continues to see the modified inode.
+
 ## [14.1.0] - 2026-12-17
 
 ### Security and data (round 113)

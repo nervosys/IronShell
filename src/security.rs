@@ -709,7 +709,12 @@ pub fn read_jail_dispatch(
     }
     // A builtin that writes says "write" when it refuses a name, not "read".
     let writes = matches!(effect, Effect::WriteLocal | Effect::Destructive);
-    let judge = |s: &str, is_write_target: bool, is_upload_source: bool| -> Result<()> {
+    let archive_exclude = archive_exclude_args(builtin, args);
+    let judge = |s: &str,
+                 is_write_target: bool,
+                 is_upload_source: bool,
+                 skip_key_source: bool|
+     -> Result<()> {
         // Empty and NUL-containing strings name no file. Other declared paths
         // still need a containment check before the builtin can use them.
         if s.is_empty() || s.contains('\0') {
@@ -779,7 +784,7 @@ pub fn read_jail_dispatch(
             return Ok(());
         }
         if outside_read_jail(&whole) {
-            check_read_jail(builtin, &whole)
+            check_read_jail_inner(builtin, &whole, skip_key_source)
                 .map_err(|e| crate::safety::with_link_hint(builtin, &whole, e))
                 .map_err(|e| as_given_if_extraction(builtin, given, e))?;
         }
@@ -792,7 +797,7 @@ pub fn read_jail_dispatch(
         }
         // Judged where the builtin will open it: a relative path is the
         // workspace's when the jail is on, as `resolve_path_str` places it.
-        check_read_jail(builtin, &resolved)
+        check_read_jail_inner(builtin, &resolved, skip_key_source)
             .map_err(|e| crate::safety::with_link_hint(builtin, &resolved, e))
             .map_err(|e| as_given_if_extraction(builtin, s, e))?;
         // A glob given to a builtin that does not expand one names no file
@@ -820,7 +825,7 @@ pub fn read_jail_dispatch(
     if builtin == "marketplace_publish" {
         if let Some(Value::Record(opts)) = args.first() {
             if let Some(Value::Str(p)) = opts.get("path") {
-                judge(p, false, true)?;
+                judge(p, false, true, false)?;
             }
         }
         return Ok(());
@@ -836,11 +841,11 @@ pub fn read_jail_dispatch(
                     Some(Value::Array(items)) => {
                         for item in items {
                             if let Value::Str(p) = item {
-                                judge(p, false, true)?;
+                                judge(p, false, true, false)?;
                             }
                         }
                     }
-                    Some(Value::Str(p)) => judge(p, false, true)?,
+                    Some(Value::Str(p)) => judge(p, false, true, false)?,
                     _ => {}
                 }
             }
@@ -862,7 +867,7 @@ pub fn read_jail_dispatch(
     ) {
         if let Some(Value::Record(opts)) = args.first() {
             if let Some(Value::Str(out)) = opts.get("output") {
-                judge(out, true, false)?;
+                judge(out, true, false, false)?;
             }
         }
         return Ok(());
@@ -872,10 +877,10 @@ pub fn read_jail_dispatch(
             for op in ops {
                 if let Value::Record(rec) = op {
                     if let Some(Value::Str(p)) = rec.get("path") {
-                        judge(p, false, false)?;
+                        judge(p, false, false, false)?;
                     }
                     if let Some(Value::Str(d)) = rec.get("dest") {
-                        judge(d, false, false)?;
+                        judge(d, false, false, false)?;
                     }
                 }
             }
@@ -886,7 +891,7 @@ pub fn read_jail_dispatch(
         if let Some(Value::Record(opts)) = args.get(1) {
             let dir = match opts.get("dir") {
                 Some(Value::Str(d)) => {
-                    judge(d, false, false)?;
+                    judge(d, false, false, false)?;
                     Some(d.as_str())
                 }
                 _ => None,
@@ -899,7 +904,7 @@ pub fn read_jail_dispatch(
                         }
                         _ => f.clone(),
                     };
-                    judge(&combined, false, false)?;
+                    judge(&combined, false, false, false)?;
                 }
             }
         }
@@ -917,7 +922,7 @@ pub fn read_jail_dispatch(
             if next_is_file {
                 next_is_file = false;
                 if s != "-" {
-                    judge(s, false, true)?;
+                    judge(s, false, true, false)?;
                 }
                 continue;
             }
@@ -943,7 +948,7 @@ pub fn read_jail_dispatch(
                 .or_else(|| s.strip_prefix("-T").filter(|r| !r.is_empty()));
             if let Some(path) = inline {
                 if path != "-" {
-                    judge(path, false, true)?;
+                    judge(path, false, true, false)?;
                 }
             }
         }
@@ -958,7 +963,7 @@ pub fn read_jail_dispatch(
             _ => None,
         }) {
             if !crate::safety::existing_paths(&[s.to_string()]).is_empty() {
-                judge(s, writes, false)?;
+                judge(s, writes, false, false)?;
             }
         }
         return Ok(());
@@ -968,12 +973,12 @@ pub fn read_jail_dispatch(
     let offset = usize::from(sig.subject.is_some() && !piped);
     if PATH_SUBJECT.contains(&sig.name) {
         if let Some(Value::Str(s)) = if piped { input } else { args.first() } {
-            judge(s, writes, false)?;
+            judge(s, writes, false, false)?;
         }
     } else if !piped && sig.name == "wc" {
         if let Some(Value::Str(s)) = args.first() {
             if !s.starts_with('-') {
-                judge(s, false, false)?;
+                judge(s, false, false, false)?;
             }
         }
     } else if !piped && DIRECT_PATH_SUBJECT.contains(&sig.name) {
@@ -1001,12 +1006,18 @@ pub fn read_jail_dispatch(
         }
         let is_write_target = is_write_path_param(sig.name, effect, p.name);
         let is_upload_source = is_upload_source_param(sig.name, p.name);
+        let may_skip_key = |s: &str| -> bool {
+            i > 0
+                && !is_write_target
+                && !archive_exclude.is_empty()
+                && explain_archive_excluded(&archive_exclude, s)
+        };
         match arg {
-            Value::Str(s) => judge(s, is_write_target, is_upload_source)?,
+            Value::Str(s) => judge(s, is_write_target, is_upload_source, may_skip_key(s))?,
             Value::Array(items) => {
                 for item in items {
                     if let Value::Str(s) = item {
-                        judge(s, is_write_target, is_upload_source)?;
+                        judge(s, is_write_target, is_upload_source, may_skip_key(s))?;
                     }
                 }
             }
@@ -1020,7 +1031,7 @@ pub fn read_jail_dispatch(
         "docker_build" | "podman_build" | "buildah_build" | "rga_search"
     ) && args.get(1 + offset).is_none()
     {
-        judge(".", false, true)?;
+        judge(".", false, true, false)?;
     }
     Ok(())
 }
@@ -1576,6 +1587,10 @@ fn as_given_if_extraction(builtin: &str, given: &str, e: anyhow::Error) -> anyho
 /// refused by [`outside_read_jail`]. It runs before any existence check, so a
 /// missing path outside the workspace and an existing one answer alike.
 pub fn check_read_jail(builtin: &str, path: &str) -> Result<()> {
+    check_read_jail_inner(builtin, path, false)
+}
+
+fn check_read_jail_inner(builtin: &str, path: &str, skip_key_source: bool) -> Result<()> {
     // A share or device is refused on its text in agent mode, before the jail
     // walk could open it (round 100a S-M1).
     if let Some(e) = crate::safety::share_or_device_refusal(
@@ -1606,10 +1621,12 @@ pub fn check_read_jail(builtin: &str, path: &str) -> Result<()> {
     }
     // A writing builtin that reads `path` to derive what it writes (the source
     // of `file_copy`) is judged as an edit of it (round 77).
-    if matches!(
-        crate::safety::effect_of(builtin),
-        crate::safety::Effect::WriteLocal | crate::safety::Effect::Destructive
-    ) && !key_edit_exempt(builtin)
+    if !skip_key_source
+        && matches!(
+            crate::safety::effect_of(builtin),
+            crate::safety::Effect::WriteLocal | crate::safety::Effect::Destructive
+        )
+        && !key_edit_exempt(builtin)
     {
         refuse_key_source(builtin, path)?;
     }
@@ -10579,6 +10596,32 @@ fn refuse_private_key_in_archive_always(builtin: &str, path: &str) -> Result<()>
     refuse_private_key_in_archive_inner(builtin, path)
 }
 
+/// Extract trailing `{exclude: [...]}` patterns from `tar_create`,
+/// `zip_create`, or `zip_add` arguments (round 115). Returns empty for other
+/// builtins or when no valid `{exclude: ...}` record is present.
+fn archive_exclude_args(builtin: &str, args: &[crate::value::Value]) -> Vec<String> {
+    use crate::value::Value;
+    if !matches!(builtin, "tar_create" | "zip_create" | "zip_add") {
+        return Vec::new();
+    }
+    match args.last() {
+        Some(Value::Record(opts)) if opts.keys().all(|k| k == "exclude") => {
+            match opts.get("exclude") {
+                Some(Value::Str(s)) => vec![s.clone()],
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .filter_map(|x| match x {
+                        Value::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// [`refuse_key_edit`] at the dispatcher, before a writing builtin's body runs:
 /// an early fast path, not the boundary. The boundary is the write guard
 /// ([`key_edit_refusal_at`]), which judges the path each write resolves to,
@@ -10607,7 +10650,14 @@ pub fn refuse_key_edit_dispatch(
     {
         return Ok(());
     }
-    let mut targets: Vec<&str> = Vec::new();
+    // Round 115: archive builtins (`tar_create`, `zip_create`, `zip_add`) accept
+    // `{exclude: [...]}` as a trailing Record option. A member path (slot >= 1,
+    // never the destination archive at slot 0) matched by `exclude` is skipped
+    // by the archiver without reading it, so the dispatcher fast path must not
+    // refuse it up front. Any member NOT matched by `exclude` is still refused
+    // both here and by `key_edit_kind` inside the archiver itself.
+    let archive_exclude = archive_exclude_args(builtin, args);
+    let mut targets: Vec<(usize, &str)> = Vec::new();
     match crate::signature::signature_of(builtin) {
         Some(sig) => {
             let offset = usize::from(sig.subject.is_some() && input.is_none());
@@ -10622,9 +10672,9 @@ pub fn refuse_key_edit_dispatch(
                     continue;
                 }
                 match arg {
-                    Value::Str(s) => targets.push(s),
+                    Value::Str(s) => targets.push((i, s)),
                     Value::Array(items) => targets.extend(items.iter().filter_map(|x| match x {
-                        Value::Str(s) => Some(s.as_str()),
+                        Value::Str(s) => Some((i, s.as_str())),
                         _ => None,
                     })),
                     _ => {}
@@ -10633,11 +10683,15 @@ pub fn refuse_key_edit_dispatch(
         }
         None => {
             if let Some(Value::Str(s)) = args.first() {
-                targets.push(s);
+                targets.push((0, s));
             }
         }
     }
-    for s in targets {
+    for (slot, s) in targets {
+        if slot > 0 && !archive_exclude.is_empty() && explain_archive_excluded(&archive_exclude, s)
+        {
+            continue;
+        }
         // No operating system opens a longer path; the write guard judges the
         // resolved path whatever its spelling.
         if s.is_empty()
