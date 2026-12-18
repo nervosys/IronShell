@@ -158,7 +158,9 @@ pub fn estimate_cost(
         (_, m) if m.contains("gemini-2.5-flash") => (0.00015, 0.0035),
         (_, m) if m.contains("gemini-2.5-pro") => (0.00125, 0.01),
         // Local (free)
-        ("local" | "lmstudio" | "llamacpp" | "llama_cpp" | "ollama" | "vllm", _) => (0.0, 0.0),
+        ("ironworks" | "local" | "lmstudio" | "llamacpp" | "llama_cpp" | "ollama" | "vllm", _) => {
+            (0.0, 0.0)
+        }
         // Default: unknown, can't estimate
         _ => (0.0, 0.0),
     };
@@ -681,6 +683,15 @@ pub fn complete_sync_router(prompt: &str) -> Result<String> {
             ])
         }
 
+        // Preferred direct local inference engine: IronWorks (`http://127.0.0.1:8080/v1`)
+        "ironworks" | "iron-works" | "iron_works" | "iwx" | "local" => {
+            let model = ironworks_model();
+            backend_from_model(format!("ironworks:{model}")).chat(&[ChatMessage {
+                role: "user".to_string(),
+                content: prompt.to_string(),
+            }])
+        }
+
         // Fast path: direct backends
         "openai" => openai::complete_sync(prompt),
         "ollama" => ollama::complete_sync(prompt),
@@ -759,7 +770,7 @@ pub fn complete_sync_router(prompt: &str) -> Result<String> {
             });
             complete_via_compat(prompt, &base, "gpt-4o", "AZURE_OPENAI_API_KEY")
         }
-        "local" | "lmstudio" => {
+        "lmstudio" => {
             complete_via_compat(prompt, "http://localhost:1234/v1", "default", "")
         }
         "llama_cpp" | "llamacpp" => {
@@ -783,11 +794,8 @@ pub fn complete_sync_router(prompt: &str) -> Result<String> {
             }
         }
 
-        // Nothing configured. Before refusing, look for the gateway: when it is
-        // running it is the intended edge for this stack, and making the user
-        // name it in an environment variable to get the default routing is
-        // friction with no decision behind it. The probe carries a 2s timeout,
-        // so the error below still arrives promptly when it is absent.
+        // Nothing configured. Before refusing, look for the gateway first,
+        // then IronWorks as the preferred local inference engine.
         "" if crate::model_plane::gate_available() => {
             backend_from_model(format!("irongate:{}", crate::model_plane::gate_model())).chat(&[
                 ChatMessage {
@@ -796,6 +804,12 @@ pub fn complete_sync_router(prompt: &str) -> Result<String> {
                 },
             ])
         }
+        "" if ironworks_available() => {
+            backend_from_model(format!("ironworks:{}", ironworks_model())).chat(&[ChatMessage {
+                role: "user".to_string(),
+                content: prompt.to_string(),
+            }])
+        }
 
         // A missing prerequisite, not an unidentified fault: this was a
         // twenty-line help text returned as E_UNKNOWN, so an agent was told
@@ -803,15 +817,15 @@ pub fn complete_sync_router(prompt: &str) -> Result<String> {
         "" => Err(crate::safety::bad_state_with_hint(
             "ai",
             "no AI provider is configured",
-            "set IRONSHELL_AI to a provider (irongate, openai, anthropic, google, ollama, deepseek, groq, ...) or provider:model",
+            "set IRONSHELL_AI to a provider (irongate, ironworks, openai, anthropic, google, ollama, deepseek, groq, ...) or provider:model",
         )),
         other => Err(anyhow!(
             "Unknown AI provider: '{}'\n\n\
-            Supported providers: irongate, openai, anthropic, google, ollama, deepseek,\n\
+            Supported providers: irongate, ironworks, openai, anthropic, google, ollama, deepseek,\n\
             groq, together, fireworks, perplexity, xai, azure, openrouter,\n\
             mistral, cohere, local, vllm, lmstudio, compat, tgi\n\n\
             You can also use model URIs: IRONSHELL_AI=\"provider:model\"\n\
-            Example: $env:IRONSHELL_AI = \"openai:gpt-4o\"",
+            Example: $env:IRONSHELL_AI = \"ironworks:default\"",
             other
         )),
     }
@@ -1003,6 +1017,9 @@ fn provider_base_url(scheme: &str) -> Option<(String, String)> {
             crate::model_plane::gate_url(),
             "IRONGATE_API_KEY".to_string(),
         )),
+        "ironworks" | "iron-works" | "iron_works" | "iwx" | "local" => {
+            Some((ironworks_url(), "IRONWORKS_KEY".to_string()))
+        }
         "openai" => Some(("https://api.openai.com/v1".into(), "OPENAI_API_KEY".into())),
         "anthropic" | "claude" => Some((
             "https://api.anthropic.com/v1".into(),
@@ -1046,7 +1063,7 @@ fn provider_base_url(scheme: &str) -> Option<(String, String)> {
             });
             Some((base, "AZURE_OPENAI_API_KEY".into()))
         }
-        "local" | "lmstudio" => Some(("http://localhost:1234/v1".into(), String::new())),
+        "lmstudio" => Some(("http://localhost:1234/v1".into(), String::new())),
         "llamacpp" | "llama_cpp" => Some(("http://localhost:8080/v1".into(), String::new())),
         "vllm" => {
             let base = std::env::var("VLLM_BASE_URL")
@@ -1077,6 +1094,7 @@ pub mod stub {
         Err(anyhow!(
             "No AI provider configured.\n\n\
             Set IRONSHELL_AI environment variable:\n\
+            - ironworks: $env:IRONSHELL_AI=\"ironworks\" (preferred local engine, requires 'iwx serve')\n\
             - openai: $env:IRONSHELL_AI=\"openai\"; $env:OPENAI_API_KEY=\"sk-...\"\n\
             - ollama: $env:IRONSHELL_AI=\"ollama\" (requires 'ollama serve')\n\
             - compat: $env:IRONSHELL_AI=\"compat\"; $env:IRONSHELL_COMPAT_BASE=\"http://...\""
@@ -1091,7 +1109,7 @@ pub mod stub {
 
     /// Get configuration warning message
     pub fn config_warning() -> &'static str {
-        "AI not configured. Set IRONSHELL_AI=openai|ollama|compat and restart."
+        "AI not configured. Set IRONSHELL_AI=ironworks|irongate|openai|ollama|compat and restart."
     }
 }
 
@@ -1261,6 +1279,8 @@ pub enum Provider {
     /// prompt goes to IronWorks locally or to a frontier API, and IronShell
     /// deliberately does not know which.
     IronGate,
+    /// Preferred pure-Rust local inference engine (`http://127.0.0.1:8080/v1`).
+    IronWorks,
     OpenAI,
     Ollama,
     LMStudio,
@@ -1285,6 +1305,7 @@ pub fn parse_model_ref(s: &str) -> ModelRef {
         let model = rest.trim().to_string();
         let provider = match pfx.trim().to_lowercase().as_str() {
             "irongate" | "gate" | "iron" => Provider::IronGate,
+            "ironworks" | "iron-works" | "iron_works" | "iwx" => Provider::IronWorks,
             "openai" => Provider::OpenAI,
             "ollama" => Provider::Ollama,
             "lmstudio" | "lm_studio" | "lm-studio" => Provider::LMStudio,
@@ -1304,6 +1325,10 @@ pub fn parse_model_ref(s: &str) -> ModelRef {
                 // choose the backend. Naming a concrete model here would skip
                 // the routing this exists to use.
                 model: crate::model_plane::gate_model(),
+            },
+            "ironworks" | "iron-works" | "iron_works" | "iwx" | "local" => ModelRef {
+                provider: Provider::IronWorks,
+                model: ironworks_model(),
             },
             "openai" => ModelRef {
                 provider: Provider::OpenAI,
@@ -1638,6 +1663,110 @@ impl LlmBackend for VLlmBackend {
     }
 }
 
+pub fn ironworks_url() -> String {
+    if let Ok(url) = std::env::var("IRONWORKS_URL") {
+        let trimmed = url.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(host) = std::env::var("IRONWORKS_HOST") {
+        let trimmed = host.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return if trimmed.ends_with("/v1") {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}/v1")
+            };
+        }
+    }
+    "http://127.0.0.1:8080/v1".to_string()
+}
+
+pub fn ironworks_model() -> String {
+    std::env::var("IRONWORKS_MODEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+fn ironworks_key() -> Option<String> {
+    std::env::var("IRONWORKS_KEY")
+        .or_else(|_| std::env::var("IRONWORKS_API_KEY"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn ironworks_available() -> bool {
+    let endpoint = ironworks_url();
+    let url = format!("{}/models", endpoint.trim_end_matches('/'));
+    if crate::security::validate_service_endpoint_url("ai", &url).is_err() {
+        return false;
+    }
+    crate::tls::install_provider();
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_millis(800))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+    else {
+        return false;
+    };
+    let mut req = client.get(&url);
+    if let Some(key) = ironworks_key() {
+        req = req.header(AUTHORIZATION, format!("Bearer {key}"));
+    }
+    let Ok(resp) = req.send() else {
+        return false;
+    };
+    if crate::security::refuse_http_redirect("ai", &resp).is_err() || !resp.status().is_success() {
+        return false;
+    }
+    resp.json_capped::<J>()
+        .ok()
+        .and_then(|json| json.pointer("/data/0/context_length_source").cloned())
+        .is_some()
+}
+
+struct IronWorksBackend {
+    model: String,
+}
+impl LlmBackend for IronWorksBackend {
+    fn endpoint_url(&self) -> Option<String> {
+        let base = ironworks_url();
+        Some(format!("{}/chat/completions", base.trim_end_matches('/')))
+    }
+
+    fn chat(&self, messages: &[ChatMessage]) -> Result<String> {
+        let base = ironworks_url();
+        let url = format!("{}/chat/completions", base.trim_end_matches('/'));
+        let body = json!({ "model": self.model, "messages": messages, "temperature": 0.2 });
+
+        crate::security::validate_service_endpoint_url("ai", &url)?;
+        let client = crate::security::create_secure_http_client()
+            .context("Failed to create secure HTTP client")?;
+
+        let mut req = client
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .json(&body);
+        if let Some(key) = ironworks_key() {
+            req = req.header(AUTHORIZATION, format!("Bearer {key}"));
+        }
+        let resp = req.send().with_context(|| {
+            format!("IronWorks not reachable at {base}. Start it (`iwx serve`), or set IRONWORKS_URL / IRONWORKS_HOST.")
+        })?;
+        crate::security::refuse_http_redirect("ai", &resp)?;
+        let v: J = resp.error_for_status()?.json_capped()?;
+        let content = v["choices"][0]["message"]["content"]
+            .as_str()
+            .ok_or_else(|| anyhow!("IronWorks response missing content field"))?
+            .to_string();
+        Ok(content)
+    }
+}
+
 struct LlamaCppBackend;
 impl LlmBackend for LlamaCppBackend {
     fn endpoint_url(&self) -> Option<String> {
@@ -1706,10 +1835,13 @@ pub fn try_detect_available_backends() -> Result<Vec<BackendInfo>> {
     // backends probed below may well be the same processes it already routes
     // to. Reporting it first is what makes `auto` pick routing over a direct
     // connection that bypasses every budget and breaker the operator set.
+    // Directly behind it sits IronWorks, the preferred local inference engine,
+    // ahead of Ollama and other local servers.
     // OpenAI is checked for a key only and makes no connection, so it is not
     // charged.
-    let probes: [Probe; 7] = [
+    let probes: [Probe; 8] = [
         detect_irongate,
+        detect_ironworks,
         detect_ollama,
         detect_vllm,
         detect_llamacpp,
@@ -1718,9 +1850,28 @@ pub fn try_detect_available_backends() -> Result<Vec<BackendInfo>> {
         detect_lmstudio,
     ];
     let mut backends = Vec::new();
+    let mut ironworks_endpoint: Option<String> = None;
     for probe in probes {
+        if std::ptr::fn_addr_eq(probe, detect_llamacpp as Probe) {
+            if let Some(ref iw_ep) = ironworks_endpoint {
+                let llama_ep = std::env::var("LLAMACPP_URL")
+                    .unwrap_or_else(|_| "http://localhost:8080/v1".into());
+                let same_loopback_8080 = (iw_ep == "http://127.0.0.1:8080/v1"
+                    || iw_ep == "http://localhost:8080/v1")
+                    && (llama_ep == "http://localhost:8080/v1"
+                        || llama_ep == "http://127.0.0.1:8080/v1");
+                if iw_ep == &llama_ep || same_loopback_8080 {
+                    continue;
+                }
+            }
+        }
         match probe() {
-            Ok(info) => backends.push(info),
+            Ok(info) => {
+                if info.provider == Provider::IronWorks {
+                    ironworks_endpoint = Some(info.endpoint.clone());
+                }
+                backends.push(info);
+            }
             // A refusal from the safety gate is not an absent backend.
             Err(e) if e.downcast_ref::<crate::safety::SafetyError>().is_some() => return Err(e),
             Err(_) => {}
@@ -1760,6 +1911,60 @@ fn detect_irongate() -> Result<BackendInfo> {
             health.models
         },
     })
+}
+
+fn detect_ironworks() -> Result<BackendInfo> {
+    let endpoint = ironworks_url();
+    let url = format!("{}/models", endpoint.trim_end_matches('/'));
+    crate::security::validate_service_endpoint_url("ai_backends", &url)?;
+    charge_probe(&url)?;
+
+    crate::tls::install_provider();
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    let mut req = client.get(&url);
+    if let Some(key) = ironworks_key() {
+        req = req.header(AUTHORIZATION, format!("Bearer {key}"));
+    }
+    let response = req.send();
+
+    match response {
+        Ok(resp) => {
+            crate::security::refuse_http_redirect("ai_backends", &resp)?;
+            if !resp.status().is_success() {
+                return Err(anyhow!("IronWorks not available"));
+            }
+            let json: J = resp.json_capped()?;
+            // Only IronWorks writes `context_length_source`; llama.cpp also
+            // listens on :8080 and is handled by `detect_llamacpp`.
+            if json.pointer("/data/0/context_length_source").is_none() {
+                return Err(anyhow!("server on {} is not IronWorks", endpoint));
+            }
+            let models: Vec<String> = json["data"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m["id"].as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            Ok(BackendInfo {
+                name: "IronWorks".to_string(),
+                provider: Provider::IronWorks,
+                endpoint,
+                available: true,
+                models: if models.is_empty() {
+                    vec![ironworks_model()]
+                } else {
+                    models
+                },
+            })
+        }
+        Err(_) => Err(anyhow!("IronWorks not available")),
+    }
 }
 
 fn detect_ollama() -> Result<BackendInfo> {
@@ -2178,6 +2383,7 @@ fn select_backend(backends: Vec<BackendInfo>) -> Option<String> {
 
         return Some(match backend.provider {
             Provider::IronGate => format!("irongate:{}", model),
+            Provider::IronWorks => format!("ironworks:{}", model),
             Provider::Ollama => format!("ollama:{}", model),
             Provider::VLlm => format!("vllm:{}", model),
             Provider::LlamaCpp => format!("llamacpp:{}", model),
@@ -2198,6 +2404,9 @@ pub fn backend_from_env() -> Box<dyn LlmBackend> {
             match ai.as_str() {
                 "irongate" | "gate" | "iron" => {
                     return format!("irongate:{}", crate::model_plane::gate_model())
+                }
+                "ironworks" | "iron-works" | "iron_works" | "iwx" | "local" => {
+                    return format!("ironworks:{}", ironworks_model())
                 }
                 "openai" => "openai:gpt-4o-mini",
                 "ollama" => "ollama:llama3",
@@ -2228,6 +2437,7 @@ fn backend_for(uri: String) -> Box<dyn LlmBackend> {
     let m = parse_model_ref(&uri);
     match m.provider {
         Provider::IronGate => Box::new(IronGateBackend { model: m.model }),
+        Provider::IronWorks => Box::new(IronWorksBackend { model: m.model }),
         Provider::OpenAI => Box::new(OpenAiBackend),
         Provider::Ollama => Box::new(OllamaBackend),
         Provider::OpenAICompat => Box::new(OpenAiCompatBackend),

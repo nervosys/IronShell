@@ -872,11 +872,14 @@ impl LocalProvider {
             model_dirs.push(std::path::PathBuf::from(dir));
         }
 
-        // Detect local llama.cpp server
-        let llama_cpp_url = std::env::var("LLAMA_CPP_URL").ok().or_else(|| {
-            // Try default port
-            Some("http://127.0.0.1:8080".to_string())
-        });
+        // Detect preferred local inference engine: IronWorks first, then llama.cpp fallback.
+        let llama_cpp_url = std::env::var("IRONWORKS_URL")
+            .or_else(|_| std::env::var("IRONWORKS_HOST"))
+            .or_else(|_| std::env::var("LLAMA_CPP_URL"))
+            .ok()
+            .map(|u| u.trim().trim_end_matches('/').trim_end_matches("/v1").to_string())
+            .filter(|u| !u.is_empty())
+            .or_else(|| Some("http://127.0.0.1:8080".to_string()));
 
         crate::tls::install_provider();
         Self {
@@ -2413,5 +2416,160 @@ impl ModelProvider for LMStudioProvider {
 
     fn get_provider_name(&self) -> &str {
         "lmstudio"
+    }
+}
+
+// ============================================================================
+// IronWorks Provider
+// ============================================================================
+
+/// IronWorks provider — preferred pure-Rust local inference engine (http://127.0.0.1:8080)
+pub struct IronWorksProvider {
+    client: Client,
+    base_url: String,
+    api_key: Option<String>,
+}
+
+impl IronWorksProvider {
+    pub fn new(base_url: Option<&str>) -> Self {
+        let resolved = base_url
+            .map(str::to_string)
+            .or_else(|| std::env::var("IRONWORKS_URL").ok())
+            .or_else(|| std::env::var("IRONWORKS_HOST").ok())
+            .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+        let cleaned = resolved
+            .trim()
+            .trim_end_matches('/')
+            .trim_end_matches("/v1")
+            .to_string();
+        let api_key = std::env::var("IRONWORKS_KEY")
+            .or_else(|_| std::env::var("IRONWORKS_API_KEY"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            client: create_secure_client(),
+            base_url: cleaned,
+            api_key,
+        }
+    }
+}
+
+#[async_trait]
+impl ModelProvider for IronWorksProvider {
+    async fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        let mut req = self.client.get(format!("{}/v1/models", self.base_url));
+        if let Some(ref key) = self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let response = req.send().await?;
+
+        if !response.status().is_success() {
+            return Ok(vec![]);
+        }
+
+        let body: serde_json::Value = body_json_capped(response, AI_BODY_MAX).await?;
+        let models = body
+            .get("data")
+            .and_then(|d| d.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        Ok(models
+            .iter()
+            .filter_map(|m| {
+                let id = m.get("id")?.as_str()?.to_string();
+                let ctx = m
+                    .get("context_length")
+                    .and_then(|c| c.as_u64())
+                    .map(|c| c as u32)
+                    .or(Some(32768));
+                Some(ModelInfo {
+                    id,
+                    object: "model".to_string(),
+                    created: m.get("created").and_then(|c| c.as_i64()).unwrap_or(0),
+                    owned_by: "ironworks".to_string(),
+                    provider: "ironworks".to_string(),
+                    context_length: ctx,
+                    max_output: None,
+                    per_request_limits: None,
+                    pricing: None,
+                    capabilities: ModelCapabilities {
+                        chat: true,
+                        completions: true,
+                        embeddings: true,
+                        image_generation: false,
+                        image_understanding: true,
+                        audio_generation: true,
+                        audio_understanding: true,
+                        video_understanding: false,
+                        function_calling: true,
+                        streaming: true,
+                    },
+                    local_path: None,
+                    format: ModelFormat::GGUF,
+                    size_bytes: None,
+                    metadata: HashMap::new(),
+                })
+            })
+            .collect())
+    }
+
+    async fn chat_completion(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse> {
+        let mut req = self
+            .client
+            .post(format!("{}/v1/chat/completions", self.base_url))
+            .json(&request);
+        if let Some(ref key) = self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let response = req.send().await?;
+
+        if !response.status().is_success() {
+            let error_text = body_text_capped(response, AI_BODY_MAX).await?;
+            return Err(anyhow::anyhow!("IronWorks error: {}", error_text));
+        }
+
+        let result: ChatCompletionResponse = body_json_capped(response, AI_BODY_MAX).await?;
+        Ok(result)
+    }
+
+    async fn embeddings(&self, request: EmbeddingRequest) -> Result<EmbeddingResponse> {
+        let mut req = self
+            .client
+            .post(format!("{}/v1/embeddings", self.base_url))
+            .json(&request);
+        if let Some(ref key) = self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let response = req.send().await?;
+
+        if !response.status().is_success() {
+            let error_text = body_text_capped(response, AI_BODY_MAX).await?;
+            return Err(anyhow::anyhow!("IronWorks embedding error: {}", error_text));
+        }
+
+        let result: EmbeddingResponse = body_json_capped(response, AI_BODY_MAX).await?;
+        Ok(result)
+    }
+
+    async fn validate_api_key(&self) -> Result<bool> {
+        let mut req = self
+            .client
+            .get(format!("{}/v1/models", self.base_url))
+            .timeout(std::time::Duration::from_secs(2));
+        if let Some(ref key) = self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let response = req.send().await;
+
+        Ok(response.map(|r| r.status().is_success()).unwrap_or(false))
+    }
+
+    fn get_provider_name(&self) -> &str {
+        "ironworks"
     }
 }

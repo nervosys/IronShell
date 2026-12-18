@@ -92,6 +92,11 @@ impl Dirs {
             .env_remove("IRONSHELL_EXTRACT_MAX_BYTES")
             .env_remove("IRONSHELL_EXTRACT_MAX_ENTRIES")
             .env_remove("IRONGATE_URL")
+            .env_remove("IRONWORKS_URL")
+            .env_remove("IRONWORKS_HOST")
+            .env_remove("IRONWORKS_MODEL")
+            .env_remove("IRONWORKS_KEY")
+            .env_remove("IRONWORKS_API_KEY")
             .env_remove("OLLAMA_HOST")
             .env_remove("OLLAMA_URL")
             .env_remove("VLLM_URL")
@@ -848,6 +853,10 @@ fn h6_agent_cannot_set_agent_allow_cmds_backend_urls_or_ironvault_vars() {
     let d = Dirs::new("h6_env_steering");
     for name in [
         "AGENT_ALLOW_CMDS",
+        "IRONWORKS_URL",
+        "IRONWORKS_HOST",
+        "IRONWORKS_MODEL",
+        "IRONWORKS_KEY",
         "VLLM_URL",
         "LLAMACPP_URL",
         "LLAMA_CPP_URL",

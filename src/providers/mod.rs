@@ -8,6 +8,7 @@
 //! | Provider | URI Scheme | Example |
 //! |----------|------------|---------|
 //! | IronGate | `irongate:` | `irongate:auto` |
+//! | IronWorks | `ironworks:` | `ironworks:default` |
 //! | OpenAI | `openai:` | `openai:gpt-4o` |
 //! | Anthropic | `anthropic:` | `anthropic:claude-3-5-sonnet` |
 //! | Google | `google:` | `google:gemini-pro` |
@@ -103,6 +104,8 @@ pub enum ProviderType {
     /// to IronWorks for local inference. Listed first because it is the
     /// preferred edge when it is running.
     IronGate,
+    /// Preferred pure-Rust local inference engine (`http://127.0.0.1:8080/v1`).
+    IronWorks,
     OpenAI,
     Anthropic,
     Google,
@@ -128,6 +131,7 @@ impl ProviderType {
     pub fn scheme(&self) -> &'static str {
         match self {
             Self::IronGate => "irongate",
+            Self::IronWorks => "ironworks",
             Self::OpenAI => "openai",
             Self::Anthropic => "anthropic",
             Self::Google => "google",
@@ -153,6 +157,7 @@ impl ProviderType {
     pub fn from_scheme(scheme: &str) -> Result<Self> {
         match scheme.to_lowercase().as_str() {
             "irongate" | "gate" | "iron" => Ok(Self::IronGate),
+            "ironworks" | "iron-works" | "iron_works" | "iwx" => Ok(Self::IronWorks),
             "openai" => Ok(Self::OpenAI),
             "anthropic" | "claude" => Ok(Self::Anthropic),
             "google" | "gemini" => Ok(Self::Google),
@@ -184,6 +189,7 @@ impl ProviderType {
             // Kept in step with `model_plane::gate_url`'s default; `IRONGATE_URL`
             // overrides it through `ProviderConfig::from_env`.
             Self::IronGate => "http://localhost:7700/v1",
+            Self::IronWorks => "http://127.0.0.1:8080/v1",
             Self::OpenAI => "https://api.openai.com/v1",
             Self::Anthropic => "https://api.anthropic.com/v1",
             Self::Google => "https://generativelanguage.googleapis.com/v1beta",
@@ -211,6 +217,7 @@ impl ProviderType {
             // Only when the gateway runs with `require_auth = true`; it ships
             // with auth off and bound to loopback.
             Self::IronGate => Some("IRONGATE_API_KEY"),
+            Self::IronWorks => Some("IRONWORKS_KEY"),
             Self::OpenAI => Some("OPENAI_API_KEY"),
             Self::Anthropic => Some("ANTHROPIC_API_KEY"),
             Self::Google => Some("GOOGLE_API_KEY"),
@@ -244,6 +251,7 @@ impl ProviderType {
     pub fn base_url_env_var(&self) -> Option<&'static str> {
         match self {
             Self::IronGate => Some("IRONGATE_URL"),
+            Self::IronWorks => Some("IRONWORKS_URL"),
             _ => None,
         }
     }
@@ -251,6 +259,7 @@ impl ProviderType {
     pub fn all() -> Vec<Self> {
         vec![
             Self::IronGate,
+            Self::IronWorks,
             Self::OpenAI,
             Self::Anthropic,
             Self::Google,
@@ -277,6 +286,7 @@ impl ProviderType {
         matches!(
             self,
             Self::IronGate
+                | Self::IronWorks
                 | Self::OpenAI
                 | Self::Azure
                 | Self::Together
@@ -295,6 +305,7 @@ impl ProviderType {
         matches!(
             self,
             Self::IronGate
+                | Self::IronWorks
                 | Self::OpenAI
                 | Self::Anthropic
                 | Self::Google
@@ -318,6 +329,7 @@ impl ProviderType {
             // support per target, so it can serve vision when something behind
             // it can.
             Self::IronGate
+                | Self::IronWorks
                 | Self::OpenAI
                 | Self::Anthropic
                 | Self::Google
@@ -384,11 +396,36 @@ impl ProviderConfig {
     pub fn from_env(provider: ProviderType) -> Self {
         let api_key = provider
             .api_key_env_var()
-            .and_then(|var| std::env::var(var).ok());
+            .and_then(|var| std::env::var(var).ok())
+            .or_else(|| {
+                if provider == ProviderType::IronWorks {
+                    std::env::var("IRONWORKS_API_KEY").ok()
+                } else {
+                    None
+                }
+            })
+            .filter(|s| !s.is_empty());
         let base_url = provider
             .base_url_env_var()
             .and_then(|var| std::env::var(var).ok())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if provider == ProviderType::IronWorks {
+                    std::env::var("IRONWORKS_HOST")
+                        .ok()
+                        .map(|s| s.trim().trim_end_matches('/').to_string())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            if s.ends_with("/v1") {
+                                s
+                            } else {
+                                format!("{s}/v1")
+                            }
+                        })
+                } else {
+                    None
+                }
+            });
         Self {
             provider,
             api_key,
@@ -477,6 +514,6 @@ mod tests {
     #[test]
     fn test_provider_all() {
         let all = ProviderType::all();
-        assert_eq!(all.len(), 20);
+        assert_eq!(all.len(), 21);
     }
 }

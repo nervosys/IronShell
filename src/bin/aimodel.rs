@@ -877,6 +877,7 @@ fn redact_config_keys(config: &mut APIConfig) {
     let mut slots = vec![
         &mut p.openai.api_key,
         &mut p.anthropic.api_key,
+        &mut p.ironworks.api_key,
         &mut p.ollama.api_key,
         &mut p.lmstudio.api_key,
         &mut p.vllm.api_key,
@@ -1120,6 +1121,14 @@ async fn run_provider(config: APIConfig, args: ProviderArgs) -> Result<()> {
                         Err(anyhow::anyhow!("ANTHROPIC_API_KEY not set"))
                     }
                 }
+                "ironworks" => {
+                    if std::net::TcpStream::connect("127.0.0.1:8080").is_ok() {
+                        println!("  ✓ IronWorks is running on 127.0.0.1:8080");
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("IronWorks not running on 127.0.0.1:8080"))
+                    }
+                }
                 "local" => {
                     println!("  ✓ Local provider is always available");
                     Ok(())
@@ -1321,6 +1330,7 @@ async fn run_backend(config: APIConfig, args: BackendArgs) -> Result<()> {
                 println!("Checking status of {} backend...", backend_name);
 
                 let (default_port, health_path) = match backend_name.as_str() {
+                    "ironworks" => (8080, "/v1/models"),
                     "vllm" => (8000, "/health"),
                     "tensorrt-llm" => (8001, "/v2/health/ready"),
                     "sglang" => (30000, "/health"),
@@ -1370,6 +1380,7 @@ async fn run_backend(config: APIConfig, args: BackendArgs) -> Result<()> {
                 println!("Checking status of all backends...\n");
 
                 let backends = vec![
+                    ("ironworks", 8080, "/v1/models"),
                     ("ollama", 11434, "/api/tags"),
                     ("llama.cpp", 8080, "/health"),
                     ("vllm", 8000, "/health"),
@@ -1397,11 +1408,12 @@ async fn run_backend(config: APIConfig, args: BackendArgs) -> Result<()> {
             println!("Testing {} backend connection...", backend);
 
             let test_endpoint = endpoint.unwrap_or_else(|| match backend.as_str() {
+                "ironworks" => "http://127.0.0.1:8080".to_string(),
                 "vllm" => "http://localhost:8000".to_string(),
                 "tensorrt-llm" => "http://localhost:8001".to_string(),
                 "sglang" => "http://localhost:30000".to_string(),
                 "llama.cpp" => "http://localhost:8080".to_string(),
-                _ => "http://localhost:8080".to_string(),
+                _ => "http://127.0.0.1:8080".to_string(),
             });
 
             // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
@@ -1438,6 +1450,7 @@ async fn run_backend(config: APIConfig, args: BackendArgs) -> Result<()> {
             println!("Auto-detecting running LLM backends...");
 
             let endpoints = vec![
+                ("ironworks", "http://127.0.0.1:8080"),
                 ("vllm", "http://localhost:8000"),
                 ("tensorrt-llm", "http://localhost:8001"),
                 ("sglang", "http://localhost:30000"),

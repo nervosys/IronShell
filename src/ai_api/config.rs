@@ -38,6 +38,8 @@ pub struct ProvidersConfig {
     pub openai: ProviderConfig,
     pub anthropic: ProviderConfig,
     pub local: LocalProviderConfig,
+    #[serde(default = "default_ironworks_backend")]
+    pub ironworks: LLMBackendConfig,
     pub ollama: LLMBackendConfig,
     pub lmstudio: LLMBackendConfig,
     pub vllm: LLMBackendConfig,
@@ -87,8 +89,9 @@ pub struct LLMBackendConfig {
     pub tensor_parallel_size: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum InferenceEngine {
+    IronWorks,
     LlamaCpp,
     VLLM,
     TensorRTLLM,
@@ -179,6 +182,25 @@ impl Default for ServerConfig {
     }
 }
 
+fn default_ironworks_backend() -> LLMBackendConfig {
+    LLMBackendConfig {
+        enabled: true,
+        endpoint: "http://127.0.0.1:8080".to_string(),
+        api_key: None,
+        api_key_env: Some("IRONWORKS_KEY".to_string()),
+        timeout_seconds: 120,
+        max_retries: 2,
+        auto_start: false,
+        start_command: Some("iwx serve".to_string()),
+        stop_command: None,
+        health_check_interval_seconds: 30,
+        model_path: None,
+        gpu_memory_fraction: None,
+        max_batch_size: None,
+        tensor_parallel_size: None,
+    }
+}
+
 impl Default for ProvidersConfig {
     fn default() -> Self {
         Self {
@@ -202,13 +224,14 @@ impl Default for ProvidersConfig {
             },
             local: LocalProviderConfig {
                 enabled: true,
-                inference_engine: InferenceEngine::LlamaCpp,
+                inference_engine: InferenceEngine::IronWorks,
                 max_models_loaded: 3,
                 model_cache_size_gb: 8.0,
                 gpu_layers: None,
                 context_size: 4096,
                 threads: None,
             },
+            ironworks: default_ironworks_backend(),
             ollama: LLMBackendConfig {
                 enabled: true,
                 endpoint: "http://localhost:11434".to_string(),

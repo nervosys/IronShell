@@ -746,7 +746,7 @@ async fn validate_provider(
     authorize_mutation(&headers, &state.config, peer_addr(peer))?;
 
     // Check if provider is configured and test connectivity
-    let valid_providers = ["openai", "anthropic", "local", "ollama", "huggingface"];
+    let valid_providers = ["ironworks", "openai", "anthropic", "local", "ollama", "huggingface"];
 
     if !valid_providers.contains(&provider_id.as_str()) {
         return Ok(Json(serde_json::json!({
@@ -777,6 +777,17 @@ async fn validate_provider(
                     "API key configured"
                 } else {
                     "Missing ANTHROPIC_API_KEY"
+                },
+            )
+        }
+        "ironworks" => {
+            let iw_running = std::net::TcpStream::connect("127.0.0.1:8080").is_ok();
+            (
+                iw_running,
+                if iw_running {
+                    "IronWorks is running"
+                } else {
+                    "IronWorks not accessible on port 8080"
                 },
             )
         }

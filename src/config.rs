@@ -228,7 +228,7 @@ pub struct PromptConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiConfig {
-    /// Default AI provider: "openai", "ollama", "anthropic", etc.
+    /// Default AI provider: "ironworks", "irongate", "openai", "ollama", "anthropic", etc.
     pub default_provider: String,
     /// Default model for AI operations
     pub default_model: String,
@@ -383,8 +383,8 @@ impl Default for PromptConfig {
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
-            default_provider: "openai".to_string(),
-            default_model: "gpt-4o-mini".to_string(),
+            default_provider: "ironworks".to_string(),
+            default_model: "default".to_string(),
             suggestions: false,
             max_tokens: 4096,
             temperature: 0.7,
@@ -684,9 +684,9 @@ two_line = false
 
 [ai]
 # Default AI provider
-default_provider = "openai"
+default_provider = "ironworks"
 # Default model
-default_model = "gpt-4o-mini"
+default_model = "default"
 # Enable AI-powered suggestions
 suggestions = false
 # Maximum tokens for responses

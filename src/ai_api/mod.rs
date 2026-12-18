@@ -34,6 +34,21 @@ impl AIModelAPI {
         providers.insert("anthropic".to_string(), Box::new(AnthropicProvider::new()));
         providers.insert("local".to_string(), Box::new(LocalProvider::new()));
 
+        // Register IronWorks (preferred local inference engine, auto-detected at runtime)
+        if config.providers.ironworks.enabled {
+            providers.insert(
+                "ironworks".to_string(),
+                Box::new(IronWorksProvider::new(Some(
+                    &config.providers.ironworks.endpoint,
+                ))),
+            );
+        } else {
+            providers.insert(
+                "ironworks".to_string(),
+                Box::new(IronWorksProvider::new(None)),
+            );
+        }
+
         // Register Ollama (always available, auto-detected at runtime)
         if config.providers.ollama.enabled {
             providers.insert(
@@ -146,7 +161,14 @@ impl AIModelAPI {
 
     /// Auto-detect available LLM backends
     pub async fn detect_backends(&self) -> Result<Vec<BackendInfo>> {
-        let endpoints = vec![
+        let iw_endpoint = std::env::var("IRONWORKS_URL")
+            .or_else(|_| std::env::var("IRONWORKS_HOST"))
+            .ok()
+            .map(|u| u.trim().trim_end_matches('/').trim_end_matches("/v1").to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+        let endpoints: Vec<(&str, &str)> = vec![
+            ("ironworks", iw_endpoint.as_str()),
             ("ollama", "http://localhost:11434"),
             ("lmstudio", "http://localhost:1234"),
             ("vllm", "http://localhost:8000"),
@@ -156,6 +178,12 @@ impl AIModelAPI {
         ];
 
         let mut detected = Vec::new();
+        let mut ironworks_running = false;
+        let iw_key = std::env::var("IRONWORKS_KEY")
+            .or_else(|_| std::env::var("IRONWORKS_API_KEY"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         // SECURITY FIX (LOW-002): Use secure HTTP client with timeouts
         crate::tls::install_provider();
         let client = crate::security::create_secure_async_client().unwrap_or_else(|_| {
@@ -169,8 +197,51 @@ impl AIModelAPI {
             let mut is_available = false;
             let mut models = Vec::new();
 
+            let same_loopback_8080 = endpoint == "http://localhost:8080"
+                && (iw_endpoint == "http://127.0.0.1:8080"
+                    || iw_endpoint == "http://localhost:8080");
+            if name == "llama.cpp" && ironworks_running && (endpoint == iw_endpoint || same_loopback_8080) {
+                detected.push(BackendInfo {
+                    name: name.to_string(),
+                    endpoint: endpoint.to_string(),
+                    available: false,
+                    models,
+                    backend_type: BackendType::LlamaCpp,
+                });
+                continue;
+            }
+
+            // IronWorks: verify `context_length_source` to distinguish from llama.cpp on :8080
+            if name == "ironworks" {
+                let mut req = client.get(format!("{}/v1/models", endpoint));
+                if let Some(ref key) = iw_key {
+                    req = req.bearer_auth(key);
+                }
+                if let Ok(response) = req.send().await {
+                    if response.status().is_success() {
+                        if let Ok(models_response) = response.json::<serde_json::Value>().await {
+                            if models_response
+                                .pointer("/data/0/context_length_source")
+                                .is_some()
+                            {
+                                is_available = true;
+                                ironworks_running = true;
+                                if let Some(data) =
+                                    models_response.get("data").and_then(|d| d.as_array())
+                                {
+                                    models = data
+                                        .iter()
+                                        .filter_map(|m| m.get("id").and_then(|id| id.as_str()))
+                                        .map(|s| s.to_string())
+                                        .collect();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // Ollama uses /api/tags instead of /v1/models
-            if name == "ollama" {
+            else if name == "ollama" {
                 if let Ok(response) = client.get(format!("{}/api/tags", endpoint)).send().await {
                     if response.status().is_success() {
                         is_available = true;
@@ -225,6 +296,7 @@ impl AIModelAPI {
                 available: is_available,
                 models,
                 backend_type: match name {
+                    "ironworks" => BackendType::IronWorks,
                     "ollama" => BackendType::Ollama,
                     "lmstudio" => BackendType::LMStudio,
                     "vllm" => BackendType::VLLM,
@@ -249,6 +321,9 @@ impl AIModelAPI {
         }
 
         let provider: Box<dyn ModelProvider> = match backend_info.backend_type {
+            BackendType::IronWorks => {
+                Box::new(IronWorksProvider::new(Some(&backend_info.endpoint)))
+            }
             BackendType::Ollama => Box::new(OllamaProvider::new(Some(&backend_info.endpoint))),
             BackendType::LMStudio => Box::new(LMStudioProvider::new(Some(&backend_info.endpoint))),
             BackendType::VLLM => Box::new(VLLMProvider::with_endpoint(backend_info.endpoint)),
@@ -278,6 +353,7 @@ pub struct BackendInfo {
 
 #[derive(Debug, Clone)]
 pub enum BackendType {
+    IronWorks,
     Ollama,
     LMStudio,
     VLLM,

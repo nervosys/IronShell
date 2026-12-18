@@ -208,6 +208,7 @@ impl ToolSchema {
             // whichever backend it routes to, so emitting the target's native
             // dialect here would be wrong even when we could guess it.
             ProviderType::IronGate
+            | ProviderType::IronWorks
             | ProviderType::OpenAI
             | ProviderType::Azure
             | ProviderType::Groq
@@ -535,7 +536,9 @@ impl ResultFormatter {
     /// Format a successful tool result
     pub fn success(&self, tool_call_id: &str, result: JsonValue) -> JsonValue {
         match self.provider {
-            ProviderType::OpenAI
+            ProviderType::IronGate
+            | ProviderType::IronWorks
+            | ProviderType::OpenAI
             | ProviderType::Azure
             | ProviderType::Groq
             | ProviderType::Together

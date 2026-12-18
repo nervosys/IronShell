@@ -16,6 +16,7 @@ use tokio::runtime::Runtime;
 pub fn legacy_to_provider_type(legacy: &LegacyProvider) -> ProviderType {
     match legacy {
         LegacyProvider::IronGate => ProviderType::IronGate,
+        LegacyProvider::IronWorks => ProviderType::IronWorks,
         LegacyProvider::OpenAI => ProviderType::OpenAI,
         LegacyProvider::Ollama => ProviderType::Ollama,
         LegacyProvider::OpenAICompat => ProviderType::Local,
@@ -31,6 +32,7 @@ pub fn legacy_to_provider_type(legacy: &LegacyProvider) -> ProviderType {
 pub fn provider_type_to_legacy(pt: ProviderType) -> LegacyProvider {
     match pt {
         ProviderType::IronGate => LegacyProvider::IronGate,
+        ProviderType::IronWorks => LegacyProvider::IronWorks,
         ProviderType::OpenAI => LegacyProvider::OpenAI,
         ProviderType::Ollama => LegacyProvider::Ollama,
         ProviderType::TGI => LegacyProvider::Tgi,
@@ -94,7 +96,8 @@ pub fn complete_with_provider(prompt: &str, model_uri: Option<&str>) -> Result<S
     let uri = if let Some(uri_str) = model_uri {
         ModelUri::parse(uri_str)?
     } else {
-        let ironshell_ai = std::env::var("IRONSHELL_AI").unwrap_or_else(|_| "openai".to_string());
+        let ironshell_ai =
+            std::env::var("IRONSHELL_AI").unwrap_or_else(|_| "ironworks".to_string());
         let model_ref = ai::parse_model_ref(&ironshell_ai);
         model_ref_to_uri(&model_ref)
     };
@@ -117,7 +120,8 @@ pub fn chat_with_provider(messages: &[ChatMessage], model_uri: Option<&str>) -> 
     let uri = if let Some(uri_str) = model_uri {
         ModelUri::parse(uri_str)?
     } else {
-        let ironshell_ai = std::env::var("IRONSHELL_AI").unwrap_or_else(|_| "openai".to_string());
+        let ironshell_ai =
+            std::env::var("IRONSHELL_AI").unwrap_or_else(|_| "ironworks".to_string());
         let model_ref = ai::parse_model_ref(&ironshell_ai);
         model_ref_to_uri(&model_ref)
     };

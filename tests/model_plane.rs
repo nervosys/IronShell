@@ -139,6 +139,70 @@ fn the_endpoint_is_overridable_without_touching_the_code() {
 }
 
 #[test]
+fn ironworks_is_the_preferred_default_local_engine() {
+    let m = parse_model_ref("ironworks:qwen3");
+    assert_eq!(m.provider, Provider::IronWorks);
+    assert_eq!(m.model, "qwen3");
+
+    for alias in ["ironworks", "iron-works", "iron_works", "iwx", "local"] {
+        let bare = parse_model_ref(alias);
+        assert_eq!(
+            bare.provider,
+            Provider::IronWorks,
+            "alias `{alias}` did not resolve to IronWorks"
+        );
+    }
+
+    let pt = ProviderType::from_scheme("ironworks").expect("ironworks scheme should resolve");
+    assert_eq!(pt, ProviderType::IronWorks);
+    assert_eq!(pt.scheme(), "ironworks");
+    assert_eq!(pt.default_base_url(), "http://127.0.0.1:8080/v1");
+    assert!(pt.is_openai_compatible());
+    assert!(pt.supports_tools());
+    assert!(pt.supports_vision());
+    assert!(pt.supports_streaming());
+    assert!(ProviderType::all().contains(&ProviderType::IronWorks));
+
+    let ai_cfg = ironshell::config::AiConfig::default();
+    assert_eq!(ai_cfg.default_provider, "ironworks");
+    assert_eq!(ai_cfg.default_model, "default");
+
+    let api_cfg = ironshell::ai_api::config::ProvidersConfig::default();
+    assert_eq!(
+        api_cfg.local.inference_engine,
+        ironshell::ai_api::config::InferenceEngine::IronWorks
+    );
+    assert!(api_cfg.ironworks.enabled);
+    assert_eq!(api_cfg.ironworks.endpoint, "http://127.0.0.1:8080");
+}
+
+#[test]
+fn ironworks_endpoint_honours_ironworks_host_and_url() {
+    let _guard = env_guard();
+    let restore_url = std::env::var("IRONWORKS_URL").ok();
+    let restore_host = std::env::var("IRONWORKS_HOST").ok();
+    std::env::remove_var("IRONWORKS_URL");
+    std::env::set_var("IRONWORKS_HOST", "http://127.0.0.1:18080");
+
+    let from_host = ProviderConfig::from_env(ProviderType::IronWorks).effective_base_url();
+
+    std::env::set_var("IRONWORKS_URL", "http://127.0.0.1:28080/v1");
+    let from_url = ProviderConfig::from_env(ProviderType::IronWorks).effective_base_url();
+
+    match restore_url {
+        Some(v) => std::env::set_var("IRONWORKS_URL", v),
+        None => std::env::remove_var("IRONWORKS_URL"),
+    }
+    match restore_host {
+        Some(v) => std::env::set_var("IRONWORKS_HOST", v),
+        None => std::env::remove_var("IRONWORKS_HOST"),
+    }
+
+    assert_eq!(from_host, "http://127.0.0.1:18080/v1");
+    assert_eq!(from_url, "http://127.0.0.1:28080/v1");
+}
+
+#[test]
 fn the_new_builtins_declare_the_effects_they_actually_have() {
     // The house failure mode is a builtin that acts while `effect_of` reports
     // Pure, which tells every policy check it is safe. Assert directly rather

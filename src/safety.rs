@@ -13601,6 +13601,11 @@ pub(crate) fn env_name_steers_children(name: &str) -> bool {
         "PGUSER",
         // Round 82a: command allowlist and self-hosted AI backend URL/model overrides.
         "AGENT_ALLOW_CMDS",
+        "IRONWORKS_URL",
+        "IRONWORKS_HOST",
+        "IRONWORKS_MODEL",
+        "IRONWORKS_KEY",
+        "IRONWORKS_API_KEY",
         "VLLM_URL",
         "LLAMACPP_URL",
         "LLAMA_CPP_URL",
