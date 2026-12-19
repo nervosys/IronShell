@@ -1852,15 +1852,24 @@ pub fn try_detect_available_backends() -> Result<Vec<BackendInfo>> {
     let mut backends = Vec::new();
     let mut ironworks_endpoint: Option<String> = None;
     for probe in probes {
-        if std::ptr::fn_addr_eq(probe, detect_llamacpp as Probe) {
-            if let Some(ref iw_ep) = ironworks_endpoint {
+        if let Some(ref iw_ep) = ironworks_endpoint {
+            let iw_root = iw_ep.trim_end_matches('/').trim_end_matches("/v1");
+            let same_endpoint = |other: &str| {
+                let o = other.trim_end_matches('/').trim_end_matches("/v1");
+                o == iw_root
+                    || ((iw_root == "http://127.0.0.1:8080" || iw_root == "http://localhost:8080")
+                        && (o == "http://127.0.0.1:8080" || o == "http://localhost:8080"))
+            };
+            if std::ptr::fn_addr_eq(probe, detect_llamacpp as Probe) {
                 let llama_ep = std::env::var("LLAMACPP_URL")
                     .unwrap_or_else(|_| "http://localhost:8080/v1".into());
-                let same_loopback_8080 = (iw_ep == "http://127.0.0.1:8080/v1"
-                    || iw_ep == "http://localhost:8080/v1")
-                    && (llama_ep == "http://localhost:8080/v1"
-                        || llama_ep == "http://127.0.0.1:8080/v1");
-                if iw_ep == &llama_ep || same_loopback_8080 {
+                if same_endpoint(&llama_ep) {
+                    continue;
+                }
+            } else if std::ptr::fn_addr_eq(probe, detect_tgi as Probe) {
+                let tgi_ep =
+                    std::env::var("TGI_URL").unwrap_or_else(|_| "http://localhost:8080".into());
+                if same_endpoint(&tgi_ep) {
                     continue;
                 }
             }
