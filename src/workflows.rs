@@ -3569,18 +3569,23 @@ mod tests {
     #[tokio::test]
     async fn a_pause_holds_a_running_delay_and_stops_its_clock() {
         let engine = WorkflowEngine::new();
-        let template = WorkflowTemplateFactory::pipeline("Held", "", vec![delay_step("wait", 300)]);
+        let template = WorkflowTemplateFactory::pipeline("Held", "", vec![delay_step("wait", 600)]);
         let workflow_id = instance_of(&engine, template).await;
-        // Paused 50 ms into the 300 ms delay for 600 ms: 250 ms are still owed
-        // after the resume, so the run ends near 900 ms, not at 300 ms.
+        // Paused 50 ms into the 600 ms delay for 600 ms: 550 ms are still owed
+        // after the resume, so the run ends near 1200 ms. A pause is seen at the
+        // end of a WAIT_SLICE (100 ms), so up to one slice of the held time can
+        // count as running: the end can come one slice early (macOS CI saw a
+        // 300 ms delay end at 816 ms of an expected 900). A pause that held the
+        // run without stopping the clock would end it near 700 ms, at the
+        // resume, so 950 ms still tells the two apart with room on both sides.
         pause_then_resume(&engine, &workflow_id, 50, 600);
 
         let started = Instant::now();
         engine.execute(&workflow_id).await.unwrap();
         let took = started.elapsed();
         assert!(
-            took >= Duration::from_millis(820) && took < Duration::from_secs(3),
-            "a 300 ms delay paused for 600 ms ended after {took:?}"
+            took >= Duration::from_millis(950) && took < Duration::from_secs(4),
+            "a 600 ms delay paused for 600 ms ended after {took:?}"
         );
         let info = engine.get_instance(&workflow_id).await.unwrap();
         assert_eq!(info.status, WorkflowStatus::Completed);
