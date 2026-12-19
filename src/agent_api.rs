@@ -3890,7 +3890,7 @@ pub fn ontology_manifest_json() -> JsonValue {
             "pure", "read_local", "write_local", "destructive",
             "process", "network", "exec", "privileged"
         ],
-        "hint": "ontology_describe(\"<category>\") lists a category's builtins; ontology_describe(\"<builtin>\") returns full detail; modules lists namespaces (call as <module>.<member>); `ish agent schema --module <name>` lists a module's members"
+        "hint": "ontology_describe(\"<category>\" or \"<builtin>\") expands one; modules are namespaces, called as <module>.<member>; `ish agent schema --module <name>` lists one's members"
     })
 }
 

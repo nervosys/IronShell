@@ -49,9 +49,15 @@ const DISPATCHABLE_OUTSIDE_LOOKUP: &[&str] = &["agent", "ai", "swarm"];
 /// allowlisted.
 const KNOWN_UNIMPLEMENTED: &[&str] = &[];
 
-/// Whether `name` can actually be dispatched by `builtins::call`.
+/// Whether `name` can actually be dispatched by `builtins::call`: a row of
+/// the fast table, an arm of the fallback `match` (`FALLBACK_BUILTINS`, as the
+/// `im_*` IronManager builtins are), or a name dispatched before either.
 fn resolves(name: &str) -> bool {
-    BUILTIN_LOOKUP.contains_key(name) || DISPATCHABLE_OUTSIDE_LOOKUP.contains(&name)
+    BUILTIN_LOOKUP.contains_key(name)
+        || ironshell::builtins::FALLBACK_BUILTINS
+            .iter()
+            .any(|(n, _)| *n == name)
+        || DISPATCHABLE_OUTSIDE_LOOKUP.contains(&name)
 }
 
 /// Walk every module and yield `(module, exposed_name, builtin_name)`.

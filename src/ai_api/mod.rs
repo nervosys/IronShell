@@ -164,7 +164,12 @@ impl AIModelAPI {
         let iw_endpoint = std::env::var("IRONWORKS_URL")
             .or_else(|_| std::env::var("IRONWORKS_HOST"))
             .ok()
-            .map(|u| u.trim().trim_end_matches('/').trim_end_matches("/v1").to_string())
+            .map(|u| {
+                u.trim()
+                    .trim_end_matches('/')
+                    .trim_end_matches("/v1")
+                    .to_string()
+            })
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
         let endpoints: Vec<(&str, &str)> = vec![
@@ -200,7 +205,10 @@ impl AIModelAPI {
             let same_loopback_8080 = endpoint == "http://localhost:8080"
                 && (iw_endpoint == "http://127.0.0.1:8080"
                     || iw_endpoint == "http://localhost:8080");
-            if name == "llama.cpp" && ironworks_running && (endpoint == iw_endpoint || same_loopback_8080) {
+            if name == "llama.cpp"
+                && ironworks_running
+                && (endpoint == iw_endpoint || same_loopback_8080)
+            {
                 detected.push(BackendInfo {
                     name: name.to_string(),
                     endpoint: endpoint.to_string(),

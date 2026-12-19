@@ -877,7 +877,12 @@ impl LocalProvider {
             .or_else(|_| std::env::var("IRONWORKS_HOST"))
             .or_else(|_| std::env::var("LLAMA_CPP_URL"))
             .ok()
-            .map(|u| u.trim().trim_end_matches('/').trim_end_matches("/v1").to_string())
+            .map(|u| {
+                u.trim()
+                    .trim_end_matches('/')
+                    .trim_end_matches("/v1")
+                    .to_string()
+            })
             .filter(|u| !u.is_empty())
             .or_else(|| Some("http://127.0.0.1:8080".to_string()));
 

@@ -746,7 +746,14 @@ async fn validate_provider(
     authorize_mutation(&headers, &state.config, peer_addr(peer))?;
 
     // Check if provider is configured and test connectivity
-    let valid_providers = ["ironworks", "openai", "anthropic", "local", "ollama", "huggingface"];
+    let valid_providers = [
+        "ironworks",
+        "openai",
+        "anthropic",
+        "local",
+        "ollama",
+        "huggingface",
+    ];
 
     if !valid_providers.contains(&provider_id.as_str()) {
         return Ok(Json(serde_json::json!({

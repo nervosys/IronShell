@@ -20,6 +20,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed (`ish -b`, `test` on `/dev/stdout` and `/dev/stderr`):** `test` and `[` now track the actual destination of descriptors 1 and 2 across redirections (`> f`, `2> err`, `> /dev/null`, `2>&1`), pipelines (`| cat`), command substitutions (`$(...)`), and the process's own handles, so `-f`, `-p`, `-c`, and `-s` on `/dev/stdout`, `/dev/stderr`, `/dev/fd/1`, `/dev/fd/2`, `/proc/self/fd/1`, and `/proc/self/fd/2` match bash on Windows and Unix alike.
 - **Fixed (`ish -b`, `/dev/stdin` after replacing an open `< file`):** `< file` now captures the opened file's identity (volume serial + NTFS file index on Windows; dev + inode on Unix) and a per-path replacement generation bumped by in-process `rm` and `sed -i`. When a script removes and recreates, moves over, or `sed -i`-rewrites a file already open on `< file`, `/dev/stdin` reads the original captured bytes from offset 0 (without disturbing the enclosing command's offset) and `test -f`/`-s` reports the original open file, while in-place `>>` continues to see the modified inode.
 
+### IronManager (round 116)
+
+- The 33 `im_*` builtins that act (`im_run`, `im_sweep`, `im_call`, `im_plan`, the
+  four person-only decisions and the rest) are refused inside a filesystem
+  transaction (`E_POLICY_DENY`, before anything runs), as other builtins a
+  rollback cannot undo are: `tx_rollback` would have reported a clean undo over
+  work IronManager had started. The read-only `im_*` builtins still run.
+- Known limit: the `im_*` worked examples show only refusals, as a call that gets
+  past its argument checks runs the `ironmanager` program; 24 optional
+  parameters are listed in `tests/fixtures/optional-example-gaps.txt`.
+
 ## [14.1.0] - 2026-12-17
 
 ### Security and data (round 113)
