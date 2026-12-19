@@ -408,7 +408,12 @@ fn a_program_reads_dev_stdin() {
 // ── Security: S-M2, S-M4, S-L2 ───────────────────────────────────────────────
 
 fn refused(script: &str, needle: &str) {
-    let dir = scratch("sec");
+    // Each call gets its own folder: the tests that call this run in
+    // parallel, and one's cleanup removed the folder another was about to
+    // start `ish` in (Windows CI: os error 267, "directory name is invalid").
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = scratch(&format!("sec{n}"));
     let (out, err, rc) = ish_agent(script, &dir);
     assert_eq!(
         rc,
