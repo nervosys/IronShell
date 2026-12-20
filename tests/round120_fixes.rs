@@ -133,22 +133,23 @@ fn r120_posix_read_n_counts_as_bash_does() {
             "[a] 0\n[] 1\n",
         ),
         // A byte that starts no character is one; an incomplete sequence
-        // takes the byte that makes it invalid.
+        // takes the byte that makes it invalid. Shown with `%q`, not `od`,
+        // whose columns differ between GNU and BSD (macOS).
         (
-            r#"printf '\200\200\200ab' | { read -r -n 2 x; printf %s "$x" | od -An -tx1; }"#,
-            " 80 80\n",
+            r#"printf '\200\200\200ab' | { read -r -n 2 x; printf '%q\n' "$x"; }"#,
+            "$'\\200\\200'\n",
         ),
         (
-            r#"printf '\303ab' | { read -r -n 2 x; printf %s "$x" | od -An -tx1; }"#,
-            " c3 61 62\n",
+            r#"printf '\303ab' | { read -r -n 2 x; printf '%q\n' "$x"; }"#,
+            "$'\\303ab'\n",
         ),
         (
-            r#"printf 'a\342\202b' | { read -r -n 2 x; printf %s "$x" | od -An -tx1; }"#,
-            " 61 e2 82 62\n",
+            r#"printf 'a\342\202b' | { read -r -n 2 x; printf '%q\n' "$x"; }"#,
+            "$'a\\342\\202b'\n",
         ),
         (
-            r#"printf '\303\251\200' | { read -r -n 2 x; printf %s "$x" | od -An -tx1; }"#,
-            " c3 a9 80\n",
+            r#"printf '\303\251\200' | { read -r -n 2 x; printf '%q\n' "$x"; }"#,
+            "$'é\\200'\n",
         ),
         (
             r#"printf 'é\0é' | { read -r -n 2 x; echo "[$x] ${#x}"; }"#,
