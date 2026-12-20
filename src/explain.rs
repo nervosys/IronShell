@@ -110,6 +110,10 @@ struct Walk<'a> {
     /// with a known String: the directory, by index into `calls`, so the run's
     /// check before the gate is made here too (round 110b S-L3).
     pkg_cwd: HashMap<usize, String>,
+    /// For an acting `im_*` builtin: the arguments the run's check before the
+    /// gate reads (state folders, `im_call`'s operation and words), as far as
+    /// they are known, by index into `calls` (round 118).
+    im_args: HashMap<usize, Vec<Value>>,
 }
 
 /// The names a program may rebind: every `mut` binding, every name bound by
@@ -931,6 +935,38 @@ impl Walk<'_> {
                     piped,
                     literal_args_for(target.as_deref(), &self.consts, args, named),
                 ));
+                if let Some(t) = target.as_deref().filter(|t| t.starts_with("im_")) {
+                    let consts = &self.consts;
+                    let known = |e: &Expr| const_str(consts, e).map(Value::Str);
+                    let words = |e: &Expr| match e {
+                        Expr::Array(items) => items
+                            .iter()
+                            .map(known)
+                            .collect::<Option<Vec<Value>>>()
+                            .map(Value::Array),
+                        _ => None,
+                    };
+                    let mut im = Vec::new();
+                    if t == "im_call" {
+                        im.push(args.first().and_then(known).unwrap_or(Value::Null));
+                        im.push(args.get(1).and_then(words).unwrap_or(Value::Null));
+                        if let Some(st) = args.get(2).and_then(known) {
+                            im.push(st);
+                        }
+                    } else if let Some(Expr::Record(fields)) = args.first() {
+                        let mut r = std::collections::BTreeMap::new();
+                        for (k, v) in fields {
+                            let val = if k == "extra" { words(v) } else { known(v) };
+                            if let Some(val) = val {
+                                r.insert(k.clone(), val);
+                            }
+                        }
+                        im.push(Value::Record(r));
+                    } else if let Some(st) = args.first().and_then(known) {
+                        im.push(st);
+                    }
+                    self.im_args.insert(self.literals.len() - 1, im);
+                }
                 if matches!(
                     target.as_deref(),
                     Some("npm_run" | "pnpm_run" | "yarn_run" | "bun_run")
@@ -1868,6 +1904,7 @@ pub fn explain(code: &str) -> Result<Value> {
         tool_argv: HashMap::new(),
         archive_exclude: HashMap::new(),
         pkg_cwd: HashMap::new(),
+        im_args: HashMap::new(),
     };
     for s in &stmts {
         w.stmt(s);
@@ -1879,7 +1916,7 @@ pub fn explain(code: &str) -> Result<Value> {
     let mut notes: Vec<String> = Vec::new();
     let mut verdict = "allow";
     for (i, (shown, builtin)) in w.calls.iter().enumerate() {
-        let mut r = BTreeMap::new();
+        let mut r = std::collections::BTreeMap::new();
         r.insert("call".to_string(), Value::Str(shown.clone()));
         match builtin {
             Some(b) => {
@@ -1918,6 +1955,13 @@ pub fn explain(code: &str) -> Result<Value> {
                     .or_else(|| git_dir_refusal(b))
                     .or_else(|| rmdir_root_refusal(b, w.positional.get(&i)))
                     .or_else(|| pkg_cwd_refusal(b, w.pkg_cwd.get(&i)))
+                    .or_else(|| {
+                        w.im_args.get(&i).and_then(|a| {
+                            crate::ironmanager::exec_preflight(b, a)
+                                .err()
+                                .map(|e| format!("{e}"))
+                        })
+                    })
                     .or_else(|| {
                         w.tool_argv
                             .get(&i)
@@ -2437,7 +2481,7 @@ pub fn explain_posix(src: &str) -> Result<Value> {
             // judged by where it sits, as the run judges it.
             let _link_scope =
                 matches!(effect, Effect::Destructive).then(crate::safety::link_leaf_scope);
-            let mut r = BTreeMap::new();
+            let mut r = std::collections::BTreeMap::new();
             r.insert("call".to_string(), Value::Str(format!("{op} {target}")));
             if target.is_empty() {
                 // A target computed at run time: where it goes is not known here.
@@ -2481,7 +2525,7 @@ pub fn explain_posix(src: &str) -> Result<Value> {
         if (rm_in_subset && rm_operands_listed) || (tee_in_subset && write_operands_listed) {
             continue;
         }
-        let mut r = BTreeMap::new();
+        let mut r = std::collections::BTreeMap::new();
         r.insert("call".to_string(), Value::Str(head.clone()));
         if head.is_empty() {
             // A command name computed at run time: its class is not known here.

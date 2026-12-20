@@ -1590,8 +1590,8 @@ ai_local_generate("auto", "Reply with the word ready.", {max_tokens: 16}).text"#
     },
     Signature {
         name: "im_settings", category: Some("IronManager"), subject_required: false, aliases: &[],
-        subject: None, params: &[opt("options", Ty::Any, "optional state path string or {state?}")], returns: "Record",
-        doc: "Inspect IronManager's charter settings (`ironmanager settings`).",
+        subject: None, params: &[req("config", Ty::Record, "{worker, state?}")], returns: "Record",
+        doc: "Read the Claude Code settings a worker runs under (`ironmanager settings --worker`).",
         examples: &[(r#"(try { im_settings(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { "x" | im_settings() } catch e { e.error.code })"#, "E_BAD_ARG")],
     },
     Signature {
@@ -1603,13 +1603,13 @@ ai_local_generate("auto", "Reply with the word ready.", {max_tokens: 16}).text"#
     Signature {
         name: "im_review", category: Some("IronManager"), subject_required: false, aliases: &[],
         subject: None, params: &[req("config", Ty::Record, "{worker, max_chars?, state?}")], returns: "Record",
-        doc: "Read a worker's structured review digest (`ironmanager review --json`).",
+        doc: "Read a worker's structured review digest (`ironmanager review`).",
         examples: &[(r#"(try { im_review("x") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { im_review({}) } catch e { e.error.code })"#, "E_BAD_ARG")],
     },
     Signature {
         name: "im_transcript", category: Some("IronManager"), subject_required: false, aliases: &[],
-        subject: None, params: &[req("config", Ty::Record, "{worker, state?}")], returns: "String | Record",
-        doc: "Read a worker's recorded session transcript (`ironmanager transcript`).",
+        subject: None, params: &[req("config", Ty::Record, "{session, state?}: a transcript file, judged by the read jail, or a Claude Code session id (read from the Claude Code projects folder, outside the workspace, so refused in agent mode)")], returns: "String | Record",
+        doc: "Summarize a Claude Code session transcript (`ironmanager transcript --session`).",
         examples: &[(r#"(try { im_transcript("x") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { im_transcript({}) } catch e { e.error.code })"#, "E_BAD_ARG")],
     },
     Signature {
@@ -1674,13 +1674,13 @@ ai_local_generate("auto", "Reply with the word ready.", {max_tokens: 16}).text"#
     },
     Signature {
         name: "im_launch", category: Some("IronManager"), subject_required: false, aliases: &[],
-        subject: None, params: &[req("config", Ty::Record, "{worker, prompt?, dir?, provider?, model?, extra?, state?}")], returns: "Record",
+        subject: None, params: &[req("config", Ty::Record, "{worker, prompt?, provider?, model?, max_turns?, dry_run?, extra?, state?}")], returns: "Record",
         doc: "Launch a hired IronManager worker session (`ironmanager launch`).",
         examples: &[(r#"(try { im_launch("x") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { im_launch({}) } catch e { e.error.code })"#, "E_BAD_ARG")],
     },
     Signature {
         name: "im_run", category: Some("IronManager"), subject_required: false, aliases: &[],
-        subject: None, params: &[opt("options", Ty::Any, "optional state path or {state?, worktrees?, parallel?, budget_per_task_usd?, max_turns?, best_of?, route?, proactive?, isolate_target_dir?, extra?}")], returns: "Record",
+        subject: None, params: &[opt("options", Ty::Any, "optional state path or {state?, worktrees?, parallel?, budget_per_task_usd?, max_turns?, route?, isolate_target_dir?, dry_run?, extra?}")], returns: "Record",
         doc: "Coordinate and execute planned tasks until idle (`ironmanager run`).",
         examples: &[(r#"(try { im_run(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { "x" | im_run() } catch e { e.error.code })"#, "E_BAD_ARG")],
     },
@@ -1710,7 +1710,7 @@ ai_local_generate("auto", "Reply with the word ready.", {max_tokens: 16}).text"#
     },
     Signature {
         name: "im_propose", category: Some("IronManager"), subject_required: false, aliases: &[],
-        subject: None, params: &[opt("options", Ty::Any, "optional state path or {state?, provider?, model?, max_budget_usd?, admit?, dry_run?, extra?}")], returns: "Record",
+        subject: None, params: &[opt("options", Ty::Any, "optional state path or {state?, provider?, model?, max_budget_usd?, dry_run?, extra?}")], returns: "Record",
         doc: "Draft a candidate task plan via IronManager's read-only planner (`ironmanager propose`).",
         examples: &[(r#"(try { im_propose(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { "x" | im_propose() } catch e { e.error.code })"#, "E_BAD_ARG")],
     },
@@ -1722,7 +1722,7 @@ ai_local_generate("auto", "Reply with the word ready.", {max_tokens: 16}).text"#
     },
     Signature {
         name: "im_calibrate", category: Some("IronManager"), subject_required: false, aliases: &[],
-        subject: None, params: &[opt("options", Ty::Any, "optional state path or {state?, extra?}")], returns: "Record",
+        subject: None, params: &[req("config", Ty::Record, "{model, provider?, cases?, max_budget_usd?, extra?, state?}: cases is a file of recorded cases")], returns: "Record",
         doc: "Calibrate judges against historical journal verdicts (`ironmanager calibrate`).",
         examples: &[(r#"(try { im_calibrate(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { "x" | im_calibrate() } catch e { e.error.code })"#, "E_BAD_ARG")],
     },
@@ -1734,8 +1734,8 @@ ai_local_generate("auto", "Reply with the word ready.", {max_tokens: 16}).text"#
     },
     Signature {
         name: "im_export", category: Some("IronManager"), subject_required: false, aliases: &[],
-        subject: None, params: &[opt("options", Ty::Any, "optional state path or {state?, dir?, send?, extra?}")], returns: "Record",
-        doc: "Export an IronManager run bundle (`ironmanager export`).",
+        subject: None, params: &[req("config", Ty::Record, "{worker, format: \"bridge\" | \"recording\", send?, extra?, state?}")], returns: "Record",
+        doc: "Export a worker's session for IronBridge or IronObserver (`ironmanager export`).",
         examples: &[(r#"(try { im_export(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { "x" | im_export() } catch e { e.error.code })"#, "E_BAD_ARG")],
     },
     Signature {
@@ -1758,7 +1758,7 @@ ai_local_generate("auto", "Reply with the word ready.", {max_tokens: 16}).text"#
     },
     Signature {
         name: "im_lease_block", category: Some("IronManager"), subject_required: false, aliases: &[],
-        subject: None, params: &[req("config", Ty::Record, "{lease, mins?, reason?, state?}")], returns: "Record",
+        subject: None, params: &[req("config", Ty::Record, "{lease, until? | mins?, reason, state?}: until is RFC 3339 in UTC or milliseconds since the epoch; mins is that many minutes from now")], returns: "Record",
         doc: "Block a shared resource lease (`ironmanager lease-block`).",
         examples: &[(r#"(try { im_lease_block("x") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { im_lease_block({}) } catch e { e.error.code })"#, "E_BAD_ARG")],
     },
@@ -1776,13 +1776,13 @@ ai_local_generate("auto", "Reply with the word ready.", {max_tokens: 16}).text"#
     },
     Signature {
         name: "im_irongate_charge", category: Some("IronManager"), subject_required: false, aliases: &[],
-        subject: None, params: &[opt("options", Ty::Any, "optional state path or {state?, extra?}")], returns: "Record",
+        subject: None, params: &[req("config", Ty::Record, "{audit, principal?, dry_run?, extra?, state?}: audit is IronGate's audit trail")], returns: "Record",
         doc: "Settle worker sessions against a verified IronGate billing trail (`ironmanager irongate-charge`).",
         examples: &[(r#"(try { im_irongate_charge(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { "x" | im_irongate_charge() } catch e { e.error.code })"#, "E_BAD_ARG")],
     },
     Signature {
         name: "im_memory_sync", category: Some("IronManager"), subject_required: false, aliases: &[],
-        subject: None, params: &[opt("options", Ty::Any, "optional state path or {state?, store?}")], returns: "Record",
+        subject: None, params: &[opt("options", Ty::Any, "optional state path or {state?, store?, evidence?}")], returns: "Record",
         doc: "Derive governed IronMemory entries from verified IronManager journals (`ironmanager memory-sync`).",
         examples: &[(r#"(try { im_memory_sync(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { "x" | im_memory_sync() } catch e { e.error.code })"#, "E_BAD_ARG")],
     },
@@ -1794,25 +1794,25 @@ ai_local_generate("auto", "Reply with the word ready.", {max_tokens: 16}).text"#
     },
     Signature {
         name: "im_found", category: Some("IronManager"), subject_required: false, aliases: &[],
-        subject: None, params: &[req("config", Ty::Record, "{manager, goal, budget_usd, root?, checks?, extra?, state?}")], returns: "Record",
-        doc: "Found a child manager under an IronDirector (`ironmanager found`).",
+        subject: None, params: &[req("config", Ty::Record, "{director, budget_usd, parent?, extra?, state?}")], returns: "Record",
+        doc: "Found an IronDirector holding a budget to divide among IronManagers (`ironmanager found`).",
         examples: &[(r#"(try { im_found("x") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { im_found({}) } catch e { e.error.code })"#, "E_BAD_ARG")],
     },
     Signature {
         name: "im_delegate", category: Some("IronManager"), subject_required: false, aliases: &[],
-        subject: None, params: &[req("config", Ty::Record, "{manager, budget_usd, state?}")], returns: "Record",
+        subject: None, params: &[req("config", Ty::Record, "{budget_usd, manager? | director?, manager_state?, director_state?, top_up?, state?}: a new manager is funded with the folder it keeps its journal in")], returns: "Record",
         doc: "Delegate additional budget from a director to a child manager (`ironmanager delegate`).",
         examples: &[(r#"(try { im_delegate("x") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { im_delegate({}) } catch e { e.error.code })"#, "E_BAD_ARG")],
     },
     Signature {
         name: "im_reclaim", category: Some("IronManager"), subject_required: false, aliases: &[],
-        subject: None, params: &[req("config", Ty::Record, "{manager, state?}")], returns: "Record",
-        doc: "Reclaim unspent budget from a child manager back to its director (`ironmanager reclaim`).",
+        subject: None, params: &[req("config", Ty::Record, "{manager, amount_usd, state?}")], returns: "Record",
+        doc: "Take back budget a manager has not handed to a worker (`ironmanager reclaim`).",
         examples: &[(r#"(try { im_reclaim("x") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { im_reclaim({}) } catch e { e.error.code })"#, "E_BAD_ARG")],
     },
     Signature {
         name: "im_director_steer", category: Some("IronManager"), subject_required: false, aliases: &[],
-        subject: None, params: &[req("config", Ty::Record, "{manager, message, extra?, state?}")], returns: "Record",
+        subject: None, params: &[req("config", Ty::Record, "{manager, note? | message? | halt? | resume?, extra?, state?}: message is note; halt gives the reason")], returns: "Record",
         doc: "Steer a child manager from its IronDirector (`ironmanager director-steer`).",
         examples: &[(r#"(try { im_director_steer("x") } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { im_director_steer({}) } catch e { e.error.code })"#, "E_BAD_ARG")],
     },

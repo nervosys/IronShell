@@ -6,15 +6,12 @@
 # only refusals until a fake `ironmanager` fixture can answer them.
 im_board.options: supplied omitted
 im_bridge_sync.options: supplied omitted
-im_calibrate.options: supplied omitted
 im_call.args: supplied
 im_call.state: supplied
 im_compare.options: supplied omitted
 im_director_status.options: supplied omitted
 im_events.options: supplied omitted
-im_export.options: supplied omitted
 im_irongate_catalog.options: supplied omitted
-im_irongate_charge.options: supplied omitted
 im_lease_list.options: supplied omitted
 im_memory_recall.options: supplied omitted
 im_memory_sync.options: supplied omitted
@@ -24,7 +21,6 @@ im_provider_list.options: supplied omitted
 im_rank.options: supplied omitted
 im_run.options: supplied omitted
 im_serve_stop.options: supplied omitted
-im_settings.options: supplied omitted
 im_status.options: supplied omitted
 im_sweep.options: supplied omitted
 im_verify.options: supplied omitted

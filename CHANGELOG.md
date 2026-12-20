@@ -28,8 +28,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rollback cannot undo are: `tx_rollback` would have reported a clean undo over
   work IronManager had started. The read-only `im_*` builtins still run.
 - Known limit: the `im_*` worked examples show only refusals, as a call that gets
-  past its argument checks runs the `ironmanager` program; 24 optional
+  past its argument checks runs the `ironmanager` program; 20 optional
   parameters are listed in `tests/fixtures/optional-example-gaps.txt`.
+
+### IronManager options (round 118)
+
+- **Fixed:** 11 `im_*` builtins passed IronManager an option its command does
+  not have, or left out one it requires, so clap refused every call, and 3 more
+  (`im_launch`, `im_run`, `im_propose`) whenever a certain option was given.
+  Each was run against the `ironmanager` program (commit `2982611`) and now
+  reaches it:
+  - `im_transcript` takes `session` (a transcript file or a Claude Code session
+    id), not `worker`;
+  - `im_settings` takes `worker`, and `im_review` no longer passes `--json`;
+  - `im_export` takes `worker` and `format` (`"bridge"` or `"recording"`);
+  - `im_calibrate` takes `model` (with `provider`, `cases`, `max_budget_usd`),
+    and `im_irongate_charge` takes `audit` (with `principal`, `dry_run`);
+  - `im_lease_block` takes `until` (RFC 3339 in UTC or milliseconds since the
+    epoch) or `mins`, and `reason`;
+  - `im_found` founds an IronDirector: `{director, budget_usd, parent?}`;
+  - `im_reclaim` takes `amount_usd`; `im_delegate` takes `manager_state`,
+    `director`, `director_state` and `top_up`, and `im_director_steer` passes
+    its `message` as `--note` and takes `halt` and `resume`;
+  - `im_memory_sync` takes `evidence`; `im_launch` and `im_run` take `dry_run`,
+    and `im_launch` takes `max_turns`.
+  An option a command lacks (`im_launch`'s `dir`, `im_run`'s `best_of` and
+  `proactive`, `im_propose`'s `admit`, `im_export`'s `dir`, `im_found`'s
+  `manager`, `goal`, `root` and `checks`) is `E_BAD_ARG` naming where it
+  belongs. A unit test now records the words each builtin passes and checks
+  them against the options `ironmanager <command> --help` lists.
+- `im_transcript` runs with no approval, so its session is judged as `cat`
+  judges a path: a file by the read jail and the private-key rule (and passed
+  on as the absolute path judged), and an id by the read jail on the Claude
+  Code projects folder IronManager searches (`CLAUDE_CONFIG_DIR/projects`, else
+  `~/.claude/projects`), which is outside the workspace, so in agent mode an id
+  is `E_OUTSIDE_WORKSPACE`; `im_call("transcript", ...)` asks for approval.
+  `im_delegate`'s `manager_state` and `director_state` are judged as `state` is.
+- **Fixed (LOW):** an acting `im_*` call with a state folder outside the
+  workspace, and an `im_call` the generic surface refuses (a person-only
+  command, `report --done`, a second `--state`), were given an approval token
+  first and refused only after it was approved. They are now refused before
+  the gate, and `--explain` says `deny` for them.
 
 ### IronManager arguments (round 117)
 

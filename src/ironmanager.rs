@@ -160,6 +160,72 @@ fn resolve_state(builtin: &str, effect: Effect, explicit: Option<&str>) -> Resul
     Ok(resolved)
 }
 
+/// The checks an acting `im_*` call can fail whatever is approved, made
+/// before the approval gate (round 118, as round 110b S-L3 made them for
+/// `npm.run`'s `cwd`): the state folders it names (`state`, and `delegate`'s
+/// `manager_state` and `director_state`) are judged by the write jail, and
+/// `im_call`'s operation and words by the generic surface's rules, so a call
+/// that could never run is refused before a token is asked for. `--explain`
+/// calls it with the literal arguments it can see.
+pub(crate) fn exec_preflight(builtin: &str, args: &[Value]) -> Result<()> {
+    if !builtin.starts_with("im_") || !matches!(safety::effect_of(builtin), Effect::Exec) {
+        return Ok(());
+    }
+    let mut dirs: Vec<&str> = Vec::new();
+    if builtin == "im_call" {
+        if let Some(Value::Str(op)) = args.first() {
+            let words: Option<Vec<String>> = match args.get(1) {
+                None | Some(Value::Null) => Some(Vec::new()),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|i| match i {
+                        Value::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => None,
+            };
+            if let Some(words) = words {
+                refuse_state_override(builtin, &words)?;
+                validate_generic_op(builtin, op, &words)?;
+            }
+        }
+        if let Some(Value::Str(s)) = args.get(2) {
+            dirs.push(s);
+        }
+    } else {
+        match args.first() {
+            Some(Value::Str(s)) => dirs.push(s),
+            Some(Value::Record(r)) => {
+                for key in ["state", "manager_state", "director_state"] {
+                    if let Some(Value::Str(s)) = r.get(key) {
+                        dirs.push(s);
+                    }
+                }
+                if let Some(Value::Array(extra)) = r.get("extra") {
+                    let words: Option<Vec<String>> = extra
+                        .iter()
+                        .map(|i| match i {
+                            Value::Str(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some(words) = words {
+                        refuse_state_override(builtin, &words)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for dir in dirs {
+        if !dir.trim().is_empty() {
+            resolve_state(builtin, Effect::Exec, Some(dir))?;
+        }
+    }
+    Ok(())
+}
+
 /// Run `ironmanager` with `--state <state>` (when `state` is `Some`) and `args`.
 fn run_im(
     builtin: &str,
@@ -175,6 +241,10 @@ fn run_im(
         full.push(s.to_string());
     }
     full.extend(args.iter().cloned());
+    #[cfg(test)]
+    if tests::capture(&full) {
+        return Ok(String::new());
+    }
 
     let mut cmd = safety::child_command(&bin);
     cmd.args(&full);
@@ -578,6 +648,23 @@ fn opt_word(flag: &str, val: impl std::fmt::Display) -> String {
     format!("{flag}={val}")
 }
 
+/// Refuse an option a builtin's IronManager command does not have, naming
+/// where it belongs, before IronManager runs (round 118): clap rejects any
+/// option a command lacks, so passing it on failed every call.
+fn refuse_unsupported(
+    builtin: &str,
+    cfg: &BTreeMap<String, Value>,
+    shape: &str,
+    keys: &[(&str, &str)],
+) -> Result<()> {
+    for (key, why) in keys {
+        if cfg.contains_key(*key) {
+            return Err(safety::bad_arg(builtin, &format!("{shape}: {why}"), key));
+        }
+    }
+    Ok(())
+}
+
 fn push_opt(args: &mut Vec<String>, flag: &str, val: Option<String>) {
     if let Some(v) = val {
         args.push(opt_word(flag, v));
@@ -689,13 +776,16 @@ pub(crate) fn bi_im_verify(args: Vec<Value>, input: Option<Value>) -> Result<Val
 pub(crate) fn bi_im_settings(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "im_settings";
     refuse_piped(B, &input)?;
-    let cfg = optional_cfg(B, &args)?;
+    // `ironmanager settings` needs `--worker` (round 118: none was passed).
+    let cfg = required_cfg(B, &args, "{worker, state?}")?;
+    let worker = req_str(B, cfg, "worker")?;
+    safety::reject_option_like(B, &[worker.clone()])?;
     check_state_and_run(
         B,
         Effect::ReadLocal,
-        &cfg,
+        cfg,
         "settings",
-        Vec::new(),
+        vec![opt_word("--worker", worker)],
         QUERY_TIMEOUT_SECS,
     )
 }
@@ -722,7 +812,8 @@ pub(crate) fn bi_im_review(args: Vec<Value>, input: Option<Value>) -> Result<Val
     let cfg = required_cfg(B, &args, "{worker, max_chars?, state?}")?;
     let worker = req_str(B, cfg, "worker")?;
     safety::reject_option_like(B, &[worker.clone()])?;
-    let mut extra = vec![opt_word("--worker", worker), "--json".to_string()];
+    // `ironmanager review` answers JSON and has no `--json` (round 118).
+    let mut extra = vec![opt_word("--worker", worker)];
     push_opt_num(&mut extra, "--max-chars", opt_u64(B, cfg, "max_chars")?);
     check_state_and_run(
         B,
@@ -737,17 +828,67 @@ pub(crate) fn bi_im_review(args: Vec<Value>, input: Option<Value>) -> Result<Val
 pub(crate) fn bi_im_transcript(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "im_transcript";
     refuse_piped(B, &input)?;
-    let cfg = required_cfg(B, &args, "{worker, state?}")?;
-    let worker = req_str(B, cfg, "worker")?;
-    safety::reject_option_like(B, &[worker.clone()])?;
+    // `ironmanager transcript` takes `--session`, a transcript file or a
+    // Claude Code session id (round 118: `--worker` was passed, which it has
+    // not got, so every call failed).
+    let cfg = required_cfg(B, &args, "{session, state?}")?;
+    if cfg.contains_key("worker") {
+        return Err(safety::bad_arg(
+            B,
+            "{session, state?}: `ironmanager transcript` reads a session (a transcript file or a Claude Code session id), not a worker",
+            "worker",
+        ));
+    }
+    let session = req_str(B, cfg, "session")?;
+    let session = judge_transcript_session(B, &session)?;
     check_state_and_run(
         B,
         Effect::ReadLocal,
         cfg,
         "transcript",
-        vec![opt_word("--worker", worker)],
+        vec![opt_word("--session", session)],
         QUERY_TIMEOUT_SECS,
     )
+}
+
+/// Judge the session `ironmanager transcript` reads, which runs with no
+/// approval: a file it names is judged by the read jail and the private-key
+/// rule, as `cat` judges it, and is passed as the absolute path judged; any
+/// other word is a session id IronManager looks up under Claude Code's
+/// projects folder (`CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects`),
+/// and that folder is judged by the read jail, so in agent mode an id is
+/// E_OUTSIDE_WORKSPACE (`im_call("transcript", ...)` asks for approval).
+fn judge_transcript_session(builtin: &str, session: &str) -> Result<String> {
+    if session.trim().is_empty() {
+        return Err(safety::bad_arg(
+            builtin,
+            "a transcript file or a session id",
+            "an empty string",
+        ));
+    }
+    safety::reject_option_like(builtin, &[session.to_string()])?;
+    if cfg!(windows) {
+        if let Some(e) = safety::windows_name_refusal(builtin, session) {
+            return Err(e.into());
+        }
+    }
+    let resolved = safety::resolve_path_str(session);
+    if std::path::Path::new(&resolved).is_file() {
+        crate::security::check_read_jail(builtin, &resolved)?;
+        crate::security::refuse_private_key_read(builtin, &resolved)?;
+        return Ok(resolved);
+    }
+    let projects = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(|d| PathBuf::from(d).join("projects"))
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|h| PathBuf::from(h).join(".claude").join("projects"))
+        });
+    if let Some(dir) = projects {
+        crate::security::check_read_jail(builtin, &dir.to_string_lossy())?;
+    }
+    Ok(session.to_string())
 }
 
 pub(crate) fn bi_im_provider_list(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
@@ -1007,18 +1148,28 @@ pub(crate) fn bi_im_hire(args: Vec<Value>, input: Option<Value>) -> Result<Value
 pub(crate) fn bi_im_launch(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "im_launch";
     refuse_piped(B, &input)?;
-    let cfg = required_cfg(
+    const SHAPE: &str =
+        "{worker, prompt?, provider?, model?, max_turns?, dry_run?, extra?, state?}";
+    let cfg = required_cfg(B, &args, SHAPE)?;
+    refuse_unsupported(
         B,
-        &args,
-        "{worker, prompt?, dir?, provider?, model?, extra?, state?}",
+        cfg,
+        SHAPE,
+        &[(
+            "dir",
+            "`ironmanager launch` has no dir: a worker runs in the root `im_init` set",
+        )],
     )?;
     let worker = req_str(B, cfg, "worker")?;
     safety::reject_option_like(B, &[worker.clone()])?;
     let mut extra = vec![opt_word("--worker", worker)];
     push_opt(&mut extra, "--prompt", opt_str(B, cfg, "prompt")?);
-    push_opt(&mut extra, "--dir", opt_str(B, cfg, "dir")?);
     push_opt(&mut extra, "--provider", opt_str(B, cfg, "provider")?);
     push_opt(&mut extra, "--model", opt_str(B, cfg, "model")?);
+    push_opt_num(&mut extra, "--max-turns", opt_u64(B, cfg, "max_turns")?);
+    if opt_bool(B, cfg, "dry_run")? {
+        extra.push("--dry-run".to_string());
+    }
     extra.extend(opt_str_list(B, cfg, "extra")?);
     check_state_and_run(B, Effect::Exec, cfg, "launch", extra, WORKER_TIMEOUT_SECS)
 }
@@ -1027,6 +1178,15 @@ pub(crate) fn bi_im_run(args: Vec<Value>, input: Option<Value>) -> Result<Value>
     const B: &str = "im_run";
     refuse_piped(B, &input)?;
     let cfg = optional_cfg(B, &args)?;
+    refuse_unsupported(
+        B,
+        &cfg,
+        "{state?, worktrees?, parallel?, budget_per_task_usd?, max_turns?, route?, isolate_target_dir?, dry_run?, extra?}",
+        &[
+            ("best_of", "`ironmanager run` has no best_of: set it in the charter with `im_init({..., extra: [\"--best-of=N\"]})`"),
+            ("proactive", "`ironmanager run` has no proactive: it is an option of `ironmanager serve`"),
+        ],
+    )?;
     let mut extra = Vec::new();
     push_opt(&mut extra, "--worktrees", opt_str(B, &cfg, "worktrees")?);
     push_opt_num(&mut extra, "--parallel", opt_u64(B, &cfg, "parallel")?);
@@ -1036,15 +1196,14 @@ pub(crate) fn bi_im_run(args: Vec<Value>, input: Option<Value>) -> Result<Value>
         opt_f64(B, &cfg, "budget_per_task_usd")?,
     );
     push_opt_num(&mut extra, "--max-turns", opt_u64(B, &cfg, "max_turns")?);
-    push_opt_num(&mut extra, "--best-of", opt_u64(B, &cfg, "best_of")?);
     if opt_bool(B, &cfg, "route")? {
         extra.push("--route".to_string());
     }
-    if opt_bool(B, &cfg, "proactive")? {
-        extra.push("--proactive".to_string());
-    }
     if opt_bool(B, &cfg, "isolate_target_dir")? {
         extra.push("--isolate-target-dir".to_string());
+    }
+    if opt_bool(B, &cfg, "dry_run")? {
+        extra.push("--dry-run".to_string());
     }
     extra.extend(opt_str_list(B, &cfg, "extra")?);
     check_state_and_run(B, Effect::Exec, &cfg, "run", extra, WORKER_TIMEOUT_SECS)
@@ -1131,6 +1290,12 @@ pub(crate) fn bi_im_propose(args: Vec<Value>, input: Option<Value>) -> Result<Va
     const B: &str = "im_propose";
     refuse_piped(B, &input)?;
     let cfg = optional_cfg(B, &args)?;
+    refuse_unsupported(
+        B,
+        &cfg,
+        "{state?, provider?, model?, max_budget_usd?, dry_run?, extra?}",
+        &[("admit", "`ironmanager propose` has no admit: it records its plan, which `im_plan` and `im_run` take up")],
+    )?;
     let mut extra = Vec::new();
     push_opt(&mut extra, "--provider", opt_str(B, &cfg, "provider")?);
     push_opt(&mut extra, "--model", opt_str(B, &cfg, "model")?);
@@ -1139,9 +1304,6 @@ pub(crate) fn bi_im_propose(args: Vec<Value>, input: Option<Value>) -> Result<Va
         "--max-budget-usd",
         opt_f64(B, &cfg, "max_budget_usd")?,
     );
-    if opt_bool(B, &cfg, "admit")? {
-        extra.push("--admit".to_string());
-    }
     if opt_bool(B, &cfg, "dry_run")? {
         extra.push("--dry-run".to_string());
     }
@@ -1174,12 +1336,27 @@ pub(crate) fn bi_im_suggest(args: Vec<Value>, input: Option<Value>) -> Result<Va
 pub(crate) fn bi_im_calibrate(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "im_calibrate";
     refuse_piped(B, &input)?;
-    let cfg = optional_cfg(B, &args)?;
-    let extra = opt_str_list(B, &cfg, "extra")?;
+    // `ironmanager calibrate` needs `--model` (round 118: only `extra` was
+    // passed on, so a call without it in `extra` always failed).
+    let cfg = required_cfg(
+        B,
+        &args,
+        "{model, provider?, cases?, max_budget_usd?, extra?, state?}",
+    )?;
+    let model = req_str(B, cfg, "model")?;
+    let mut extra = vec![opt_word("--model", model)];
+    push_opt(&mut extra, "--provider", opt_str(B, cfg, "provider")?);
+    push_opt(&mut extra, "--cases", opt_str(B, cfg, "cases")?);
+    push_opt_num(
+        &mut extra,
+        "--max-budget-usd",
+        opt_f64(B, cfg, "max_budget_usd")?,
+    );
+    extra.extend(opt_str_list(B, cfg, "extra")?);
     check_state_and_run(
         B,
         Effect::Exec,
-        &cfg,
+        cfg,
         "calibrate",
         extra,
         WORKER_TIMEOUT_SECS,
@@ -1212,14 +1389,36 @@ pub(crate) fn bi_im_sweep(args: Vec<Value>, input: Option<Value>) -> Result<Valu
 pub(crate) fn bi_im_export(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "im_export";
     refuse_piped(B, &input)?;
-    let cfg = optional_cfg(B, &args)?;
-    let mut extra = Vec::new();
-    push_opt(&mut extra, "--dir", opt_str(B, &cfg, "dir")?);
-    if opt_bool(B, &cfg, "send")? {
+    // `ironmanager export` exports one worker's session in a format, and has
+    // no `--dir` (round 118: no worker or format was passed, so it always
+    // failed).
+    const SHAPE: &str = "{worker, format: \"bridge\" | \"recording\", send?, extra?, state?}";
+    let cfg = required_cfg(B, &args, SHAPE)?;
+    refuse_unsupported(
+        B,
+        cfg,
+        SHAPE,
+        &[(
+            "dir",
+            "`ironmanager export` writes no folder: it answers the export",
+        )],
+    )?;
+    let worker = req_str(B, cfg, "worker")?;
+    let format = req_str(B, cfg, "format")?;
+    if !matches!(format.as_str(), "bridge" | "recording") {
+        return Err(safety::bad_arg(
+            B,
+            "format \"bridge\" or \"recording\"",
+            &format,
+        ));
+    }
+    safety::reject_option_like(B, &[worker.clone()])?;
+    let mut extra = vec![opt_word("--worker", worker), opt_word("--format", format)];
+    if opt_bool(B, cfg, "send")? {
         extra.push("--send".to_string());
     }
-    extra.extend(opt_str_list(B, &cfg, "extra")?);
-    check_state_and_run(B, Effect::Exec, &cfg, "export", extra, QUERY_TIMEOUT_SECS)
+    extra.extend(opt_str_list(B, cfg, "extra")?);
+    check_state_and_run(B, Effect::Exec, cfg, "export", extra, QUERY_TIMEOUT_SECS)
 }
 
 pub(crate) fn bi_im_provider_add(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
@@ -1305,12 +1504,44 @@ pub(crate) fn bi_im_probe(args: Vec<Value>, input: Option<Value>) -> Result<Valu
 pub(crate) fn bi_im_lease_block(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "im_lease_block";
     refuse_piped(B, &input)?;
-    let cfg = required_cfg(B, &args, "{lease, mins?, reason?, state?}")?;
+    // `ironmanager lease-block` needs `--until` and `--reason`, and has no
+    // `--mins` (round 118): `mins` is turned into the `until` it means.
+    const SHAPE: &str = "{lease, until? | mins?, reason, state?}";
+    let cfg = required_cfg(B, &args, SHAPE)?;
     let lease = req_str(B, cfg, "lease")?;
+    let reason = req_str(B, cfg, "reason")?;
     safety::reject_option_like(B, &[lease.clone()])?;
-    let mut extra = vec![opt_word("--lease", lease)];
-    push_opt_num(&mut extra, "--mins", opt_u64(B, cfg, "mins")?);
-    push_opt(&mut extra, "--reason", opt_str(B, cfg, "reason")?);
+    let until = match (opt_str(B, cfg, "until")?, opt_u64(B, cfg, "mins")?) {
+        (Some(_), Some(_)) => {
+            return Err(safety::bad_arg(
+                B,
+                &format!("{SHAPE}: one of until and mins"),
+                "both",
+            ))
+        }
+        (Some(u), None) => u,
+        (None, Some(m)) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            (now + u128::from(m) * 60_000).to_string()
+        }
+        (None, None) => {
+            return Err(safety::bad_arg(
+                B,
+                &format!(
+                    "{SHAPE}: until (RFC 3339 in UTC, or milliseconds since the epoch) or mins"
+                ),
+                "neither",
+            ))
+        }
+    };
+    let extra = vec![
+        opt_word("--lease", lease),
+        opt_word("--until", until),
+        opt_word("--reason", reason),
+    ];
     check_state_and_run(
         B,
         Effect::Exec,
@@ -1357,12 +1588,20 @@ pub(crate) fn bi_im_benchmarks_import(args: Vec<Value>, input: Option<Value>) ->
 pub(crate) fn bi_im_irongate_charge(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "im_irongate_charge";
     refuse_piped(B, &input)?;
-    let cfg = optional_cfg(B, &args)?;
-    let extra = opt_str_list(B, &cfg, "extra")?;
+    // `ironmanager irongate-charge` needs `--audit`, IronGate's audit trail
+    // (round 118: only `extra` was passed on).
+    let cfg = required_cfg(B, &args, "{audit, principal?, dry_run?, extra?, state?}")?;
+    let audit = req_str(B, cfg, "audit")?;
+    let mut extra = vec![opt_word("--audit", audit)];
+    push_opt(&mut extra, "--principal", opt_str(B, cfg, "principal")?);
+    if opt_bool(B, cfg, "dry_run")? {
+        extra.push("--dry-run".to_string());
+    }
+    extra.extend(opt_str_list(B, cfg, "extra")?);
     check_state_and_run(
         B,
         Effect::Exec,
-        &cfg,
+        cfg,
         "irongate-charge",
         extra,
         QUERY_TIMEOUT_SECS,
@@ -1375,6 +1614,9 @@ pub(crate) fn bi_im_memory_sync(args: Vec<Value>, input: Option<Value>) -> Resul
     let cfg = optional_cfg(B, &args)?;
     let mut extra = Vec::new();
     push_opt(&mut extra, "--store", opt_str(B, &cfg, "store")?);
+    for e in opt_str_list(B, &cfg, "evidence")? {
+        extra.push(opt_word("--evidence", e));
+    }
     check_state_and_run(
         B,
         Effect::Exec,
@@ -1422,24 +1664,24 @@ pub(crate) fn bi_im_memory_remember(args: Vec<Value>, input: Option<Value>) -> R
 pub(crate) fn bi_im_found(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "im_found";
     refuse_piped(B, &input)?;
-    let cfg = required_cfg(
-        B,
-        &args,
-        "{manager, goal, budget_usd, root?, checks?, extra?, state?}",
-    )?;
-    let manager = req_str(B, cfg, "manager")?;
-    let goal = req_str(B, cfg, "goal")?;
+    // `ironmanager found` founds an IronDirector: `--director`,
+    // `--budget-usd` and `--parent` (round 118: it was given a manager, a
+    // goal, a root and checks, which are `init`'s, so it always failed).
+    const SHAPE: &str = "{director, budget_usd, parent?, extra?, state?}";
+    let cfg = required_cfg(B, &args, SHAPE)?;
+    let init_keys: Vec<(&str, &str)> = ["manager", "goal", "root", "checks"]
+        .iter()
+        .map(|k| (*k, "`ironmanager found` founds a director; a manager's goal, root and checks go to `im_init`"))
+        .collect();
+    refuse_unsupported(B, cfg, SHAPE, &init_keys)?;
+    let director = req_str(B, cfg, "director")?;
     let budget = req_f64(B, cfg, "budget_usd")?;
-    safety::reject_option_like(B, &[manager.clone()])?;
+    safety::reject_option_like(B, &[director.clone()])?;
     let mut extra = vec![
-        opt_word("--manager", manager),
-        opt_word("--goal", goal),
+        opt_word("--director", director),
         opt_word("--budget-usd", budget),
     ];
-    push_opt(&mut extra, "--root", opt_str(B, cfg, "root")?);
-    for c in opt_str_list(B, cfg, "checks")? {
-        extra.push(opt_word("--check", c));
-    }
+    push_opt(&mut extra, "--parent", opt_str(B, cfg, "parent")?);
     extra.extend(opt_str_list(B, cfg, "extra")?);
     let explicit = opt_str(B, cfg, "state")?;
     let state = resolve_state(B, Effect::Exec, explicit.as_deref())?;
@@ -1453,35 +1695,55 @@ pub(crate) fn bi_im_found(args: Vec<Value>, input: Option<Value>) -> Result<Valu
 pub(crate) fn bi_im_delegate(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "im_delegate";
     refuse_piped(B, &input)?;
-    let cfg = required_cfg(B, &args, "{manager, budget_usd, state?}")?;
-    let manager = req_str(B, cfg, "manager")?;
-    let budget = req_f64(B, cfg, "budget_usd")?;
-    safety::reject_option_like(B, &[manager.clone()])?;
-    check_state_and_run(
+    // `ironmanager delegate` funds a new manager only with the folder that
+    // manager keeps its journal in (round 118: none could be passed, so
+    // funding always failed), or a child director with its own.
+    let cfg = required_cfg(
         B,
-        Effect::Exec,
-        cfg,
-        "delegate",
-        vec![
-            opt_word("--manager", manager),
-            opt_word("--budget-usd", budget),
-        ],
-        QUERY_TIMEOUT_SECS,
-    )
+        &args,
+        "{budget_usd, manager? | director?, manager_state?, director_state?, top_up?, state?}",
+    )?;
+    let budget = req_f64(B, cfg, "budget_usd")?;
+    let mut extra = vec![opt_word("--budget-usd", budget)];
+    for (key, flag) in [("manager", "--manager"), ("director", "--director")] {
+        if let Some(name) = opt_str(B, cfg, key)? {
+            safety::reject_option_like(B, &[name.clone()])?;
+            extra.push(opt_word(flag, name));
+        }
+    }
+    // IronManager writes the child's journal too, so its folder is judged as
+    // `state` is, by the write jail.
+    for (key, flag) in [
+        ("manager_state", "--manager-state"),
+        ("director_state", "--director-state"),
+    ] {
+        if let Some(dir) = opt_str(B, cfg, key)? {
+            extra.push(opt_word(flag, resolve_state(B, Effect::Exec, Some(&dir))?));
+        }
+    }
+    if opt_bool(B, cfg, "top_up")? {
+        extra.push("--top-up".to_string());
+    }
+    check_state_and_run(B, Effect::Exec, cfg, "delegate", extra, QUERY_TIMEOUT_SECS)
 }
 
 pub(crate) fn bi_im_reclaim(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "im_reclaim";
     refuse_piped(B, &input)?;
-    let cfg = required_cfg(B, &args, "{manager, state?}")?;
+    // `ironmanager reclaim` needs `--amount-usd` (round 118).
+    let cfg = required_cfg(B, &args, "{manager, amount_usd, state?}")?;
     let manager = req_str(B, cfg, "manager")?;
+    let amount = req_f64(B, cfg, "amount_usd")?;
     safety::reject_option_like(B, &[manager.clone()])?;
     check_state_and_run(
         B,
         Effect::Exec,
         cfg,
         "reclaim",
-        vec![opt_word("--manager", manager)],
+        vec![
+            opt_word("--manager", manager),
+            opt_word("--amount-usd", amount),
+        ],
         QUERY_TIMEOUT_SECS,
     )
 }
@@ -1489,14 +1751,28 @@ pub(crate) fn bi_im_reclaim(args: Vec<Value>, input: Option<Value>) -> Result<Va
 pub(crate) fn bi_im_director_steer(args: Vec<Value>, input: Option<Value>) -> Result<Value> {
     const B: &str = "im_director_steer";
     refuse_piped(B, &input)?;
-    let cfg = required_cfg(B, &args, "{manager, message, extra?, state?}")?;
+    // `ironmanager director-steer` takes `--note`, `--halt REASON` and
+    // `--resume` (round 118: `--message` was passed, which it has not got).
+    const SHAPE: &str = "{manager, note? | message? | halt? | resume?, extra?, state?}";
+    let cfg = required_cfg(B, &args, SHAPE)?;
     let manager = req_str(B, cfg, "manager")?;
-    let message = req_str(B, cfg, "message")?;
     safety::reject_option_like(B, &[manager.clone()])?;
-    let mut extra = vec![
-        opt_word("--manager", manager),
-        opt_word("--message", message),
-    ];
+    let note = match (opt_str(B, cfg, "note")?, opt_str(B, cfg, "message")?) {
+        (Some(_), Some(_)) => {
+            return Err(safety::bad_arg(
+                B,
+                &format!("{SHAPE}: one of note and message"),
+                "both",
+            ))
+        }
+        (n, m) => n.or(m),
+    };
+    let mut extra = vec![opt_word("--manager", manager)];
+    push_opt(&mut extra, "--note", note);
+    push_opt(&mut extra, "--halt", opt_str(B, cfg, "halt")?);
+    if opt_bool(B, cfg, "resume")? {
+        extra.push("--resume".to_string());
+    }
     extra.extend(opt_str_list(B, cfg, "extra")?);
     check_state_and_run(
         B,
@@ -1746,5 +2022,607 @@ mod tests {
         assert!(!ok("memory-recall", &["--state", "s"]));
         assert!(!ok("rank", &["positional"]));
         assert!(!ok("status", &["--anything"]));
+    }
+    thread_local! {
+        static CAPTURED: std::cell::RefCell<Option<Vec<Vec<String>>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Record the words `run_im` would give IronManager, when a test asked
+    /// for them, instead of running it.
+    pub(super) fn capture(full: &[String]) -> bool {
+        CAPTURED.with(|c| match c.borrow_mut().as_mut() {
+            Some(v) => {
+                v.push(full.to_vec());
+                true
+            }
+            None => false,
+        })
+    }
+
+    fn captured(call: impl FnOnce() -> Result<Value>) -> (Vec<Vec<String>>, Option<String>) {
+        CAPTURED.with(|c| *c.borrow_mut() = Some(Vec::new()));
+        let err = call().err().map(|e| e.to_string());
+        let words = CAPTURED.with(|c| c.borrow_mut().take().unwrap_or_default());
+        (words, err)
+    }
+
+    /// Each command's options as `ironmanager <op> --help` lists them
+    /// (IronManager `2982611`, round 118), a name ending in `=` taking a
+    /// value, then the options its usage line requires. `--state` is global.
+    const IM_COMMANDS: &[(&str, &str, &str)] = &[
+    ("introspect", "", ""),
+    ("found", "--director= --budget-usd= --parent= ", "--director --budget-usd "),
+    ("delegate", "--manager= --budget-usd= --manager-state= --top-up --director= --director-state= ", "--budget-usd "),
+    ("director-status", "--watch --interval-secs= --iterations= ", ""),
+    ("init", "--manager= --goal= --budget-usd= --root= --scope= --protect= --check= --director= --parent= --depth= --autonomy= --max-revisions= --patience= --grant= --accept-threshold= --bridge-url= --judge-model= --judge-provider= --notify= --mcp-read-only= --permission-mode= --sandbox --sandbox-backend= --sandbox-allow-host= --sandbox-memory= --sandbox-max-processes= --sandbox-wall-clock= --sandbox-read= --no-session-evidence --session-evidence-chars= --checkpoint --judge= --judge-quorum= --critique-rounds= --min-gate= --max-depth= --objective= --constraint= --memory= --memory-min-grounding= --prove= --prove-ontology= --prove-project= --prove-outside= --prove-certify --prove-timeout= --prove-runner= --best-of= --best-of-pivots= ", "--manager --goal --budget-usd "),
+    ("plan", "--task= --file= --drafted-by= ", ""),
+    ("sweep", "--provider= --model= --max-budget-usd= --max-tasks= --dry-run --source= ", ""),
+    ("propose", "--provider= --model= --max-budget-usd= --dry-run ", ""),
+    ("hire", "--worker= --kind= --task= --budget-usd= --session-id= --human --provider= --model= --grade= --remote= --backend= ", "--worker --budget-usd "),
+    ("launch", "--worker= --prompt= --provider= --model= --max-turns= --dry-run --permission-mode= --user-mcp --allow-advisor ", "--worker "),
+    ("settings", "--worker= ", "--worker "),
+    ("hook", "--worker= --unattended --hm= --rodeo= --codex= --session= --batch-members-gated --subagents-gated ", ""),
+    ("sync", "", ""),
+    ("status", "--operators ", ""),
+    ("steer", "--worker= --task= --note= --redirect= --halt= --resume --by= --accept-suggestion= ", ""),
+    ("report", "--worker= --message= --progress= --escalate --done ", "--worker "),
+    ("judge", "--worker= --neural --provider= --model= ", "--worker "),
+    ("resolve", "--escalation= --decision= --by= --manager= ", "--escalation --decision "),
+    ("review", "--worker= --max-chars= ", "--worker "),
+    ("transcript", "--session= ", "--session "),
+    ("export", "--worker= --format= --send ", "--worker --format "),
+    ("verify", "", ""),
+    ("mcp", "--allow= ", ""),
+    ("benchmarks-import", "--file= ", "--file "),
+    ("board", "--watch --interval-secs= --iterations= ", ""),
+    ("events", "--since= --follow --interval-secs= --iterations= ", ""),
+    ("watch", "--interval-secs= --iterations= --json ", ""),
+    ("approve", "--approval= --always --ttl-mins= --by= ", "--approval "),
+    ("deny", "--approval= --reason= --by= ", "--approval --reason "),
+    ("suggest", "--worker= --provider= --model= --max-budget-usd= ", "--worker "),
+    ("calibrate", "--provider= --model= --cases= --max-budget-usd= ", "--model "),
+    ("brief", "--worker= ", "--worker "),
+    ("director-steer", "--manager= --note= --halt= --resume ", "--manager "),
+    ("reclaim", "--manager= --amount-usd= ", "--manager --amount-usd "),
+    ("provider-add", "--name= --kind= --base-url= --token-env= --auth= --region= --project= --resource= --header= --env= --price= --max-context= --direct --agentic --timeout-secs= --concurrency= --needs= --min-free-ram-gb= ", "--name --kind "),
+    ("provider-list", "", ""),
+    ("probe", "--provider= --model= --harness= --command= ", ""),
+    ("lease-list", "", ""),
+    ("lease-block", "--lease= --until= --reason= ", "--lease --until --reason "),
+    ("lease-unblock", "--lease= ", "--lease "),
+    ("provider-remove", "--name= ", "--name "),
+    ("run", "--parallel= --budget-per-task-usd= --worktrees= --provider= --model= --max-turns= --dry-run --permission-mode= --user-mcp --allow-advisor --route --adaptive --probe --isolate-target-dir --weights= --explore --evidence= --candidate= --half-life-days= --hourly= --harness= ", ""),
+    ("serve", "--parallel= --budget-per-task-usd= --worktrees= --provider= --model= --max-turns= --dry-run --permission-mode= --user-mcp --allow-advisor --route --adaptive --probe --isolate-target-dir --weights= --explore --evidence= --candidate= --half-life-days= --hourly= --harness= --stop --proactive --sweep-every-secs= --sweep-usd= --source= ", ""),
+    ("rank", "--task= --skill= --weights= --explore --evidence= --candidate= --half-life-days= --hourly= --harness= ", ""),
+    ("irongate-catalog", "--config= --provider= --skill= --min-evidence= --toml --weights= --explore --evidence= --candidate= --half-life-days= --hourly= --harness= ", "--config "),
+    ("compare", "--run= ", ""),
+    ("irongate-charge", "--audit= --principal= --dry-run ", "--audit "),
+    ("memory-sync", "--store= --evidence= ", ""),
+    ("memory-remember", "--store= --namespace= --key= --value= --grounding= --kind= --by= --cite-seq= --tag= --replace ", "--namespace --key --value --grounding "),
+    ("memory-recall", "--store= --namespace= --query= --minimum-grounding= --budget= --include-unclean ", ""),
+    ("bridge-sync", "--push --pull-steers --push-steers --pull-children --session= --steer-key-env= ", ""),
+    ];
+
+    fn rec(fields: &[(&str, Value)]) -> Value {
+        Value::Record(
+            fields
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+    }
+
+    fn s(v: &str) -> Value {
+        Value::Str(v.to_string())
+    }
+
+    fn strs(v: &[&str]) -> Value {
+        Value::Array(v.iter().map(|x| s(x)).collect())
+    }
+
+    /// Round 118: a builtin that passed an option its command lacks (or left
+    /// out one it requires) failed every call inside IronManager, as clap
+    /// refuses it. Every typed builtin is called with every option it takes,
+    /// and each word it would pass is checked against the command's options.
+    #[test]
+    fn every_builtin_passes_only_options_its_command_has() {
+        let dir = std::env::temp_dir().join(format!("ish-im-argv-{}", std::process::id()));
+        let st = dir.join("state").to_string_lossy().into_owned();
+        let file = dir.join("f.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, "[]").unwrap();
+        let f = file.to_string_lossy().into_owned();
+        let state = || ("state", s(&st));
+        let t = Value::Bool(true);
+        type Call = (
+            &'static str,
+            fn(Vec<Value>, Option<Value>) -> Result<Value>,
+            Value,
+        );
+        let calls: Vec<Call> = vec![
+            ("board", bi_im_board, rec(&[state()])),
+            ("status", bi_im_status, rec(&[state()])),
+            (
+                "events",
+                bi_im_events,
+                rec(&[state(), ("since", Value::Int(1)), ("limit", Value::Int(2))]),
+            ),
+            ("verify", bi_im_verify, rec(&[state()])),
+            (
+                "settings",
+                bi_im_settings,
+                rec(&[state(), ("worker", s("w"))]),
+            ),
+            ("brief", bi_im_brief, rec(&[state(), ("worker", s("w"))])),
+            (
+                "review",
+                bi_im_review,
+                rec(&[state(), ("worker", s("w")), ("max_chars", Value::Int(9))]),
+            ),
+            (
+                "transcript",
+                bi_im_transcript,
+                rec(&[state(), ("session", s(&f))]),
+            ),
+            ("provider-list", bi_im_provider_list, rec(&[state()])),
+            ("lease-list", bi_im_lease_list, rec(&[state()])),
+            (
+                "rank",
+                bi_im_rank,
+                rec(&[
+                    state(),
+                    ("skill", s("k")),
+                    ("harness", s("h")),
+                    ("extra", strs(&["--explore"])),
+                ]),
+            ),
+            (
+                "compare",
+                bi_im_compare,
+                rec(&[
+                    state(),
+                    ("states", Value::Array(vec![s(&format!("a={st}"))])),
+                ]),
+            ),
+            (
+                "irongate-catalog",
+                bi_im_irongate_catalog,
+                rec(&[
+                    state(),
+                    (
+                        "extra",
+                        Value::Array(vec![s(&format!("--config={f}")), s("--toml")]),
+                    ),
+                ]),
+            ),
+            (
+                "memory-recall",
+                bi_im_memory_recall,
+                rec(&[
+                    state(),
+                    ("store", s(&f)),
+                    ("namespace", s("n")),
+                    ("query", s("q")),
+                    ("minimum_grounding", s("cited")),
+                    ("budget", Value::Int(3)),
+                    ("include_unclean", t.clone()),
+                ]),
+            ),
+            ("director-status", bi_im_director_status, rec(&[state()])),
+            (
+                "init",
+                bi_im_init,
+                rec(&[
+                    state(),
+                    ("manager", s("m")),
+                    ("goal", s("g")),
+                    ("budget_usd", Value::Float(1.5)),
+                    ("root", s(".")),
+                    ("scope", strs(&["src"])),
+                    ("checks", strs(&["cargo test"])),
+                    ("autonomy", s("a")),
+                    ("objective", s("o")),
+                    ("prove", s("p")),
+                    ("prove_runner", s("r:*")),
+                    ("min_gate", s("g")),
+                    ("sandbox", t.clone()),
+                    ("sandbox_backend", s("b")),
+                    ("memory", s(&f)),
+                ]),
+            ),
+            (
+                "plan",
+                bi_im_plan,
+                rec(&[
+                    state(),
+                    ("task", strs(&["t"])),
+                    ("file", s(&f)),
+                    ("drafted_by", s("d")),
+                ]),
+            ),
+            (
+                "hire",
+                bi_im_hire,
+                rec(&[
+                    state(),
+                    ("worker", s("w")),
+                    ("budget_usd", Value::Int(1)),
+                    ("task", s("t")),
+                    ("kind", s("k")),
+                    ("human", t.clone()),
+                    ("provider", s("p")),
+                    ("model", s("m")),
+                    ("grade", s("g")),
+                    ("backend", s("b")),
+                    ("remote", s("r")),
+                    ("session_id", s("i")),
+                ]),
+            ),
+            (
+                "launch",
+                bi_im_launch,
+                rec(&[
+                    state(),
+                    ("worker", s("w")),
+                    ("prompt", s("-p")),
+                    ("provider", s("p")),
+                    ("model", s("m")),
+                    ("max_turns", Value::Int(3)),
+                    ("dry_run", t.clone()),
+                ]),
+            ),
+            (
+                "run",
+                bi_im_run,
+                rec(&[
+                    state(),
+                    ("worktrees", s("wt")),
+                    ("parallel", Value::Int(2)),
+                    ("budget_per_task_usd", Value::Float(0.5)),
+                    ("max_turns", Value::Int(3)),
+                    ("route", t.clone()),
+                    ("isolate_target_dir", t.clone()),
+                    ("dry_run", t.clone()),
+                ]),
+            ),
+            ("serve", bi_im_serve_stop, rec(&[state()])),
+            (
+                "steer",
+                bi_im_steer,
+                rec(&[
+                    state(),
+                    ("worker", s("w")),
+                    ("task", s("t")),
+                    ("note", s("n")),
+                    ("redirect", s("r")),
+                    ("halt", s("h")),
+                    ("resume", t.clone()),
+                    ("accept_suggestion", Value::Int(1)),
+                    ("by", s("b")),
+                ]),
+            ),
+            (
+                "report",
+                bi_im_report,
+                rec(&[
+                    state(),
+                    ("worker", s("w")),
+                    ("message", s("m")),
+                    ("escalate", t.clone()),
+                ]),
+            ),
+            ("judge", bi_im_judge, rec(&[state(), ("worker", s("w"))])),
+            (
+                "propose",
+                bi_im_propose,
+                rec(&[
+                    state(),
+                    ("provider", s("p")),
+                    ("model", s("m")),
+                    ("max_budget_usd", Value::Float(0.2)),
+                    ("dry_run", t.clone()),
+                ]),
+            ),
+            (
+                "suggest",
+                bi_im_suggest,
+                rec(&[
+                    state(),
+                    ("worker", s("w")),
+                    ("provider", s("p")),
+                    ("model", s("m")),
+                    ("max_budget_usd", Value::Float(0.2)),
+                ]),
+            ),
+            (
+                "calibrate",
+                bi_im_calibrate,
+                rec(&[
+                    state(),
+                    ("model", s("m")),
+                    ("provider", s("p")),
+                    ("cases", s(&f)),
+                    ("max_budget_usd", Value::Float(0.2)),
+                ]),
+            ),
+            (
+                "sweep",
+                bi_im_sweep,
+                rec(&[
+                    state(),
+                    ("provider", s("p")),
+                    ("model", s("m")),
+                    ("max_budget_usd", Value::Float(0.2)),
+                    ("max_tasks", Value::Int(2)),
+                    ("dry_run", t.clone()),
+                    ("sources", strs(&["src"])),
+                ]),
+            ),
+            (
+                "export",
+                bi_im_export,
+                rec(&[
+                    state(),
+                    ("worker", s("w")),
+                    ("format", s("bridge")),
+                    ("send", t.clone()),
+                ]),
+            ),
+            (
+                "provider-add",
+                bi_im_provider_add,
+                rec(&[
+                    state(),
+                    ("name", s("n")),
+                    ("kind", s("openai")),
+                    ("base_url", s("http://x")),
+                    ("price", s("local")),
+                    ("token_env", s("T")),
+                    ("auth", s("a")),
+                    ("region", s("r")),
+                    ("project", s("p")),
+                    ("resource", s("r")),
+                    ("direct", t.clone()),
+                    ("agentic", t.clone()),
+                    ("max_context", Value::Int(9)),
+                    ("concurrency", Value::Int(1)),
+                    ("needs", strs(&["gpu"])),
+                    ("min_free_ram_gb", Value::Int(1)),
+                    ("timeout_secs", Value::Int(5)),
+                    ("env", strs(&["A=1"])),
+                    ("header", strs(&["H: v"])),
+                ]),
+            ),
+            (
+                "provider-remove",
+                bi_im_provider_remove,
+                rec(&[state(), ("name", s("n"))]),
+            ),
+            (
+                "probe",
+                bi_im_probe,
+                rec(&[
+                    state(),
+                    ("provider", s("p")),
+                    ("model", s("m")),
+                    ("harness", s("h")),
+                    ("command", s("c")),
+                ]),
+            ),
+            (
+                "lease-block",
+                bi_im_lease_block,
+                rec(&[
+                    state(),
+                    ("lease", s("l")),
+                    ("mins", Value::Int(5)),
+                    ("reason", s("r")),
+                ]),
+            ),
+            (
+                "lease-unblock",
+                bi_im_lease_unblock,
+                rec(&[state(), ("lease", s("l"))]),
+            ),
+            (
+                "benchmarks-import",
+                bi_im_benchmarks_import,
+                rec(&[state(), ("file", s(&f))]),
+            ),
+            (
+                "irongate-charge",
+                bi_im_irongate_charge,
+                rec(&[
+                    state(),
+                    ("audit", s(&f)),
+                    ("principal", s("p")),
+                    ("dry_run", t.clone()),
+                ]),
+            ),
+            (
+                "memory-sync",
+                bi_im_memory_sync,
+                rec(&[state(), ("store", s(&f)), ("evidence", strs(&["e"]))]),
+            ),
+            (
+                "memory-remember",
+                bi_im_memory_remember,
+                rec(&[
+                    state(),
+                    ("namespace", s("n")),
+                    ("key", s("k")),
+                    ("value", s("v")),
+                    ("grounding", s("cited")),
+                    ("store", s(&f)),
+                    ("kind", s("k")),
+                    ("by", s("b")),
+                    ("cite_seq", Value::Int(1)),
+                    ("tags", strs(&["t"])),
+                    ("replace", t.clone()),
+                ]),
+            ),
+            (
+                "found",
+                bi_im_found,
+                rec(&[
+                    state(),
+                    ("director", s("d")),
+                    ("budget_usd", Value::Int(4)),
+                    ("parent", s("p")),
+                ]),
+            ),
+            (
+                "delegate",
+                bi_im_delegate,
+                rec(&[
+                    state(),
+                    ("manager", s("m")),
+                    ("budget_usd", Value::Int(1)),
+                    ("manager_state", s(&st)),
+                    ("director", s("d")),
+                    ("director_state", s(&st)),
+                    ("top_up", t.clone()),
+                ]),
+            ),
+            (
+                "reclaim",
+                bi_im_reclaim,
+                rec(&[
+                    state(),
+                    ("manager", s("m")),
+                    ("amount_usd", Value::Float(0.5)),
+                ]),
+            ),
+            (
+                "director-steer",
+                bi_im_director_steer,
+                rec(&[
+                    state(),
+                    ("manager", s("m")),
+                    ("message", s("n")),
+                    ("halt", s("h")),
+                    ("resume", t.clone()),
+                ]),
+            ),
+            (
+                "bridge-sync",
+                bi_im_bridge_sync,
+                rec(&[
+                    state(),
+                    ("session", s("s")),
+                    ("steer_key_env", s("K")),
+                    ("push", t.clone()),
+                    ("pull_steers", t.clone()),
+                    ("pull_children", t.clone()),
+                    ("push_steers", t.clone()),
+                ]),
+            ),
+        ];
+        let mut problems = Vec::new();
+        for (op, call, cfg) in calls {
+            let (runs, err) = captured(|| call(vec![cfg], None));
+            let [words] = runs.as_slice() else {
+                problems.push(format!("{op}: ran {} times ({err:?})", runs.len()));
+                continue;
+            };
+            let Some(&(_, opts, required)) = IM_COMMANDS.iter().find(|(o, _, _)| *o == op) else {
+                problems.push(format!("{op}: no such command"));
+                continue;
+            };
+            let words = match words.as_slice() {
+                [flag, _, rest @ ..] if flag == "--state" => rest,
+                other => other,
+            };
+            if words.first().map(String::as_str) != Some(op) {
+                problems.push(format!("{op}: ran {words:?}"));
+                continue;
+            }
+            let mut given = Vec::new();
+            for w in &words[1..] {
+                let (name, ok) = match w.split_once('=') {
+                    Some((n, _)) => (n, opts.split(' ').any(|o| o == format!("{n}="))),
+                    None => (w.as_str(), opts.split(' ').any(|o| o == w)),
+                };
+                if !ok {
+                    problems.push(format!(
+                        "{op}: `{w}` is not an option of `ironmanager {op}`"
+                    ));
+                }
+                given.push(name.to_string());
+            }
+            for r in required.split_whitespace() {
+                if !given.iter().any(|g| g == r) {
+                    problems.push(format!("{op}: required `{r}` was not passed"));
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    /// Round 118: options of the old shapes are refused with the place they
+    /// belong, before IronManager runs.
+    #[test]
+    fn options_a_command_lacks_are_refused_by_name() {
+        let cases: Vec<(fn(Vec<Value>, Option<Value>) -> Result<Value>, Value, &str)> = vec![
+            (
+                bi_im_launch,
+                rec(&[("worker", s("w")), ("dir", s("d"))]),
+                "no dir",
+            ),
+            (bi_im_run, rec(&[("best_of", Value::Int(2))]), "no best_of"),
+            (bi_im_run, rec(&[("proactive", Value::Bool(true))]), "serve"),
+            (
+                bi_im_propose,
+                rec(&[("admit", Value::Bool(true))]),
+                "no admit",
+            ),
+            (
+                bi_im_export,
+                rec(&[("worker", s("w")), ("format", s("bridge")), ("dir", s("d"))]),
+                "no folder",
+            ),
+            (
+                bi_im_export,
+                rec(&[("worker", s("w")), ("format", s("zip"))]),
+                "recording",
+            ),
+            (
+                bi_im_found,
+                rec(&[
+                    ("director", s("d")),
+                    ("budget_usd", Value::Int(1)),
+                    ("goal", s("g")),
+                ]),
+                "im_init",
+            ),
+            (bi_im_transcript, rec(&[("worker", s("w"))]), "not a worker"),
+            (
+                bi_im_lease_block,
+                rec(&[("lease", s("l")), ("reason", s("r"))]),
+                "until",
+            ),
+            (
+                bi_im_lease_block,
+                rec(&[
+                    ("lease", s("l")),
+                    ("reason", s("r")),
+                    ("until", s("0")),
+                    ("mins", Value::Int(1)),
+                ]),
+                "both",
+            ),
+            (
+                bi_im_director_steer,
+                rec(&[("manager", s("m")), ("note", s("a")), ("message", s("b"))]),
+                "both",
+            ),
+        ];
+        for (call, cfg, want) in cases {
+            let (runs, err) = captured(|| call(vec![cfg.clone()], None));
+            let err = err.unwrap_or_default();
+            assert!(runs.is_empty() && err.contains(want), "{cfg:?}: {err}");
+        }
     }
 }

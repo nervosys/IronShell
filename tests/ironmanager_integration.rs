@@ -363,6 +363,59 @@ fn ironmanager_arguments_are_judged_before_ironmanager_runs() {
             r#"im_irongate_catalog({extra: ["--config", "gw-key.toml"]})"#.to_string(),
             "E_POLICY_DENY",
         ),
+        // `transcript` reads a session: a file is judged as `cat` judges it,
+        // and an id is looked up under Claude Code's projects folder, which is
+        // outside the workspace (round 118).
+        (
+            true,
+            format!(r#"im_transcript({{session: "{out_f}"}})"#),
+            "E_OUTSIDE_WORKSPACE",
+        ),
+        (
+            true,
+            r#"im_transcript({session: "0b7c-session-id"})"#.to_string(),
+            "E_OUTSIDE_WORKSPACE",
+        ),
+        (
+            true,
+            r#"im_transcript({session: "gw-key.toml"})"#.to_string(),
+            "E_POLICY_DENY",
+        ),
+        (
+            true,
+            r#"im_transcript({session: "gw.toml"})"#.to_string(),
+            "E_TOOL_MISSING",
+        ),
+        (
+            false,
+            r#"im_transcript({session: "0b7c-session-id"})"#.to_string(),
+            "E_TOOL_MISSING",
+        ),
+        // The folder of the manager `delegate` funds is judged as `state` is.
+        (
+            true,
+            format!(r#"im_delegate({{budget_usd: 1, manager: "m", manager_state: "{out_s}"}})"#),
+            "E_OUTSIDE_WORKSPACE",
+        ),
+        // Refused before a token is asked for, and `--explain` agrees
+        // (round 118).
+        (
+            true,
+            r#"im_call("report", ["--worker=w", "--done"])"#.to_string(),
+            "E_POLICY_DENY",
+        ),
+        (
+            true,
+            format!(
+                r#"explain_effects("im_init({{manager: \"m\", goal: \"g\", budget_usd: 1, state: \"{out_s}\"}})").decision"#
+            ),
+            "deny",
+        ),
+        (
+            true,
+            r#"explain_effects("im_call(\"approve\", [])").decision"#.to_string(),
+            "deny",
+        ),
         // `rank` has no objective.
         (
             false,

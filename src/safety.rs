@@ -11503,6 +11503,14 @@ pub fn guard_dispatch(builtin: &str, args: &[crate::value::Value]) -> Result<(),
             }
         }
     }
+    // Round 118: an acting `im_*` call refuses a state folder outside the
+    // workspace, and `im_call` a person-only operation or a second `--state`,
+    // before a token is asked for: the call could never run.
+    if let Err(e) = crate::ironmanager::exec_preflight(builtin, args) {
+        if let Ok(se) = e.downcast::<SafetyError>() {
+            return Err(se);
+        }
+    }
     // These web builtins are gated here, by name, and do not call
     // `guard_network` (which would charge them twice), so the literal internal
     // address check that `guard_network` runs before the gate runs here for
