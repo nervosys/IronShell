@@ -2101,6 +2101,33 @@ fn flow_explicit_key(c: &[char], i: &mut usize) -> bool {
     false
 }
 
+/// A flow scalar that starts with a block indicator: `-` or `?` followed by
+/// white space (`[- a]`, `{k: - b}`, `{k: ? b}`), which PyYAML refuses and
+/// IronShell read as the text `- a` (round 120). A `?` that opens an entry is
+/// an explicit key, taken before this is asked.
+fn flow_indicator_error(c: &[char], i: usize, number: usize) -> Option<anyhow::Error> {
+    let ch = *c.get(i)?;
+    if !matches!(ch, '-' | '?') || !c.get(i + 1).is_none_or(|n| n.is_whitespace()) {
+        return None;
+    }
+    let text: String = c[i..]
+        .iter()
+        .take_while(|&&x| !matches!(x, ',' | ']' | '}'))
+        .collect();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(if ch == '-' {
+        anyhow!(
+            "line {number}: a sequence entry is not allowed here ({text:?}); \
+             quote the value, or put the sequence on its own indented lines"
+        )
+    } else {
+        anyhow!(
+            "line {number}: an explicit key (`?`) is not allowed here ({text:?}); \
+             quote the value"
+        )
+    })
+}
+
 fn flow_skip_ws(c: &[char], i: &mut usize) {
     while *i < c.len() && c[*i].is_whitespace() {
         *i += 1;
@@ -2165,6 +2192,9 @@ fn flow_seq_entry(c: &[char], i: &mut usize, number: usize, depth: usize) -> Res
         )),
         Some('[' | '{' | '&' | '*') => flow_value(c, i, number, depth),
         Some(_) => {
+            if let Some(e) = flow_indicator_error(c, *i, number) {
+                return Err(e);
+            }
             let key = flow_plain_text(c, i, true).trim().to_string();
             if c.get(*i) == Some(&':') || (explicit && !key.is_empty()) {
                 if c.get(*i) != Some(&':') {
@@ -2283,6 +2313,9 @@ fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<
                         _ => return Err(anyhow::Error::new(FlowSyntax)),
                     },
                     _ => {
+                        if let Some(e) = flow_indicator_error(c, *i, number) {
+                            return Err(e);
+                        }
                         let key = flow_plain_text(c, i, true).trim().to_string();
                         if key.is_empty() {
                             // `{: x}`: a key that is empty (null), which
@@ -2302,8 +2335,10 @@ fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<
                     }
                 };
                 flow_skip_ws(c, i);
-                let value = if explicit && matches!(c.get(*i), Some(',') | Some('}')) {
-                    // `{? k}`: an explicit key with no value is null.
+                let value = if matches!(c.get(*i), Some(',') | Some('}')) {
+                    // `{? k}`, and `{k}` or `{k, j: 1}` (round 120; it was
+                    // refused as "not valid JSON"): a key with no value is
+                    // null, as PyYAML reads it.
                     Value::Null
                 } else {
                     if c.get(*i) != Some(&':') {
@@ -2332,6 +2367,9 @@ fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<
         }
         Some('"') | Some('\'') => flow_quoted(c, i, number),
         Some(_) => {
+            if let Some(e) = flow_indicator_error(c, *i, number) {
+                return Err(e);
+            }
             let text = flow_plain_text(c, i, false);
             let text = text.trim();
             if text.is_empty() {

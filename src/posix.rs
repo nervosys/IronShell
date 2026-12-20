@@ -3520,7 +3520,8 @@ impl Input {
     /// `read -n N`: up to `n` characters, fewer when a newline comes first (it
     /// is consumed and not returned). The flag is true when the line ended by
     /// a newline or by reaching `n` characters, false at end of input.
-    fn read_chars(&mut self, n: usize) -> Result<Option<(Vec<u8>, bool)>, String> {
+    /// `bytes`: the script set the C locale, where bash counts bytes.
+    fn read_chars(&mut self, n: usize, bytes: bool) -> Result<Option<(Vec<u8>, bool)>, String> {
         if n == 0 {
             return Ok(Some((Vec::new(), true)));
         }
@@ -3529,24 +3530,47 @@ impl Input {
             let rest = &self.data[self.pos..];
             let mut chars = 0usize;
             let mut end = None;
-            for (i, &b) in rest.iter().enumerate() {
+            let mut i = 0usize;
+            // Whether the buffer ends inside a character.
+            let mut cut = false;
+            while i < rest.len() {
+                // Round 120: the count is checked before the delimiter, as
+                // bash reads exactly N characters and leaves a newline after
+                // them for the next read (`printf 'ab\ncd\n' | while read -r
+                // -n1 c` gives `a b '' c d ''`, six reads; the newline was
+                // taken with the character before it, four).
+                if chars == n {
+                    end = Some((i, i));
+                    break;
+                }
+                let b = rest[i];
                 if b == b'\n' {
                     end = Some((i, i + 1));
                     break;
                 }
-                // A byte that starts a character, not one that continues it.
                 // A NUL byte is dropped, as bash's `read` drops it, and is no
                 // character of the count (round 119: `printf 'a\0b' | read
                 // -r -n 2 x` is `ab`).
-                if b & 0xC0 != 0x80 && b != 0 {
-                    if chars == n {
-                        end = Some((i, i));
+                if b == 0 {
+                    i += 1;
+                    continue;
+                }
+                match if bytes {
+                    Some(1)
+                } else {
+                    read_char_len(rest, i)
+                } {
+                    Some(len) => {
+                        chars += 1;
+                        i += len;
+                    }
+                    None => {
+                        cut = true;
                         break;
                     }
-                    chars += 1;
                 }
             }
-            if end.is_none() && chars == n {
+            if end.is_none() && chars == n && !cut {
                 end = Some((rest.len(), rest.len()));
             }
             if let Some((take, consume)) = end {
@@ -15215,7 +15239,7 @@ impl Shell {
             Some(Ok(line)) => Ok(line.map(|l| (l.as_bytes().to_vec(), true))),
             Some(Err(why)) => Err(why),
             None => match nchars {
-                Some(n) => stdin.read_chars(n),
+                Some(n) => stdin.read_chars(n, self.byte_locale()),
                 None => stdin.read_record(delim),
             },
         };
@@ -17540,6 +17564,37 @@ fn endless_device(path: &str) -> Option<bool> {
     }
 }
 
+/// How many bytes at `i` bash's `read -n` takes as one character in a UTF-8
+/// locale (its `read_mbchar` over glibc's `mbrtowc`), or `None` when `s` ends
+/// inside one that may still be completed. A byte that starts no character
+/// (`\x80`, `\xff`) is one; an incomplete sequence takes the next byte too
+/// when that byte makes it invalid (`\xc3a` is one character), and stops
+/// before a newline, which ends the read (round 120: a stray continuation
+/// byte was no character, so `read -r -n 3 x < /dev/urandom` took 5).
+fn read_char_len(s: &[u8], i: usize) -> Option<usize> {
+    let (need, lo, hi) = match s[i] {
+        0xC2..=0xDF => (1, 0x80, 0xBF),
+        0xE0 => (2, 0xA0, 0xBF),
+        0xED => (2, 0x80, 0x9F),
+        0xE1..=0xEF => (2, 0x80, 0xBF),
+        0xF0 => (3, 0x90, 0xBF),
+        0xF4 => (3, 0x80, 0x8F),
+        0xF1..=0xF3 => (3, 0x80, 0xBF),
+        _ => return Some(1),
+    };
+    for k in 1..=need {
+        let c = *s.get(i + k)?;
+        if c == b'\n' {
+            return Some(k);
+        }
+        let (lo, hi) = if k == 1 { (lo, hi) } else { (0x80, 0xBF) };
+        if !(lo..=hi).contains(&c) {
+            return Some(k + 1);
+        }
+    }
+    Some(need + 1)
+}
+
 /// The prefix of an endless device the pipeline now running reads.
 fn endless_bytes(random: bool) -> Vec<u8> {
     use rand::RngCore;
@@ -18162,7 +18217,15 @@ fn endless_plan(p: &Pipeline) -> bool {
                 .filter_map(lit_text)
                 .collect();
             let u = tool_use(n, &args);
-            (SUBSET_NAMES.contains(&n) && u.streams, u.may_stop)
+            // Round 120: a `grep` that prints no lines but may stop (`-m1 -c`,
+            // `-l`, `-L`) reads the device too (`grep -m1 -c x < /dev/urandom`
+            // was refused while `cat /dev/urandom | grep -m1 -c x` ran). Only
+            // `grep`: it has no effect a run on a longer prefix would repeat.
+            let quiet_grep = n == "grep" && u.may_stop;
+            (
+                SUBSET_NAMES.contains(&n) && (u.streams || quiet_grep),
+                u.may_stop,
+            )
         }
         None => (false, false),
     };
@@ -18667,16 +18730,9 @@ fn device_stdin_operands(p: &Pipeline) -> Option<Pipeline> {
             let tool = words.first().and_then(lit_text).is_some_and(|n| {
                 matches!(
                     n.as_str(),
-                    "cat"
-                        | "head"
-                        | "tail"
-                        | "tr"
-                        | "cut"
-                        | "grep"
-                        | "sed"
-                        | "wc"
-                        | "sort"
-                        | "uniq"
+                    // Not `tr`, which takes no file: `tr a b /dev/stdin`
+                    // is GNU's `extra operand ‘/dev/stdin’`, named as written.
+                    "cat" | "head" | "tail" | "cut" | "grep" | "sed" | "wc" | "sort" | "uniq"
                 )
             });
             let ins: Vec<&Redir> = redirs
@@ -28618,10 +28674,17 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                     // match (`-c` prints `d:0`, `-L` its name).
                     notes.push((targets.len(), GrepNote::Dir(op.clone())));
                 }
-            } else if (p.exists() || op == "/dev/null") && filter.skips_file(&operand_names(op)) {
+            } else if (p.exists() || op == "/dev/null" || endless_device(op).is_some())
+                && filter.skips_file(&operand_names(op))
+            {
                 // `--include` and `--exclude` judge a file named on the command
                 // line as well, by its name, before it is opened.
-            } else if p.exists() || op == "/dev/null" {
+            } else if p.exists() || op == "/dev/null" || endless_device(op).is_some() {
+                // Round 120: `/dev/zero`, `/dev/urandom` and `/dev/random`
+                // exist on every platform (`read_file` gives the prefix the
+                // pipeline asks for), as they do for `cat` and `head`; Windows
+                // has no such path, and `grep -m1 x /dev/urandom` said `No such
+                // file or directory`.
                 judged.insert(op.clone());
                 targets.push((op.clone(), Some(op.clone())));
             } else {
@@ -28865,6 +28928,12 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
             count += 1;
             last_selected = Some(n);
             first_selected.get_or_insert(n);
+            // `-l` and `-L` are decided at the first selected line, where GNU
+            // grep stops reading: a line after it is input left unread, so an
+            // endless source is done (round 120).
+            if (list_with || list_without) && n + 1 < all_lines.len() {
+                note_limit();
+            }
             if silent {
                 continue;
             }
