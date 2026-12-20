@@ -1626,7 +1626,7 @@ ai_local_generate("auto", "Reply with the word ready.", {max_tokens: 16}).text"#
     },
     Signature {
         name: "im_rank", category: Some("IronManager"), subject_required: false, aliases: &[],
-        subject: None, params: &[opt("options", Ty::Any, "optional state path or {state?, skill?, objective?, harness?, extra?}")], returns: "Record | Array",
+        subject: None, params: &[opt("options", Ty::Any, "optional state path or {state?, skill?, harness?, extra?}")], returns: "Record | Array",
         doc: "Rank candidate providers and models from verified IronManager journals (`ironmanager rank`).",
         examples: &[(r#"(try { im_rank(1) } catch e { e.error.code })"#, "E_BAD_ARG"), (r#"(try { "x" | im_rank() } catch e { e.error.code })"#, "E_BAD_ARG")],
     },

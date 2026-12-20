@@ -167,6 +167,7 @@ fn run_im(
     args: &[String],
     timeout_secs: u64,
 ) -> Result<String> {
+    refuse_state_override(builtin, args)?;
     let bin = ironmanager_bin();
     let mut full: Vec<String> = Vec::with_capacity(args.len() + 2);
     if let Some(s) = state {
@@ -433,17 +434,159 @@ fn opt_str_list(builtin: &str, cfg: &BTreeMap<String, Value>, key: &str) -> Resu
     }
 }
 
+/// IronManager's `--state` is a global option and clap keeps its last value,
+/// so a `--state` among a caller's words (`extra`, `im_call`'s args) replaced
+/// the jailed one this module puts first. The state is named by `state`.
+fn refuse_state_override(builtin: &str, args: &[String]) -> Result<()> {
+    if let Some(w) = args
+        .iter()
+        .find(|a| a.as_str() == "--state" || a.starts_with("--state="))
+    {
+        return Err(safety::policy_deny(
+            builtin,
+            format!("`{w}` among the arguments would replace the state directory this call was checked for"),
+            "name the IronManager state directory with the `state` option, which is checked against the workspace",
+        ));
+    }
+    Ok(())
+}
+
+/// How an option of a read-only IronManager command takes its value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImOpt {
+    /// A switch with no value.
+    Flag,
+    /// A value that names no file.
+    Value,
+    /// A file or folder IronManager reads.
+    Path,
+    /// `<label>=<path>`: the path after the first `=`.
+    LabeledPath,
+}
+
+/// The routing options `rank` and `irongate-catalog` share (`RoutingArgs`).
+const ROUTING_OPTS: &[(&str, ImOpt)] = &[
+    ("--weights", ImOpt::Value),
+    ("--explore", ImOpt::Flag),
+    ("--evidence", ImOpt::Path),
+    ("--candidate", ImOpt::Value),
+    ("--half-life-days", ImOpt::Value),
+    ("--hourly", ImOpt::Value),
+    ("--harness", ImOpt::Value),
+];
+
+/// The options each read-only command that takes caller words accepts, as
+/// IronManager's CLI declares them.
+fn read_only_opts(op: &str) -> Vec<(&'static str, ImOpt)> {
+    let own: &[(&str, ImOpt)] = match op {
+        "rank" => &[("--task", ImOpt::Value), ("--skill", ImOpt::Value)],
+        "compare" => &[("--run", ImOpt::LabeledPath)],
+        "irongate-catalog" => &[
+            ("--config", ImOpt::Path),
+            ("--provider", ImOpt::Value),
+            ("--skill", ImOpt::Value),
+            ("--min-evidence", ImOpt::Value),
+            ("--toml", ImOpt::Flag),
+        ],
+        "memory-recall" => &[
+            ("--store", ImOpt::Path),
+            ("--namespace", ImOpt::Value),
+            ("--query", ImOpt::Value),
+            ("--minimum-grounding", ImOpt::Value),
+            ("--budget", ImOpt::Value),
+            ("--include-unclean", ImOpt::Flag),
+        ],
+        _ => &[],
+    };
+    let mut all = own.to_vec();
+    if matches!(op, "rank" | "irongate-catalog") {
+        all.extend_from_slice(ROUTING_OPTS);
+    }
+    all
+}
+
+/// Judge the words a read-only builtin passes to IronManager. These builtins
+/// run with no approval, so a caller's `extra` must not reach an option they
+/// were not checked for, and each file IronManager would read for them
+/// (`--config`, `--evidence`, `--store`, a `--run` state folder) is judged by
+/// the read jail and the private-key rule as `cat` judges a path. An option
+/// outside the list is refused: `im_call`, which asks for approval, runs it.
+fn judge_read_args(builtin: &str, op: &str, args: &[String]) -> Result<()> {
+    let known = read_only_opts(op);
+    let mut i = 0;
+    while i < args.len() {
+        let word = &args[i];
+        i += 1;
+        let (name, inline) = match word.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
+            _ => (word.as_str(), None),
+        };
+        let Some(&(_, kind)) = known.iter().find(|(n, _)| *n == name) else {
+            return Err(safety::policy_deny(
+                builtin,
+                format!("`{word}` is not an option `ironmanager {op}` takes from this read-only builtin"),
+                format!(
+                    "the options it passes on are {}; run any other through `im_call(\"{op}\", [...])`, which asks for approval",
+                    known.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")
+                ),
+            ));
+        };
+        if kind == ImOpt::Flag {
+            continue;
+        }
+        // clap reads a separate value only when it does not start with `-`.
+        let value = match inline {
+            Some(v) => v,
+            None => match args.get(i) {
+                Some(v) if !v.starts_with('-') => {
+                    i += 1;
+                    v.clone()
+                }
+                _ => continue,
+            },
+        };
+        let path = match kind {
+            ImOpt::Path => value,
+            ImOpt::LabeledPath => match value.split_once('=') {
+                Some((_, p)) => p.to_string(),
+                None => value,
+            },
+            _ => continue,
+        };
+        if path.trim().is_empty() {
+            continue;
+        }
+        if cfg!(windows) {
+            if let Some(e) = safety::windows_name_refusal(builtin, &path) {
+                return Err(e.into());
+            }
+        }
+        let resolved = safety::resolve_path_str(&path);
+        crate::security::check_read_jail(builtin, &resolved)?;
+        if std::path::Path::new(&resolved).is_file() {
+            crate::security::refuse_private_key_read(builtin, &resolved)?;
+        }
+    }
+    Ok(())
+}
+
+/// `--flag=value` as one word. IronManager parses with clap, which reads a
+/// separate word that starts with `-` as the next option, so `--note -x`
+/// failed and `--skill --state=...` was read as two options; after `=` the
+/// value is the value whatever it holds.
+fn opt_word(flag: &str, val: impl std::fmt::Display) -> String {
+    format!("{flag}={val}")
+}
+
 fn push_opt(args: &mut Vec<String>, flag: &str, val: Option<String>) {
     if let Some(v) = val {
-        args.push(flag.to_string());
-        args.push(v);
+        args.push(opt_word(flag, v));
     }
 }
 
 fn push_opt_num<T: std::fmt::Display>(args: &mut Vec<String>, flag: &str, val: Option<T>) {
     if let Some(v) = val {
-        args.push(flag.to_string());
-        args.push(v.to_string());
+        args.push(opt_word(flag, v));
     }
 }
 
@@ -568,7 +711,7 @@ pub(crate) fn bi_im_brief(args: Vec<Value>, input: Option<Value>) -> Result<Valu
         Effect::ReadLocal,
         cfg,
         "brief",
-        vec!["--worker".to_string(), worker],
+        vec![opt_word("--worker", worker)],
         QUERY_TIMEOUT_SECS,
     )
 }
@@ -579,7 +722,7 @@ pub(crate) fn bi_im_review(args: Vec<Value>, input: Option<Value>) -> Result<Val
     let cfg = required_cfg(B, &args, "{worker, max_chars?, state?}")?;
     let worker = req_str(B, cfg, "worker")?;
     safety::reject_option_like(B, &[worker.clone()])?;
-    let mut extra = vec!["--worker".to_string(), worker, "--json".to_string()];
+    let mut extra = vec![opt_word("--worker", worker), "--json".to_string()];
     push_opt_num(&mut extra, "--max-chars", opt_u64(B, cfg, "max_chars")?);
     check_state_and_run(
         B,
@@ -602,7 +745,7 @@ pub(crate) fn bi_im_transcript(args: Vec<Value>, input: Option<Value>) -> Result
         Effect::ReadLocal,
         cfg,
         "transcript",
-        vec!["--worker".to_string(), worker],
+        vec![opt_word("--worker", worker)],
         QUERY_TIMEOUT_SECS,
     )
 }
@@ -641,9 +784,18 @@ pub(crate) fn bi_im_rank(args: Vec<Value>, input: Option<Value>) -> Result<Value
     let cfg = optional_cfg(B, &args)?;
     let mut extra = Vec::new();
     push_opt(&mut extra, "--skill", opt_str(B, &cfg, "skill")?);
-    push_opt(&mut extra, "--objective", opt_str(B, &cfg, "objective")?);
+    if opt_str(B, &cfg, "objective")?.is_some() {
+        // `ironmanager rank` has no --objective (it is `init`'s and `run
+        // --route`'s), so passing it failed inside IronManager.
+        return Err(safety::bad_arg(
+            B,
+            "{state?, skill?, harness?, extra?}: `ironmanager rank` takes no objective (give it to `im_init`)",
+            "objective",
+        ));
+    }
     push_opt(&mut extra, "--harness", opt_str(B, &cfg, "harness")?);
     extra.extend(opt_str_list(B, &cfg, "extra")?);
+    judge_read_args(B, "rank", &extra)?;
     check_state_and_run(
         B,
         Effect::ReadLocal,
@@ -660,10 +812,10 @@ pub(crate) fn bi_im_compare(args: Vec<Value>, input: Option<Value>) -> Result<Va
     let cfg = optional_cfg(B, &args)?;
     let mut extra = Vec::new();
     for s in opt_str_list(B, &cfg, "states")? {
-        extra.push("--run".to_string());
-        extra.push(s);
+        extra.push(opt_word("--run", s));
     }
     extra.extend(opt_str_list(B, &cfg, "extra")?);
+    judge_read_args(B, "compare", &extra)?;
     check_state_and_run(
         B,
         Effect::ReadLocal,
@@ -679,6 +831,7 @@ pub(crate) fn bi_im_irongate_catalog(args: Vec<Value>, input: Option<Value>) -> 
     refuse_piped(B, &input)?;
     let cfg = optional_cfg(B, &args)?;
     let extra = opt_str_list(B, &cfg, "extra")?;
+    judge_read_args(B, "irongate-catalog", &extra)?;
     check_state_and_run(
         B,
         Effect::ReadLocal,
@@ -706,6 +859,7 @@ pub(crate) fn bi_im_memory_recall(args: Vec<Value>, input: Option<Value>) -> Res
     if opt_bool(B, &cfg, "include_unclean")? {
         extra.push("--include-unclean".to_string());
     }
+    judge_read_args(B, "memory-recall", &extra)?;
     check_state_and_run(
         B,
         Effect::ReadLocal,
@@ -742,21 +896,16 @@ pub(crate) fn bi_im_init(args: Vec<Value>, input: Option<Value>) -> Result<Value
     safety::reject_option_like(B, &[manager.clone()])?;
 
     let mut extra = vec![
-        "--manager".to_string(),
-        manager,
-        "--goal".to_string(),
-        goal,
-        "--budget-usd".to_string(),
-        budget.to_string(),
+        opt_word("--manager", manager),
+        opt_word("--goal", goal),
+        opt_word("--budget-usd", budget),
     ];
     push_opt(&mut extra, "--root", opt_str(B, cfg, "root")?);
     for s in opt_str_list(B, cfg, "scope")? {
-        extra.push("--scope".to_string());
-        extra.push(s);
+        extra.push(opt_word("--scope", s));
     }
     for c in opt_str_list(B, cfg, "checks")? {
-        extra.push("--check".to_string());
-        extra.push(c);
+        extra.push(opt_word("--check", c));
     }
     push_opt(&mut extra, "--autonomy", opt_str(B, cfg, "autonomy")?);
     push_opt(&mut extra, "--objective", opt_str(B, cfg, "objective")?);
@@ -812,14 +961,12 @@ pub(crate) fn bi_im_plan(args: Vec<Value>, input: Option<Value>) -> Result<Value
         let bytes = serde_json::to_vec_pretty(&json)
             .map_err(|e| safety::arg_err(format!("{B}: could not serialize tasks JSON: {e}")))?;
         std::fs::write(&p, bytes).map_err(|e| safety::spawn_error(B, "plan-temp-file", &e))?;
-        argv.push("--file".to_string());
-        argv.push(p.to_string_lossy().into_owned());
+        argv.push(opt_word("--file", p.to_string_lossy()));
         temp_file = Some(p);
     }
 
     for spec in opt_str_list(B, cfg, "task")? {
-        argv.push("--task".to_string());
-        argv.push(spec);
+        argv.push(opt_word("--task", spec));
     }
     push_opt(&mut argv, "--file", opt_str(B, cfg, "file")?);
     push_opt(&mut argv, "--drafted-by", opt_str(B, cfg, "drafted_by")?);
@@ -840,10 +987,8 @@ pub(crate) fn bi_im_hire(args: Vec<Value>, input: Option<Value>) -> Result<Value
     let budget = req_f64(B, cfg, "budget_usd")?;
     safety::reject_option_like(B, &[worker.clone()])?;
     let mut extra = vec![
-        "--worker".to_string(),
-        worker,
-        "--budget-usd".to_string(),
-        budget.to_string(),
+        opt_word("--worker", worker),
+        opt_word("--budget-usd", budget),
     ];
     push_opt(&mut extra, "--task", opt_str(B, cfg, "task")?);
     push_opt(&mut extra, "--kind", opt_str(B, cfg, "kind")?);
@@ -869,7 +1014,7 @@ pub(crate) fn bi_im_launch(args: Vec<Value>, input: Option<Value>) -> Result<Val
     )?;
     let worker = req_str(B, cfg, "worker")?;
     safety::reject_option_like(B, &[worker.clone()])?;
-    let mut extra = vec!["--worker".to_string(), worker];
+    let mut extra = vec![opt_word("--worker", worker)];
     push_opt(&mut extra, "--prompt", opt_str(B, cfg, "prompt")?);
     push_opt(&mut extra, "--dir", opt_str(B, cfg, "dir")?);
     push_opt(&mut extra, "--provider", opt_str(B, cfg, "provider")?);
@@ -964,12 +1109,7 @@ pub(crate) fn bi_im_report(args: Vec<Value>, input: Option<Value>) -> Result<Val
     let worker = req_str(B, cfg, "worker")?;
     let message = req_str(B, cfg, "message")?;
     safety::reject_option_like(B, &[worker.clone()])?;
-    let mut extra = vec![
-        "--worker".to_string(),
-        worker,
-        "--message".to_string(),
-        message,
-    ];
+    let mut extra = vec![opt_word("--worker", worker), opt_word("--message", message)];
     if opt_bool(B, cfg, "escalate")? {
         extra.push("--escalate".to_string());
     }
@@ -982,7 +1122,7 @@ pub(crate) fn bi_im_judge(args: Vec<Value>, input: Option<Value>) -> Result<Valu
     let cfg = required_cfg(B, &args, "{worker, extra?, state?}")?;
     let worker = req_str(B, cfg, "worker")?;
     safety::reject_option_like(B, &[worker.clone()])?;
-    let mut extra = vec!["--worker".to_string(), worker];
+    let mut extra = vec![opt_word("--worker", worker)];
     extra.extend(opt_str_list(B, cfg, "extra")?);
     check_state_and_run(B, Effect::Exec, cfg, "judge", extra, WORKER_TIMEOUT_SECS)
 }
@@ -1019,7 +1159,7 @@ pub(crate) fn bi_im_suggest(args: Vec<Value>, input: Option<Value>) -> Result<Va
     )?;
     let worker = req_str(B, cfg, "worker")?;
     safety::reject_option_like(B, &[worker.clone()])?;
-    let mut extra = vec!["--worker".to_string(), worker];
+    let mut extra = vec![opt_word("--worker", worker)];
     push_opt(&mut extra, "--provider", opt_str(B, cfg, "provider")?);
     push_opt(&mut extra, "--model", opt_str(B, cfg, "model")?);
     push_opt_num(
@@ -1063,8 +1203,7 @@ pub(crate) fn bi_im_sweep(args: Vec<Value>, input: Option<Value>) -> Result<Valu
         extra.push("--dry-run".to_string());
     }
     for src in opt_str_list(B, &cfg, "sources")? {
-        extra.push("--source".to_string());
-        extra.push(src);
+        extra.push(opt_word("--source", src));
     }
     extra.extend(opt_str_list(B, &cfg, "extra")?);
     check_state_and_run(B, Effect::Exec, &cfg, "sweep", extra, WORKER_TIMEOUT_SECS)
@@ -1090,7 +1229,7 @@ pub(crate) fn bi_im_provider_add(args: Vec<Value>, input: Option<Value>) -> Resu
     let name = req_str(B, cfg, "name")?;
     let kind = req_str(B, cfg, "kind")?;
     safety::reject_option_like(B, &[name.clone(), kind.clone()])?;
-    let mut extra = vec!["--name".to_string(), name, "--kind".to_string(), kind];
+    let mut extra = vec![opt_word("--name", name), opt_word("--kind", kind)];
     push_opt(&mut extra, "--base-url", opt_str(B, cfg, "base_url")?);
     push_opt(&mut extra, "--price", opt_str(B, cfg, "price")?);
     push_opt(&mut extra, "--token-env", opt_str(B, cfg, "token_env")?);
@@ -1107,8 +1246,7 @@ pub(crate) fn bi_im_provider_add(args: Vec<Value>, input: Option<Value>) -> Resu
     push_opt_num(&mut extra, "--max-context", opt_u64(B, cfg, "max_context")?);
     push_opt_num(&mut extra, "--concurrency", opt_u64(B, cfg, "concurrency")?);
     for n in opt_str_list(B, cfg, "needs")? {
-        extra.push("--needs".to_string());
-        extra.push(n);
+        extra.push(opt_word("--needs", n));
     }
     push_opt_num(
         &mut extra,
@@ -1121,12 +1259,10 @@ pub(crate) fn bi_im_provider_add(args: Vec<Value>, input: Option<Value>) -> Resu
         opt_u64(B, cfg, "timeout_secs")?,
     );
     for e in opt_str_list(B, cfg, "env")? {
-        extra.push("--env".to_string());
-        extra.push(e);
+        extra.push(opt_word("--env", e));
     }
     for h in opt_str_list(B, cfg, "header")? {
-        extra.push("--header".to_string());
-        extra.push(h);
+        extra.push(opt_word("--header", h));
     }
     check_state_and_run(
         B,
@@ -1149,7 +1285,7 @@ pub(crate) fn bi_im_provider_remove(args: Vec<Value>, input: Option<Value>) -> R
         Effect::Exec,
         cfg,
         "provider-remove",
-        vec!["--name".to_string(), name],
+        vec![opt_word("--name", name)],
         QUERY_TIMEOUT_SECS,
     )
 }
@@ -1172,7 +1308,7 @@ pub(crate) fn bi_im_lease_block(args: Vec<Value>, input: Option<Value>) -> Resul
     let cfg = required_cfg(B, &args, "{lease, mins?, reason?, state?}")?;
     let lease = req_str(B, cfg, "lease")?;
     safety::reject_option_like(B, &[lease.clone()])?;
-    let mut extra = vec!["--lease".to_string(), lease];
+    let mut extra = vec![opt_word("--lease", lease)];
     push_opt_num(&mut extra, "--mins", opt_u64(B, cfg, "mins")?);
     push_opt(&mut extra, "--reason", opt_str(B, cfg, "reason")?);
     check_state_and_run(
@@ -1196,7 +1332,7 @@ pub(crate) fn bi_im_lease_unblock(args: Vec<Value>, input: Option<Value>) -> Res
         Effect::Exec,
         cfg,
         "lease-unblock",
-        vec!["--lease".to_string(), lease],
+        vec![opt_word("--lease", lease)],
         QUERY_TIMEOUT_SECS,
     )
 }
@@ -1258,22 +1394,17 @@ pub(crate) fn bi_im_memory_remember(args: Vec<Value>, input: Option<Value>) -> R
     let val = req_str(B, cfg, "value")?;
     let grounding = req_str(B, cfg, "grounding")?;
     let mut extra = vec![
-        "--namespace".to_string(),
-        ns,
-        "--key".to_string(),
-        key,
-        "--value".to_string(),
-        val,
-        "--grounding".to_string(),
-        grounding,
+        opt_word("--namespace", ns),
+        opt_word("--key", key),
+        opt_word("--value", val),
+        opt_word("--grounding", grounding),
     ];
     push_opt(&mut extra, "--store", opt_str(B, cfg, "store")?);
     push_opt(&mut extra, "--kind", opt_str(B, cfg, "kind")?);
     push_opt(&mut extra, "--by", opt_str(B, cfg, "by")?);
     push_opt_num(&mut extra, "--cite-seq", opt_u64(B, cfg, "cite_seq")?);
     for t in opt_str_list(B, cfg, "tags")? {
-        extra.push("--tag".to_string());
-        extra.push(t);
+        extra.push(opt_word("--tag", t));
     }
     if opt_bool(B, cfg, "replace")? {
         extra.push("--replace".to_string());
@@ -1301,17 +1432,13 @@ pub(crate) fn bi_im_found(args: Vec<Value>, input: Option<Value>) -> Result<Valu
     let budget = req_f64(B, cfg, "budget_usd")?;
     safety::reject_option_like(B, &[manager.clone()])?;
     let mut extra = vec![
-        "--manager".to_string(),
-        manager,
-        "--goal".to_string(),
-        goal,
-        "--budget-usd".to_string(),
-        budget.to_string(),
+        opt_word("--manager", manager),
+        opt_word("--goal", goal),
+        opt_word("--budget-usd", budget),
     ];
     push_opt(&mut extra, "--root", opt_str(B, cfg, "root")?);
     for c in opt_str_list(B, cfg, "checks")? {
-        extra.push("--check".to_string());
-        extra.push(c);
+        extra.push(opt_word("--check", c));
     }
     extra.extend(opt_str_list(B, cfg, "extra")?);
     let explicit = opt_str(B, cfg, "state")?;
@@ -1336,10 +1463,8 @@ pub(crate) fn bi_im_delegate(args: Vec<Value>, input: Option<Value>) -> Result<V
         cfg,
         "delegate",
         vec![
-            "--manager".to_string(),
-            manager,
-            "--budget-usd".to_string(),
-            budget.to_string(),
+            opt_word("--manager", manager),
+            opt_word("--budget-usd", budget),
         ],
         QUERY_TIMEOUT_SECS,
     )
@@ -1356,7 +1481,7 @@ pub(crate) fn bi_im_reclaim(args: Vec<Value>, input: Option<Value>) -> Result<Va
         Effect::Exec,
         cfg,
         "reclaim",
-        vec!["--manager".to_string(), manager],
+        vec![opt_word("--manager", manager)],
         QUERY_TIMEOUT_SECS,
     )
 }
@@ -1369,10 +1494,8 @@ pub(crate) fn bi_im_director_steer(args: Vec<Value>, input: Option<Value>) -> Re
     let message = req_str(B, cfg, "message")?;
     safety::reject_option_like(B, &[manager.clone()])?;
     let mut extra = vec![
-        "--manager".to_string(),
-        manager,
-        "--message".to_string(),
-        message,
+        opt_word("--manager", manager),
+        opt_word("--message", message),
     ];
     extra.extend(opt_str_list(B, cfg, "extra")?);
     check_state_and_run(
@@ -1475,12 +1598,7 @@ pub(crate) fn bi_im_approve(args: Vec<Value>, input: Option<Value>) -> Result<Va
     let by = opt_str(B, cfg, "by")?.unwrap_or_else(|| "human (via IronShell)".to_string());
     require_human_tty(B)?;
 
-    let mut extra = vec![
-        "--approval".to_string(),
-        seq.to_string(),
-        "--by".to_string(),
-        by,
-    ];
+    let mut extra = vec![opt_word("--approval", seq), opt_word("--by", by)];
     if always {
         extra.push("--always".to_string());
     }
@@ -1510,12 +1628,9 @@ pub(crate) fn bi_im_deny(args: Vec<Value>, input: Option<Value>) -> Result<Value
         cfg,
         "deny",
         vec![
-            "--approval".to_string(),
-            seq.to_string(),
-            "--reason".to_string(),
-            reason,
-            "--by".to_string(),
-            by,
+            opt_word("--approval", seq),
+            opt_word("--reason", reason),
+            opt_word("--by", by),
         ],
         QUERY_TIMEOUT_SECS,
     )
@@ -1532,12 +1647,9 @@ pub(crate) fn bi_im_resolve(args: Vec<Value>, input: Option<Value>) -> Result<Va
     require_human_tty(B)?;
 
     let mut extra = vec![
-        "--escalation".to_string(),
-        seq.to_string(),
-        "--decision".to_string(),
-        decision,
-        "--by".to_string(),
-        by,
+        opt_word("--escalation", seq),
+        opt_word("--decision", decision),
+        opt_word("--by", by),
     ];
     push_opt(&mut extra, "--manager", manager);
     check_state_and_run(
@@ -1566,10 +1678,8 @@ pub(crate) fn bi_im_report_done(args: Vec<Value>, input: Option<Value>) -> Resul
         cfg,
         "report",
         vec![
-            "--worker".to_string(),
-            worker,
-            "--message".to_string(),
-            message,
+            opt_word("--worker", worker),
+            opt_word("--message", message),
             "--done".to_string(),
         ],
         QUERY_TIMEOUT_SECS,
@@ -1599,5 +1709,42 @@ mod tests {
         assert!(validate_generic_op("im_call", "memory-recall", &[]).is_ok());
         assert!(validate_generic_op("im_call", "bridge-sync", &["--push".into()]).is_ok());
         assert!(validate_generic_op("im_call", "--bad", &[]).is_err());
+    }
+
+    #[test]
+    fn option_values_are_one_word() {
+        let mut v = Vec::new();
+        push_opt(&mut v, "--note", Some("-x".to_string()));
+        push_opt(&mut v, "--skill", Some("--state=/elsewhere".to_string()));
+        push_opt_num(&mut v, "--budget", Some(5u64));
+        push_opt(&mut v, "--none", None);
+        assert_eq!(v, ["--note=-x", "--skill=--state=/elsewhere", "--budget=5"]);
+    }
+
+    #[test]
+    fn a_caller_state_is_refused() {
+        for args in [
+            vec!["--state".to_string(), "x".to_string()],
+            vec!["--state=x".to_string()],
+        ] {
+            assert!(refuse_state_override("im_call", &args).is_err(), "{args:?}");
+        }
+        // A value that only mentions --state after its own flag is no option.
+        assert!(refuse_state_override("im_rank", &["--skill=--state=x".to_string()]).is_ok());
+    }
+
+    #[test]
+    fn read_only_builtins_pass_only_the_options_of_their_command() {
+        let ok = |op: &str, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            judge_read_args("im_x", op, &args).is_ok()
+        };
+        assert!(ok("rank", &["--skill=a", "--explore", "--weights", "x=1"]));
+        assert!(ok("irongate-catalog", &["--toml", "--provider", "p"]));
+        assert!(!ok("rank", &["--config", "c.toml"]));
+        assert!(!ok("compare", &["--evidence", "e.json"]));
+        assert!(!ok("memory-recall", &["--state", "s"]));
+        assert!(!ok("rank", &["positional"]));
+        assert!(!ok("status", &["--anything"]));
     }
 }

@@ -31,6 +31,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   past its argument checks runs the `ironmanager` program; 24 optional
   parameters are listed in `tests/fixtures/optional-example-gaps.txt`.
 
+### IronManager arguments (round 117)
+
+- **Fixed (security, MEDIUM):** IronManager's `--state` is a global option whose
+  last value wins, so a `--state` among a caller's words (`im_call`'s args, or
+  the `extra` list of `im_rank`, `im_compare`, `im_irongate_catalog` and the
+  acting builtins) replaced the state directory the call had been checked for:
+  `im_rank({extra: ["--state", "C:/elsewhere"]})` read another manager's journal
+  with no approval in agent mode. Such a word is now `E_POLICY_DENY` in every
+  mode; name the directory with the `state` option, which is jailed.
+- **Fixed (security, MEDIUM):** the read-only builtins that take caller words
+  (`im_rank`, `im_compare`, `im_irongate_catalog`, `im_memory_recall`) run with
+  no approval, yet passed any option on, and the files IronManager reads for
+  them (`--config`, `--evidence`, `--store`, the folder of a `--run`
+  `label=dir`, the `states` of `im_compare`) were not judged. Each word is now
+  checked against the options of its `ironmanager` command (another option is
+  `E_POLICY_DENY`, naming them; `im_call` runs it with approval), and each file
+  is judged by the read jail (`E_OUTSIDE_WORKSPACE`) and the private-key rule
+  (`E_POLICY_DENY`) before IronManager runs.
+- **Fixed:** every option value goes to IronManager as one word
+  (`--note=-x`), so a value that starts with `-` reaches it as a value;
+  clap read it as the next option and the call failed.
+- **Fixed:** `im_rank` passed `objective` as `--objective`, which
+  `ironmanager rank` does not take, so the call always failed inside
+  IronManager; it is now `E_BAD_ARG` naming `im_init`, the builtin that takes an
+  objective.
+
 ## [14.1.0] - 2026-12-17
 
 ### Security and data (round 113)

@@ -250,3 +250,145 @@ let s = im.call("status", [], st)
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Round 117: the words a builtin hands to IronManager are judged before it
+/// runs. `--state` is a global clap option whose last value wins, so one in
+/// `extra` or `im_call`'s args replaced the jailed state; the read-only
+/// builtins run with no approval, so their `extra` reached any option, and
+/// the files IronManager reads for them (`--config`, `--evidence`, `--store`,
+/// a `--run` state folder) were not judged at all.
+#[test]
+fn ironmanager_arguments_are_judged_before_ironmanager_runs() {
+    let root = std::env::temp_dir().join(format!("ish_im_args_{}", std::process::id()));
+    let ws = root.join("workspace");
+    let outside = root.join("outside");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&ws).expect("create workspace");
+    std::fs::create_dir_all(&outside).expect("create outside dir");
+    std::fs::create_dir_all(root.join("session")).expect("create session dir");
+    let outside_file = outside.join("gw.toml");
+    std::fs::write(&outside_file, "a = 1\n").expect("outside file");
+    std::fs::write(ws.join("gw.toml"), "a = 1\n").expect("inside file");
+    let key = format!(
+        "{}{}\n{}\n{}{}\n",
+        "-----BEGIN ",
+        "PRIVATE KEY-----",
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7",
+        "-----END ",
+        "PRIVATE KEY-----"
+    );
+    std::fs::write(ws.join("gw-key.toml"), key).expect("key file");
+    let missing_bin = root.join("no-such-ironmanager");
+
+    let run = |agent: bool, code: &str| -> String {
+        let mut cmd = Command::new(ISH);
+        cmd.args(["-c", code])
+            .current_dir(&ws)
+            .env("IRONMANAGER", &missing_bin)
+            .env("IRONSHELL_SESSION_DIR", root.join("session"))
+            .env_remove("IRONSHELL_APPROVE")
+            .env_remove("IRONSHELL_APPROVE_ALL")
+            .env_remove("IRONSHELL_POLICY")
+            .env_remove("IRONSHELL_SECRETS")
+            .env_remove("RODEO_IRONMANAGER_STATE")
+            .env_remove("IRONMANAGER_STATE");
+        if agent {
+            cmd.env("IRONSHELL_MODE", "agent")
+                .env("IRONSHELL_WORKSPACE", &ws);
+        } else {
+            cmd.env_remove("IRONSHELL_MODE")
+                .env_remove("IRONSHELL_WORKSPACE");
+        }
+        let out = cmd.output().expect("spawn ish");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    let out_s = outside.to_string_lossy().replace('\\', "/");
+    let out_f = outside_file.to_string_lossy().replace('\\', "/");
+    let cases: Vec<(bool, String, &str)> = vec![
+        // A second --state, in every mode and on every surface.
+        (
+            false,
+            format!(r#"im_call("status", ["--state", "{out_s}"])"#),
+            "E_POLICY_DENY",
+        ),
+        (
+            false,
+            format!(r#"im_call("status", ["--state={out_s}"])"#),
+            "E_POLICY_DENY",
+        ),
+        (
+            true,
+            format!(r#"im_rank({{extra: ["--state", "{out_s}"]}})"#),
+            "E_POLICY_DENY",
+        ),
+        // An option the read-only command does not take.
+        (
+            true,
+            r#"im_rank({extra: ["--config", "gw.toml"]})"#.to_string(),
+            "E_POLICY_DENY",
+        ),
+        // Files IronManager would read, outside the workspace.
+        (
+            true,
+            format!(r#"im_irongate_catalog({{extra: ["--config", "{out_f}"]}})"#),
+            "E_OUTSIDE_WORKSPACE",
+        ),
+        (
+            true,
+            format!(r#"im_irongate_catalog({{extra: ["--config={out_f}"]}})"#),
+            "E_OUTSIDE_WORKSPACE",
+        ),
+        (
+            true,
+            format!(r#"im_rank({{extra: ["--evidence", "{out_f}"]}})"#),
+            "E_OUTSIDE_WORKSPACE",
+        ),
+        (
+            true,
+            format!(r#"im_compare({{states: ["a={out_s}"]}})"#),
+            "E_OUTSIDE_WORKSPACE",
+        ),
+        (
+            true,
+            format!(r#"im_memory_recall({{store: "{out_f}"}})"#),
+            "E_OUTSIDE_WORKSPACE",
+        ),
+        // A private key inside the workspace.
+        (
+            true,
+            r#"im_irongate_catalog({extra: ["--config", "gw-key.toml"]})"#.to_string(),
+            "E_POLICY_DENY",
+        ),
+        // `rank` has no objective.
+        (
+            false,
+            r#"im_rank({objective: "maximize utility"})"#.to_string(),
+            "E_BAD_ARG",
+        ),
+        // Allowed words pass the checks and reach the (missing) program.
+        (
+            true,
+            r#"im_irongate_catalog({extra: ["--config", "gw.toml", "--toml", "--skill=-x"]})"#
+                .to_string(),
+            "E_TOOL_MISSING",
+        ),
+        (
+            true,
+            r#"im_rank({skill: "-leading-dash", extra: ["--explore"]})"#.to_string(),
+            "E_TOOL_MISSING",
+        ),
+    ];
+    let mut bad = Vec::new();
+    for (agent, code, want) in &cases {
+        let text = run(*agent, code);
+        if !text.contains(want) {
+            bad.push(format!("{code} (agent={agent}): want {want}, got: {text}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
