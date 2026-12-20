@@ -1407,7 +1407,18 @@ impl Parsed {
                 .to_ambiguous_timestamp(civil)
                 .compatible()
                 .map_err(|_| ())?;
-            let off = tz.to_offset(ts).seconds();
+            // The offset that maps this clock reading to `ts`, which is not
+            // the zone's offset at `ts` for a time in a gap: 02:30 on the day
+            // New York springs forward is read with the offset before the
+            // change (07:30Z, as 03:30 EDT), as Python's zoneinfo and
+            // Temporal's "compatible" read it, not after it (06:30Z, which
+            // is 01:30 EST).
+            let as_utc = civil
+                .to_zoned(TimeZone::UTC)
+                .map_err(|_| ())?
+                .timestamp()
+                .as_second();
+            let off = i32::try_from(as_utc - ts.as_second()).map_err(|_| ())?;
             let naive = self.to_naive_datetime_with_offset(off)?;
             return naive.add_secs(-i64::from(off)).ok_or(());
         }

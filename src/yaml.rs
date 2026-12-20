@@ -1538,7 +1538,23 @@ fn parse_block(lines: &[Line], pos: &mut usize, indent: usize) -> Result<Value> 
                 // A well-formed collection whose scalar is refused (`{@x: 1}`)
                 // is that refusal, not a mapping key that starts with `{`.
                 Err(e) if e.downcast_ref::<FlowSyntax>().is_none() => return Err(e),
-                Err(_) => false,
+                // A line that opens a flow collection is that collection: a
+                // malformed one is refused (`[: x]`, `[&a k: v]`), never read
+                // as a mapping whose key starts with `[` or `{`.
+                Err(_) => {
+                    if split_key(content).is_some_and(|(k, _)| {
+                        let k = k.trim_end();
+                        (k.starts_with('[') && k.ends_with(']'))
+                            || (k.starts_with('{') && k.ends_with('}'))
+                    }) {
+                        return Err(anyhow!(
+                            "line {}: a complex mapping key (a flow collection used as a key) \
+                             is not supported by IronShell's YAML subset; write the key as a scalar",
+                            lines[*pos].number
+                        ));
+                    }
+                    true
+                }
             })
     {
         // A whole JSON-style flow collection on its own line: the `{}` or `[]`
@@ -2066,6 +2082,25 @@ fn parse_flow(s: &str, number: usize) -> Result<Value> {
     Ok(v)
 }
 
+/// The refusal for an anchor or alias on a key inside a flow collection
+/// (`{&a k: v}`, `[&a k: v]`), worded as the block reader's.
+fn flow_anchor_key_error(key: &str, number: usize) -> anyhow::Error {
+    anyhow!(
+        "line {number}: an anchor or alias on a mapping key ({key:?}) is not supported by IronShell's YAML subset; use it on the value"
+    )
+}
+
+/// An explicit key inside a flow collection (`{? k : v}`, `[? k]`): skips the
+/// `?` and the white space after it and says whether there was one.
+fn flow_explicit_key(c: &[char], i: &mut usize) -> bool {
+    if c.get(*i) == Some(&'?') && c.get(*i + 1).is_some_and(|n| n.is_whitespace()) {
+        *i += 1;
+        flow_skip_ws(c, i);
+        return true;
+    }
+    false
+}
+
 fn flow_skip_ws(c: &[char], i: &mut usize) {
     while *i < c.len() && c[*i].is_whitespace() {
         *i += 1;
@@ -2081,7 +2116,21 @@ fn flow_seq_entry(c: &[char], i: &mut usize, number: usize, depth: usize) -> Res
         ));
     }
     flow_skip_ws(c, i);
+    let explicit = flow_explicit_key(c, i);
     let start = *i;
+    if matches!(c.get(*i), Some('&') | Some('*')) {
+        // `[&a k: v]`: an anchor on the key of a single-pair mapping.
+        let mut j = *i;
+        while j < c.len() && !c[j].is_whitespace() && !matches!(c[j], ',' | ']' | '}') {
+            j += 1;
+        }
+        flow_skip_ws(c, &mut j);
+        flow_plain_text(c, &mut j, true);
+        if c.get(j) == Some(&':') || explicit {
+            let text: String = c[start..j].iter().collect();
+            return Err(flow_anchor_key_error(text.trim(), number));
+        }
+    }
     match c.get(*i) {
         Some('"') | Some('\'') => {
             let first = flow_quoted(c, i, number)?;
@@ -2103,12 +2152,30 @@ fn flow_seq_entry(c: &[char], i: &mut usize, number: usize, depth: usize) -> Res
                 map.insert(key, value);
                 return Ok(Value::Record(map));
             }
+            if explicit {
+                let Value::Str(key) = first else {
+                    return Err(anyhow::Error::new(FlowSyntax));
+                };
+                return Ok(Value::Record(BTreeMap::from([(key, Value::Null)])));
+            }
             Ok(first)
         }
+        Some('[' | '{') if explicit => Err(anyhow!(
+            "line {number}: a complex mapping key (`?` with a collection) is not supported by IronShell's YAML subset; write the key as a scalar"
+        )),
         Some('[' | '{' | '&' | '*') => flow_value(c, i, number, depth),
         Some(_) => {
             let key = flow_plain_text(c, i, true).trim().to_string();
-            if c.get(*i) == Some(&':') {
+            if c.get(*i) == Some(&':') || (explicit && !key.is_empty()) {
+                if c.get(*i) != Some(&':') {
+                    if key.starts_with('!') {
+                        return Err(tag_error(number));
+                    }
+                    if let Some(e) = reserved_start(&key, "key", number) {
+                        return Err(e);
+                    }
+                    return Ok(Value::Record(BTreeMap::from([(key, Value::Null)])));
+                }
                 if key.is_empty() {
                     return Err(anyhow::Error::new(FlowSyntax));
                 }
@@ -2203,6 +2270,12 @@ fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<
                     None => return Err(anyhow::Error::new(FlowSyntax)),
                     _ => {}
                 }
+                let explicit = flow_explicit_key(c, i);
+                if explicit && matches!(c.get(*i), Some('[') | Some('{')) {
+                    return Err(anyhow!(
+                        "line {number}: a complex mapping key (`?` with a collection) is not supported by IronShell's YAML subset; write the key as a scalar"
+                    ));
+                }
                 let plain_key = !matches!(c.get(*i), Some('"') | Some('\''));
                 let key = match c.get(*i) {
                     Some('"') | Some('\'') => match flow_quoted(c, i, number)? {
@@ -2211,6 +2284,17 @@ fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<
                     },
                     _ => {
                         let key = flow_plain_text(c, i, true).trim().to_string();
+                        if key.is_empty() {
+                            // `{: x}`: a key that is empty (null), which
+                            // PyYAML refuses and a Record cannot hold.
+                            return Err(anyhow::Error::new(FlowSyntax));
+                        }
+                        if key.starts_with(['&', '*']) {
+                            return Err(flow_anchor_key_error(&key, number));
+                        }
+                        if key.starts_with('!') {
+                            return Err(tag_error(number));
+                        }
                         if let Some(e) = reserved_start(&key, "key", number) {
                             return Err(e);
                         }
@@ -2218,12 +2302,15 @@ fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<
                     }
                 };
                 flow_skip_ws(c, i);
-                if c.get(*i) != Some(&':') {
-                    return Err(anyhow::Error::new(FlowSyntax));
-                }
-                *i += 1;
-                flow_skip_ws(c, i);
-                let value = {
+                let value = if explicit && matches!(c.get(*i), Some(',') | Some('}')) {
+                    // `{? k}`: an explicit key with no value is null.
+                    Value::Null
+                } else {
+                    if c.get(*i) != Some(&':') {
+                        return Err(anyhow::Error::new(FlowSyntax));
+                    }
+                    *i += 1;
+                    flow_skip_ws(c, i);
                     let _scope = SecretScope::enter(&key);
                     match c.get(*i) {
                         Some(',') | Some('}') => Value::Null,

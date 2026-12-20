@@ -2740,6 +2740,9 @@ struct Input {
     /// `[ -p /dev/stdin ] < /dev/zero` or `true < /dev/zero` does not trigger
     /// the endless-input refusal.
     endless: Option<bool>,
+    /// The buffer holds a prefix of an endless device (see `endless`), so a
+    /// `read` that comes to its end has not had what it wanted (round 119).
+    endless_prefix: bool,
 }
 
 /// Platform file identity for detecting unlink/replace of an open `< file`.
@@ -3181,6 +3184,7 @@ impl Input {
             read_from: 0,
             device: false,
             endless: None,
+            endless_prefix: false,
         }
     }
     /// A lazy `< /dev/zero`, `< /dev/urandom`, or `< /dev/random` input.
@@ -3200,6 +3204,7 @@ impl Input {
             self.data = endless_bytes(random);
             self.pos = 0;
             self.eof = true;
+            self.endless_prefix = true;
         }
     }
     /// The `< file` path on disk when it still refers to the same inode that
@@ -3305,6 +3310,7 @@ impl Input {
             read_from: 0,
             device: false,
             endless: None,
+            endless_prefix: false,
         }
     }
     /// The shell's own standard input, as the run starts with it.
@@ -3529,7 +3535,10 @@ impl Input {
                     break;
                 }
                 // A byte that starts a character, not one that continues it.
-                if b & 0xC0 != 0x80 {
+                // A NUL byte is dropped, as bash's `read` drops it, and is no
+                // character of the count (round 119: `printf 'a\0b' | read
+                // -r -n 2 x` is `ab`).
+                if b & 0xC0 != 0x80 && b != 0 {
                     if chars == n {
                         end = Some((i, i));
                         break;
@@ -12386,6 +12395,9 @@ impl Shell {
     }
 
     fn run_pipeline(&mut self, p: &Pipeline, stdin: &mut Input, sink: &mut Sink) -> Flow {
+        if let Some(q) = device_stdin_operands(p) {
+            return self.run_pipeline(&q, stdin, sink);
+        }
         if let Some(flow) = self.deadline_stop(sink) {
             return flow;
         }
@@ -15207,6 +15219,17 @@ impl Shell {
                 None => stdin.read_record(delim),
             },
         };
+        // A read of an endless device's prefix that had what it wanted stops
+        // the device, as `head -c N` does (`read -r -n 3 x < /dev/urandom`);
+        // one that came to the prefix's end has not, so a loop that reads on
+        // (`while read -r l; do :; done < /dev/urandom`) is tried on a longer
+        // prefix and refused, as before (round 119).
+        if stdin.endless_prefix {
+            match &first {
+                Ok(Some((_, true))) if stdin.unconsumed() > 0 => note_limit(),
+                _ => LIMIT_HIT.with(|f| f.set(false)),
+            }
+        }
         let (mut line, mut terminated) = match first {
             Ok(Some(found)) => found,
             Ok(None) => {
@@ -18127,6 +18150,10 @@ fn endless_plan(p: &Pipeline) -> bool {
     // /dev/urandom`, `grep -m1 x /dev/zero`).
     let (source, stops) = match name.as_deref() {
         Some("yes" | "seq" | "timeout") => (true, false),
+        // `read -r -n 3 x < /dev/urandom`: a `read` of a device stops it once
+        // it has what it wants (round 119); one that comes to the end of the
+        // prefix has not, and is tried on a longer one (`read_builtin`).
+        Some("read") => (true, true),
         Some(n) => {
             let args: Vec<String> = words
                 .iter()
@@ -18613,6 +18640,75 @@ fn stream_plan(p: &Pipeline) -> bool {
     // starts, and its approval binds those bytes (round 96c, see
     // `Shell::external`).
     true
+}
+
+/// The pipeline with each in-process tool's operand that names its standard
+/// input (`/dev/stdin`, `/dev/fd/0`, `/proc/self/fd/0`) written as the
+/// endless device its own `<` opens (`head -c 2 /dev/stdin < /dev/zero` is
+/// `head -c 2 /dev/zero < /dev/zero`), as Linux reopens that name as the
+/// device: the device's prefix is then read as an operand is, by the reader
+/// that stops it, where reading the name read the whole prefix and was
+/// refused as an endless input no reader stops, or held 512 MB before a
+/// program stage (round 119). `None` when no stage has such an operand.
+fn device_stdin_operands(p: &Pipeline) -> Option<Pipeline> {
+    let mut changed = false;
+    let cmds = p
+        .cmds
+        .iter()
+        .map(|cmd| {
+            let Cmd::Simple {
+                assigns,
+                words,
+                redirs,
+            } = cmd
+            else {
+                return cmd.clone();
+            };
+            let tool = words.first().and_then(lit_text).is_some_and(|n| {
+                matches!(
+                    n.as_str(),
+                    "cat"
+                        | "head"
+                        | "tail"
+                        | "tr"
+                        | "cut"
+                        | "grep"
+                        | "sed"
+                        | "wc"
+                        | "sort"
+                        | "uniq"
+                )
+            });
+            let ins: Vec<&Redir> = redirs
+                .iter()
+                .filter(|r| matches!(r, Redir::In(_)))
+                .collect();
+            let dev = match ins.as_slice() {
+                [Redir::In(w)] => lit_text(w).filter(|t| endless_device(t).is_some()),
+                _ => None,
+            };
+            let (true, Some(dev)) = (tool, dev) else {
+                return cmd.clone();
+            };
+            let mut new_words = words.clone();
+            for w in new_words.iter_mut().skip(1) {
+                if lit_text(w).is_some_and(|t| is_own_stdin_name(&t)) {
+                    *w = vec![Part::Lit(dev.clone(), true)];
+                    changed = true;
+                }
+            }
+            Cmd::Simple {
+                assigns: assigns.clone(),
+                words: new_words,
+                redirs: redirs.clone(),
+            }
+        })
+        .collect();
+    changed.then_some(Pipeline {
+        negate: p.negate,
+        cmds,
+        line: p.line,
+    })
 }
 
 /// The first stage of a streaming pipeline when it is an in-process tool
