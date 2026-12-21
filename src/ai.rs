@@ -1700,7 +1700,13 @@ fn ironworks_key() -> Option<String> {
 }
 
 fn ironworks_available() -> bool {
-    let endpoint = ironworks_url();
+    ironworks_probe(&ironworks_url(), ironworks_key().as_deref())
+}
+
+/// Whether IronWorks answers at `endpoint`: its `/models` list carries
+/// `context_length_source`, which llama.cpp's does not. `key` is sent only to
+/// a server that asks for authentication (401 or 403).
+fn ironworks_probe(endpoint: &str, key: Option<&str>) -> bool {
     let url = format!("{}/models", endpoint.trim_end_matches('/'));
     if crate::security::validate_service_endpoint_url("ai", &url).is_err() {
         return false;
@@ -1713,14 +1719,33 @@ fn ironworks_available() -> bool {
     else {
         return false;
     };
-    let mut req = client.get(&url);
-    if let Some(key) = ironworks_key() {
-        req = req.header(AUTHORIZATION, format!("Bearer {key}"));
-    }
-    let Ok(resp) = req.send() else {
+    // The first request carries no key: whatever listens at the default
+    // address (llama.cpp's server also takes :8080) is not handed
+    // `IRONWORKS_KEY` unless it asks for authentication (round 123; the key
+    // went with every probe).
+    let Ok(mut resp) = client.get(&url).send() else {
         return false;
     };
-    if crate::security::refuse_http_redirect("ai", &resp).is_err() || !resp.status().is_success() {
+    if crate::security::refuse_http_redirect("ai", &resp).is_err() {
+        return false;
+    }
+    if matches!(resp.status().as_u16(), 401 | 403) {
+        let Some(key) = key else {
+            return false;
+        };
+        let Ok(again) = client
+            .get(&url)
+            .header(AUTHORIZATION, format!("Bearer {key}"))
+            .send()
+        else {
+            return false;
+        };
+        resp = again;
+        if crate::security::refuse_http_redirect("ai", &resp).is_err() {
+            return false;
+        }
+    }
+    if !resp.status().is_success() {
         return false;
     }
     resp.json_capped::<J>()
@@ -3677,5 +3702,79 @@ mod tests {
         let bad = serde_json::json!({"type": "not-a-real-type"});
         let input = serde_json::json!({});
         assert!(validate_against_schema(&bad, &input).is_err());
+    }
+}
+
+#[cfg(test)]
+mod ironworks_probe_tests {
+    use super::ironworks_probe;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    /// A loopback server that answers `replies` in turn (unauthenticated,
+    /// then authenticated) and records whether each request carried an
+    /// `Authorization` header.
+    fn serve(auth_required: bool, ironworks: bool) -> (String, Arc<Mutex<Vec<bool>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut auth = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("authorization:") {
+                        auth = true;
+                    }
+                }
+                log.lock().unwrap().push(auth);
+                let body = if ironworks {
+                    r#"{"data":[{"id":"m","context_length_source":"gguf"}]}"#
+                } else {
+                    r#"{"data":[{"id":"m"}]}"#
+                };
+                let reply = if auth_required && !auth {
+                    "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        (format!("http://{addr}/v1"), seen)
+    }
+
+    #[test]
+    fn a_server_that_asks_for_no_key_never_sees_it() {
+        // llama.cpp on the same port: no auth, no `context_length_source`.
+        let (url, seen) = serve(false, false);
+        assert!(!ironworks_probe(&url, Some("sk-iw-secret")));
+        assert_eq!(*seen.lock().unwrap(), vec![false]);
+        // IronWorks without a key configured on its side.
+        let (url, seen) = serve(false, true);
+        assert!(ironworks_probe(&url, Some("sk-iw-secret")));
+        assert_eq!(*seen.lock().unwrap(), vec![false]);
+    }
+
+    #[test]
+    fn a_server_that_asks_for_a_key_gets_it_once() {
+        let (url, seen) = serve(true, true);
+        assert!(ironworks_probe(&url, Some("sk-iw-secret")));
+        assert_eq!(*seen.lock().unwrap(), vec![false, true]);
+        // No key configured: the 401 is the answer.
+        let (url, seen) = serve(true, true);
+        assert!(!ironworks_probe(&url, None));
+        assert_eq!(*seen.lock().unwrap(), vec![false]);
     }
 }

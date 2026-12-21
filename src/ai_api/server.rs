@@ -788,13 +788,21 @@ async fn validate_provider(
             )
         }
         "ironworks" => {
-            let iw_running = std::net::TcpStream::connect("127.0.0.1:8080").is_ok();
+            // The address `IRONWORKS_URL` or `IRONWORKS_HOST` names, as the
+            // engine itself uses it (round 123: it was always 127.0.0.1:8080).
+            let addr = reqwest::Url::parse(&crate::ai::ironworks_url())
+                .ok()
+                .and_then(|u| u.socket_addrs(|| None).ok())
+                .and_then(|a| a.into_iter().next());
+            let iw_running = addr.is_some_and(|a| {
+                std::net::TcpStream::connect_timeout(&a, Duration::from_millis(800)).is_ok()
+            });
             (
                 iw_running,
                 if iw_running {
                     "IronWorks is running"
                 } else {
-                    "IronWorks not accessible on port 8080"
+                    "IronWorks not accessible at IRONWORKS_URL (default 127.0.0.1:8080)"
                 },
             )
         }

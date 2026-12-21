@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed (`ish -b`, `test` on `/dev/stdout` and `/dev/stderr`):** `test` and `[` now track the actual destination of descriptors 1 and 2 across redirections (`> f`, `2> err`, `> /dev/null`, `2>&1`), pipelines (`| cat`), command substitutions (`$(...)`), and the process's own handles, so `-f`, `-p`, `-c`, and `-s` on `/dev/stdout`, `/dev/stderr`, `/dev/fd/1`, `/dev/fd/2`, `/proc/self/fd/1`, and `/proc/self/fd/2` match bash on Windows and Unix alike.
 - **Fixed (`ish -b`, `/dev/stdin` after replacing an open `< file`):** `< file` now captures the opened file's identity (volume serial + NTFS file index on Windows; dev + inode on Unix) and a per-path replacement generation bumped by in-process `rm` and `sed -i`. When a script removes and recreates, moves over, or `sed -i`-rewrites a file already open on `< file`, `/dev/stdin` reads the original captured bytes from offset 0 (without disturbing the enclosing command's offset) and `test -f`/`-s` reports the original open file, while in-place `>>` continues to see the modified inode.
 
+### AI engines (round 123)
+
+The two LOW notes of round 119's IronWorks review.
+
+- **Fixed (IronWorks probe and the `IRONWORKS_KEY`):** the probe that decides whether IronWorks is running, and the AI server's backend detection, sent `IRONWORKS_KEY` with their first request to whatever listened at the IronWorks address, `127.0.0.1:8080` by default, which is also llama.cpp's server's default port. The first request now carries no key, and the key is sent only to a server that answers it with 401 or 403 (`ai::ironworks_probe_tests`, against a loopback server that records the header).
+- **Fixed (AI server status of the `ironworks` provider):** it checked `127.0.0.1:8080` whatever `IRONWORKS_URL` or `IRONWORKS_HOST` named; it now connects to the address the engine uses, with an 800 ms limit.
+
 ### Shell language (round 121)
 
 A test pass over the round 120 fixes. No security finding; `grep` of a device with `-o`, `-v`, `-A`, `-n -b`, several operands and a missing one, and 24 more YAML flow cases against PyYAML, behave as GNU grep and PyYAML do (or are refused where bash never ends).

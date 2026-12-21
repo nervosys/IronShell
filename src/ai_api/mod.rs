@@ -221,11 +221,17 @@ impl AIModelAPI {
 
             // IronWorks: verify `context_length_source` to distinguish from llama.cpp on :8080
             if name == "ironworks" {
-                let mut req = client.get(format!("{}/v1/models", endpoint));
-                if let Some(ref key) = iw_key {
-                    req = req.bearer_auth(key);
+                // No key on the first request, so a server that does not ask
+                // for one (llama.cpp on the same port) never sees it
+                // (round 123).
+                let url = format!("{}/v1/models", endpoint);
+                let mut first = client.get(&url).send().await;
+                if let (Ok(r), Some(key)) = (&first, &iw_key) {
+                    if matches!(r.status().as_u16(), 401 | 403) {
+                        first = client.get(&url).bearer_auth(key).send().await;
+                    }
                 }
-                if let Ok(response) = req.send().await {
+                if let Ok(response) = first {
                     if response.status().is_success() {
                         if let Ok(models_response) = response.json::<serde_json::Value>().await {
                             if models_response
