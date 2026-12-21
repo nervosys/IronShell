@@ -3517,11 +3517,19 @@ impl Input {
         }
     }
 
-    /// `read -n N`: up to `n` characters, fewer when a newline comes first (it
-    /// is consumed and not returned). The flag is true when the line ended by
-    /// a newline or by reaching `n` characters, false at end of input.
+    /// `read -n N`: up to `n` characters, fewer when the delimiter comes first
+    /// (it is consumed and not returned). The flag is true when the line ended
+    /// by the delimiter or by reaching `n` characters, false at end of input.
     /// `bytes`: the script set the C locale, where bash counts bytes.
-    fn read_chars(&mut self, n: usize, bytes: bool) -> Result<Option<(Vec<u8>, bool)>, String> {
+    /// `delim`: the byte of `-d` (a newline without it, NUL for `-d ''`), as
+    /// in bash (round 121: it was always a newline, so `read -r -d , -n 5 x`
+    /// of `ab,cd` was `ab,cd`, and `-d ''` read past the NUL).
+    fn read_chars(
+        &mut self,
+        n: usize,
+        bytes: bool,
+        delim: u8,
+    ) -> Result<Option<(Vec<u8>, bool)>, String> {
         if n == 0 {
             return Ok(Some((Vec::new(), true)));
         }
@@ -3544,7 +3552,7 @@ impl Input {
                     break;
                 }
                 let b = rest[i];
-                if b == b'\n' {
+                if b == delim {
                     end = Some((i, i + 1));
                     break;
                 }
@@ -3558,7 +3566,7 @@ impl Input {
                 match if bytes {
                     Some(1)
                 } else {
-                    read_char_len(rest, i)
+                    read_char_len(rest, i, delim)
                 } {
                     Some(len) => {
                         chars += 1;
@@ -3583,7 +3591,7 @@ impl Input {
                 return Ok(Some((line, true)));
             }
             if self.more() {
-                self.fill_chunk(b'\n')?;
+                self.fill_chunk(delim)?;
                 continue;
             }
             if self.pos < self.data.len() {
@@ -15239,7 +15247,7 @@ impl Shell {
             Some(Ok(line)) => Ok(line.map(|l| (l.as_bytes().to_vec(), true))),
             Some(Err(why)) => Err(why),
             None => match nchars {
-                Some(n) => stdin.read_chars(n, self.byte_locale()),
+                Some(n) => stdin.read_chars(n, self.byte_locale(), delim),
                 None => stdin.read_record(delim),
             },
         };
@@ -17569,9 +17577,9 @@ fn endless_device(path: &str) -> Option<bool> {
 /// inside one that may still be completed. A byte that starts no character
 /// (`\x80`, `\xff`) is one; an incomplete sequence takes the next byte too
 /// when that byte makes it invalid (`\xc3a` is one character), and stops
-/// before a newline, which ends the read (round 120: a stray continuation
+/// before the delimiter (`-d`, a newline by default), which ends the read (round 120: a stray continuation
 /// byte was no character, so `read -r -n 3 x < /dev/urandom` took 5).
-fn read_char_len(s: &[u8], i: usize) -> Option<usize> {
+fn read_char_len(s: &[u8], i: usize, delim: u8) -> Option<usize> {
     let (need, lo, hi) = match s[i] {
         0xC2..=0xDF => (1, 0x80, 0xBF),
         0xE0 => (2, 0xA0, 0xBF),
@@ -17584,7 +17592,7 @@ fn read_char_len(s: &[u8], i: usize) -> Option<usize> {
     };
     for k in 1..=need {
         let c = *s.get(i + k)?;
-        if c == b'\n' {
+        if c == delim {
             return Some(k);
         }
         let (lo, hi) = if k == 1 { (lo, hi) } else { (0x80, 0xBF) };

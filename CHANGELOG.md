@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed (`ish -b`, `test` on `/dev/stdout` and `/dev/stderr`):** `test` and `[` now track the actual destination of descriptors 1 and 2 across redirections (`> f`, `2> err`, `> /dev/null`, `2>&1`), pipelines (`| cat`), command substitutions (`$(...)`), and the process's own handles, so `-f`, `-p`, `-c`, and `-s` on `/dev/stdout`, `/dev/stderr`, `/dev/fd/1`, `/dev/fd/2`, `/proc/self/fd/1`, and `/proc/self/fd/2` match bash on Windows and Unix alike.
 - **Fixed (`ish -b`, `/dev/stdin` after replacing an open `< file`):** `< file` now captures the opened file's identity (volume serial + NTFS file index on Windows; dev + inode on Unix) and a per-path replacement generation bumped by in-process `rm` and `sed -i`. When a script removes and recreates, moves over, or `sed -i`-rewrites a file already open on `< file`, `/dev/stdin` reads the original captured bytes from offset 0 (without disturbing the enclosing command's offset) and `test -f`/`-s` reports the original open file, while in-place `>>` continues to see the modified inode.
 
+### Shell language (round 121)
+
+A test pass over the round 120 fixes. No security finding; `grep` of a device with `-o`, `-v`, `-A`, `-n -b`, several operands and a missing one, and 24 more YAML flow cases against PyYAML, behave as GNU grep and PyYAML do (or are refused where bash never ends).
+
+- **Fixed (`ish -b`, `read -n` with `-d`):** the delimiter of `-d` ends a `read -n N`, as in bash: `read -r -d , -n 5 x` of `ab,cd` is `ab` and leaves `cd`, a newline is an ordinary character under `-d ,`, and `-d ''` stops at a NUL. A newline ended every `read -n` (`ab,cd`), and a read that came to the end of its input before its delimiter had status 0 when the input ended with a newline (bash: 1).
+- **Known, not changed:** `{k: ?}` reads as the text `?`, which PyYAML refuses.
+
 ### Data, parsers and shell language (round 120)
 
 A test pass over the round 119 fixes. No security finding. The 18 time zone cases checked against Python's `zoneinfo` (Sydney, Lord Howe's 30-minute change, Dublin's negative summer time, Apia's skipped day, Santiago, Gaza, New York in 1918 and Chicago's local mean time) all agree.
