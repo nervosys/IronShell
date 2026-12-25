@@ -22528,7 +22528,21 @@ fn utility_live(name: &str, args: &[String], stdin: &mut Input, sink: &mut Sink)
         name,
         "cat" | "tee" | "tr" | "head" | "tail" | "wc" | "grep" | "sort" | "uniq" | "cut" | "sed"
     );
-    if !reads || ((use_ == USE_WHOLE || use_ == USE_OTHER) && tool_need(name, args).is_none()) {
+    // `cat - f` (also `cat /dev/zero f`, its device given on the pipe):
+    // each operand in its turn, standard input as it comes (see
+    // [`cat_operands_live`]). Run as a limiter or a filter it waited for
+    // all of its input or for complete lines, so an input with no newline
+    // (`/dev/zero`) grew to the memory budget (round 125). `tool_use` still
+    // calls it `USE_OTHER`, as the planner must not take what it adds after
+    // its input for that input.
+    let cat_mixed = name == "cat"
+        && args.iter().any(|a| a == "-")
+        && args.iter().all(|a| a == "-" || !a.starts_with('-'));
+    if !reads
+        || (!cat_mixed
+            && (use_ == USE_WHOLE || use_ == USE_OTHER)
+            && tool_need(name, args).is_none())
+    {
         return utility(name, args, stdin, sink);
     }
     // A tool that declines its words runs as a program, which is given the
@@ -22546,6 +22560,9 @@ fn utility_live(name: &str, args: &[String], stdin: &mut Input, sink: &mut Sink)
         }
     }
     let start = stdin.pos.min(stdin.data.len());
+    if cat_mixed {
+        return cat_operands_live(args, stdin, sink, start);
+    }
     if use_.may_stop || tool_need(name, args).is_some() {
         return limiter_live(name, args, stdin, sink, start);
     }
@@ -22764,6 +22781,44 @@ fn blocks_live(
         }
         stdin.read_block();
     }
+}
+
+/// The part of [`utility_live`] for `cat` with files and `-` among its
+/// operands (`cat - f`, `cat f -`): a file is read whole when its turn
+/// comes, as [`cat`] reads it (its errors between the output of its
+/// neighbours), and `-` passes standard input on block by block, as
+/// [`blocks_live`] does; once it has ended a later `-` reads nothing, as in
+/// GNU cat. The reader having ended stops it with 141.
+fn cat_operands_live(args: &[String], stdin: &mut Input, sink: &mut Sink, start: usize) -> Util {
+    let mut status = 0;
+    let dash = ["-".to_string()];
+    for op in args {
+        if sink.pipe.is_some() && reader_gone() {
+            return Util::Done(141);
+        }
+        let util = if op == "-" {
+            let from = stdin.pos.min(stdin.data.len()).max(start);
+            blocks_live("cat", &dash, stdin, sink, from)
+        } else {
+            let util = utility(
+                "cat",
+                std::slice::from_ref(op),
+                &mut Input::buf(Vec::new()),
+                sink,
+            );
+            sink.pump();
+            if sink.broken {
+                return Util::Done(141);
+            }
+            util
+        };
+        match util {
+            Util::Done(141) => return Util::Done(141),
+            Util::Done(c) => status = status.max(c),
+            other => return other,
+        }
+    }
+    Util::Done(status)
 }
 
 /// The part of [`utility_live`] for any other filter that streams.
