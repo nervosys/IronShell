@@ -65,7 +65,8 @@ impl Drop for Dirs {
     }
 }
 
-/// Each case and what bash 5.2 prints for it (stdout, then the status).
+/// Each case and what bash 5.2 with GNU tools prints for it (its stdout;
+/// each must exit 0).
 #[test]
 fn r125_posix_cat_of_stdin_among_files_streams() {
     let d = Dirs::new("cat");
@@ -103,6 +104,12 @@ fn r125_posix_cat_of_stdin_among_files_streams() {
     let mut bad = Vec::new();
     for (script, want) in cases {
         let (code, out, err) = d.sh(script);
+        // BSD `wc` (macOS) pads its count, GNU's does not: the leading
+        // blanks of a line are not compared.
+        let out: String = out
+            .split_inclusive('\n')
+            .map(|l| l.trim_start_matches(' '))
+            .collect();
         if out != *want || code != Some(0) {
             bad.push(format!(
                 "{script}\n  want {want:?}\n  got {out:?} status {code:?} stderr {err:?}"
