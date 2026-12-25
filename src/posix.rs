@@ -16007,7 +16007,7 @@ impl Shell {
             return self.run_native_dual(cmd, words, name, stdin, sink);
         }
         sink.flush_dual();
-        let (Ok((ro, wo)), Ok((re, we))) = (std::io::pipe(), std::io::pipe()) else {
+        let (Ok((ro, wo)), Ok((re, we))) = (fd_pipe(), fd_pipe()) else {
             return self.run_piped_inner(cmd, words, name, stdin, sink);
         };
         cmd.stdout(wo);
@@ -16138,7 +16138,7 @@ impl Shell {
         // command's errors do, and is redacted with it.
         let mut merged: Option<std::io::PipeReader> = None;
         if sink.err_mode == ErrMode::Merge {
-            if let Ok((r, w)) = std::io::pipe() {
+            if let Ok((r, w)) = fd_pipe() {
                 if let Ok(w2) = w.try_clone() {
                     cmd.stdout(w2);
                     cmd.stderr(w);
@@ -16359,7 +16359,12 @@ impl Shell {
         // starts, so a reader that ends at once hands the pipe back to it
         // (see `hand_back`); dropped on every way out.
         let release = claim_writer(&program_name, direct_mode);
-        let mut child = match cmd.spawn() {
+        // `Stdio::piped()` pipes are made inside `spawn`: see `fd_guard`.
+        let spawned = {
+            let _guard = fd_guard();
+            cmd.spawn()
+        };
+        let mut child = match spawned {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 sink.eline(&not_found_message(name));
@@ -18581,6 +18586,58 @@ fn stream_pipe() -> std::io::Result<(std::io::PipeReader, std::io::PipeWriter)> 
 
 #[cfg(not(windows))]
 fn stream_pipe() -> std::io::Result<(std::io::PipeReader, std::io::PipeWriter)> {
+    fd_pipe()
+}
+
+/// Held while a pipe is made and while a program is started, where the OS has
+/// no call that makes a pipe close-on-exec at once (macOS has no `pipe2`:
+/// `std::io::pipe` is `pipe()` and then `FD_CLOEXEC` on each end). The stages
+/// of a streaming pipeline start their programs from threads of their own,
+/// so without it a program started by one could inherit an end of a pipe
+/// another was making: then its reader having ended did not end its writer
+/// (`/bin/sh -c 'while :; do echo y; done' | awk ... | { head -1; }` ran to
+/// `--timeout` now and then on macOS, round 125). Both are quick and never
+/// wait on another process. Linux, Android and the BSDs make the pipe
+/// close-on-exec in one call, and Windows makes its handles uninheritable.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "illumos"
+    ))
+))]
+fn fd_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    Some(
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+#[cfg(not(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "illumos"
+    ))
+)))]
+fn fd_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+    None
+}
+
+/// `std::io::pipe`, made under [`fd_guard`].
+fn fd_pipe() -> std::io::Result<(std::io::PipeReader, std::io::PipeWriter)> {
+    let _guard = fd_guard();
     std::io::pipe()
 }
 
