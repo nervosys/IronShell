@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed (`ish -b`, `test` on `/dev/stdout` and `/dev/stderr`):** `test` and `[` now track the actual destination of descriptors 1 and 2 across redirections (`> f`, `2> err`, `> /dev/null`, `2>&1`), pipelines (`| cat`), command substitutions (`$(...)`), and the process's own handles, so `-f`, `-p`, `-c`, and `-s` on `/dev/stdout`, `/dev/stderr`, `/dev/fd/1`, `/dev/fd/2`, `/proc/self/fd/1`, and `/proc/self/fd/2` match bash on Windows and Unix alike.
 - **Fixed (`ish -b`, `/dev/stdin` after replacing an open `< file`):** `< file` now captures the opened file's identity (volume serial + NTFS file index on Windows; dev + inode on Unix) and a per-path replacement generation bumped by in-process `rm` and `sed -i`. When a script removes and recreates, moves over, or `sed -i`-rewrites a file already open on `< file`, `/dev/stdin` reads the original captured bytes from offset 0 (without disturbing the enclosing command's offset) and `test -f`/`-s` reports the original open file, while in-place `>>` continues to see the modified inode.
 
+### Shell language and YAML (round 124)
+
+The last LOW notes of the round 119 and 120 reviews.
+
+- **Fixed (`ish -b`, the name of `/dev/stdin` over a device):** with an endless device as a command's input (`< /dev/zero`, `< /dev/urandom`), an operand `/dev/stdin`, `/dev/fd/0` or `/proc/self/fd/0` was shown as the device's name, so `head -c 2 /dev/stdin /dev/stdin < /dev/zero` printed `==> /dev/zero <==` and `grep -c x /dev/stdin /dev/null < /dev/urandom` printed `/dev/zero:...`; they print the name as written, as bash does.
+- **Fixed (YAML, `?` before a flow indicator):** a `?` before `,`, `]`, `}` or the end of a flow collection is the explicit-key indicator, as YAML 1.2 and PyYAML read it. `[?]` and `[?, a]`, an entry with an empty (null) key, which a Record cannot hold, are refused by name as the block form is (they were read as the text `?`); `{k: ?}`, which PyYAML refuses, is refused (it was the text `?`); `[? ]`, `{? }` and `{? : 1}` get the same refusal in place of a JSON parse error. `[-]` is still the text `-`, and `?a` and `a?` stay plain text, as YAML 1.2 reads them.
+- **Known limit:** `head -n1 /dev/zero FILE | ... | head -c N` is refused as an endless input with no reader that stops it; with `/dev/zero` alone it runs. `/dev/zero` holds no newline, so `head -n1` never completes its line.
+
 ### AI engines (round 123)
 
 The two LOW notes of round 119's IronWorks review.

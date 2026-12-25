@@ -17565,6 +17565,9 @@ fn is_device_path(path: &str) -> bool {
 /// A device that never ends: `Some(true)` for the random ones, `Some(false)`
 /// for `/dev/zero`.
 fn endless_device(path: &str) -> Option<bool> {
+    // An operand that `device_stdin_operands` rewrote carries the name it was
+    // written as after a NUL, which no shell word can hold.
+    let path = path.split('\0').next().unwrap_or(path);
     match path {
         "/dev/urandom" | "/dev/random" => Some(true),
         "/dev/zero" => Some(false),
@@ -17579,6 +17582,76 @@ fn endless_device(path: &str) -> Option<bool> {
 /// when that byte makes it invalid (`\xc3a` is one character), and stops
 /// before the delimiter (`-d`, a newline by default), which ends the read (round 120: a stray continuation
 /// byte was no character, so `read -r -n 3 x < /dev/urandom` took 5).
+/// Whether a word names an ordinary file (or `/dev/null`): an operand a tool
+/// reads to its end beside an endless device (`head -c 1 f /dev/zero`), which
+/// changes neither how the tool takes the device nor whether it stops.
+fn names_finite_file(w: &Word) -> bool {
+    lit_text(w).is_some_and(|t| {
+        !t.starts_with('-')
+            && endless_device(&t).is_none()
+            && (t == "/dev/null" || Path::new(&*fsn(&t)).is_file())
+    })
+}
+
+/// The first `count` bytes (`bytes`) or lines of an endless device, for
+/// `head`, when they fit in the most an endless stream is read for: `None`
+/// for more, and for lines of `/dev/zero`, which has no line break.
+/// Whether [`head_of_device`] gives `head` exactly what it asks of a device.
+fn head_takes_device_exactly(random: bool, bytes: bool, count: u64) -> bool {
+    if bytes {
+        count <= ENDLESS_LAST as u64
+    } else {
+        // A line of `/dev/urandom` averages 256 bytes: 16,384 of them fit in
+        // the 16 MiB with a wide margin.
+        random && count <= 16_384
+    }
+}
+
+fn head_of_device(random: bool, bytes: bool, count: u64) -> Option<Vec<u8>> {
+    use rand::RngCore;
+    if !head_takes_device_exactly(random, bytes, count) {
+        return None;
+    }
+    let want = usize::try_from(count).ok()?;
+    if bytes {
+        if want > ENDLESS_LAST {
+            return None;
+        }
+        let mut v = vec![0u8; want];
+        if random {
+            rand::thread_rng().fill_bytes(&mut v);
+        }
+        return Some(v);
+    }
+    if !random {
+        return None;
+    }
+    let mut v = Vec::new();
+    let mut lines = 0usize;
+    let mut block = vec![0u8; 64 * 1024];
+    while v.len() < ENDLESS_LAST {
+        rand::thread_rng().fill_bytes(&mut block);
+        for &b in &block {
+            v.push(b);
+            if b == b'\n' {
+                lines += 1;
+                if lines == want {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The name an operand is shown by: what the script wrote, for one that
+/// `device_stdin_operands` rewrote to the device it reads (round 124:
+/// `head -c1 /dev/stdin /dev/stdin < /dev/zero` printed `==> /dev/zero <==`,
+/// where bash prints `==> /dev/stdin <==`).
+fn shown_operand(op: &str) -> &str {
+    op.split_once('\0').map_or(op, |(_, written)| written)
+}
+
 fn read_char_len(s: &[u8], i: usize, delim: u8) -> Option<usize> {
     let (need, lo, hi) = match s[i] {
         0xC2..=0xDF => (1, 0x80, 0xBF),
@@ -18218,10 +18291,13 @@ fn endless_plan(p: &Pipeline) -> bool {
         // prefix has not, and is tried on a longer one (`read_builtin`).
         Some("read") => (true, true),
         Some(n) => {
+            // Round 124: nor an ordinary file beside the device (`head -c 1
+            // /dev/zero f`), which made the stage look like one that reads
+            // files of its own, and the pipeline was refused.
             let args: Vec<String> = words
                 .iter()
                 .skip(1)
-                .filter(|w| !device(w))
+                .filter(|w| !device(w) && !names_finite_file(w))
                 .filter_map(lit_text)
                 .collect();
             let u = tool_use(n, &args);
@@ -18756,8 +18832,8 @@ fn device_stdin_operands(p: &Pipeline) -> Option<Pipeline> {
             };
             let mut new_words = words.clone();
             for w in new_words.iter_mut().skip(1) {
-                if lit_text(w).is_some_and(|t| is_own_stdin_name(&t)) {
-                    *w = vec![Part::Lit(dev.clone(), true)];
+                if let Some(t) = lit_text(w).filter(|t| is_own_stdin_name(t)) {
+                    *w = vec![Part::Lit(format!("{dev}\0{t}"), true)];
                     changed = true;
                 }
             }
@@ -18800,6 +18876,16 @@ fn device_stage(cmd: &Cmd) -> Option<(Cmd, bool)> {
         return None;
     }
     let device = |w: &Word| lit_text(w).and_then(|t| endless_device(&t));
+    // A tool that also reads an ordinary file reads each operand to its end
+    // (`head -c 2 f /dev/zero | od`): given the device as an endless pipe it
+    // grew to the memory budget (round 124). It reads the device's prefix
+    // instead, which the run checks it stopped within, as when it is alone.
+    // Only `head`, which takes exactly its count of a device
+    // (`head_of_device`); another tool would read the prefix as if it were
+    // the device's end, so it keeps the pipe (and its memory budget).
+    if name == "head" && words.iter().skip(1).any(names_finite_file) {
+        return None;
+    }
     let mut found: Option<bool> = None;
     let mut new_words = words.clone();
     for (i, w) in words.iter().enumerate().skip(1) {
@@ -21630,7 +21716,8 @@ fn jail_refusal(tool: &str, path: &str) -> Option<String> {
             | "/dev/zero"
             | "/dev/urandom"
             | "/dev/random"
-    ) {
+    ) || endless_device(path).is_some()
+    {
         return None;
     }
     // In agent mode, a file that holds a private key is not read.
@@ -21656,7 +21743,8 @@ fn jail_refusal_unread(tool: &str, path: &str) -> Option<String> {
             | "/dev/zero"
             | "/dev/urandom"
             | "/dev/random"
-    ) {
+    ) || endless_device(path).is_some()
+    {
         return None;
     }
     // Under the jail, a name Windows would not keep as written is refused as
@@ -26828,6 +26916,16 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
     } else {
         files.iter().map(|f| vec![f.clone()]).collect()
     };
+    // A device operand `head` cannot take exactly of (`head -n1 /dev/zero
+    // f`): no operand's count tells the pipeline it stopped, so it is tried
+    // on a longer prefix and refused at the last (round 124: the line of `f`
+    // said so, and `head -n1 /dev/zero f | wc -c` printed 65568).
+    let device_short = head
+        && !from_end
+        && count > 0
+        && files.iter().any(|f| {
+            endless_device(f).is_some_and(|r| !head_takes_device_exactly(r, bytes, count))
+        });
     for one in &groups {
         // A directory has its header, then `error reading 'd'`.
         if let [f] = one.as_slice() {
@@ -26859,6 +26957,37 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
         } else {
             read_inputs(tool, one, stdin, sink, &mut status)
         };
+        // Round 124: `head` of an endless device named as a file takes exactly
+        // what it asks for, not the prefix the pipeline is on, so a stage that
+        // is not tried again on a longer one (`head -c 2000000 /dev/zero f |
+        // env wc -c` gave 65568) is right. `head -n N /dev/zero` has no line
+        // to end, as in bash: it is left to the endless-input check.
+        let mut short = false;
+        let inputs: Vec<(String, Vec<u8>)> = if head && !from_end && count > 0 {
+            inputs
+                .into_iter()
+                .map(|(name, data)| match endless_device(&name) {
+                    Some(random) => match head_of_device(random, bytes, count) {
+                        Some(exact) => (name, exact),
+                        None => {
+                            short = true;
+                            (name, data)
+                        }
+                    },
+                    None => (name, data),
+                })
+                .collect()
+        } else {
+            inputs
+        };
+        // A stage of a pipeline whose stages run at once is not tried again
+        // on a longer prefix: what `head` cannot take exactly is refused
+        // there, not printed short (outside one, the prefix is tried again
+        // and refused at its end).
+        if short && STREAM_CTX.with(|c| c.borrow().is_some()) {
+            endless_refusal(sink);
+            return Util::Done(1);
+        }
         for (name, data) in inputs.iter() {
             if many {
                 if headed {
@@ -26868,7 +26997,7 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
                 let shown = if name == "(standard input)" {
                     "standard input"
                 } else {
-                    name.as_str()
+                    shown_operand(name)
                 };
                 sink.out
                     .extend_from_slice(&name_bytes(&format!("==> {shown} <==\n")));
@@ -26881,7 +27010,7 @@ fn head_tail(head: bool, args: &[String], stdin: &mut Input, sink: &mut Sink) ->
                 } else {
                     lines_of(data).len()
                 };
-                if have >= count_usize {
+                if have >= count_usize && !device_short {
                     note_limit();
                 }
             }
@@ -28451,7 +28580,7 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
     let mut i = 0;
     let mut done = false;
     let mut note_flag = |c: char| -> Result<(), &'static str> {
-        if matches!(c, 'E' | 'F' | 'G') {
+        if matches!(c, 'E'..='G') {
             if let Some(prev) = matcher {
                 if prev != c {
                     return Err("grep: conflicting matchers specified");
@@ -28694,7 +28823,7 @@ fn grep(args: &[String], stdin: &mut Input, sink: &mut Sink) -> Util {
                 // has no such path, and `grep -m1 x /dev/urandom` said `No such
                 // file or directory`.
                 judged.insert(op.clone());
-                targets.push((op.clone(), Some(op.clone())));
+                targets.push((shown_operand(op).to_string(), Some(op.clone())));
             } else {
                 // GNU `grep` names a file as it is, unquoted (round 102c).
                 let line = format!("grep: {op}: No such file or directory");

@@ -2093,12 +2093,32 @@ fn flow_anchor_key_error(key: &str, number: usize) -> anyhow::Error {
 /// An explicit key inside a flow collection (`{? k : v}`, `[? k]`): skips the
 /// `?` and the white space after it and says whether there was one.
 fn flow_explicit_key(c: &[char], i: &mut usize) -> bool {
-    if c.get(*i) == Some(&'?') && c.get(*i + 1).is_some_and(|n| n.is_whitespace()) {
+    // A `?` before a flow indicator or the end is the indicator too (YAML 1.2:
+    // a plain scalar starts with `?` only before a character that is safe in
+    // flow context), so `[?]` is an entry with an empty key, as PyYAML reads
+    // it (round 124: it was the text `?`).
+    if c.get(*i) == Some(&'?')
+        && c.get(*i + 1)
+            .is_none_or(|n| n.is_whitespace() || matches!(n, ',' | ']' | '}'))
+    {
         *i += 1;
         flow_skip_ws(c, i);
         return true;
     }
     false
+}
+
+/// An explicit key with no key text (`[?]`, `[? : 1]`, `{? }`): a null key,
+/// which a Record cannot hold; refused as the block form `? ` then `: v` is.
+fn flow_empty_key_error(c: &[char], i: usize, number: usize) -> Option<anyhow::Error> {
+    c.get(i)
+        .is_none_or(|n| matches!(n, ':' | ',' | ']' | '}'))
+        .then(|| {
+            anyhow!(
+                "line {number}: an explicit key (`?`) with no key is a null key, which IronShell's YAML subset \
+                 cannot hold as a Record key; write the key (`? k: v`), or quote a literal `?`"
+            )
+        })
 }
 
 /// A flow scalar that starts with a block indicator: `-` or `?` followed by
@@ -2107,7 +2127,11 @@ fn flow_explicit_key(c: &[char], i: &mut usize) -> bool {
 /// an explicit key, taken before this is asked.
 fn flow_indicator_error(c: &[char], i: usize, number: usize) -> Option<anyhow::Error> {
     let ch = *c.get(i)?;
-    if !matches!(ch, '-' | '?') || !c.get(i + 1).is_none_or(|n| n.is_whitespace()) {
+    // A `?` before a flow indicator is the indicator as well (`{k: ?}`, which
+    // PyYAML refuses; round 124: it was the text `?`); a `-` there is the text
+    // `-` (`[-]`), as PyYAML reads it.
+    let next_ends = |n: &char| n.is_whitespace() || (ch == '?' && matches!(n, ',' | ']' | '}'));
+    if !matches!(ch, '-' | '?') || !c.get(i + 1).is_none_or(next_ends) {
         return None;
     }
     let text: String = c[i..]
@@ -2144,6 +2168,11 @@ fn flow_seq_entry(c: &[char], i: &mut usize, number: usize, depth: usize) -> Res
     }
     flow_skip_ws(c, i);
     let explicit = flow_explicit_key(c, i);
+    if explicit {
+        if let Some(e) = flow_empty_key_error(c, *i, number) {
+            return Err(e);
+        }
+    }
     let start = *i;
     if matches!(c.get(*i), Some('&') | Some('*')) {
         // `[&a k: v]`: an anchor on the key of a single-pair mapping.
@@ -2301,6 +2330,11 @@ fn flow_value(c: &[char], i: &mut usize, number: usize, depth: usize) -> Result<
                     _ => {}
                 }
                 let explicit = flow_explicit_key(c, i);
+                if explicit {
+                    if let Some(e) = flow_empty_key_error(c, *i, number) {
+                        return Err(e);
+                    }
+                }
                 if explicit && matches!(c.get(*i), Some('[') | Some('{')) {
                     return Err(anyhow!(
                         "line {number}: a complex mapping key (`?` with a collection) is not supported by IronShell's YAML subset; write the key as a scalar"
